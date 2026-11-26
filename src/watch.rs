@@ -81,10 +81,11 @@ pub fn classify(root: &Path, stores: &[PathBuf], path: &Path, d: &mut Dirty) {
 /// Apply accumulated changes. Returns a one-line log.
 pub fn apply(p: &Project, d: Dirty) -> Result<String> {
     let mut c = db::open_rw()?;
+    let _lock = crate::bg::lock_index_run(p.id)?;
     let mut log = vec![];
     let mut delta = None;
     if d.other {
-        let st = inventory::index_project(&mut c, p)?;
+        let st = inventory::index_inventory(&mut c, p)?;
         log.push(format!("inventory {} changed", st.files_changed));
         delta = st.delta;
     }
@@ -93,6 +94,9 @@ pub fn apply(p: &Project, d: Dirty) -> Result<String> {
         if st.parsed + st.removed > 0 {
             log.push(format!("tree-sitter {} parsed, {} removed", st.parsed, st.removed));
         }
+    }
+    if d.other {
+        inventory::mark_indexed(&c, p)?;
     }
     if d.ts_src && crate::config::get().codanna && crate::codanna::available() && crate::codanna::needed(&c, p) {
         let st = crate::codanna::sync(&c, p)?;

@@ -50,6 +50,11 @@ fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+pub(crate) fn unsafe_auto_root(root: &Path) -> bool {
+    let root = canon(root);
+    root.parent().is_none() || std::env::var_os("HOME").is_some_and(|h| canon(Path::new(&h)) == root)
+}
+
 pub fn locate(cwd: &Path) -> Located {
     let cwd = canon(cwd);
     let home = std::env::var_os("HOME").map(|h| canon(Path::new(&h)));
@@ -123,15 +128,17 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
     let base = loc.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
     let mut name = base.clone();
     let mut i = 2;
-    while by_name(c, &name)?.is_some() {
+    loop {
+        c.execute(
+            "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            params![name, loc.root.to_string_lossy(), key, loc.kind, crate::db::now()],
+        )?;
+        if let Some(p) = find(c, loc)? {
+            return Ok(p);
+        }
         name = format!("{base}-{i}");
         i += 1;
     }
-    c.execute(
-        "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![name, loc.root.to_string_lossy(), key, loc.kind, crate::db::now()],
-    )?;
-    Ok(find(c, loc)?.expect("just inserted"))
 }
 
 /// The global project (cross-project memory: ~/.claude/projects/*/memory).

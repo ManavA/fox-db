@@ -196,6 +196,13 @@ top: code callers ~1800/5, code outline ~1300/3, code callees ~700/1, code impac
 
 `fox mcp` speaks MCP over stdio.
 
+The first project-scoped `fox_find`, `fox_graph`, or `fox_read` call builds the file and
+symbol index for its working directory before answering. Run the MCP server from your
+project. Automatic indexing skips the home directory and filesystem root and stops above
+20,000 eligible files, using the same ignore and tier rules as `fox index`. Run
+`fox index` from a larger project to index it explicitly, or set `[index].auto_max_files`
+in `~/.foxdb/config.toml` (or `$FOXDB_HOME/config.toml`) to change the automatic limit.
+
 | Tool | Arguments | Does |
 |---|---|---|
 | `fox_find` | `q`, `kind?` (any/symbol/file/dir/doc/milestone/memory), `project?` (name or `all`), `budget?`, `cursor?` | Ranked search |

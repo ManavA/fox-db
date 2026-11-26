@@ -56,7 +56,9 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     let mut c = db::open_rw()?;
     let loc = project::locate(&target);
     let p = project::ensure(&c, &loc)?;
-    let out = index_once(a, &mut c, &p)?;
+    let out = index_once(a, &mut c, &p);
+    let _ = std::fs::remove_file(lock_path(p.id));
+    let out = out?;
     // A project past the size trigger gets a tantivy index, filled by a second pass right away.
     #[cfg(feature = "tantivy")]
     if p.kind != "huge"
@@ -107,10 +109,10 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
 
 /// One index run of `p`: inventory, global notes, Swift index stores, tree-sitter, codanna.
 fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> anyhow::Result<String> {
-    let res = inventory::index_project(c, p);
+    let _lock = foxdb::bg::lock_index_run(p.id)?;
+    let res = inventory::index_inventory(c, p);
     let delta = res.as_ref().ok().and_then(|s| s.delta.clone());
     let g = if a.no_global { Ok(0) } else { inventory::index_global(c) };
-    let _ = std::fs::remove_file(lock_path(p.id));
     let st = res?;
     let g = g?;
     let sw = if a.no_swift || p.kind == "huge" || swiftimport::discover_stores(&p.root).is_empty() {
@@ -125,13 +127,17 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
         }
     };
     let ts = if p.kind == "huge" {
+        inventory::mark_indexed(c, p)?;
         String::new()
     } else {
         match tsindex::index_project_with(c, p, delta.as_ref()) {
-            Ok(s) => format!(
-                "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
-                s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
-            ),
+            Ok(s) => {
+                inventory::mark_indexed(c, p)?;
+                format!(
+                    "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
+                    s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
+                )
+            }
             Err(e) => format!("; tree-sitter index failed: {e:#}"),
         }
     };

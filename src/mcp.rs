@@ -156,6 +156,35 @@ fn current_project(c: Option<&Connection>) -> Option<project::Project> {
     Some(p)
 }
 
+/// Wait for a first index before answering a query scoped to the current project.
+fn indexed_project(ro: Option<Connection>) -> Result<(Connection, project::Project)> {
+    let loc = project::locate(&std::env::current_dir()?);
+    if let Some(c) = ro
+        && let Some(p) = project::find(&c, &loc)?
+        && p.indexed_at.is_some()
+    {
+        return Ok((c, p));
+    }
+    let check_root = |root: &std::path::Path| -> Result<()> {
+        if project::unsafe_auto_root(root) {
+            bail!("automatic indexing skips the home directory and filesystem root; run `fox index` from the project");
+        }
+        Ok(())
+    };
+    check_root(&loc.root)?;
+
+    let mut c = db::open_rw()?;
+    let p = project::ensure(&c, &loc)?;
+    let _lock = bg::lock_index_run(p.id)?;
+    let p = project::find(&c, &loc)?.expect("registered project");
+    if p.indexed_at.is_none() {
+        check_root(&p.root)?;
+        crate::inventory::index_auto(&mut c, &p, crate::config::get().index.auto_max_files)?;
+    }
+    let p = project::find(&c, &loc)?.expect("registered project");
+    Ok((c, p))
+}
+
 /// The registered project for the server's cwd, without registering anything.
 fn cwd_project_id() -> Option<i64> {
     let c = db::open_ro()?;
@@ -173,8 +202,7 @@ struct NodeRow {
     path: Option<String>,
     line: i64,
     end_line: i64,
-    root: std::path::PathBuf,
-    project_id: i64,
+    project: project::Project,
 }
 
 fn node_by_handle(c: &Connection, h: &str) -> Option<NodeRow> {
@@ -184,11 +212,46 @@ fn node_by_handle(c: &Connection, h: &str) -> Option<NodeRow> {
     }
     let id = i64::from_str_radix(hex, 16).ok()?;
     c.query_row(
-        "SELECT n.kind, n.name, n.path, COALESCE(n.line,0), COALESCE(n.end_line,0), p.root, n.project_id FROM node n JOIN project p ON p.id = n.project_id WHERE n.id = ?1",
+        "SELECT n.kind, n.name, n.path, COALESCE(n.line,0), COALESCE(n.end_line,0),
+                p.id, p.name, p.root, p.kind, p.indexed_at
+         FROM node n JOIN project p ON p.id = n.project_id WHERE n.id = ?1",
         [id],
-        |r| Ok(NodeRow { kind: r.get(0)?, name: r.get(1)?, path: r.get(2)?, line: r.get(3)?, end_line: r.get(4)?, root: std::path::PathBuf::from(r.get::<_, String>(5)?), project_id: r.get(6)? }),
+        |r| {
+            Ok(NodeRow {
+                kind: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                line: r.get(3)?,
+                end_line: r.get(4)?,
+                project: project::Project {
+                    id: r.get(5)?,
+                    name: r.get(6)?,
+                    root: std::path::PathBuf::from(r.get::<_, String>(7)?),
+                    kind: r.get(8)?,
+                    indexed_at: r.get(9)?,
+                },
+            })
+        },
     )
     .ok()
+}
+
+fn normalize_code_handle(target: &str) -> &str {
+    target.strip_prefix('~').filter(|t| t.starts_with("c:")).unwrap_or(target)
+}
+
+fn target_project(ro: Option<Connection>, target: &str) -> Result<(Connection, project::Project)> {
+    if let Some(c) = ro {
+        if (target.starts_with("s:") || target.starts_with("c:"))
+            && let Some(node) = node_by_handle(&c, target)
+            && node.kind == "symbol"
+        {
+            return Ok((c, node.project));
+        }
+        indexed_project(Some(c))
+    } else {
+        indexed_project(None)
+    }
 }
 
 fn file_lines(root: &std::path::Path, rel: &str, from: usize, to: usize, a: &Value, header: String) -> Result<String> {
@@ -225,14 +288,16 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
     match name {
         "fox_find" => {
             let q = arg_s(a, "q").ok_or_else(|| anyhow::anyhow!("q is required"))?;
-            let c = match ro {
-                Some(c) => c,
-                None => db::open_rw()?,
-            };
-            let cur = match arg_s(a, "project") {
-                Some("all") => None,
-                Some(n) => named_project(&c, n),
-                None => current_project(Some(&c)),
+            let (c, cur) = if let Some(name) = arg_s(a, "project") {
+                let c = match ro {
+                    Some(c) => c,
+                    None => db::open_rw()?,
+                };
+                let cur = if name == "all" { None } else { named_project(&c, name) };
+                (c, cur)
+            } else {
+                let (c, p) = indexed_project(ro)?;
+                (c, Some(p))
             };
             let all = arg_s(a, "project") == Some("all") || cur.is_none();
             let o = query::FindOpts { kind: arg_s(a, "kind").unwrap_or("any"), all, budget, limit: FIND_ROWS, offset: cursor };
@@ -240,15 +305,17 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
             Ok(while_indexing(cur.as_ref(), crate::search::find_warm(&mut w, &c, cur.as_ref(), q, &o)?))
         }
         "fox_graph" => {
-            let Some(c) = ro else { bail!("no store yet; run `fox index`") };
-            let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
             let rel = arg_s(a, "rel").unwrap_or("callers");
+            let target = arg_s(a, "target").unwrap_or("");
             if rel == "packet" {
+                let (c, p) = indexed_project(ro)?;
                 let b = arg_n(a, "budget").unwrap_or(crate::qpacket::DEFAULT_BUDGET).min(4000);
-                return Ok(while_indexing(Some(&p), crate::qpacket::run(&c, &p, arg_s(a, "target").unwrap_or(""), b)?));
+                return Ok(while_indexing(Some(&p), crate::qpacket::run(&c, &p, target, b)?));
             }
+            let target = normalize_code_handle(target);
+            let (c, p) = target_project(ro, target)?;
             let o = code::CodeOpts { rel, depth: arg_n(a, "depth").unwrap_or(2), budget, cursor, fallback: false };
-            Ok(while_indexing(Some(&p), code::run(&c, &p, arg_s(a, "target").unwrap_or(""), &o)?))
+            Ok(while_indexing(Some(&p), code::run(&c, &p, target, &o)?))
         }
         // No "already sent" references here: this one process serves the session and all its
         // subagents, and outlives compactions, so it cannot know what a caller still holds.
@@ -261,15 +328,25 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
 fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) -> Result<String> {
     {
         {
-            let Some(c) = ro else { bail!("no store yet; run `fox index`") };
-            let t = arg_s(a, "target").ok_or_else(|| anyhow::anyhow!("target is required"))?;
+            let t = normalize_code_handle(arg_s(a, "target").ok_or_else(|| anyhow::anyhow!("target is required"))?);
+            let handoff = crate::handoff::parse_handle(t);
+            let session = t.strip_prefix("x:").and_then(|h| i64::from_str_radix(h, 16).ok());
+            if ro.is_none() && (handoff.is_some() || session.is_some()) {
+                bail!("no store yet; run `fox index`");
+            }
+            let (c, current) = match ro {
+                Some(c) => (c, None),
+                None => {
+                    let (c, p) = indexed_project(None)?;
+                    (c, Some(p))
+                }
+            };
             let mode = arg_s(a, "mode").unwrap_or("");
             let range = arg_s(a, "lines").and_then(parse_range);
-            if let Some(id) = crate::handoff::parse_handle(t) {
+            if let Some(id) = handoff {
                 return crate::handoff::show(&c, id);
             }
-            if t.starts_with("x:")
-                && let Some(id) = t.strip_prefix("x:").and_then(|h| i64::from_str_radix(h, 16).ok())
+            if let Some(id) = session
                 && let Ok((name, path, meta)) =
                     c.query_row("SELECT name, path, meta FROM node WHERE id = ?1 AND kind = 'session'", [id], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
@@ -286,22 +363,15 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                     "doc_section" | "milestone" => {
                         let to = if n.end_line > 0 { n.end_line } else { n.line + 80 };
                         let (f, e) = range.unwrap_or((n.line as usize, to as usize));
-                        file_lines(&n.root, &rel, f, e, a, format!("§ {}", n.name))
+                        file_lines(&n.project.root, &rel, f, e, a, format!("§ {}", n.name))
                     }
                     "file" if mode == "outline" || mode.is_empty() && range.is_none() => {
-                        let p = project::Project {
-                            id: n.project_id,
-                            name: String::new(),
-                            root: n.root.clone(),
-                            kind: String::new(),
-                            indexed_at: None,
-                        };
                         let o = code::CodeOpts { rel: "outline", depth: 1, budget, cursor, fallback: false };
-                        code::run(&c, &p, &rel, &o)
+                        code::run(&c, &n.project, &rel, &o)
                     }
                     "file" => {
                         let (f, e) = range.unwrap_or((1, 120));
-                        file_lines(&n.root, &rel, f, e, a, "file".into())
+                        file_lines(&n.project.root, &rel, f, e, a, "file".into())
                     }
                     "memory" => {
                         let (f, e) = range.unwrap_or((1, 60));
@@ -315,7 +385,10 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                     k => Ok(format!("{t}: {k} {} {}:{}\n", n.name, rel, n.line)),
                 };
             }
-            let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
+            let (c, p) = match current {
+                Some(p) => (c, p),
+                None => target_project(Some(c), t)?,
+            };
             if p.root.join(t).is_file()
                 && !mode.eq("outline")
                 && let Some((f, e)) = range

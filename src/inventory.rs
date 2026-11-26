@@ -96,20 +96,41 @@ pub fn overrides_for(name: &str) -> Overrides {
     Overrides::load(&db::home().join("projects").join(format!("{name}.toml")))
 }
 
-/// Index (or refresh) one project.
+/// Index (or refresh) one project's inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
+    let st = index_inventory(c, p)?;
+    mark_indexed(c, p)?;
+    Ok(st)
+}
+
+/// First-use indexing needs both inventory and symbols before the project is marked indexed.
+pub(crate) fn index_auto(c: &mut Connection, p: &Project, max_files: usize) -> Result<()> {
+    let st = index(c, p, Some(max_files))?;
+    crate::tsindex::index_project_with(c, p, st.delta.as_ref())?;
+    mark_indexed(c, p)
+}
+
+/// Refresh file nodes without marking the project ready.
+pub fn index_inventory(c: &mut Connection, p: &Project) -> Result<Stats> {
+    index(c, p, None)
+}
+
+/// Record completion of the index passes.
+pub fn mark_indexed(c: &Connection, p: &Project) -> Result<()> {
+    c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), p.id])?;
+    Ok(())
+}
+
+fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<Stats> {
     let t0 = std::time::Instant::now();
     let mut st = Stats::default();
     if p.kind == "huge" {
         index_huge(c, p, &mut st)?;
     } else {
-        index_tree(c, p, &mut st)?;
+        index_tree(c, p, &mut st, max_files)?;
     }
     st.ms = t0.elapsed().as_millis();
-    c.execute(
-        "UPDATE project SET indexed_at = ?1, index_ms = ?2, truncated = ?3 WHERE id = ?4",
-        params![db::now(), st.ms as i64, st.truncated as i64, p.id],
-    )?;
+    c.execute("UPDATE project SET index_ms = ?1, truncated = ?2 WHERE id = ?3", params![st.ms as i64, st.truncated as i64, p.id])?;
     if st.files_changed + st.files_removed + st.summaries > 0 {
         db::bump_project(c, p.id)?;
         db::optimize(c, false);
@@ -181,6 +202,10 @@ pub(crate) type Keep = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Walk `root` as an index run does: `.gitignore`, `.ignore`, git excludes and the tier rules;
 /// secrets, skip, name-only and nested-repository directories left out (the last three noted).
 pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk {
+    walk_with_limit(root, ov, keep, None).expect("an unlimited walk cannot hit a file limit")
+}
+
+pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>, max_files: Option<usize>) -> Result<Walk> {
     let notes: Arc<Mutex<Vec<DirNote>>> = Arc::default();
     let mut wb = WalkBuilder::new(root);
     wb.hidden(false).git_ignore(true).git_global(true).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
@@ -231,18 +256,29 @@ pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
-        entries.push(Entry { rel: rel_of(root, e.path()), abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
+        let rel = rel_of(root, e.path());
+        if let Some(max_files) = max_files {
+            if tiers::classify_file(&rel, md.len(), ov) == Tier::Skip {
+                continue;
+            }
+            if entries.len() == max_files {
+                anyhow::bail!(
+                    "project not indexed: exceeds the automatic indexing limit of {max_files} eligible files; run `fox index` from the project"
+                );
+            }
+        }
+        entries.push(Entry { rel, abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
     }
     let notes = notes.lock().unwrap().clone();
-    Walk { entries, notes, dirs }
+    Ok(Walk { entries, notes, dirs })
 }
 
-fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
+fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option<usize>) -> Result<()> {
     let root = p.root.clone();
     let ov = Arc::new(overrides_for(&p.name));
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
-    let scan = crate::walkcache::scan(p, &root, &ov);
+    let scan = crate::walkcache::scan(p, &root, &ov, max_files)?;
     trace("inventory walk", t0);
     let recorded = scan.recorded();
     let filegen = if recorded { crate::walkcache::filegen(c, p.id) } else { 0 };
