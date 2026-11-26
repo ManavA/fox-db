@@ -111,6 +111,7 @@ fox mem post <text> [--kind finding|claim|request|decision|report] [--title T] [
 fox mem read [query|h:ID] [--kind K]
 fox mem pickup h:ID [--by NAME]
 fox mem check
+fox mem stale
 fox hook session-start|subagent-start|subagent-stop|stop|pre-compact [--harness claude|codex]
 fox drift [doc.md]
 fox pack <doc.md> [--budget TOKENS]

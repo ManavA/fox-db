@@ -680,13 +680,11 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
             }
         }
     }
-    let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
-    {
-        let mut q = c.prepare("SELECT key, size, mtime FROM node WHERE project_id = ?1 AND kind = 'memory'")?;
-        for r in q.query_map([g.id], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?.flatten() {
-            existing.insert(r.0, r.1);
-        }
-    }
+    let mut q =
+        c.prepare("SELECT key, id, size, mtime, json_type(meta, '$.text') = 'text' FROM node WHERE project_id = ?1 AND kind = 'memory'")?;
+    let existing: HashMap<String, (i64, i64, i64, Option<bool>)> =
+        q.query_map([g.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?.flatten().collect();
+    drop(q);
     let tx = c.transaction()?;
     let sink = Sink::open(&tx);
     let mut seen = HashSet::new();
@@ -694,7 +692,13 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
         let rel = format!("{proj}/memory/{name}");
         let key = format!("g:{rel}");
         seen.insert(key.clone());
-        if existing.get(&key) == Some(&(*size as i64, *mtime)) {
+        let unchanged = existing.get(&key).filter(|&&(_, old_size, old_mtime, _)| old_size == *size as i64 && old_mtime == *mtime);
+        if let Some(&(id, _, _, has_text)) = unchanged {
+            if has_text != Some(true)
+                && let Some(text) = guard::read_text(abs, &rel, 256 * 1024, false)
+            {
+                tx.execute("UPDATE node SET meta = json_set(meta, '$.text', ?1) WHERE id = ?2", params![cap(&text, FTS_BODY_MAX), id])?;
+            }
             continue;
         }
         remove_file(&tx, &sink, g.id, &rel)?;
@@ -716,7 +720,7 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
             Some(*size),
             *mtime,
             "import",
-            Some(&serde_json::json!({"claude_project": proj}).to_string()),
+            Some(&serde_json::json!({"claude_project": proj, "text": cap(&text, FTS_BODY_MAX)}).to_string()),
         )?;
         tx.execute(
             "INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1, ?2, ?3, ?4, ?5)",

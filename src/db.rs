@@ -528,6 +528,12 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 30;",
         )?;
     }
+    if v < 31 {
+        c.execute_batch(
+            "INSERT OR REPLACE INTO meta(k, v) SELECT DISTINCT 'reindex:' || project_id, 1 FROM ts_file;
+             PRAGMA user_version = 31;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -829,7 +835,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 30;
+pub const LATEST: i64 = 31;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
@@ -841,6 +847,14 @@ pub(crate) fn open_ro_ready() -> Option<Connection> {
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.
 pub fn open_ro() -> Option<Connection> {
+    open_reader(true)
+}
+
+pub(crate) fn open_ro_without_migration() -> Option<Connection> {
+    open_reader(false)
+}
+
+fn open_reader(migrate: bool) -> Option<Connection> {
     let p = db_path();
     if !p.exists() {
         return None;
@@ -858,7 +872,7 @@ pub fn open_ro() -> Option<Connection> {
     }
     // A store from an older build: read-only callers (MCP-only harnesses have no hook that would
     // open it read-write) migrate it once, then read.
-    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) && open_rw().is_ok() {
+    if migrate && c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) && open_rw().is_ok() {
         c = ro()?;
         c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
     }

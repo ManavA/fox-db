@@ -163,6 +163,15 @@ fox ingest sessions --since-days 7        # read-only digests of past Claude Cod
 fox stats                                 # tokens saved versus reading files directly
 ```
 
+`fox mem stale` checks imported Claude auto-memory against each note's own project index.
+It lists missing paths, symbols and long flags by note and line. A `certain` label means a
+full path or a symbol with an unambiguous project anchor is absent from the index. The
+`guess` label covers flags, ambiguous symbols, and paths that can only be matched by
+their suffix. Flags match literal long options in code indexed by tree-sitter. Run
+`fox index` in the relevant project to refresh its code and the imported notes. The report reads the first 32 KiB of text stored for each
+note in the index, without opening memory files. It counts notes that have no matching
+indexed project.
+
 ### Multi-agent: share, hand off, switch
 
 All agents on the machine share one board. Findings, decisions and reports are posted once and

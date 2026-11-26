@@ -208,3 +208,104 @@ fn the_code_scan_matches_whole_words() {
     assert!(rows.iter().any(|r| r.contains("`gone_fn` (not in the code)")), "{out}");
     assert!(rows.iter().all(|r| !r.contains("dry-run")), "a dry_run field names --dry-run:\n{out}");
 }
+
+#[test]
+fn stale_uses_indexed_memory_and_code() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fx = setup();
+    write(fx.repo.path(), "src/scopes.rs", "pub struct Other; impl Other { pub fn paint(&self) {} } pub struct Twin;");
+    write(fx.repo.path(), "src/other.rs", "pub struct Twin;");
+    write(fx.repo.path(), "top.rs", "pub fn alive() {}");
+    write(fx.repo.path(), "src/flags.rs", "pub fn dry_run() {}");
+    write(
+        fx.repo.path(),
+        "src/scopes.py",
+        "class Outer:\n    class Inner:\n        def retained(self): pass\n\nclass Other:\n    class Inner:\n        def changed(self): pass\n",
+    );
+    inventory::index_project(&mut fx.c, &fx.p).unwrap();
+    tsindex::index_project(&mut fx.c, &fx.p).unwrap();
+    write(fx.repo.path(), "src/lib.rs", "pub fn disk_only() {}\n");
+    write(fx.repo.path(), "src/new_on_disk.rs", "");
+    let absolute_makefile = fx.p.root.join("Makefile");
+    write(
+        fx.claude_note.parent().unwrap(),
+        "helpers.md",
+        &format!(
+            "See `src/new_on_disk.rs`.\n\
+         Use `live_function` in `src/lib.rs`.\n\
+         Use `disk_only` in `src/lib.rs`.\n\
+         Use `unknown_guess`.\n\
+         Use `Widget.render`.\n\
+         Use `Widget.paint`.\n\
+         Run `demo --verbose`.\n\
+         Run `demo --dry-run`.\n\
+         Call `Twin.render`.\n\
+         Run `read` in `src/lib.rs`.\n\
+         See `config.toml`.\n\
+         We will add `./gone_dir/main.rs`.\n\
+         See `./bin/old-tool`.\n\
+         See `{}`.\n\
+         See `Makefile`.\n\
+         Use `gone` in `./top.rs`.\n\
+         Call `Outer.Inner.retained`.\n\
+         Call `Outer::Inner::changed`.\n",
+            absolute_makefile.display()
+        ),
+    );
+    write(fx._home.path(), "claude-projects/project-not-indexed/memory/orphan.md", "See `src/orphan.rs`.\n");
+    inventory::index_global(&mut fx.c).unwrap();
+    let handle: i64 =
+        fx.c.query_row("SELECT id FROM node WHERE kind = 'memory' AND source = 'import' AND name = 'helpers'", [], |row| row.get(0))
+            .unwrap();
+    fx.c.execute("UPDATE node SET meta = json_remove(meta, '$.text') WHERE id = ?1", [handle]).unwrap();
+    inventory::index_global(&mut fx.c).unwrap();
+    let live_memory = "See `src/unindexed_memory.rs`.\n";
+    write(fx.claude_note.parent().unwrap(), "helpers.md", live_memory);
+    let generation = db::generation(&fx.c);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+        .args(["mem", "stale"])
+        .current_dir(fx._home.path())
+        .env("HOME", fx._home.path())
+        .env("FOXDB_HOME", fx._home.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("1 of 1 indexed auto-memory notes"), "{out}");
+    assert!(out.contains("notes without a matching indexed project: 1"), "{out}");
+    assert!(out.contains(&query::handle("memory", handle)), "{out}");
+    assert_eq!(db::generation(&fx.c), generation);
+    assert_eq!(fs::read_to_string(&fx.claude_note).unwrap(), live_memory);
+    for (line, name, confidence) in [
+        (1, "src/new_on_disk.rs", "certain"),
+        (3, "disk_only", "certain"),
+        (4, "unknown_guess", "guess"),
+        (6, "Widget.paint", "certain"),
+        (8, "--dry-run", "guess"),
+        (9, "Twin.render", "guess"),
+        (10, "read", "certain"),
+        (11, "config.toml", "guess"),
+        (12, "./gone_dir/main.rs", "certain"),
+        (13, "./bin/old-tool", "certain"),
+        (14, "/Makefile", "certain"),
+        (15, "Makefile", "guess"),
+        (16, "gone", "certain"),
+        (18, "Outer::Inner::changed", "certain"),
+    ] {
+        let row = out.lines().find(|row| row.contains(&format!("helpers.md:{line} | "))).unwrap_or_else(|| panic!("{out}"));
+        let missing = row.rsplit_once(" | ").unwrap().1;
+        assert!(missing.contains(name) && missing.contains(confidence), "{row}");
+    }
+    for quiet in [
+        "unindexed_memory",
+        "live_function",
+        "Widget.render",
+        "--verbose",
+        "CLAUDE.md",
+        "stale_note_fn",
+        "orphan.rs",
+        "Outer.Inner.retained",
+    ] {
+        assert!(!out.contains(quiet), "{out}");
+    }
+}

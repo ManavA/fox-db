@@ -2557,6 +2557,10 @@ pub fn case_word(w: &str) -> String {
     out
 }
 
+pub(crate) fn flag_word(flag: &str) -> String {
+    format!("~~{}", case_word(flag).replace('-', "~~"))
+}
+
 /// Every identifier of a file, once each, in first-seen order (comments and strings included,
 /// as `rg -w` sees them), each through [`case_word`].
 pub fn file_words(src: &[u8]) -> String {
@@ -2571,6 +2575,13 @@ pub fn file_words(src: &[u8]) -> String {
             out.push(' ');
         }
         out.push_str(&case_word(w));
+    }
+    seen.clear();
+    for flag in crate::memcheck::flags_in(&text).filter(|flag| flag.len() <= 100 && seen.insert(flag)) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&flag_word(flag));
     }
     out
 }
