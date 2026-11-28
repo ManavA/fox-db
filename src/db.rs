@@ -847,14 +847,6 @@ pub(crate) fn open_ro_ready() -> Option<Connection> {
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.
 pub fn open_ro() -> Option<Connection> {
-    open_reader(true)
-}
-
-pub(crate) fn open_ro_without_migration() -> Option<Connection> {
-    open_reader(false)
-}
-
-fn open_reader(migrate: bool) -> Option<Connection> {
     let p = db_path();
     if !p.exists() {
         return None;
@@ -872,7 +864,7 @@ fn open_reader(migrate: bool) -> Option<Connection> {
     }
     // A store from an older build: read-only callers (MCP-only harnesses have no hook that would
     // open it read-write) migrate it once, then read.
-    if migrate && c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) && open_rw().is_ok() {
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) && open_rw().is_ok() {
         c = ro()?;
         c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
     }
@@ -881,6 +873,34 @@ fn open_reader(migrate: bool) -> Option<Connection> {
     let _ = c.pragma_update(None, "mmap_size", 1i64 << 30);
     let _ = c.pragma_update(None, "temp_store", "MEMORY");
     Some(c)
+}
+
+/// Read the checkpointed main file without opening or creating SQLite sidecars.
+/// Discard the result if a writer changed the snapshot or left pages in the WAL.
+pub(crate) fn read_checkpointed<T>(read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
+    fn wal_empty() -> std::io::Result<bool> {
+        match std::fs::metadata(home().join("fox.db-wal")) {
+            Ok(meta) => Ok(meta.len() == 0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    let path = db_path();
+    if !path.try_exists()? {
+        anyhow::bail!("no store available; run `fox index`");
+    }
+    let snap = file_snap(&path);
+    if snap.is_none() || !wal_empty()? {
+        return Ok(None);
+    }
+    let result = (|| {
+        let c = open_immutable(&path)?;
+        let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(version >= LATEST, "store schema needs refresh; run `fox index`");
+        read(&c)
+    })();
+    if wal_empty()? && file_snap(&path) == snap { result.map(Some) } else { Ok(None) }
 }
 
 static LOCKLESS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -966,7 +986,7 @@ fn dir_writable(dir: &std::path::Path) -> bool {
 
 /// `path` opened `immutable=1`: SQLite reads the main file only, with no locks, `-shm` or `-wal`.
 /// It cannot migrate, so a store from an older build is refused with a message saying so.
-fn open_lockless(path: &std::path::Path) -> Option<Connection> {
+fn open_immutable(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let mut uri = String::from("file:");
     for ch in path.to_string_lossy().chars() {
         match ch {
@@ -977,10 +997,12 @@ fn open_lockless(path: &std::path::Path) -> Option<Connection> {
         }
     }
     uri.push_str("?mode=ro&immutable=1");
+    Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+}
+
+fn open_lockless(path: &std::path::Path) -> Option<Connection> {
     let snap = file_snap(path)?;
-    let c =
-        Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .ok()?;
+    let c = open_immutable(path).ok()?;
     let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
     if v < LATEST {
         static SAID: std::sync::Once = std::sync::Once::new();

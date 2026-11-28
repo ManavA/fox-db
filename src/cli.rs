@@ -421,8 +421,9 @@ pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
 }
 
 pub fn mem_stale() -> anyhow::Result<String> {
-    let Some(c) = db::open_ro_without_migration() else { anyhow::bail!("no store available; run `fox index`") };
-    crate::memstale::report(&c)
+    Ok(db::read_checkpointed(crate::memstale::report)?.unwrap_or_else(|| {
+        "The store needs a stable snapshot with a cleared write-ahead log. Close other fox processes, run `fox daemon stop` if the daemon is running, then retry `fox mem stale`.\n".into()
+    }))
 }
 
 /// `fox drift [doc]` and `fox pack <doc>`.

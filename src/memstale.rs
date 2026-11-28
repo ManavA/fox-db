@@ -13,38 +13,52 @@ struct Code<'a> {
     project: i64,
     root: PathBuf,
     files: HashSet<PathBuf>,
-    dirs: HashSet<String>,
+    dirs: HashSet<PathBuf>,
+    suffixes: HashSet<PathBuf>,
     flags_pending: bool,
 }
 
 impl<'a> Code<'a> {
     fn new(conn: &'a Connection, project: i64, root: PathBuf) -> Result<Self> {
-        let mut q = conn.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file' AND path IS NOT NULL")?;
-        let files = q.query_map([project], |row| row.get::<_, String>(0).map(PathBuf::from))?.collect::<rusqlite::Result<HashSet<_>>>()?;
-        let dirs = files.iter().filter_map(|path| path.to_str()?.split_once('/').map(|(root, _)| root.to_string())).collect();
-        Ok(Self { conn, project, root, files, dirs, flags_pending: crate::db::reindex_pending(conn, project) })
+        let mut files = HashSet::new();
+        let mut dirs = HashSet::new();
+        let mut q = conn.prepare_cached(
+            "SELECT kind, path FROM node WHERE project_id = ?1 AND kind IN ('file', 'dir', 'artifact_dir') AND path IS NOT NULL",
+        )?;
+        for row in q.query_map([project], |row| Ok((row.get::<_, String>(0)?, PathBuf::from(row.get::<_, String>(1)?))))? {
+            let (kind, path) = row?;
+            dirs.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+            if kind == "file" {
+                files.insert(path);
+            } else {
+                dirs.insert(path);
+            }
+        }
+        let suffixes = files
+            .iter()
+            .chain(&dirs)
+            .filter_map(|path| path.to_str())
+            .flat_map(|path| std::iter::once(path).chain(path.match_indices('/').map(|(i, _)| &path[i + 1..])))
+            .map(PathBuf::from)
+            .collect();
+        Ok(Self { conn, project, root, files, dirs, suffixes, flags_pending: crate::db::reindex_pending(conn, project) })
     }
 
-    fn full_path<'b>(&self, raw: &'b str) -> Option<&'b Path> {
+    fn full_path(&self, raw: &str) -> Option<PathBuf> {
         let path = Path::new(raw);
-        if path.components().any(|part| matches!(part, Component::ParentDir)) {
+        let relative = if path.is_absolute() { path.strip_prefix(&self.root).ok()? } else { path.strip_prefix(".").ok()? };
+        if relative.components().any(|part| matches!(part, Component::ParentDir)) {
             return None;
         }
-        if path.is_absolute() {
-            return path.strip_prefix(&self.root).ok();
-        }
-        if raw.starts_with("./") || raw.split_once('/').is_some_and(|(first, _)| self.dirs.contains(first)) {
-            return Some(path.strip_prefix(".").unwrap_or(path));
-        }
-        None
+        Some(relative.components().collect())
     }
 
     fn missing_path(&self, raw: &str) -> Option<&'static str> {
         if let Some(path) = self.full_path(raw) {
-            return (!self.files.contains(path)).then_some("certain");
+            return (!(self.files.contains(&path) || self.dirs.contains(&path))).then_some("certain");
         }
         let path = Path::new(raw);
-        if !path.is_absolute() && self.files.iter().any(|file| file.ends_with(path)) {
+        if self.suffixes.contains(path) {
             return None;
         }
         Some("guess")
@@ -79,17 +93,11 @@ impl<'a> Code<'a> {
     fn missing_ident(&self, raw: &str, near: Option<&str>) -> Result<Option<&'static str>> {
         let names = segments(raw);
         let (name, owners) = names.split_last().expect("a citation has at least one identifier");
-        let in_file = near.and_then(|path| self.full_path(path)).filter(|path| self.files.contains(*path)).and_then(Path::to_str);
-        if let Some((owner, outer)) = owners.split_last() {
+        let path = near.and_then(|path| self.full_path(path)).filter(|path| self.files.contains(path));
+        let in_file = path.as_deref().and_then(Path::to_str);
+        if !owners.is_empty() {
             let scope = owners.join(".");
-            if self.symbol_count(name, None, Some(&scope))? > 0 {
-                return Ok(None);
-            }
-            let namespace = (!outer.is_empty()).then(|| outer.join("."));
-            let n = self.symbol_count(owner, None, namespace.as_deref())?;
-            if n > 0 {
-                return Ok(Some(if n == 1 { "certain" } else { "guess" }));
-            }
+            return Ok((self.symbol_count(name, None, Some(&scope))? == 0).then_some("guess"));
         }
         if self.symbol_count(name, in_file, None)? > 0 || self.word_exists(&case_word(name), in_file)? {
             return Ok(None);

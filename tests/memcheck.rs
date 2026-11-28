@@ -14,6 +14,18 @@ fn write(root: &Path, rel: &str, body: &str) {
     fs::write(p, body).unwrap();
 }
 
+fn run_stale(home: &Path) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+        .args(["mem", "stale"])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("FOXDB_HOME", home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
 const CLAUDE_MD: &str = "# Notes
 
 - Call `live_function` from `src/lib.rs:1`.
@@ -233,16 +245,16 @@ fn stale_uses_indexed_memory_and_code() {
         &format!(
             "See `src/new_on_disk.rs`.\n\
          Use `live_function` in `src/lib.rs`.\n\
-         Use `disk_only` in `src/lib.rs`.\n\
+         Use `disk_only` in `./src/lib.rs`.\n\
          Use `unknown_guess`.\n\
          Use `Widget.render`.\n\
          Use `Widget.paint`.\n\
          Run `demo --verbose`.\n\
          Run `demo --dry-run`.\n\
          Call `Twin.render`.\n\
-         Run `read` in `src/lib.rs`.\n\
+         Run `read` in `./src/lib.rs`.\n\
          See `config.toml`.\n\
-         We will add `./gone_dir/main.rs`.\n\
+         See `./gone_dir/main.rs`.\n\
          See `./bin/old-tool`.\n\
          See `{}`.\n\
          See `Makefile`.\n\
@@ -262,25 +274,18 @@ fn stale_uses_indexed_memory_and_code() {
     let live_memory = "See `src/unindexed_memory.rs`.\n";
     write(fx.claude_note.parent().unwrap(), "helpers.md", live_memory);
     let generation = db::generation(&fx.c);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
-        .args(["mem", "stale"])
-        .current_dir(fx._home.path())
-        .env("HOME", fx._home.path())
-        .env("FOXDB_HOME", fx._home.path())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = String::from_utf8(out.stdout).unwrap();
+    drop(fx.c);
+    let out = run_stale(fx._home.path());
     assert!(out.contains("1 of 1 indexed auto-memory notes"), "{out}");
     assert!(out.contains("notes without a matching indexed project: 1"), "{out}");
     assert!(out.contains(&query::handle("memory", handle)), "{out}");
-    assert_eq!(db::generation(&fx.c), generation);
+    assert_eq!(db::generation(&db::open_ro().unwrap()), generation);
     assert_eq!(fs::read_to_string(&fx.claude_note).unwrap(), live_memory);
     for (line, name, confidence) in [
-        (1, "src/new_on_disk.rs", "certain"),
+        (1, "src/new_on_disk.rs", "guess"),
         (3, "disk_only", "certain"),
         (4, "unknown_guess", "guess"),
-        (6, "Widget.paint", "certain"),
+        (6, "Widget.paint", "guess"),
         (8, "--dry-run", "guess"),
         (9, "Twin.render", "guess"),
         (10, "read", "certain"),
@@ -290,7 +295,7 @@ fn stale_uses_indexed_memory_and_code() {
         (14, "/Makefile", "certain"),
         (15, "Makefile", "guess"),
         (16, "gone", "certain"),
-        (18, "Outer::Inner::changed", "certain"),
+        (18, "Outer::Inner::changed", "guess"),
     ] {
         let row = out.lines().find(|row| row.contains(&format!("helpers.md:{line} | "))).unwrap_or_else(|| panic!("{out}"));
         let missing = row.rsplit_once(" | ").unwrap().1;
@@ -308,4 +313,93 @@ fn stale_uses_indexed_memory_and_code() {
     ] {
         assert!(!out.contains(quiet), "{out}");
     }
+}
+
+fn stale_report_for(mut fx: Fx, note: &str) -> String {
+    fs::write(&fx.claude_note, note).unwrap();
+    inventory::index_global(&mut fx.c).unwrap();
+    drop(fx.c);
+    run_stale(fx._home.path())
+}
+
+#[test]
+fn stale_resolves_suffixes_and_normalizes_explicit_paths() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fx = setup();
+    write(fx.repo.path(), "crates/widget/src/dispatch.rs", "pub fn dispatch() {}");
+    inventory::index_project(&mut fx.c, &fx.p).unwrap();
+    let out =
+        stale_report_for(fx, "See `src/dispatch.rs`.\nCall `live_function` in `./src/./lib.rs`.\nKeep assets in ./src/.\nSee `./src`.\n");
+    assert_eq!(out, "0 of 1 indexed auto-memory notes cite missing code\n");
+}
+
+#[test]
+fn stale_hedges_qualified_names_and_skips_non_claims() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = setup();
+    let out = stale_report_for(
+        fx,
+        "Use `Widget.paint`.\n\
+         Renamed `./src/old_name.rs` to `./src/lib.rs`.\n\
+         See [the docs](/docs/index.md).\n\
+         See [the docs](</docs/angle.md>).\n\
+         See [the docs](./doc/readme.md).\n\
+         [docs]: /docs/reference.md\n\
+         ```sh\n\
+         Run `./scripts/example_only.sh`.\n\
+         ```\n",
+    );
+    let mut rows = out.lines().skip(1);
+    assert!(rows.next().is_some_and(|row| row.ends_with("| `Widget.paint` (guess)")), "{out}");
+    assert!(rows.next().is_none(), "{out}");
+}
+
+#[test]
+fn stale_leaves_a_checkpointed_store_untouched() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = setup();
+    let home = fx._home.path();
+    assert!(fs::metadata(home.join("fox.db-wal")).unwrap().len() > 0);
+    assert!(run_stale(home).contains("`fox daemon stop`"));
+    let (busy, frames, checkpointed): (i64, i64, i64) =
+        fx.c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(busy, 0);
+    assert!(frames > 0);
+    assert_eq!(frames, checkpointed);
+    assert!(fs::metadata(home.join("fox.db-wal")).unwrap().len() > 0);
+    assert!(run_stale(home).contains("`fox daemon stop`"));
+    drop(fx.c);
+    let path = home.join("fox.db");
+    let before = fs::read(&path).unwrap();
+    assert!(!home.join("fox.db-shm").exists());
+    assert!(!home.join("fox.db-wal").exists());
+    assert!(run_stale(home).contains("indexed auto-memory notes"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!home.join("fox.db-shm").exists());
+    assert!(!home.join("fox.db-wal").exists());
+}
+
+// Run with `cargo test --test memcheck stale_repeated_notes -- --ignored`.
+#[test]
+#[ignore = "wall-clock regression probe"]
+fn stale_repeated_notes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = setup();
+    let metadata = serde_json::json!({
+        "claude_project": memcheck::claude_dir_name(&fx.p.root),
+        "text": "See `src/missing.rs`.\n",
+    });
+    fx.c.execute(
+        "WITH RECURSIVE notes(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM notes WHERE i < 1500)
+         INSERT INTO node(project_id, kind, key, name, path, source, meta, updated_at)
+         SELECT ?1, 'memory', 'probe-' || i, 'probe', 'probe-' || i || '.md', 'import', ?2, 0 FROM notes",
+        rusqlite::params![fx.p.id, metadata.to_string()],
+    )
+    .unwrap();
+    drop(fx.c);
+    let start = std::time::Instant::now();
+    let report = run_stale(fx._home.path());
+    let elapsed = start.elapsed();
+    assert!(report.starts_with("1500 of 1500 indexed auto-memory notes"));
+    assert!(elapsed < std::time::Duration::from_secs(5), "repeated-note report took {elapsed:?}");
 }

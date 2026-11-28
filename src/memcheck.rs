@@ -357,7 +357,8 @@ pub(crate) fn indexed_cites(text: &str) -> Vec<(usize, String, Vec<Cite>)> {
 
 /// Code-shaped citations per line, outside fenced blocks and lines that are not claims.
 fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str, indexed: bool) -> Vec<(usize, String, Vec<Cite>)> {
-    let bare = regex::Regex::new(r"(?:^|[\s(\[<])(/?[A-Za-z0-9_@+.\-]+(?:/[A-Za-z0-9_@+.\-]+)+)").unwrap();
+    static BARE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|[\s(\[<])(/?[A-Za-z0-9_@+.\-]+(?:/[A-Za-z0-9_@+.\-]+)+)").unwrap());
     let mut out = vec![];
     let frontmatter_end = indexed
         .then(|| {
@@ -366,19 +367,24 @@ fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str, indexed: bool) -
         })
         .flatten()
         .map(|line| line + 1);
-    let mut fence = false;
+    let mut fence = None;
     for (i, l) in text.lines().enumerate() {
         if frontmatter_end.is_some_and(|end| i <= end) {
             continue;
         }
         let t = l.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            if !indexed {
-                fence = !fence;
+        if let Some(marker @ ('`' | '~')) = t.chars().next() {
+            let count = t.bytes().take_while(|&b| b == marker as u8).count();
+            if count >= 3 {
+                match fence {
+                    None => fence = Some((marker, count)),
+                    Some((open, width)) if open == marker && count >= width && t[count..].trim().is_empty() => fence = None,
+                    _ => {}
+                }
+                continue;
             }
-            continue;
         }
-        if fence || (!indexed && not_a_claim(l)) {
+        if fence.is_some() || not_a_claim(l) {
             continue;
         }
         let own_cmd = l.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).any(|w| bins.contains(w));
@@ -402,8 +408,15 @@ fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str, indexed: bool) -
                 prose.push_str(part);
             }
         }
-        for m in bare.captures_iter(&prose) {
-            let p = strip_anchor(m[1].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']));
+        for m in BARE.captures_iter(&prose) {
+            let matched = m.get(1).expect("path capture");
+            let p = strip_anchor(matched.as_str().trim_end_matches(['.', ',', ';', ':', ')', '!', '?']));
+            if indexed {
+                let prefix = prose[..matched.start()].trim_end_matches('<').trim_end();
+                if prefix.ends_with("](") || (prefix.trim_start().starts_with('[') && prefix.ends_with("]:")) {
+                    continue;
+                }
+            }
             if let Some(path) = citation_path(p, indexed) {
                 v.push(Cite::Path(path));
             }
