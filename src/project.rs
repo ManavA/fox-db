@@ -16,6 +16,7 @@ pub struct Located {
     /// "repo" | "dir" | "huge" (home or filesystem root: name-only, never parsed).
     pub kind: &'static str,
     key_by_checkout: bool,
+    linked_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,13 +95,21 @@ fn locate_with(cwd: &Path, checkout: bool) -> Located {
                 } else {
                     d.to_path_buf()
                 };
-                return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo", key_by_checkout };
+                let linked_root = (gd != common).then(|| d.to_path_buf());
+                return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo", key_by_checkout, linked_root };
             }
         }
         dir = d.parent();
     }
     let huge = home.as_deref() == Some(cwd.as_path()) || cwd.parent().is_none();
-    Located { root: cwd, common_dir: None, git_dir: None, kind: if huge { "huge" } else { "dir" }, key_by_checkout: false }
+    Located {
+        root: cwd,
+        common_dir: None,
+        git_dir: None,
+        kind: if huge { "huge" } else { "dir" },
+        key_by_checkout: false,
+        linked_root: None,
+    }
 }
 
 pub fn branch(git_dir: &Path) -> Option<String> {
@@ -119,8 +128,16 @@ const COLS: &str = "id, name, root, kind, indexed_at";
 
 pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     let by_key = |key: &Path| -> Result<Option<Project>> {
-        let key = key.to_string_lossy();
-        Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [key.as_ref()], row).optional()?)
+        let p = c
+            .query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [key.to_string_lossy().as_ref()], row)
+            .optional()?;
+        if loc.git_dir.as_deref() == Some(key)
+            && let (Some(root), Some(p)) = (&loc.linked_root, &p)
+            && p.root != *root
+        {
+            anyhow::bail!("this checkout moved since it was indexed; use Grep and Read in the current checkout");
+        }
+        Ok(p)
     };
     let key = loc.key();
     // CLI queries and explicit refreshes use a checkout's own index once it has one.

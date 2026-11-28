@@ -25,6 +25,25 @@ fn call(root: &Path, home: &Path, store: &Path, tool: &str, args: Value) -> (boo
 }
 
 #[test]
+fn read_saved_handoff_before_store_migration() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    assert!(!call(temp.path(), temp.path(), &store, "fox_find", json!({"q": "leaf", "project": "all"})).0);
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    let p = foxdb::project::ensure(&c, &foxdb::project::locate(temp.path())).unwrap();
+    let id = foxdb::handoff::post(
+        &c,
+        &foxdb::handoff::Post { project_id: p.id, kind: "finding", text: "Saved before migration", ..Default::default() },
+    )
+    .unwrap();
+    c.pragma_update(None, "user_version", foxdb::db::LATEST - 1).unwrap();
+    drop(c);
+
+    let (error, answer) = call(temp.path(), temp.path(), &store, "fox_read", json!({"target": foxdb::handoff::handle(id)}));
+    assert!(!error && answer.contains("Saved before migration"), "{answer}");
+}
+
+#[test]
 fn first_project_tool_call_can_read_the_index() {
     for (tool, args, expected) in [
         ("fox_find", json!({"q": "onboarding_leaf", "kind": "symbol"}), "onboarding_leaf"),
@@ -66,6 +85,37 @@ fn automatic_index_respects_the_eligible_file_limit() {
 }
 
 #[test]
+fn automatic_index_charges_only_log_sample_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let log = std::fs::File::create(root.join("output.log")).unwrap();
+    log.set_len(129 << 20).unwrap();
+    std::fs::write(root.join("main.rs"), "fn log_neighbor() {}").unwrap();
+    let (error, answer) = call(&root, temp.path(), &temp.path().join("store"), "fox_read", json!({"target": "main.rs"}));
+    assert!(!error && answer.contains("log_neighbor"), "{answer}");
+}
+
+#[test]
+fn automatic_index_does_not_charge_name_only_source_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let store = temp.path().join("store");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir_all(store.join("projects")).unwrap();
+    std::fs::write(store.join("projects/repo.toml"), "name_only = [\"fixture-*.rs\"]").unwrap();
+    for i in 0..65 {
+        let file = std::fs::File::create(root.join(format!("fixture-{i}.rs"))).unwrap();
+        file.set_len(2 << 20).unwrap();
+    }
+    std::fs::write(root.join("main.rs"), "fn name_only_neighbor() {}").unwrap();
+    let (error, answer) = call(&root, temp.path(), &store, "fox_read", json!({"target": "main.rs"}));
+    assert!(!error && answer.contains("name_only_neighbor"), "{answer}");
+    let (error, answer) = call(&root, temp.path(), &temp.path().join("other-store"), "fox_read", json!({"target": "main.rs"}));
+    assert!(error && answer.contains("content bytes"), "{answer}");
+}
+
+#[test]
 fn automatic_index_refuses_home_and_filesystem_root() {
     let temp = tempfile::tempdir().unwrap();
     for root in [temp.path(), Path::new("/")] {
@@ -95,11 +145,23 @@ fn automatic_index_uses_linked_checkout() {
     let (error, answer) = call(&root, &home, &store, "fox_read", json!({"target": "main.rs"}));
     assert!(!error && answer.contains("worktree_leaf"), "{answer}");
 
+    let (error, answer) = call(&root, &home, &store, "fox_find", json!({"q": "worktree_leaf", "kind": "symbol"}));
+    assert!(!error, "{answer}");
+    let handle = answer.split_whitespace().find(|word| word.starts_with("~c:")).unwrap();
+
     let moved = temp.path().join("moved");
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("main.rs"), "fn unrelated_leaf() {}\n").unwrap();
     let (error, answer) = call(&moved, &home, &store, "fox_read", json!({"target": "main.rs", "lines": "1-1"}));
+    assert!(error && answer.contains("moved") && !answer.contains("unrelated_leaf"), "{answer}");
+    let (error, answer) = call(&moved, &home, &store, "fox_read", json!({"target": handle}));
+    assert!(error && answer.contains("moved") && !answer.contains("unrelated_leaf"), "{answer}");
+    let output = fox(&moved, &home, &store).args(["index", "--no-global"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("moved"), "{stderr}");
+    std::fs::remove_dir_all(&git_dir).unwrap();
+    let (error, answer) = call(&moved, &home, &store, "fox_read", json!({"target": handle}));
     assert!(error && answer.contains("moved") && !answer.contains("unrelated_leaf"), "{answer}");
 }
 
@@ -190,8 +252,14 @@ fn known_symbol_handles_work_from_an_over_limit_directory() {
     assert!(!error, "{answer}");
     let handle = answer.split_whitespace().find(|word| word.starts_with("~c:")).unwrap();
     let handle = format!("  {handle}  ");
+    let make_store_old = || {
+        let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+        c.pragma_update(None, "user_version", foxdb::db::LATEST - 1).unwrap();
+    };
+    make_store_old();
     let (error, answer) = call(&over_limit, &home, &store, "fox_read", json!({"target": &handle}));
     assert!(!error && answer.contains("fn onboarding_leaf()"), "{answer}");
+    make_store_old();
     let (error, answer) = call(&over_limit, &home, &store, "fox_graph", json!({"target": &handle, "rel": "callers"}));
     assert!(!error && answer.contains("onboarding_parent"), "{answer}");
     let (error, answer) = call(&over_limit, &home, &store, "fox_graph", json!({"target": handle, "rel": "packet"}));
@@ -200,15 +268,20 @@ fn known_symbol_handles_work_from_an_over_limit_directory() {
 
 #[test]
 fn first_query_does_not_block_stdio_while_an_indexer_holds_the_lock() {
-    check_stdio_while_lock_is_held(false);
+    check_stdio_while_lock_is_held(false, "fox_find", json!({"q": "leaf"}));
 }
 
 #[test]
 fn first_query_does_not_block_stdio_while_a_migration_holds_the_lock() {
-    check_stdio_while_lock_is_held(true);
+    check_stdio_while_lock_is_held(true, "fox_find", json!({"q": "leaf"}));
 }
 
-fn check_stdio_while_lock_is_held(migration: bool) {
+#[test]
+fn saved_handle_read_does_not_block_stdio_while_a_migration_holds_the_lock() {
+    check_stdio_while_lock_is_held(true, "fox_read", json!({"target": "h:1"}));
+}
+
+fn check_stdio_while_lock_is_held(migration: bool, tool: &str, args: Value) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repo");
     let home = temp.path().join("home");
@@ -235,7 +308,7 @@ fn check_stdio_while_lock_is_held(migration: bool) {
         input,
         "{}",
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "fox_find", "arguments": {"q": "leaf"}}})
+        "params": {"name": tool, "arguments": args}})
     )
     .unwrap();
     writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
@@ -252,6 +325,31 @@ fn check_stdio_while_lock_is_held(migration: bool) {
     let reply = lines.iter().find(|r| r["id"] == 1).unwrap();
     assert!(reply["result"]["isError"].as_bool().unwrap_or(false), "{reply}");
     assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("retry"), "{reply}");
+}
+
+#[test]
+fn automatic_worker_deadline_interrupts_migration_lock_wait() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let store = temp.path().join("store");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    let lock = std::fs::File::create(store.join("fox.db.migrate.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut worker = fox(&root, temp.path(), &store).args(["_mcp-index", "migrate"]).spawn().unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(124));
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            worker.kill().unwrap();
+            worker.wait().unwrap();
+            panic!("automatic worker outlived its deadline");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[test]

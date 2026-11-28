@@ -367,7 +367,9 @@ fn main() -> ExitCode {
             Some("vectors") => cli::vectors(&a, &cwd()),
             Some("ingest") if a.pos.get(1).map(String::as_str) == Some("sessions") => cli::ingest(&a),
             Some("mcp") => foxdb::mcp::serve_cli().map(|_| String::new()),
-            Some("_mcp-index") => foxdb::mcp::index_current_project().map(|_| String::new()),
+            Some("_mcp-index") => {
+                foxdb::mcp::index_current_project(a.pos.get(1).is_some_and(|arg| arg == "migrate")).map(|_| String::new())
+            }
             Some("daemon") => match a.pos.get(1).map(String::as_str) {
                 Some("status") => Ok(if foxdb::daemon::ping() {
                     format!("foxd running at {}", foxdb::daemon::socket_path().display())
