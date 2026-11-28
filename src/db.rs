@@ -877,30 +877,52 @@ pub fn open_ro() -> Option<Connection> {
 
 /// Read the checkpointed main file without opening or creating SQLite sidecars.
 /// Discard the result if a writer changed the snapshot or left pages in the WAL.
-pub(crate) fn read_checkpointed<T>(read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
-    fn wal_empty() -> std::io::Result<bool> {
-        match std::fs::metadata(home().join("fox.db-wal")) {
+pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
+    fn wal_empty(path: &std::path::Path) -> std::io::Result<bool> {
+        match std::fs::metadata(path) {
             Ok(meta) => Ok(meta.len() == 0),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(err) => Err(err),
         }
     }
 
-    let path = db_path();
     if !path.try_exists()? {
         anyhow::bail!("no store available; run `fox index`");
     }
-    let snap = file_snap(&path);
-    if snap.is_none() || !wal_empty()? {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = std::path::Path::new(&wal);
+    let snap = file_snap(path);
+    if snap.is_none() || !wal_empty(wal)? {
         return Ok(None);
     }
     let result = (|| {
-        let c = open_immutable(&path)?;
+        let c = open_immutable(path)?;
         let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(version >= LATEST, "store schema needs refresh; run `fox index`");
         read(&c)
     })();
-    if wal_empty()? && file_snap(&path) == snap { result.map(Some) } else { Ok(None) }
+    if wal_empty(wal)? && file_snap(path) == snap { result.map(Some) } else { Ok(None) }
+}
+
+#[cfg(test)]
+#[test]
+fn read_checkpointed_discards_result_when_main_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fox.db");
+    let writer = Connection::open(&path).unwrap();
+    writer.pragma_update(None, "journal_mode", "wal").unwrap();
+    writer.pragma_update(None, "user_version", LATEST).unwrap();
+    writer.execute_batch("CREATE TABLE data (value); INSERT INTO data VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let result = read_checkpointed(&path, |reader| {
+        let value: i64 = reader.query_row("SELECT value FROM data", [], |row| row.get(0))?;
+        assert_eq!(value, 1);
+        writer.execute_batch("CREATE TABLE changes (value); PRAGMA wal_checkpoint(TRUNCATE);")?;
+        assert_eq!(std::fs::metadata(dir.path().join("fox.db-wal"))?.len(), 0);
+        Ok(value)
+    })
+    .unwrap();
+    assert_eq!(result, None);
 }
 
 static LOCKLESS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -988,6 +1010,19 @@ fn dir_writable(dir: &std::path::Path) -> bool {
 /// It cannot migrate, so a store from an older build is refused with a message saying so.
 fn open_immutable(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let mut uri = String::from("file:");
+    #[cfg(unix)]
+    {
+        use std::fmt::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        for &byte in path.as_os_str().as_bytes() {
+            match byte {
+                b'/' | b'%' | b'?' | b'#' | 0x80..=0xff => write!(uri, "%{byte:02X}").expect("writing to a String cannot fail"),
+                _ => uri.push(char::from(byte)),
+            }
+        }
+    }
+    #[cfg(not(unix))]
     for ch in path.to_string_lossy().chars() {
         match ch {
             '%' => uri.push_str("%25"),

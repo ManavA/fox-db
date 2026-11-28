@@ -375,7 +375,7 @@ fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str, indexed: bool) -
         let t = l.trim_start();
         if let Some(marker @ ('`' | '~')) = t.chars().next() {
             let count = t.bytes().take_while(|&b| b == marker as u8).count();
-            if count >= 3 {
+            if count >= 3 && (fence.is_some() || marker == '~' || !t[count..].contains('`')) {
                 match fence {
                     None => fence = Some((marker, count)),
                     Some((open, width)) if open == marker && count >= width && t[count..].trim().is_empty() => fence = None,

@@ -334,6 +334,16 @@ fn stale_resolves_suffixes_and_normalizes_explicit_paths() {
 }
 
 #[test]
+fn stale_checks_inline_code_that_starts_with_three_backticks() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let out = stale_report_for(setup(), "```./src/missing.rs```\nSee ./src/also_missing.rs.\n");
+    for (line, path) in [(1, "./src/missing.rs"), (2, "./src/also_missing.rs")] {
+        let row = out.lines().find(|row| row.contains(&format!("helpers.md:{line} | "))).unwrap_or_else(|| panic!("{out}"));
+        assert!(row.rsplit_once(" | ").unwrap().1.contains(path), "{row}");
+    }
+}
+
+#[test]
 fn stale_hedges_qualified_names_and_skips_non_claims() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fx = setup();
@@ -377,6 +387,23 @@ fn stale_leaves_a_checkpointed_store_untouched() {
     assert_eq!(fs::read(&path).unwrap(), before);
     assert!(!home.join("fox.db-shm").exists());
     assert!(!home.join("fox.db-wal").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_reads_a_store_at_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fx = setup();
+    fs::write(&fx.claude_note, "See ./src/missing.rs.\n").unwrap();
+    inventory::index_global(&mut fx.c).unwrap();
+    drop(fx.c);
+    let home = fx._home.path().join(std::ffi::OsStr::from_bytes(b"store-\xff%?#"));
+    fs::create_dir(&home).unwrap();
+    fs::copy(fx._home.path().join("fox.db"), home.join("fox.db")).unwrap();
+    let out = run_stale(&home);
+    assert!(out.lines().any(|row| row.ends_with("| `./src/missing.rs` (certain)")), "{out}");
 }
 
 // Run with `cargo test --test memcheck stale_repeated_notes -- --ignored`.
