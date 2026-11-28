@@ -56,7 +56,10 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     let mut c = db::open_rw()?;
     let loc = project::locate(&target);
     let p = project::ensure(&c, &loc)?;
-    let out = index_once(a, &mut c, &p)?;
+    let _lock = foxdb::bg::lock_index_run(p.id)?;
+    let out = index_once(a, &mut c, &p);
+    let _ = std::fs::remove_file(lock_path(p.id));
+    let out = out?;
     // A project past the size trigger gets a tantivy index, filled by a second pass right away.
     #[cfg(feature = "tantivy")]
     if p.kind != "huge"
@@ -83,6 +86,7 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     let target = a.pos.get(2).map(PathBuf::from).unwrap_or_else(cwd);
     let mut c = db::open_rw()?;
     let p = project::ensure(&c, &project::locate(&target))?;
+    let _lock = foxdb::bg::lock_index_run(p.id)?;
     match a.opt.get("backend").map(String::as_str).unwrap_or("tantivy") {
         "fts5" => {
             foxdb::outbox::disable(&c, p.id)?;
@@ -105,12 +109,11 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     }
 }
 
-/// One index run of `p`: inventory, global notes, Swift index stores, tree-sitter, codanna.
+/// One index run under the caller's project run lock.
 fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> anyhow::Result<String> {
-    let res = inventory::index_project(c, p);
+    let res = inventory::index_inventory(c, p);
     let delta = res.as_ref().ok().and_then(|s| s.delta.clone());
     let g = if a.no_global { Ok(0) } else { inventory::index_global(c) };
-    let _ = std::fs::remove_file(lock_path(p.id));
     let st = res?;
     let g = g?;
     let sw = if a.no_swift || p.kind == "huge" || swiftimport::discover_stores(&p.root).is_empty() {
@@ -125,13 +128,17 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
         }
     };
     let ts = if p.kind == "huge" {
+        inventory::mark_indexed(c, p)?;
         String::new()
     } else {
         match tsindex::index_project_with(c, p, delta.as_ref()) {
-            Ok(s) => format!(
-                "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
-                s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
-            ),
+            Ok(s) => {
+                inventory::mark_indexed(c, p)?;
+                format!(
+                    "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
+                    s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
+                )
+            }
             Err(e) => format!("; tree-sitter index failed: {e:#}"),
         }
     };
@@ -359,7 +366,10 @@ fn main() -> ExitCode {
             Some("scip") => cli::scip(&a, &cwd()),
             Some("vectors") => cli::vectors(&a, &cwd()),
             Some("ingest") if a.pos.get(1).map(String::as_str) == Some("sessions") => cli::ingest(&a),
-            Some("mcp") => foxdb::mcp::serve().map(|_| String::new()),
+            Some("mcp") => foxdb::mcp::serve_cli().map(|_| String::new()),
+            Some("_mcp-index") => {
+                foxdb::mcp::index_current_project(a.pos.get(1).is_some_and(|arg| arg == "migrate")).map(|_| String::new())
+            }
             Some("daemon") => match a.pos.get(1).map(String::as_str) {
                 Some("status") => Ok(if foxdb::daemon::ping() {
                     format!("foxd running at {}", foxdb::daemon::socket_path().display())

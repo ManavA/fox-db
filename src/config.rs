@@ -17,9 +17,24 @@ pub struct Config {
     pub hooks: Hooks,
     #[serde(default)]
     pub search: Search,
+    #[serde(default)]
+    pub index: Index,
     /// The vector arm (builds with the `vectors` feature, after `fox vectors setup`). Off unless set.
     #[serde(default)]
     pub vectors: bool,
+}
+
+/// Limits for first-use indexing by the MCP server.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Index {
+    pub auto_max_files: usize,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self { auto_max_files: 20_000 }
+    }
 }
 
 /// Is the vector arm switched on? `FOXDB_VECTORS` (`1` or `0`) overrides the file. It also needs

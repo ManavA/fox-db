@@ -6,6 +6,15 @@ pub fn lock_path(pid: i64) -> PathBuf {
     db::home().join("locks").join(format!("index-{pid}.lock"))
 }
 
+/// Hold through the file and symbol passes, including the first ready stamp.
+pub fn lock_index_run(pid: i64) -> std::io::Result<std::fs::File> {
+    let dir = db::home().join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("run-{pid}.lock")))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Spawn a detached `fox index` for the project unless one is already running (fresh lock).
 pub fn spawn_background_index(p: &project::Project) {
     let lp = lock_path(p.id);

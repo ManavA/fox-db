@@ -7,6 +7,11 @@ codanna = false
 # first, which downloads the model only after naming it). Off unless true.
 vectors = false
 
+[index]
+
+# Maximum eligible files for first-use indexing by the MCP server.
+auto_max_files = 20000
+
 # Swift/Xcode module (target) name -> platform tag appended to symbol hits as " [tag]".
 [module_tags]
 MyAppTV = "tvOS"

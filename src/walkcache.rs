@@ -262,14 +262,26 @@ impl Scan {
 }
 
 /// The walk of project `p`'s tree: from its record when that is safe, else a full walk.
-pub(crate) fn scan(p: &Project, root: &Path, ov: &Arc<Overrides>) -> Scan {
+pub(crate) fn scan(p: &Project, root: &Path, ov: &Arc<Overrides>, max_files: Option<usize>) -> anyhow::Result<Scan> {
     let ov_path = crate::db::home().join("projects").join(format!("{}.toml", p.name));
     // `FOXDB_WALK_MIN_FILES` lowers the threshold (tests and benchmarks).
     let min = std::env::var("FOXDB_WALK_MIN_FILES").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_FILES);
-    scan_in(&record_path(p.id), &ov_path, root, ov, min)
+    scan_in_with_limit(&record_path(p.id), &ov_path, root, ov, min, max_files)
 }
 
+#[cfg(test)]
 fn scan_in(rec: &Path, ov_path: &Path, root: &Path, ov: &Arc<Overrides>, min_files: usize) -> Scan {
+    scan_in_with_limit(rec, ov_path, root, ov, min_files, None).unwrap()
+}
+
+fn scan_in_with_limit(
+    rec: &Path,
+    ov_path: &Path,
+    root: &Path,
+    ov: &Arc<Overrides>,
+    min_files: usize,
+    max_files: Option<usize>,
+) -> anyhow::Result<Scan> {
     let taken = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0);
     let outside = outside(ov_path);
     let mut sc = Scan {
@@ -281,7 +293,7 @@ fn scan_in(rec: &Path, ov_path: &Path, root: &Path, ov: &Arc<Overrides>, min_fil
         outside,
         min_files,
     };
-    if rec.exists() {
+    if max_files.is_none() && rec.exists() {
         if let Some(r) = Record::read(rec)
             && let Some((w, dirty)) = fast(root, ov, &r, &sc.outside)
         {
@@ -295,12 +307,12 @@ fn scan_in(rec: &Path, ov_path: &Path, root: &Path, ov: &Arc<Overrides>, min_fil
             sc.walk = w;
             sc.prev = Some((r.filegen, files));
             sc.dirty = dirty;
-            return sc;
+            return Ok(sc);
         }
         trace("walk record unusable: full walk");
     }
-    sc.walk = walk(root, ov, None);
-    sc
+    sc.walk = crate::inventory::walk_with_limit(root, ov, None, max_files)?;
+    Ok(sc)
 }
 
 /// After the store took the walk (file generation `filegen`), write the record for the next

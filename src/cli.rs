@@ -570,12 +570,19 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
         }
     };
     let cur = project::find(c, &loc)?;
-    if cur.is_none() && loc.kind != "huge" && !db::rw_forbidden() {
-        // Auto-register and index in the background; this query searches everything known.
-        if let Ok(w) = db::open_rw()
-            && let Ok(p) = project::ensure(&w, &loc)
-        {
-            spawn_background_index(&p);
+    let can_index = loc.kind != "huge" && !db::rw_forbidden();
+    if can_index {
+        match &cur {
+            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => spawn_background_index(p),
+            None => {
+                // Auto-register and index in the background; this query searches everything known.
+                if let Ok(w) = db::open_rw()
+                    && let Ok(p) = project::ensure(&w, &loc)
+                {
+                    spawn_background_index(&p);
+                }
+            }
+            _ => {}
         }
     }
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };

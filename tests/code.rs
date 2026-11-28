@@ -430,3 +430,29 @@ fn watcher_sees_an_event_in_a_subdirectory() {
     let d = watch::next_batch(&h, &root, &stores, std::time::Duration::from_millis(200), std::time::Duration::from_secs(5)).expect("event");
     assert!(d.ts_src && d.other, "{d:?}");
 }
+
+#[test]
+fn blocked_mcp_index_does_not_delay_a_different_checkout() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("leaf.rs"), "fn other_leaf() {}\n").unwrap();
+    let previous = std::env::current_dir().ok();
+    let lock = foxdb::bg::lock_index_run(e.p.id).unwrap();
+    let find = |q| mcp::call_tool("fox_find", &json!({"q": q, "kind": "symbol"}));
+
+    std::env::set_current_dir(e.repo.path()).unwrap();
+    let blocked = find("Shape");
+    std::env::set_current_dir(other.path()).unwrap();
+    let result = find("other_leaf");
+    drop(lock);
+    std::env::set_current_dir(e.repo.path()).unwrap();
+    let finished = find("Shape");
+    if let Some(previous) = previous {
+        std::env::set_current_dir(previous).unwrap();
+    }
+
+    assert!(blocked.unwrap_err().to_string().contains("retry"));
+    assert!(finished.is_ok(), "{finished:?}");
+    assert!(result.as_ref().is_ok_and(|answer| answer.contains("other_leaf")), "{result:?}");
+}

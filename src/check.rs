@@ -333,9 +333,10 @@ fn head_index(root: &Path, head: &str, project_name: &str) -> Result<(tempfile::
 }
 
 fn index(c: &mut Connection, p: &Project) -> Result<()> {
-    let st = crate::inventory::index_project(c, p)?;
+    let _lock = crate::bg::lock_index_run(p.id)?;
+    let st = crate::inventory::index_inventory(c, p)?;
     crate::tsindex::index_project_with(c, p, st.delta.as_ref())?;
-    Ok(())
+    crate::inventory::mark_indexed(c, p)
 }
 
 fn caller_context_matches(root: &Path, head: &str, path: &str) -> bool {

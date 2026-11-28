@@ -87,8 +87,10 @@ older codanna row format (`~c:` caller definitions, not call sites).
 
 Per-project tier overrides go in `~/.foxdb/projects/<name>.toml` (globs that force a path
 to be skipped, name-only, text or code). Projects are not listed anywhere: a project is
-registered the first time `fox` or the MCP server runs inside it (keyed by its git
-common dir, so worktrees share one project).
+registered the first time `fox` or the MCP server runs inside it. CLI indexing uses
+the Git common directory by default. MCP registers linked worktrees separately so it
+can search the checked-out files. A separately registered worktree has its own
+`<name>.toml` tier overrides. Its index also serves CLI queries.
 
 ## CLI
 
@@ -195,6 +197,16 @@ top: code callers ~1800/5, code outline ~1300/3, code callees ~700/1, code impac
 ## MCP tools
 
 `fox mcp` speaks MCP over stdio.
+
+The first project-scoped `fox_find`, `fox_graph`, or `fox_read` call starts a file and
+symbol index for the current checkout. Run the MCP server from your project. The call
+waits up to two seconds for the index, then suggests retrying or using Grep and Read.
+The automatic worker stops after 20 seconds. It uses the same ignore and tier rules as
+`fox index` and skips the home directory and filesystem root. Automatic indexing is
+limited to 20,000 eligible files by default, with additional bounds on entries
+returned by the walker, directory summaries and bytes to be indexed. The worker
+deadline also covers time spent traversing ignored entries. Set `[index].auto_max_files` in `~/.foxdb/config.toml`
+(or `$FOXDB_HOME/config.toml`) to change the file limit. Run `fox index` from larger projects.
 
 | Tool | Arguments | Does |
 |---|---|---|

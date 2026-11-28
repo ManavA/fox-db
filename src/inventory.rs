@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const SUMMARY_MAX_ENTRIES: usize = 300_000;
+const AUTO_MAX_WALK_ENTRIES: usize = 100_000;
+const AUTO_MAX_CONTENT_BYTES: u64 = 128 << 20;
 const FTS_BODY_MAX: usize = 32 * 1024;
 
 /// The files one index run changed or removed, when it knew them without reading every file row
@@ -96,20 +98,44 @@ pub fn overrides_for(name: &str) -> Overrides {
     Overrides::load(&db::home().join("projects").join(format!("{name}.toml")))
 }
 
-/// Index (or refresh) one project.
+/// Index (or refresh) one project's inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
+    let st = index_inventory(c, p)?;
+    mark_indexed(c, p)?;
+    Ok(st)
+}
+
+/// First-use indexing needs both inventory and symbols before the project is marked indexed.
+pub(crate) fn index_auto(c: &mut Connection, p: &Project, max_files: usize) -> Result<()> {
+    if p.kind == "huge" {
+        anyhow::bail!("automatic indexing skips roots registered for name-only indexing; run `fox index` from the project");
+    }
+    let st = index(c, p, Some(max_files))?;
+    crate::tsindex::index_project_with(c, p, st.delta.as_ref())?;
+    mark_indexed(c, p)
+}
+
+/// Refresh file nodes without marking the project ready.
+pub fn index_inventory(c: &mut Connection, p: &Project) -> Result<Stats> {
+    index(c, p, None)
+}
+
+/// Record completion of the index passes.
+pub fn mark_indexed(c: &Connection, p: &Project) -> Result<()> {
+    c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), p.id])?;
+    Ok(())
+}
+
+fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<Stats> {
     let t0 = std::time::Instant::now();
     let mut st = Stats::default();
     if p.kind == "huge" {
         index_huge(c, p, &mut st)?;
     } else {
-        index_tree(c, p, &mut st)?;
+        index_tree(c, p, &mut st, max_files)?;
     }
     st.ms = t0.elapsed().as_millis();
-    c.execute(
-        "UPDATE project SET indexed_at = ?1, index_ms = ?2, truncated = ?3 WHERE id = ?4",
-        params![db::now(), st.ms as i64, st.truncated as i64, p.id],
-    )?;
+    c.execute("UPDATE project SET index_ms = ?1, truncated = ?2 WHERE id = ?3", params![st.ms as i64, st.truncated as i64, p.id])?;
     if st.files_changed + st.files_removed + st.summaries > 0 {
         db::bump_project(c, p.id)?;
         db::optimize(c, false);
@@ -181,12 +207,21 @@ pub(crate) type Keep = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Walk `root` as an index run does: `.gitignore`, `.ignore`, git excludes and the tier rules;
 /// secrets, skip, name-only and nested-repository directories left out (the last three noted).
 pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk {
+    walk_with_limit(root, ov, keep, None).expect("an unlimited walk cannot hit a file limit")
+}
+
+pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>, max_files: Option<usize>) -> Result<Walk> {
     let notes: Arc<Mutex<Vec<DirNote>>> = Arc::default();
+    let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut wb = WalkBuilder::new(root);
     wb.hidden(false).git_ignore(true).git_global(true).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
     {
-        let (root, ov, notes) = (root.to_path_buf(), ov.clone(), notes.clone());
+        let (root, ov, notes, checked) = (root.to_path_buf(), ov.clone(), notes.clone(), checked.clone());
         wb.filter_entry(move |e| {
+            // Yield the first excess entry so the walk can stop even if it would have been filtered.
+            if max_files.is_some() && checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= AUTO_MAX_WALK_ENTRIES {
+                return true;
+            }
             if e.depth() == 0 {
                 return true;
             }
@@ -220,8 +255,14 @@ pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk
         });
     }
     let mut entries = Vec::new();
+    let mut content_bytes = 0u64;
     let mut dirs = vec![String::new()];
-    for r in wb.build() {
+    for (visited, r) in wb.build().enumerate() {
+        if max_files.is_some()
+            && (visited >= AUTO_MAX_WALK_ENTRIES || checked.load(std::sync::atomic::Ordering::Relaxed) > AUTO_MAX_WALK_ENTRIES)
+        {
+            auto_walk_limit()?;
+        }
         let Ok(e) = r else { continue };
         if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
             dirs.push(rel_of(root, e.path()));
@@ -231,18 +272,53 @@ pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
-        entries.push(Entry { rel: rel_of(root, e.path()), abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
+        let rel = rel_of(root, e.path());
+        if let Some(max_files) = max_files {
+            let tier = tiers::classify_file(&rel, md.len(), ov);
+            if tier == Tier::Skip {
+                continue;
+            }
+            if entries.len() == max_files {
+                anyhow::bail!(
+                    "project not indexed: exceeds the automatic indexing limit of {max_files} eligible files; run `fox index` from the project"
+                );
+            }
+            let size = md.len();
+            if tier == Tier::Text {
+                let bytes = if is_log_path(&rel) { size.min(2 * tiers::LOG_EDGE_BYTES as u64) } else { size };
+                content_bytes = content_bytes.saturating_add(bytes);
+            }
+            if tier >= Tier::Text && size <= crate::tsindex::MAX_FILE && crate::lang::for_path(&rel).is_some() {
+                content_bytes = content_bytes.saturating_add(size);
+            }
+            if content_bytes > AUTO_MAX_CONTENT_BYTES {
+                anyhow::bail!(
+                    "project not indexed: exceeds the automatic indexing limit of {AUTO_MAX_CONTENT_BYTES} content bytes; run `fox index` from the project"
+                );
+            }
+        }
+        entries.push(Entry { rel, abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
     }
     let notes = notes.lock().unwrap().clone();
-    Walk { entries, notes, dirs }
+    Ok(Walk { entries, notes, dirs })
 }
 
-fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
+fn is_log_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("log"))
+}
+
+fn auto_walk_limit() -> Result<()> {
+    anyhow::bail!(
+        "project not indexed: exceeds the automatic indexing limit of {AUTO_MAX_WALK_ENTRIES} directory entries; run `fox index` from the project"
+    )
+}
+
+fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option<usize>) -> Result<()> {
     let root = p.root.clone();
     let ov = Arc::new(overrides_for(&p.name));
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
-    let scan = crate::walkcache::scan(p, &root, &ov);
+    let scan = crate::walkcache::scan(p, &root, &ov, max_files)?;
     trace("inventory walk", t0);
     let recorded = scan.recorded();
     let filegen = if recorded { crate::walkcache::filegen(c, p.id) } else { 0 };
@@ -274,7 +350,11 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
         })
         .collect();
     if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
+        for (visited, entry) in rd.enumerate() {
+            if max_files.is_some() && visited >= AUTO_MAX_WALK_ENTRIES {
+                auto_walk_limit()?;
+            }
+            let Ok(e) = entry else { continue };
             let rel = e.file_name().to_string_lossy().into_owned();
             if noted.contains(&rel) || !e.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -286,14 +366,30 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
             }
         }
     }
+    if max_files.is_some() && notes.len() > AUTO_MAX_WALK_ENTRIES {
+        auto_walk_limit()?;
+    }
+    let mut remaining = AUTO_MAX_WALK_ENTRIES.saturating_sub(notes.len());
     let summaries: Vec<(String, i64, serde_json::Value)> = notes
         .iter()
-        .map(|n| match n {
-            DirNote::NameOnly(rel) => (rel.clone(), 1, summarize_dir(&root.join(rel))),
-            DirNote::Skip(rel) => (rel.clone(), 0, serde_json::json!({"policy": "skip"})),
-            DirNote::NestedRepo(rel) => (rel.clone(), 0, serde_json::json!({"policy": "nested_repo"})),
+        .map(|n| {
+            Ok(match n {
+                DirNote::NameOnly(rel) => {
+                    let limit = if max_files.is_some() { remaining } else { SUMMARY_MAX_ENTRIES };
+                    let (summary, visited) = summarize_dir(&root.join(rel), limit);
+                    if max_files.is_some() {
+                        if visited > remaining {
+                            auto_walk_limit()?;
+                        }
+                        remaining -= visited;
+                    }
+                    (rel.clone(), 1, summary)
+                }
+                DirNote::Skip(rel) => (rel.clone(), 0, serde_json::json!({"policy": "skip"})),
+                DirNote::NestedRepo(rel) => (rel.clone(), 0, serde_json::json!({"policy": "nested_repo"})),
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let tx = c.transaction()?;
     let mut sink = Sink::open(&tx);
@@ -402,7 +498,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
 }
 
 /// Name-only summary: counts and sizes from lstat only. Files are never opened.
-fn summarize_dir(abs: &Path) -> serde_json::Value {
+fn summarize_dir(abs: &Path, max_entries: usize) -> (serde_json::Value, usize) {
     let (mut files, mut dirs, mut bytes, mut n) = (0u64, 0u64, 0u64, 0usize);
     let mut by_ext: HashMap<String, u64> = HashMap::new();
     let mut newest: Vec<(i64, String)> = Vec::new();
@@ -412,7 +508,7 @@ fn summarize_dir(abs: &Path) -> serde_json::Value {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             n += 1;
-            if n > SUMMARY_MAX_ENTRIES {
+            if n > max_entries {
                 truncated = true;
                 break;
             }
@@ -443,11 +539,14 @@ fn summarize_dir(abs: &Path) -> serde_json::Value {
     ext.truncate(8);
     newest.sort_by_key(|n| std::cmp::Reverse(n.0));
     newest.truncate(5);
-    serde_json::json!({
-        "policy": "name_only", "files": files, "dirs": dirs, "bytes": bytes, "truncated": truncated,
-        "by_ext": ext.into_iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>(),
-        "newest": newest.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-    })
+    (
+        serde_json::json!({
+            "policy": "name_only", "files": files, "dirs": dirs, "bytes": bytes, "truncated": truncated,
+            "by_ext": ext.into_iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>(),
+            "newest": newest.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        }),
+        n,
+    )
 }
 
 /// Drops the inventory nodes for a path. Code-graph symbols (owned by the importers) are kept.
@@ -548,7 +647,7 @@ fn index_file(tx: &Transaction, sink: &Sink, pid: i64, e: &Entry, tier: Tier, st
     // Docs split into sections: Markdown, reStructuredText and AsciiDoc.
     let doc_ext = lower.rsplit_once('.').map(|x| x.1).filter(|x| matches!(*x, "rst" | "adoc" | "asciidoc")).map(str::to_string);
     let is_md = lower.ends_with(".md") || lower.ends_with(".markdown") || doc_ext.is_some();
-    let is_log = name.to_ascii_lowercase().ends_with(".log");
+    let is_log = is_log_path(&name);
     let limit = if is_md {
         tiers::MARKDOWN_MAX_BYTES as usize
     } else if is_log {
@@ -736,4 +835,24 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), g.id])?;
     db::bump_generation(c)?;
     Ok(files.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_walk_counts_filtered_directory_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..AUTO_MAX_WALK_ENTRIES {
+            let dir = nested.join(format!("artifact-{i}"));
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let config = tmp.path().join("tiers.toml");
+        std::fs::write(&config, "skip = [\"nested/artifact-*\"]").unwrap();
+        let ov = Overrides::load(&config);
+        assert!(walk_with_limit(tmp.path(), &Arc::new(ov), None, Some(20_000)).is_err());
+    }
 }
