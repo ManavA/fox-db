@@ -4,7 +4,7 @@ fox-db is one Rust crate with two binaries: `fox` (CLI, MCP server over stdio, h
 
 ## Indexing
 
-`fox index` walks a project (honouring `.gitignore` and the per-project tiers), stores files, directories, Markdown sections and milestone entries as rows of `node`, parses changed code files with tree-sitter [2] in parallel (or reads Xcode index stores for Swift) and resolves call references by name with scope awareness. Unchanged files are skipped by size, mtime and content hash. Secrets are never read. A project is registered the first time `fox` or the MCP server runs inside it, keyed by its git common dir, so worktrees share one project.
+`fox index` walks a project (honouring `.gitignore` and the per-project tiers), stores files, directories, Markdown sections and milestone entries as rows of `node`, parses changed code files with tree-sitter [2] in parallel (or reads Xcode index stores for Swift) and resolves call references by name with scope awareness. Unchanged files are skipped by size, mtime and content hash. Secrets are never read. The CLI registers projects by their Git common directory by default. MCP gives linked worktrees their own index, which subsequent CLI calls also use.
 
 **C member calls.** A C function-pointer member (`void (*irq_mask)(struct irq_data *)`) is a
 method of its struct. So is a member declared through a typedef of a function pointer (`op_fn

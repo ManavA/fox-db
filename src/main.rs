@@ -56,6 +56,7 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     let mut c = db::open_rw()?;
     let loc = project::locate(&target);
     let p = project::ensure(&c, &loc)?;
+    let _lock = foxdb::bg::lock_index_run(p.id)?;
     let out = index_once(a, &mut c, &p);
     let _ = std::fs::remove_file(lock_path(p.id));
     let out = out?;
@@ -85,6 +86,7 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     let target = a.pos.get(2).map(PathBuf::from).unwrap_or_else(cwd);
     let mut c = db::open_rw()?;
     let p = project::ensure(&c, &project::locate(&target))?;
+    let _lock = foxdb::bg::lock_index_run(p.id)?;
     match a.opt.get("backend").map(String::as_str).unwrap_or("tantivy") {
         "fts5" => {
             foxdb::outbox::disable(&c, p.id)?;
@@ -107,9 +109,8 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     }
 }
 
-/// One index run of `p`: inventory, global notes, Swift index stores, tree-sitter, codanna.
+/// One index run under the caller's project run lock.
 fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> anyhow::Result<String> {
-    let _lock = foxdb::bg::lock_index_run(p.id)?;
     let res = inventory::index_inventory(c, p);
     let delta = res.as_ref().ok().and_then(|s| s.delta.clone());
     let g = if a.no_global { Ok(0) } else { inventory::index_global(c) };
@@ -365,7 +366,8 @@ fn main() -> ExitCode {
             Some("scip") => cli::scip(&a, &cwd()),
             Some("vectors") => cli::vectors(&a, &cwd()),
             Some("ingest") if a.pos.get(1).map(String::as_str) == Some("sessions") => cli::ingest(&a),
-            Some("mcp") => foxdb::mcp::serve().map(|_| String::new()),
+            Some("mcp") => foxdb::mcp::serve_cli().map(|_| String::new()),
+            Some("_mcp-index") => foxdb::mcp::index_current_project().map(|_| String::new()),
             Some("daemon") => match a.pos.get(1).map(String::as_str) {
                 Some("status") => Ok(if foxdb::daemon::ping() {
                     format!("foxd running at {}", foxdb::daemon::socket_path().display())

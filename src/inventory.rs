@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const SUMMARY_MAX_ENTRIES: usize = 300_000;
+const AUTO_MAX_WALK_ENTRIES: usize = 100_000;
+const AUTO_MAX_CONTENT_BYTES: u64 = 128 << 20;
 const FTS_BODY_MAX: usize = 32 * 1024;
 
 /// The files one index run changed or removed, when it knew them without reading every file row
@@ -105,6 +107,9 @@ pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
 
 /// First-use indexing needs both inventory and symbols before the project is marked indexed.
 pub(crate) fn index_auto(c: &mut Connection, p: &Project, max_files: usize) -> Result<()> {
+    if p.kind == "huge" {
+        anyhow::bail!("automatic indexing skips roots registered for name-only indexing; run `fox index` from the project");
+    }
     let st = index(c, p, Some(max_files))?;
     crate::tsindex::index_project_with(c, p, st.delta.as_ref())?;
     mark_indexed(c, p)
@@ -245,8 +250,12 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         });
     }
     let mut entries = Vec::new();
+    let mut content_bytes = 0u64;
     let mut dirs = vec![String::new()];
-    for r in wb.build() {
+    for (visited, r) in wb.build().enumerate() {
+        if max_files.is_some() && visited >= AUTO_MAX_WALK_ENTRIES {
+            auto_walk_limit()?;
+        }
         let Ok(e) = r else { continue };
         if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
             dirs.push(rel_of(root, e.path()));
@@ -258,7 +267,8 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         let Ok(md) = e.metadata() else { continue };
         let rel = rel_of(root, e.path());
         if let Some(max_files) = max_files {
-            if tiers::classify_file(&rel, md.len(), ov) == Tier::Skip {
+            let tier = tiers::classify_file(&rel, md.len(), ov);
+            if tier == Tier::Skip {
                 continue;
             }
             if entries.len() == max_files {
@@ -266,11 +276,25 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
                     "project not indexed: exceeds the automatic indexing limit of {max_files} eligible files; run `fox index` from the project"
                 );
             }
+            if tier == Tier::Text || md.len() <= crate::tsindex::MAX_FILE && crate::lang::for_path(&rel).is_some() {
+                content_bytes = content_bytes.saturating_add(md.len());
+                if content_bytes > AUTO_MAX_CONTENT_BYTES {
+                    anyhow::bail!(
+                        "project not indexed: exceeds the automatic indexing limit of {AUTO_MAX_CONTENT_BYTES} content bytes; run `fox index` from the project"
+                    );
+                }
+            }
         }
         entries.push(Entry { rel, abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
     }
     let notes = notes.lock().unwrap().clone();
     Ok(Walk { entries, notes, dirs })
+}
+
+fn auto_walk_limit() -> Result<()> {
+    anyhow::bail!(
+        "project not indexed: exceeds the automatic indexing limit of {AUTO_MAX_WALK_ENTRIES} directory entries; run `fox index` from the project"
+    )
 }
 
 fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option<usize>) -> Result<()> {
@@ -310,7 +334,11 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         })
         .collect();
     if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
+        for (visited, entry) in rd.enumerate() {
+            if max_files.is_some() && visited >= AUTO_MAX_WALK_ENTRIES {
+                auto_walk_limit()?;
+            }
+            let Ok(e) = entry else { continue };
             let rel = e.file_name().to_string_lossy().into_owned();
             if noted.contains(&rel) || !e.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -322,14 +350,27 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
             }
         }
     }
+    let mut remaining = AUTO_MAX_WALK_ENTRIES;
     let summaries: Vec<(String, i64, serde_json::Value)> = notes
         .iter()
-        .map(|n| match n {
-            DirNote::NameOnly(rel) => (rel.clone(), 1, summarize_dir(&root.join(rel))),
-            DirNote::Skip(rel) => (rel.clone(), 0, serde_json::json!({"policy": "skip"})),
-            DirNote::NestedRepo(rel) => (rel.clone(), 0, serde_json::json!({"policy": "nested_repo"})),
+        .map(|n| {
+            Ok(match n {
+                DirNote::NameOnly(rel) => {
+                    let limit = if max_files.is_some() { remaining } else { SUMMARY_MAX_ENTRIES };
+                    let (summary, visited) = summarize_dir(&root.join(rel), limit);
+                    if max_files.is_some() {
+                        if visited > remaining {
+                            auto_walk_limit()?;
+                        }
+                        remaining -= visited;
+                    }
+                    (rel.clone(), 1, summary)
+                }
+                DirNote::Skip(rel) => (rel.clone(), 0, serde_json::json!({"policy": "skip"})),
+                DirNote::NestedRepo(rel) => (rel.clone(), 0, serde_json::json!({"policy": "nested_repo"})),
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let tx = c.transaction()?;
     let mut sink = Sink::open(&tx);
@@ -438,7 +479,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
 }
 
 /// Name-only summary: counts and sizes from lstat only. Files are never opened.
-fn summarize_dir(abs: &Path) -> serde_json::Value {
+fn summarize_dir(abs: &Path, max_entries: usize) -> (serde_json::Value, usize) {
     let (mut files, mut dirs, mut bytes, mut n) = (0u64, 0u64, 0u64, 0usize);
     let mut by_ext: HashMap<String, u64> = HashMap::new();
     let mut newest: Vec<(i64, String)> = Vec::new();
@@ -448,7 +489,7 @@ fn summarize_dir(abs: &Path) -> serde_json::Value {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             n += 1;
-            if n > SUMMARY_MAX_ENTRIES {
+            if n > max_entries {
                 truncated = true;
                 break;
             }
@@ -479,11 +520,14 @@ fn summarize_dir(abs: &Path) -> serde_json::Value {
     ext.truncate(8);
     newest.sort_by_key(|n| std::cmp::Reverse(n.0));
     newest.truncate(5);
-    serde_json::json!({
-        "policy": "name_only", "files": files, "dirs": dirs, "bytes": bytes, "truncated": truncated,
-        "by_ext": ext.into_iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>(),
-        "newest": newest.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-    })
+    (
+        serde_json::json!({
+            "policy": "name_only", "files": files, "dirs": dirs, "bytes": bytes, "truncated": truncated,
+            "by_ext": ext.into_iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>(),
+            "newest": newest.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        }),
+        n,
+    )
 }
 
 /// Drops the inventory nodes for a path. Code-graph symbols (owned by the importers) are kept.

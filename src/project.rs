@@ -1,5 +1,5 @@
-//! Project identity from a cwd: keyed by git common dir (so worktrees map to their main repo),
-//! by the worktree git dir when explicitly indexed separately, or by a non-git directory.
+//! Project identity from a cwd: keyed by git common dir, by the worktree git dir
+//! for separate indexes, or by a non-git directory.
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,6 +15,7 @@ pub struct Located {
     pub git_dir: Option<PathBuf>,
     /// "repo" | "dir" | "huge" (home or filesystem root: name-only, never parsed).
     pub kind: &'static str,
+    key_by_checkout: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -32,11 +33,7 @@ impl Located {
     }
 
     fn key(&self) -> &Path {
-        self.git_dir
-            .as_deref()
-            .filter(|gd| separate_index(gd, self.common_dir.as_deref()))
-            .or(self.common_dir.as_deref())
-            .unwrap_or(&self.root)
+        self.git_dir.as_deref().filter(|_| self.key_by_checkout).or(self.common_dir.as_deref()).unwrap_or(&self.root)
     }
 }
 
@@ -56,6 +53,15 @@ pub(crate) fn unsafe_auto_root(root: &Path) -> bool {
 }
 
 pub fn locate(cwd: &Path) -> Located {
+    locate_with(cwd, false)
+}
+
+/// MCP answers queries about the checked-out files, including in linked worktrees.
+pub(crate) fn locate_checkout(cwd: &Path) -> Located {
+    locate_with(cwd, true)
+}
+
+fn locate_with(cwd: &Path, checkout: bool) -> Located {
     let cwd = canon(cwd);
     let home = std::env::var_os("HOME").map(|h| canon(Path::new(&h)));
     let mut dir: Option<&Path> = Some(&cwd);
@@ -80,20 +86,21 @@ pub fn locate(cwd: &Path) -> Located {
             if let Some(gd) = git_dir.filter(|g| g.join("HEAD").exists()) {
                 let common =
                     std::fs::read_to_string(gd.join("commondir")).ok().map(|c| canon(&gd.join(c.trim()))).unwrap_or_else(|| canon(&gd));
-                let root = if separate_index(&gd, Some(&common)) {
+                let key_by_checkout = gd != common && (checkout || separate_index(&gd, Some(&common)));
+                let root = if key_by_checkout {
                     d.to_path_buf()
                 } else if common.file_name().is_some_and(|n| n == ".git") {
                     common.parent().map(Path::to_path_buf).unwrap_or_else(|| d.to_path_buf())
                 } else {
                     d.to_path_buf()
                 };
-                return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo" };
+                return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo", key_by_checkout };
             }
         }
         dir = d.parent();
     }
     let huge = home.as_deref() == Some(cwd.as_path()) || cwd.parent().is_none();
-    Located { root: cwd, common_dir: None, git_dir: None, kind: if huge { "huge" } else { "dir" } }
+    Located { root: cwd, common_dir: None, git_dir: None, kind: if huge { "huge" } else { "dir" }, key_by_checkout: false }
 }
 
 pub fn branch(git_dir: &Path) -> Option<String> {
@@ -111,8 +118,18 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
 const COLS: &str = "id, name, root, kind, indexed_at";
 
 pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
-    let key = loc.key().to_string_lossy().into_owned();
-    Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [key], row).optional()?)
+    let by_key = |key: &Path| -> Result<Option<Project>> {
+        let key = key.to_string_lossy();
+        Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [key.as_ref()], row).optional()?)
+    };
+    let key = loc.key();
+    // CLI queries and explicit refreshes use a checkout's own index once it has one.
+    if let Some(git_dir) = loc.git_dir.as_deref().filter(|git_dir| *git_dir != key)
+        && let Some(p) = by_key(git_dir)?
+    {
+        return Ok(Some(p));
+    }
+    by_key(key)
 }
 
 pub fn by_name(c: &Connection, name: &str) -> Result<Option<Project>> {

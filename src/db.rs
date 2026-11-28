@@ -199,13 +199,6 @@ pub fn optimize(c: &Connection, full: bool) {
     let _ = fts_merge(c, 64);
 }
 
-fn tune(c: &Connection) -> Result<()> {
-    c.busy_timeout(std::time::Duration::from_millis(200))?;
-    c.pragma_update(None, "synchronous", "NORMAL")?;
-    c.pragma_update(None, "foreign_keys", "OFF")?;
-    Ok(())
-}
-
 /// Read-write connection; creates the store and schema if needed.
 pub fn open_rw() -> Result<Connection> {
     let h = home();
@@ -218,24 +211,29 @@ pub fn open_rw() -> Result<Connection> {
         let _ = std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o700));
     }
     let c = Connection::open(db_path())?;
-    c.pragma_update(None, "journal_mode", "WAL")?;
-    tune(&c)?;
     // Writers (background indexers of different projects) may queue behind each other.
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.pragma_update(None, "synchronous", "NORMAL")?;
+    c.pragma_update(None, "foreign_keys", "OFF")?;
+    let is_wal = |c: &Connection| -> Result<bool> {
+        let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        Ok(mode.eq_ignore_ascii_case("wal"))
+    };
     let need = |c: &Connection| -> Result<bool> {
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         Ok(v < LATEST || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'node_sym_name'", [], |r| r.get::<_, i64>(0))? == 0)
     };
-    if need(&c)? {
-        // Every opener (foxd, the CLI, hooks, background indexers) may arrive here at once after an
-        // upgrade. One migrates under an exclusive file lock; the rest block on the lock rather
-        // than on SQLite's busy timeout, then find the work done.
+    if !is_wal(&c)? || need(&c)? {
+        // Serialize first-time WAL setup and schema changes. Competing journal mode upgrades can
+        // fail even with a busy timeout when both connections try to promote a read lock.
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(h.join("fox.db.migrate.lock"))?;
         lock.lock()?;
+        if !is_wal(&c)? {
+            c.pragma_update(None, "journal_mode", "WAL")?;
+        }
         if need(&c)? {
             migrate(&c)?;
         }
-        drop(lock);
     }
     Ok(c)
 }
@@ -841,6 +839,15 @@ pub(crate) fn open_ro_ready() -> Option<Connection> {
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.
 pub fn open_ro() -> Option<Connection> {
+    open_ro_with_migration(true)
+}
+
+/// Read a ready store without waiting for its migration lock.
+pub(crate) fn open_ro_without_migration() -> Option<Connection> {
+    open_ro_with_migration(false)
+}
+
+fn open_ro_with_migration(migrate: bool) -> Option<Connection> {
     let p = db_path();
     if !p.exists() {
         return None;
@@ -858,9 +865,14 @@ pub fn open_ro() -> Option<Connection> {
     }
     // A store from an older build: read-only callers (MCP-only harnesses have no hook that would
     // open it read-write) migrate it once, then read.
-    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) && open_rw().is_ok() {
-        c = ro()?;
-        c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) {
+        if !migrate {
+            return None;
+        }
+        if open_rw().is_ok() {
+            c = ro()?;
+            c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
+        }
     }
     // Map the file: pages come straight from the OS page cache, shared by every reader process,
     // instead of being copied into each connection's private cache.

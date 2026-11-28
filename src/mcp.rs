@@ -141,7 +141,7 @@ fn arg_n(a: &Value, k: &str) -> Option<usize> {
 
 /// Project for the server's cwd (registering unknown projects, indexing them in the background).
 fn current_project(c: Option<&Connection>) -> Option<project::Project> {
-    let loc = project::locate(&std::env::current_dir().ok()?);
+    let loc = project::locate_checkout(&std::env::current_dir().ok()?);
     if let Some(c) = c
         && let Ok(Some(p)) = project::find(c, &loc)
     {
@@ -156,39 +156,144 @@ fn current_project(c: Option<&Connection>) -> Option<project::Project> {
     Some(p)
 }
 
-/// Wait for a first index before answering a query scoped to the current project.
+const INDEXING_HINT: &str = "foxdb is waiting for the first project index; retry or use Grep and Read in the meantime";
+const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const INDEX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+const INDEX_DEADLINE_EXIT: i32 = 124;
+
+thread_local! {
+    static PROCESS_INDEX_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn check_auto_root(root: &std::path::Path) -> Result<()> {
+    if project::unsafe_auto_root(root) {
+        bail!("automatic indexing skips the home directory and filesystem root; run `fox index` from the project");
+    }
+    Ok(())
+}
+
+fn check_checkout_root(loc: &project::Located, p: &project::Project) -> Result<()> {
+    if p.root != loc.root {
+        bail!("this checkout moved since it was indexed; use Grep and Read in the current checkout");
+    }
+    Ok(())
+}
+
+/// Give a cold project a short head start before sending a retry hint.
 fn indexed_project(ro: Option<Connection>) -> Result<(Connection, project::Project)> {
-    let loc = project::locate(&std::env::current_dir()?);
+    let cwd = std::env::current_dir()?;
+    let loc = project::locate_checkout(&cwd);
     if let Some(c) = ro
         && let Some(p) = project::find(&c, &loc)?
-        && p.indexed_at.is_some()
     {
-        return Ok((c, p));
-    }
-    let check_root = |root: &std::path::Path| -> Result<()> {
-        if project::unsafe_auto_root(root) {
-            bail!("automatic indexing skips the home directory and filesystem root; run `fox index` from the project");
+        check_checkout_root(&loc, &p)?;
+        if p.indexed_at.is_some() {
+            return Ok((c, p));
         }
-        Ok(())
-    };
-    check_root(&loc.root)?;
+    }
+    check_auto_root(&loc.root)?;
 
+    await_index(&loc, cwd.join(db::db_path()))?;
+    let c = db::open_ro_without_migration()
+        .ok_or_else(|| anyhow::anyhow!("cannot open the project index; run `fox index` from the project"))?;
+    let p = project::find(&c, &loc)?.filter(|p| p.indexed_at.is_some()).ok_or_else(|| anyhow::anyhow!(INDEXING_HINT))?;
+    check_checkout_root(&loc, &p)?;
+    Ok((c, p))
+}
+
+fn await_index(loc: &project::Located, store: std::path::PathBuf) -> Result<()> {
+    use std::collections::{HashMap, hash_map::Entry};
+    use std::path::PathBuf;
+    use std::sync::{Arc, LazyLock, Mutex, mpsc};
+
+    type Key = (PathBuf, PathBuf);
+    type Waiter = Arc<Mutex<mpsc::Receiver<Result<()>>>>;
+    static PENDING: LazyLock<Mutex<HashMap<Key, Waiter>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let key = (loc.root.clone(), store);
+    let waiter = {
+        let mut pending = PENDING.lock().unwrap();
+        // Workers and their callers hold a reference until they finish with the receiver.
+        pending.retain(|other, waiter| other == &key || Arc::strong_count(waiter) > 1);
+        match pending.entry(key.clone()) {
+            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Vacant(entry) => {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let waiter = Arc::new(Mutex::new(rx));
+                let active = Arc::clone(&waiter);
+                let use_process = PROCESS_INDEX_WORKER.get();
+                let checkout = loc.clone();
+                std::thread::Builder::new().name("fox-cold-index".into()).spawn(move || {
+                    let result = if use_process { run_index_worker() } else { index_checkout(&checkout) };
+                    let _ = tx.send(result);
+                    drop(active);
+                })?;
+                entry.insert(Arc::clone(&waiter));
+                waiter
+            }
+        }
+    };
+    let receiver = waiter.try_lock().map_err(|_| anyhow::anyhow!(INDEXING_HINT))?;
+    let result = match receiver.recv_timeout(INDEX_WAIT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!(INDEXING_HINT),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow::anyhow!("automatic indexing stopped; use Grep or Read, or run `fox index` from the project"))
+        }
+    };
+    let mut pending = PENDING.lock().unwrap();
+    if pending.get(&key).is_some_and(|current| Arc::ptr_eq(current, &waiter)) {
+        pending.remove(&key);
+    }
+    result
+}
+
+fn run_index_worker() -> Result<()> {
+    let output = std::process::Command::new(std::env::current_exe()?).arg("_mcp-index").stdout(std::process::Stdio::null()).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if output.status.code() == Some(INDEX_DEADLINE_EXIT) {
+        bail!("automatic indexing reached its time limit; use Grep and Read, or run `fox index` from the project");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim();
+    if message.is_empty() {
+        bail!("automatic indexing stopped; use Grep or Read, or run `fox index` from the project");
+    }
+    bail!("{}", message.strip_prefix("fox: ").unwrap_or(message));
+}
+
+/// Private worker entry point. A process deadline also covers blocking file reads and parsers.
+#[doc(hidden)]
+pub fn index_current_project() -> Result<()> {
+    let (_done, watchdog) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new().name("fox-index-deadline".into()).spawn(move || {
+        if matches!(watchdog.recv_timeout(INDEX_DEADLINE), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            std::process::exit(INDEX_DEADLINE_EXIT);
+        }
+    })?;
+    index_checkout(&project::locate_checkout(&std::env::current_dir()?))
+}
+
+fn index_checkout(loc: &project::Located) -> Result<()> {
+    check_auto_root(&loc.root)?;
     let mut c = db::open_rw()?;
-    let p = project::ensure(&c, &loc)?;
+    let p = project::ensure(&c, loc)?;
     let _lock = bg::lock_index_run(p.id)?;
-    let p = project::find(&c, &loc)?.expect("registered project");
+    let p = project::find(&c, loc)?.expect("registered project");
+    check_checkout_root(loc, &p)?;
     if p.indexed_at.is_none() {
-        check_root(&p.root)?;
+        check_auto_root(&p.root)?;
         crate::inventory::index_auto(&mut c, &p, crate::config::get().index.auto_max_files)?;
     }
-    let p = project::find(&c, &loc)?.expect("registered project");
-    Ok((c, p))
+    Ok(())
 }
 
 /// The registered project for the server's cwd, without registering anything.
 fn cwd_project_id() -> Option<i64> {
-    let c = db::open_ro()?;
-    let loc = project::locate(&std::env::current_dir().ok()?);
+    let c = db::open_ro_without_migration()?;
+    let loc = project::locate_checkout(&std::env::current_dir().ok()?);
     project::find(&c, &loc).ok().flatten().map(|p| p.id)
 }
 
@@ -284,7 +389,11 @@ pub fn while_indexing(p: Option<&project::Project>, out: String) -> String {
 pub fn call_tool(name: &str, a: &Value) -> Result<String> {
     let budget = arg_n(a, "budget").unwrap_or(DEFAULT_BUDGET);
     let cursor = arg_n(a, "cursor").unwrap_or(0);
-    let ro = db::open_ro();
+    let ro = match name {
+        "fox_graph" | "fox_read" => db::open_ro_without_migration(),
+        "fox_find" if arg_s(a, "project").is_none() => db::open_ro_without_migration(),
+        _ => db::open_ro(),
+    };
     match name {
         "fox_find" => {
             let q = arg_s(a, "q").ok_or_else(|| anyhow::anyhow!("q is required"))?;
@@ -440,7 +549,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
         match op {
             "brief" => {
                 let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
-                let loc = project::locate(&std::env::current_dir()?);
+                let loc = project::locate_checkout(&std::env::current_dir()?);
                 let Some(p) = project::find(&c, &loc)? else { return Ok("foxdb: project not indexed yet\n".into()) };
                 query::brief(
                     &c,
@@ -700,6 +809,15 @@ pub fn handle(msg: &Value) -> Option<Value> {
         m if m.starts_with("notifications/") => None,
         _ => err(-32601, "method not found"),
     }
+}
+
+/// Serve from the fox executable, which can launch a dedicated indexing subprocess.
+#[doc(hidden)]
+pub fn serve_cli() -> Result<()> {
+    let previous = PROCESS_INDEX_WORKER.replace(true);
+    let result = serve();
+    PROCESS_INDEX_WORKER.set(previous);
+    result
 }
 
 pub fn serve() -> Result<()> {
