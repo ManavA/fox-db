@@ -56,7 +56,7 @@ struct Source {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Cite {
+pub(crate) enum Cite {
     Path(String),
     Flag(String),
     /// A name, and the path the line attributes it to (`name` in `path`, `name` (path)).
@@ -169,6 +169,10 @@ fn flag_name(s: &str) -> Option<&str> {
     (ch.next().is_some_and(|c| c.is_ascii_alphanumeric()) && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(f)
 }
 
+pub(crate) fn flags_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).filter_map(flag_name)
+}
+
 /// Names that are about code style, not code.
 const STYLE_WORDS: &[&str] = &["snake_case", "camelCase", "PascalCase", "SCREAMING_SNAKE_CASE", "kebab_case"];
 
@@ -207,25 +211,25 @@ fn path_like(p: &str) -> bool {
 
 /// One backticked span. `own_cmd`: the line names one of the project's own commands, the only
 /// context in which a standalone `--flag` is judged (other tools' flags look the same).
-fn classify(span: &str, bins: &HashSet<String>, caps_prefix: &str, own_cmd: bool, out: &mut Vec<Cite>) {
+fn classify(span: &str, bins: &HashSet<String>, caps_prefix: &str, own_cmd: bool, indexed: bool, out: &mut Vec<Cite>) {
     let s = span.trim();
     if s.contains(char::is_whitespace) {
         let mut words = s.split_whitespace();
-        if words.next().is_some_and(|w| bins.contains(w)) {
+        if indexed || words.next().is_some_and(|w| bins.contains(w)) {
             out.extend(words.filter_map(flag_name).map(|f| Cite::Flag(f.to_string())));
         }
         return;
     }
     if let Some(f) = flag_name(s) {
-        if own_cmd {
+        if own_cmd || indexed {
             out.push(Cite::Flag(f.to_string()));
         }
         return;
     }
     let p = strip_anchor(s);
-    if path_like(p) {
-        out.push(Cite::Path(p.trim_start_matches("./").to_string()));
-    } else if !s.contains('/') && crate::docref::is_ident(s) && code_shaped(s, caps_prefix) {
+    if let Some(path) = citation_path(p, indexed) {
+        out.push(Cite::Path(path));
+    } else if !s.contains('/') && crate::docref::is_ident(s) && (code_shaped(s, caps_prefix) || (indexed && !STYLE_WORDS.contains(&s))) {
         out.push(Cite::Ident(s.to_string(), None));
     }
 }
@@ -305,7 +309,7 @@ const AFTER: &[&str] = &["lives in", "is in", "defined in", "declared in", "insi
 
 /// The path a name is attributed to by the text that follows it (`after`, then the next
 /// backticked span, if any).
-fn attributed_after(after: &str, next_span: Option<&str>) -> Option<String> {
+fn attributed_after(after: &str, next_span: Option<&str>, indexed: bool) -> Option<String> {
     let mut t = after.trim_start();
     let lower = t.to_ascii_lowercase();
     if let Some(w) = AFTER.iter().find(|w| lower.starts_with(*w) && !lower[w.len()..].starts_with(char::is_alphanumeric)) {
@@ -317,31 +321,70 @@ fn attributed_after(after: &str, next_span: Option<&str>) -> Option<String> {
     } else {
         t.split(|c: char| c.is_whitespace() || c == ')' || c == ',' || c == ';').next()?.trim_end_matches(['.', ':'])
     };
-    let p = strip_anchor(cand);
-    path_like(p).then(|| p.trim_start_matches("./").to_string())
+    citation_path(strip_anchor(cand), indexed)
 }
 
 /// The path a name is attributed to by the text before it: `path`: `name`, `path`'s `name`.
-fn attributed_before(before: &str, prev_span: Option<&str>) -> Option<String> {
+fn attributed_before(before: &str, prev_span: Option<&str>, indexed: bool) -> Option<String> {
     let t = before.trim_end();
     let t = t.strip_suffix(':').or_else(|| t.strip_suffix("'s")).or_else(|| t.strip_suffix('#'))?.trim_end();
     let cand = if t.is_empty() { prev_span?.trim() } else { t.rsplit(char::is_whitespace).next()? };
-    let p = strip_anchor(cand);
-    path_like(p).then(|| p.trim_start_matches("./").to_string())
+    citation_path(strip_anchor(cand), indexed)
+}
+
+fn citation_path(path: &str, indexed: bool) -> Option<String> {
+    if !indexed {
+        return path_like(path).then(|| path.trim_start_matches("./").to_string());
+    }
+    let file = path.rsplit('/').next()?;
+    let conventional = matches!(file, "Makefile" | "Dockerfile" | "Containerfile" | "Gemfile" | "Rakefile" | "LICENSE" | "README");
+    let explicit = path.starts_with("./") || path.starts_with('/');
+    let filename = !path.contains('/')
+        && path.chars().all(|c| c.is_alphanumeric() || "._-+@".contains(c))
+        && path
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && (crate::lang::for_path(path).is_some() || PATH_EXTS.contains(&ext)));
+    (path_like(path)
+        || filename
+        || (conventional && file == path)
+        || ((explicit || conventional) && !file.is_empty() && crate::docref::is_path(path)))
+    .then(|| path.to_string())
+}
+
+pub(crate) fn indexed_cites(text: &str) -> Vec<(usize, String, Vec<Cite>)> {
+    cites(text, &HashSet::new(), "", true)
 }
 
 /// Code-shaped citations per line, outside fenced blocks and lines that are not claims.
-fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str) -> Vec<(usize, String, Vec<Cite>)> {
-    let bare = regex::Regex::new(r"(?:^|[\s(\[<])(/?[A-Za-z0-9_@+.\-]+(?:/[A-Za-z0-9_@+.\-]+)+)").unwrap();
+fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str, indexed: bool) -> Vec<(usize, String, Vec<Cite>)> {
+    static BARE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|[\s(\[<])(/?[A-Za-z0-9_@+.\-]+(?:/[A-Za-z0-9_@+.\-]+)+)").unwrap());
     let mut out = vec![];
-    let mut fence = false;
+    let frontmatter_end = indexed
+        .then(|| {
+            let mut lines = text.lines();
+            (lines.next()?.trim() == "---").then(|| lines.position(|line| matches!(line.trim(), "---" | "..."))).flatten()
+        })
+        .flatten()
+        .map(|line| line + 1);
+    let mut fence = None;
     for (i, l) in text.lines().enumerate() {
-        let t = l.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = !fence;
+        if frontmatter_end.is_some_and(|end| i <= end) {
             continue;
         }
-        if fence || not_a_claim(l) {
+        let t = l.trim_start();
+        if let Some(marker @ ('`' | '~')) = t.chars().next() {
+            let count = t.bytes().take_while(|&b| b == marker as u8).count();
+            if count >= 3 && (fence.is_some() || marker == '~' || !t[count..].contains('`')) {
+                match fence {
+                    None => fence = Some((marker, count)),
+                    Some((open, width)) if open == marker && count >= width && t[count..].trim().is_empty() => fence = None,
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if fence.is_some() || not_a_claim(l) {
             continue;
         }
         let own_cmd = l.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).any(|w| bins.contains(w));
@@ -351,25 +394,35 @@ fn cites(text: &str, bins: &HashSet<String>, caps_prefix: &str) -> Vec<(usize, S
         for (k, part) in parts.iter().enumerate() {
             if k % 2 == 1 && k + 1 < parts.len() {
                 let from = v.len();
-                classify(part, bins, caps_prefix, own_cmd, &mut v);
+                classify(part, bins, caps_prefix, own_cmd, indexed, &mut v);
                 if let Some(Cite::Ident(name, near)) = v.get_mut(from)
                     && segments(name).len() == 1
                 {
                     let span = |i: usize| (i % 2 == 1 && i + 1 < parts.len()).then(|| parts[i]);
-                    *near = attributed_after(parts[k + 1], span(k + 2))
-                        .or_else(|| k.checked_sub(2).and_then(|p| attributed_before(parts[k - 1], span(p))))
-                        .or_else(|| (k == 1).then(|| attributed_before(parts[0], None)).flatten());
+                    *near = attributed_after(parts[k + 1], span(k + 2), indexed)
+                        .or_else(|| k.checked_sub(2).and_then(|p| attributed_before(parts[k - 1], span(p), indexed)))
+                        .or_else(|| (k == 1).then(|| attributed_before(parts[0], None, indexed)).flatten());
                 }
                 prose.push(' ');
             } else {
                 prose.push_str(part);
             }
         }
-        for m in bare.captures_iter(&prose) {
-            let p = strip_anchor(m[1].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']));
-            if path_like(p) {
-                v.push(Cite::Path(p.trim_start_matches("./").to_string()));
+        for m in BARE.captures_iter(&prose) {
+            let matched = m.get(1).expect("path capture");
+            let p = strip_anchor(matched.as_str().trim_end_matches(['.', ',', ';', ':', ')', '!', '?']));
+            if indexed {
+                let prefix = prose[..matched.start()].trim_end_matches('<').trim_end();
+                if prefix.ends_with("](") || (prefix.trim_start().starts_with('[') && prefix.ends_with("]:")) {
+                    continue;
+                }
             }
+            if let Some(path) = citation_path(p, indexed) {
+                v.push(Cite::Path(path));
+            }
+        }
+        if indexed {
+            v.extend(flags_in(&prose).map(|flag| Cite::Flag(flag.to_string())));
         }
         let mut seen = HashSet::new();
         v.retain(|c| seen.insert(c.clone()));
@@ -542,7 +595,7 @@ fn scan(pr: &Code, needles: &Needles, skip: &HashSet<String>) -> (Found, bool) {
     (found, false)
 }
 
-fn segments(ident: &str) -> Vec<String> {
+pub(crate) fn segments(ident: &str) -> Vec<String> {
     let s = ident.strip_suffix("()").unwrap_or(ident);
     s.split("::").flat_map(|p| p.split('.')).map(String::from).collect()
 }
@@ -556,7 +609,7 @@ pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
         if n.is_empty() { n } else { format!("{n}_") }
     };
     let pr = Code::new(c, p)?;
-    let per: Vec<Vec<(usize, String, Vec<Cite>)>> = srcs.iter().map(|s| cites(&s.text, &bins, &caps_prefix)).collect();
+    let per: Vec<Vec<(usize, String, Vec<Cite>)>> = srcs.iter().map(|s| cites(&s.text, &bins, &caps_prefix, false)).collect();
     // Words to look for in the code text: identifier segments that are not symbols, and flags.
     let mut words: HashMap<String, bool> = HashMap::new();
     let mut needles = Needles::default();

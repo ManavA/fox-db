@@ -24,6 +24,7 @@ pub const USAGE: &str = "usage:
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
   fox mem read [query] [--kind K]          fox mem pickup h:ID [--by NAME]
   fox mem check                            memory lines citing symbols, paths or flags that are gone
+  fox mem stale                            indexed auto-memory references missing from indexed code
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
   fox pack <doc.md> [--budget TOKENS]      the doc plus skeletons of the code it cites (for a fresh reviewer)
   fox scip import <index.scip> [--project P] [--trust-mtime]   precise tier from a SCIP index your own build produced
@@ -417,6 +418,12 @@ pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
     let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     Ok(crate::memcheck::render(&crate::memcheck::check(&c, &p)?))
+}
+
+pub fn mem_stale() -> anyhow::Result<String> {
+    Ok(db::read_checkpointed(&db::db_path(), crate::memstale::report)?.unwrap_or_else(|| {
+        "The store needs a stable snapshot with a cleared write-ahead log. Close other fox processes, run `fox daemon stop` if the daemon is running, then retry `fox mem stale`.\n".into()
+    }))
 }
 
 /// `fox drift [doc]` and `fox pack <doc>`.
