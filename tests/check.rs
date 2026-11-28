@@ -271,6 +271,24 @@ fn renaming_a_definition_reports_its_remaining_caller() {
 }
 
 #[test]
+fn removing_a_documented_helper_reports_its_remaining_caller() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[(
+        "src/lib.rs",
+        concat!(
+            "/// Double a number.\npub fn double(n: i32) -> i32 { n * 2 }\n\n",
+            "pub fn first() -> i32 { double(2) }\n",
+            "pub fn second() -> i32 { double(3) }\n",
+        ),
+    )]);
+    edit(repo.path(), "src/lib.rs", "/// Double a number.\npub fn double(n: i32) -> i32 { n * 2 }\n\n", "");
+    edit(repo.path(), "src/lib.rs", "double(2)", "2 * 2");
+    let report = run(repo.path());
+    assert_eq!(sites(&report.missed), ["src/lib.rs:2"], "{}", check::render(&report));
+    assert_eq!(report.missed[0].target, "double");
+}
+
+#[test]
 fn a_stale_index_cannot_block_on_removed_calls() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_home, repo) = setup(&[

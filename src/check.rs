@@ -338,6 +338,27 @@ fn index(c: &mut Connection, p: &Project) -> Result<()> {
     Ok(())
 }
 
+fn ignore_rust_doc_lines(lang: &crate::lang::Lang, text: &str, ignored: &mut [bool]) {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&lang.language()).is_err() {
+        return;
+    }
+    let Some(tree) = parser.parse(text, None) else { return };
+    let lines: Vec<_> = text.split('\n').collect();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if !matches!(node.kind(), "line_comment" | "block_comment") || node.child_by_field_name("outer").is_none() {
+            continue;
+        }
+        let start = node.start_position();
+        let end = node.end_position();
+        if lines[start.row][..start.column].trim().is_empty() && (end.column == 0 || lines[end.row][end.column..].trim().is_empty()) {
+            ignored[start.row..end.row + usize::from(end.column != 0)].fill(true);
+        }
+    }
+}
+
 fn caller_context_matches(root: &Path, head: &str, path: &str) -> bool {
     let Some(lang) = crate::lang::for_path(path) else { return false };
     let (Ok(old), Ok(new)) = (git(root, &["show", &format!("{head}:{path}")]), std::fs::read_to_string(root.join(path))) else {
@@ -352,19 +373,22 @@ fn caller_context_matches(root: &Path, head: &str, path: &str) -> bool {
     // A same-file rename can move the call without changing the surrounding bindings.
     let context = |text: &str| {
         let parsed = crate::tsindex::extract(lang, text.as_bytes());
-        let mut callable_lines = vec![false; text.lines().count()];
+        let mut ignored = vec![false; text.lines().count()];
+        if lang.name == "rust" {
+            ignore_rust_doc_lines(lang, text, &mut ignored);
+        }
         for def in &parsed.defs {
             if def.container.is_none() && crate::tsindex::is_callable_kind(&def.kind) {
                 let start = def.signature(text).map_or(i64::from(def.line), |(_, start)| start);
-                if let Some(lines) = callable_lines.get_mut((start as usize).saturating_sub(1)..def.end_line as usize) {
+                if let Some(lines) = ignored.get_mut((start as usize).saturating_sub(1)..def.end_line as usize) {
                     lines.fill(true);
                 }
             }
         }
         let outside = text
             .lines()
-            .zip(callable_lines)
-            .filter(|(line, callable)| !*callable && !line.trim().is_empty())
+            .zip(ignored)
+            .filter(|(line, ignored)| !*ignored && !line.trim().is_empty())
             .map(|(line, _)| line.to_owned())
             .collect::<Vec<_>>();
         let imports = parsed.refs.into_iter().filter(|r| r.kind == "import").map(|r| (r.name, r.via)).collect::<Vec<_>>();
