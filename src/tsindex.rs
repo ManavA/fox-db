@@ -72,6 +72,7 @@ pub struct Ref {
     pub recv: bool,
     /// The receiver's last name (`a.inputs.f()` -> `inputs`), when it is a plain name; for an
     /// import, the module it names (`./errors`, `pkg.core`).
+    /// A proven bare JS/TS call records [`JS_LOCAL_CONST`] here.
     pub via: Option<String>,
     /// The receiver is a parameter or local (`user := ...; user.Save()`), not a package.
     pub recv_local: bool,
@@ -1613,10 +1614,70 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         out.defs.retain(|d| stubs.get(&d.start).is_none_or(|k| !real.contains(k)));
     }
     nest(&mut out);
+    if l.family == "js" {
+        mark_js_local_calls(tree.root_node(), src, &mut out.refs);
+    }
     if rust {
         rust_impl_modules(&mut out, &walk.rust_methods);
     }
     out
+}
+
+const JS_LOCAL_CONST: &str = "js:local-const";
+
+/// Mark bare call statements after a top-level const function declaration.
+/// Skip files with escapes and names that appear anywhere else.
+fn mark_js_local_calls(root: tree_sitter::Node, src: &[u8], refs: &mut [Ref]) {
+    if root.has_error() || src.contains(&b'\\') || std::str::from_utf8(src).is_err() {
+        return;
+    }
+    let mut bindings = HashMap::new();
+    let mut calls = HashSet::new();
+    for statement in root.named_children(&mut root.walk()) {
+        if statement.kind() == "expression_statement"
+            && let Some(call) = statement.named_child(0).filter(|n| n.kind() == "call_expression")
+            && let Some(name) = call.child_by_field_name("function").filter(|n| n.kind() == "identifier")
+        {
+            calls.insert(name.start_byte());
+        }
+        let declaration =
+            if statement.kind() == "export_statement" { statement.child_by_field_name("declaration") } else { Some(statement) };
+        let Some(declaration) = declaration.filter(|n| n.kind() == "lexical_declaration") else { continue };
+        if declaration.child_by_field_name("kind").is_none_or(|n| n.kind() != "const") {
+            continue;
+        }
+        for item in declaration.named_children(&mut declaration.walk()) {
+            if let Some(name) = item.child_by_field_name("name").filter(|n| n.kind() == "identifier")
+                && item.child_by_field_name("value").is_some_and(|n| matches!(n.kind(), "arrow_function" | "function_expression"))
+                && let Ok(text) = name.utf8_text(src)
+                // The caller ledger needs a spelling it can find in the word index.
+                && text.len() <= 100
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                bindings.insert(text, (name.start_byte(), declaration.end_byte()));
+            }
+        }
+    }
+    if bindings.is_empty() || calls.is_empty() {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.named_child_count() != 0 {
+            stack.extend(node.named_children(&mut node.walk()));
+        } else if let Ok(text) = node.utf8_text(src)
+            && let Some(&(binding, end)) = bindings.get(text)
+            && node.start_byte() != binding
+            && !(node.start_byte() >= end && calls.contains(&node.start_byte()))
+        {
+            bindings.remove(text);
+        }
+    }
+    for r in refs {
+        if r.kind == "call" && !r.recv && calls.contains(&r.pos) && bindings.contains_key(r.name.as_str()) {
+            r.via = Some(JS_LOCAL_CONST.into());
+        }
+    }
 }
 
 /// Rust: a method of an impl inside inline modules is named with them (`a.S` for `mod a { impl S
@@ -3418,12 +3479,23 @@ fn stem_of(p: &str) -> &str {
     f.split('.').next().unwrap_or(f)
 }
 
-/// Score one reference against its same-name candidates (in id order): same file > same type >
-/// imported > same directory > unique elsewhere. Returns (target or 0, ambiguity): ambiguity is
-/// the number of same-name candidates a name-only guess chose between, 0 when the target is
-/// certain (same file, the only candidate, or the single best by scope).
+/// Resolve a reference by language-specific proof or rank its same-name candidates.
+/// Returns (target or 0, ambiguity), with positive ambiguity for a guess.
 fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
-    let rust = r.kind == "call" && lang::for_path(&r.path).is_some_and(|l| l.family == "rust");
+    let family = lang::for_path(&r.path).map(|l| l.family);
+    if r.kind == "call" && family == Some("js") {
+        if r.via.as_deref() == Some(JS_LOCAL_CONST) {
+            let mut local = cands.iter().filter(|s| s.path == r.path && s.pid == 0 && s.kind == "function");
+            if let Some(target) = local.next()
+                && local.next().is_none()
+            {
+                return (target.id, 0);
+            }
+        }
+        let (dst, amb) = score_name(r, cands, imp);
+        return (dst, if dst != 0 { amb.max(1) } else { 0 });
+    }
+    let rust = r.kind == "call" && family == Some("rust");
     if rust && r.qual {
         return rust_path_score(r.via.as_deref(), &r.path, cands);
     }
@@ -4789,6 +4861,13 @@ pub(crate) fn resolve_scoped_c(
                 by_path.insert(&r.path, crate::scip::targets(tx, pid, &r.path)?);
             }
             if let Some(&dst) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
+                if r.kind == "call" && lang::for_path(&r.path).is_some_and(|l| l.family == "js") {
+                    // A line/name hit may concern a different occurrence or an older module graph.
+                    if s.0 == 0 || s.1 > 0 {
+                        *s = (dst, 1, s.2);
+                    }
+                    continue;
+                }
                 if s.0 != dst || s.1 > 0 {
                     out.upgraded += 1;
                 }

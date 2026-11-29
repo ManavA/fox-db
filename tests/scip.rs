@@ -428,7 +428,7 @@ const SUB: &str = "import { B } from \"./b\";\nexport class D extends B {\n  m()
 const USE: &str = "import { B } from \"./b\";\nexport function f(x: B) {\n  return x.m();\n}\n";
 
 #[test]
-fn a_precise_answer_that_leaves_out_calls_through_an_overridden_method_says_so() {
+fn ts_callers_with_scip_still_report_possible_dispatch_through_an_overridden_method() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _h = home();
     let repo = tempfile::tempdir().unwrap();
@@ -466,7 +466,9 @@ fn a_precise_answer_that_leaves_out_calls_through_an_overridden_method_says_so()
     let f = save_index(out_dir.path(), &ix);
     scip::import(&mut c, &p, &f, false).unwrap();
     let amb: i64 = c.query_row("SELECT amb FROM ts_ref WHERE path = 'u.ts' AND name = 'm' AND kind = 'call'", [], |r| r.get(0)).unwrap();
-    assert_eq!(amb, -1, "the call is precise, to B.m");
+    assert_eq!(amb, 1, "the SCIP line/name match is a hint");
+    let out = callers(&p, "B.m");
+    assert!(out.contains("1 guessed by name, likely") && out.contains(":3 f"), "{out}");
     // `x.m()` may run D.m: the answer for D.m must not be a silent 0.
     let out = callers(&p, "D.m");
     assert!(out.contains("may be incomplete") && out.contains("u.ts"), "{out}");

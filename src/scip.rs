@@ -9,6 +9,7 @@
 //! tree-sitter reference at the same file, line and name to the definition SCIP names, marking it
 //! precise (`ts_ref.amb = -1`), wherever both the reference's file and the definition's file are
 //! fresh; everything else keeps the tree-sitter answer. A re-import replaces the previous one.
+//! For JS/TS calls, a SCIP line/name match can suggest a target and cannot certify a call site.
 //!
 //! The tables are created by the first import, so a store that never imports gains nothing.
 

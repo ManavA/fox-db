@@ -1146,8 +1146,8 @@ impl Ledger {
                 plural(k, "line passes", "lines pass"),
                 if k == 1 { "it" } else { "them" }
             )
-        } else if self.guessed > 0 {
-            let k = self.guessed;
+        } else if self.guessed > 0 || self.mode == Mode::Calls && guessed > 0 {
+            let k = self.guessed.max(guessed);
             format!(
                 "{incomplete}: {} the target only through a guess by name (marked guess); confirm {}",
                 plural(k, "line reaches", "lines reach"),
@@ -1166,9 +1166,16 @@ impl Ledger {
         Some(format!("{total} `{name}`: {}; {status}{docs}", parts.join(", ")))
     }
 
-    fn complete(&self) -> bool {
-        let verdict = format!("; all accounted for in {}", self.scope);
-        self.head(0).is_some_and(|h| h.ends_with(&verdict) || h.contains(&format!("{verdict}; plus ")))
+    pub(crate) fn complete(&self) -> bool {
+        let f = &self.fresh;
+        (self.resolved > 0 || !self.counts.is_empty())
+            && f.stale.is_empty()
+            && f.too_big.is_empty()
+            && !f.pending
+            && !f.unproven
+            && self.capped.is_none()
+            && self.guessed == 0
+            && [Cat::Unresolved, Cat::Unparsed, Cat::NotCall].into_iter().all(|cat| self.n(cat) == 0)
     }
 
     /// The few listed rows for the end of the answer: when every line is accounted for, only

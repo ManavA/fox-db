@@ -1,0 +1,4 @@
+app.ts:15 app.ts:11
+app.ts:18 origin.ts:1
+app.ts:4 app.ts:3
+local.js:2 local.js:1

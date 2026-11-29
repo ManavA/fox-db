@@ -657,7 +657,7 @@ fn impact_lists_top_level_uses_as_file_dependents() {
     let out = fox_code(&p, "fmt", "impact", 2000);
     assert!(out.contains(" tools/main.py\n  :3 (top) | print(fmt(1))\n"), "{out}");
     let out = fox_code(&p, "getColor", "impact", 2000);
-    assert!(out.contains(" src/utils/color.test.ts\n  :5 (top) | expect(getColor()).toBe(true)\n"), "{out}");
+    assert!(out.contains(" src/utils/color.test.ts\n  :5 (top) guess by name | expect(getColor()).toBe(true)\n"), "{out}");
 }
 
 /// A function passed as an argument (a C callback, a Go function value, a Python bound method
@@ -1695,10 +1695,9 @@ fn field_answers_show_own_file_mentions_and_never_read_as_unused() {
     assert!(out.contains("does not mean it is unused") && !out.contains("no other file names"), "{out}");
 }
 
-/// A call through a receiver unrelated to the class reaches a function-holding field only as
-/// a guess; through `this` it is certain.
+/// A call through `this` can suggest the class's function-holding field.
 #[test]
-fn arrow_field_methods_need_receiver_evidence() {
+fn arrow_field_method_callers_are_likely() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(&[
         (
@@ -1714,7 +1713,7 @@ fn arrow_field_methods_need_receiver_evidence() {
     let fire = out.lines().find(|l| l.contains(" fire c:")).unwrap_or_default();
     assert!(fire.is_empty() || fire.contains("guess"), "{out}");
     let click = out.lines().find(|l| l.contains("Btn.click c:")).unwrap_or_default();
-    assert!(!click.is_empty() && !click.contains("guess"), "{out}");
+    assert!(click.contains("guess") && out.contains("2 guessed by name, likely"), "{out}");
 }
 
 /// Row code is clipped around the call, not the first mention of the name.
@@ -3650,4 +3649,73 @@ fn rust_block_names_shadow_uses() {
     }
     sure(&out, "d");
     sure(&out, "e");
+}
+
+#[test]
+fn ecmascript_caller_certainty_matches_compiler_oracle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = setup(&fixtures().join("tscert"));
+    let mut c = db::open_rw().unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let expected: Vec<_> = include_str!("fixtures/tscert/edges.txt").lines().map(|line| line.split_once(' ').unwrap()).collect();
+    let mut certain = 0;
+    let mut correct = 0;
+    let mut answers = Vec::new();
+    let mut q = c.prepare("SELECT id, path, line FROM node WHERE project_id = ? AND source = 'treesitter' AND name IN ('direct', 'directJs', 'invoke', 'forward') ORDER BY path, line").unwrap();
+    for row in q.query_map([p.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?))).unwrap() {
+        let (id, path, line) = row.unwrap();
+        let declaration = format!("{path}:{line}");
+        let out = fox_code(&p, &format!("c:{id:x}"), "callers", 2000);
+        certain += certain_calls(&out);
+        for &(call, target) in &expected {
+            if target == declaration {
+                let (file, line) = call.split_once(':').unwrap();
+                let rows = out.lines().skip_while(|row| !row.starts_with(&format!("{file} ("))).skip(1);
+                correct += usize::from(
+                    rows.take_while(|row| row.starts_with("  :"))
+                        .any(|row| row.starts_with(&format!("  :{line} ")) && !row.contains(" guess")),
+                );
+            }
+        }
+        answers.push(out);
+    }
+    eprintln!("certain precision {correct}/{certain}, certain recall {correct}/{}", expected.len());
+    assert_eq!((correct, certain), (2, 2), "{}", answers.join("\n"));
+}
+
+#[test]
+fn ecmascript_caller_confidence_requires_a_fresh_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[("main.ts", "export const direct = () => 1;\ndirect();\n")]);
+    let header = |out: &str| out.lines().find(|l| l.contains(" call sites in ")).unwrap().to_string();
+    let out = fox_code(&p, "direct", "callers", 2000);
+    assert!(header(&out).ends_with(", certain"), "{out}");
+
+    // Model an old store whose name-based call was counted as certain.
+    let c = db::open_rw().unwrap();
+    c.execute_batch("UPDATE ts_ref SET via = NULL, amb = 0 WHERE kind = 'call'; PRAGMA user_version = 31;").unwrap();
+    drop(c);
+    let mut c = db::open_rw().unwrap();
+    let out = fox_code(&p, "direct", "callers", 2000);
+    assert!(header(&out).ends_with(", likely") && certain_calls(&out) == 0, "{out}");
+
+    tsindex::index_project(&mut c, &p).unwrap();
+    let out = fox_code(&p, "direct", "callers", 2000);
+    assert!(header(&out).ends_with(", certain"), "{out}");
+
+    let file = repo.path().join("main.ts");
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    std::fs::write(&file, "export const direct = () => 1;\ndecoys();\n").unwrap();
+    std::fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+    let out = fox_code(&p, "direct", "callers", 2000);
+    assert!(header(&out).ends_with(", likely") && certain_calls(&out) == 0, "{out}");
+    assert!(!out.contains("all accounted for"), "{out}");
+}
+
+#[test]
+fn ecmascript_callers_stay_likely_for_names_the_word_index_cannot_track() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[("main.js", "const $ = () => 1;\n$();\n")]);
+    let out = fox_code(&p, "$", "callers", 2000);
+    assert!(out.contains("1 call sites in 1 files, 1 guessed by name, likely"), "{out}");
 }

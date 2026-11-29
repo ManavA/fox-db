@@ -9,6 +9,7 @@ use crate::tsindex::{is_callable_kind, is_type_kind};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct TSym {
@@ -225,6 +226,7 @@ fn sites(
     let (mut n, mut guessed, mut weak) = (0, 0, 0);
     let mut at: HashSet<(String, i64)> = HashSet::new();
     let mut imports = FileImportNames::default();
+    let mut js_proof_current = None;
     for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst) in q
         .query_map([], |r| {
             Ok((
@@ -247,6 +249,13 @@ fn sites(
         if !seen.insert((path.clone(), line, src)) || macros.contains_key(&src) {
             continue;
         }
+        // Proven JS/TS calls all reach a binding in the same file. Check its content once,
+        // even when the ledger's cached freshness still describes the previous revision.
+        let amb = if calls_only && amb <= 0 && crate::lang::for_path(&path).is_some_and(|l| l.family == "js") {
+            i64::from(!*js_proof_current.get_or_insert_with(|| js_call_source_unchanged(c, root, pid, &path)))
+        } else {
+            amb
+        };
         if is_weak(amb, recv, via.as_deref(), dparent.as_deref())
             && !imports.reach(c, pid, &path, dpath.as_deref().unwrap_or(""), dparent.as_deref())?
         {
@@ -300,6 +309,17 @@ fn sites(
         lines,
     );
     Ok((n, files, at, guessed, weak))
+}
+
+fn js_call_source_unchanged(c: &Connection, root: &Path, pid: i64, path: &str) -> bool {
+    let hash: rusqlite::Result<String> =
+        c.query_row("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2", params![pid, path], |r| r.get(0));
+    let file = root.join(path);
+    hash.is_ok_and(|hash| {
+        !crate::tiers::is_denied_path(path)
+            && file.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= crate::tsindex::MAX_FILE)
+            && std::fs::read(file).is_ok_and(|bytes| crate::tsindex::content_hash(&bytes) == hash)
+    })
 }
 
 /// Bytes kept for the accounting line that leads `callers`, `refs` and `impact`.
@@ -709,6 +729,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
     let mut tail: Vec<String> = vec![];
     // The accounting of every line naming it (`callers`, `refs`, `impact`).
     let mut ledger: Option<(HashSet<account::Line>, Vec<i64>, account::Mode, usize)> = None;
+    let mut js_callers = None;
     match rel {
         "callers" | "refs" | "impact" if top.kind == crate::tsindex::FIELD => {
             // A field is no reference target: its reads and writes are not resolved, so the
@@ -754,10 +775,15 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
             let (n, files, at_lines, guessed, weak) = sites(c, &p.root, &top.name, &targets, &macros, calls, &mut lines)?;
             let g = if guessed > 0 { format!(", {guessed} guessed by name") } else { String::new() } + &weak_note(weak);
             lines.insert(at, format!("{n} {} in {} files{g}", if calls { "call sites" } else { "refs" }, files.len()));
+            let mut incomplete = weak > 0;
             if weak > 0 {
                 lines.insert(at + 1, format!("may be incomplete: {}", weak_left_out(weak)));
             } else if let Some(l) = dispatched_elsewhere(c, p.id, top, &files)? {
                 lines.insert(at + 1, l);
+                incomplete = true;
+            }
+            if calls && crate::lang::for_path(&top.path).is_some_and(|l| l.family == "js") {
+                js_callers = Some((at, n > 0 && guessed == 0 && !incomplete));
             }
             let mode = if calls { account::Mode::Calls } else { account::Mode::Refs };
             ledger = Some((at_lines, vec![], mode, guessed));
@@ -834,11 +860,20 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
     }
     lines.extend(tail);
     lines.push("~ tree-sitter, name-resolved".into());
+    let accounting = if let Some((at_lines, linked, mode, guessed)) = ledger {
+        Some((account::account(c, p, &top.name, Some(top), &at_lines, &linked, mode)?, guessed))
+    } else {
+        None
+    };
+    if let Some((l, _)) = &accounting
+        && let Some((at, proved)) = js_callers
+    {
+        lines[at].push_str(if proved && l.complete() { ", certain" } else { ", likely" });
+    }
     if matches!(rel, "callers" | "refs" | "impact") {
         fit_code(&mut lines, budget);
     }
-    if let Some((at_lines, linked, mode, guessed)) = ledger {
-        let l = account::account(c, p, &top.name, Some(top), &at_lines, &linked, mode)?;
+    if let Some((l, guessed)) = accounting {
         lines.insert(0, l.head(guessed).unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name)));
         ledger_rows(&mut lines, &l);
     }
