@@ -1,21 +1,19 @@
 # Benchmarks
 
-Read these numbers with their conditions. Every run below was taken on a shared development host, not a quiet machine, and the conditions are given with each table. Targets that are not yet met are listed as open, not as passed.
+On 12 Linux caller queries, mean file recall rose from 0.40 to 0.90 against an
+`rg -w` oracle of call-shaped uses in indexed files.
+[Caller recall results](#versus-grepread-and-caller-recall-021)
+
+In a separate benchmark with a compiler oracle, Inkling-2-Mini passed more C caller
+tasks with the `fox` CLI or a fox packet than with grep.
+[Local model results](#local-models)
 
 ## Local models
 
-Use a model that can already make tool calls reliably.
-
-- **Inkling-2-Mini.** This local model (IQ4_NL, llama.cpp, temperature 0) ran 6 compiler-oracle
-  C caller tasks, with 2 reps each. The pass rate was 0.42 with bash and grep, 0.75 with the `fox`
-  CLI added (`fox-cli` arm) and 0.83 with a fox packet in the prompt (`packet` arm); F1 rose by
-  0.33. The sample was small, with twelve runs per arm.
-- **Haiku and Sonnet.** Haiku showed no meaningful accuracy gain (F1 +0.02). Sonnet
-  showed no accuracy gain.
-- **Kernel impact questions.** Strong models answered them about 5-10% cheaper with fox-db, at
-  the same accuracy.
-- **Qwen3-8B Q4.** Scored 0 on every arm (`grep`, `fox-cli`, and `packet`) on 6
-  compiler-oracle C caller tasks.
+Inkling-2-Mini (IQ4_NL, llama.cpp, temperature 0) ran six compiler-oracle C caller
+tasks twice per arm. Its pass rate went from 0.42 with bash and grep to 0.75 with the
+`fox` CLI and 0.83 with a fox packet in the prompt. The packet improved F1 by 0.33
+over grep across this sample of twelve runs per arm.
 
 To reproduce, build the oracle tasks, serve the model, then run the three arms (`grep`, `fox-cli`,
 `packet`; `--harness local` runs all three). Use a scratch `--fox-home`, never your live store.
@@ -40,6 +38,20 @@ Without `--run`, `ab.py` prints the commands it would run. `bench/local_agent.py
 task by hand (`--prompt`, `--arm`, `--cwd`, `--scratch`, `--url`). On llama.cpp b12627 the default
 micro-batch broke Inkling-2-Mini, hence `-ub 16 -b 16`. Client setup for Ollama and llama.cpp is in
 [local-models.md](local-models.md).
+
+### Model results and limits
+
+- **Haiku and Sonnet.** Haiku showed no meaningful accuracy gain (F1 +0.02). Sonnet showed no accuracy gain.
+- **Kernel impact questions.** Strong models answered them about 5–10% cheaper with fox-db at the same accuracy.
+- **Qwen3-8B Q4.** Scored 0 on every arm (`grep`, `fox-cli` and `packet`) on six compiler-oracle C caller tasks.
+
+In a separate packet-budget comparison on the oracle caller tasks, the local model
+passed 59 of 224 runs at 3,200 tokens and 37 of 224 at the 800-token default, with
+9% more tokens used. Haiku passed 27 and 26 of 66 runs, respectively. These figures
+were originally recorded in the [local-model guide](https://github.com/ManavA/fox-db/blob/5cc15d6/docs/local-models.md).
+
+Use a model that can already make tool calls reliably. The benchmark runs used a shared
+development host. The tables give the conditions and track open targets.
 
 ## Status of the targets
 
