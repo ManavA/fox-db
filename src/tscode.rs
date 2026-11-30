@@ -202,20 +202,21 @@ type Sites = (usize, HashSet<String>, HashSet<account::Line>, usize, usize);
 /// Returns (sites, their files, their lines, guessed sites, weak guesses left out).
 fn sites(
     c: &Connection,
-    root: &std::path::Path,
+    project: &Project,
     name: &str,
     targets: &[i64],
     macros: &HashMap<i64, String>,
     calls_only: bool,
     lines: &mut Vec<String>,
 ) -> Result<Sites> {
+    let root = &project.root;
     let ids = targets.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let kind = if calls_only { "AND r.kind = 'call'" } else { "" };
     let sql = format!(
         "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.recv, r.via, json_extract(d.meta,'$.parent'),
                 d.path, r.project_id, r.dst
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src LEFT JOIN node d ON d.id = r.dst
-         WHERE r.dst != 0 AND r.dst IN ({ids}) {kind} ORDER BY r.path, r.line"
+         WHERE r.dst != 0 AND r.dst IN ({ids}) {kind} ORDER BY r.path, r.line, r.amb DESC"
     );
     let mut q = c.prepare(&sql)?;
     // path -> [(caller display, [lines], most same-name candidates, the name the lines hold)],
@@ -226,7 +227,8 @@ fn sites(
     let (mut n, mut guessed, mut weak) = (0, 0, 0);
     let mut at: HashSet<(String, i64)> = HashSet::new();
     let mut imports = FileImportNames::default();
-    let mut js_proof_current = None;
+    let mut proof_files = HashMap::new();
+    let mut python_proof_current = None;
     for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst) in q
         .query_map([], |r| {
             Ok((
@@ -249,10 +251,21 @@ fn sites(
         if !seen.insert((path.clone(), line, src)) || macros.contains_key(&src) {
             continue;
         }
-        // Proven JS/TS calls all reach a binding in the same file. Check its content once,
-        // even when the ledger's cached freshness still describes the previous revision.
-        let amb = if calls_only && amb <= 0 && crate::lang::for_path(&path).is_some_and(|l| l.family == "js") {
-            i64::from(!*js_proof_current.get_or_insert_with(|| js_call_source_unchanged(c, root, pid, &path)))
+        let family = |path: &str| crate::lang::for_path(path).map(|l| l.family);
+        let mut current =
+            |file: &str| *proof_files.entry((pid, file.to_string())).or_insert_with(|| call_source_unchanged(c, root, pid, file));
+        let amb = if calls_only && amb <= 0 {
+            if family(&path) == Some("python") || dpath.as_deref().and_then(family) == Some("python") {
+                let proven = via.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
+                    && path.ends_with(".py")
+                    && dpath.as_deref().is_some_and(|path| path.ends_with(".py"))
+                    && *python_proof_current.get_or_insert_with(|| account::python_proof_current(c, project));
+                i64::from(!proven)
+            } else if family(&path) == Some("js") {
+                i64::from(!current(&path))
+            } else {
+                amb
+            }
         } else {
             amb
         };
@@ -311,7 +324,7 @@ fn sites(
     Ok((n, files, at, guessed, weak))
 }
 
-fn js_call_source_unchanged(c: &Connection, root: &Path, pid: i64, path: &str) -> bool {
+fn call_source_unchanged(c: &Connection, root: &Path, pid: i64, path: &str) -> bool {
     let hash: rusqlite::Result<String> =
         c.query_row("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2", params![pid, path], |r| r.get(0));
     let file = root.join(path);
@@ -729,7 +742,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
     let mut tail: Vec<String> = vec![];
     // The accounting of every line naming it (`callers`, `refs`, `impact`).
     let mut ledger: Option<(HashSet<account::Line>, Vec<i64>, account::Mode, usize)> = None;
-    let mut js_callers = None;
+    let mut dynamic_callers = None;
     match rel {
         "callers" | "refs" | "impact" if top.kind == crate::tsindex::FIELD => {
             // A field is no reference target: its reads and writes are not resolved, so the
@@ -772,7 +785,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
             // C: calls through a macro whose body is one call of the target count as its calls.
             let macros = if calls { alias_macros(c, top)? } else { HashMap::new() };
             let targets: Vec<i64> = std::iter::once(top.id).chain(macros.keys().copied()).collect();
-            let (n, files, at_lines, guessed, weak) = sites(c, &p.root, &top.name, &targets, &macros, calls, &mut lines)?;
+            let (n, files, at_lines, guessed, weak) = sites(c, p, &top.name, &targets, &macros, calls, &mut lines)?;
             let g = if guessed > 0 { format!(", {guessed} guessed by name") } else { String::new() } + &weak_note(weak);
             lines.insert(at, format!("{n} {} in {} files{g}", if calls { "call sites" } else { "refs" }, files.len()));
             let mut incomplete = weak > 0;
@@ -782,8 +795,8 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
                 lines.insert(at + 1, l);
                 incomplete = true;
             }
-            if calls && crate::lang::for_path(&top.path).is_some_and(|l| l.family == "js") {
-                js_callers = Some((at, n > 0 && guessed == 0 && !incomplete));
+            if calls && crate::lang::for_path(&top.path).is_some_and(|l| matches!(l.family, "js" | "python")) {
+                dynamic_callers = Some((at, n > 0 && guessed == 0 && !incomplete));
             }
             let mode = if calls { account::Mode::Calls } else { account::Mode::Refs };
             ledger = Some((at_lines, vec![], mode, guessed));
@@ -866,7 +879,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
         None
     };
     if let Some((l, _)) = &accounting
-        && let Some((at, proved)) = js_callers
+        && let Some((at, proved)) = dynamic_callers
     {
         lines[at].push_str(if proved && l.complete() { ", certain" } else { ", likely" });
     }

@@ -415,3 +415,24 @@ fn rust_rows_of_schema_28_match_a_full_index_after_upgrade() {
     set_home(home.path());
     assert_eq!(upgraded, full);
 }
+
+#[test]
+fn python_proof_invalidation_matches_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = "def target():\n    pass\n";
+    let app = "from origin import target\n\n\ndef run():\n    target()\n";
+    check(
+        &[("origin.py", origin), ("app.py", app)],
+        &[
+            ("add a monkeypatch", &[("patch.py", Some("import origin\norigin.target = lambda: None\n"))]),
+            ("remove a monkeypatch", &[("patch.py", None)]),
+            ("rebind the exported name", &[("origin.py", Some("def target():\n    pass\n\ntarget = lambda: None\n"))]),
+            ("restore the export", &[("origin.py", Some(origin))]),
+            ("add a competing package", &[("origin/__init__.py", Some("target = lambda: None\n"))]),
+            ("remove the competing package", &[("origin/__init__.py", None)]),
+            ("move the export into a package", &[("origin.py", None), ("origin/__init__.py", Some(origin))]),
+            ("add a same-name child module", &[("origin/target.py", Some(""))]),
+            ("remove the child module", &[("origin/target.py", None)]),
+        ],
+    );
+}

@@ -58,7 +58,7 @@ const PY: &[(&str, &str)] = &[
         "lib/fetch.py",
         "class Fetcher:\n    def fetch_page(self, url):\n        \"\"\"Fetch one page; see fetch_page in the docs.\"\"\"\n        return url\n",
     ),
-    ("lib/other.py", "class Mirror:\n    def fetch_page(self, url):\n        return self.fetch_page(url)\n"),
+    ("lib/other.py", "def fetch_page(url):\n    return fetch_page(url)\n"),
     (
         "app/run.py",
         "from lib.fetch import Fetcher\nfrom lib import fetch_page\n\n\ndef run(fetcher: Fetcher):\n    # fetch_page is slow\n    log = \"calling fetch_page\"\n    return fetcher.fetch_page(\"u\")\n",
@@ -66,7 +66,7 @@ const PY: &[(&str, &str)] = &[
 ];
 
 /// Every line naming a Python method is accounted for: its call, its definition, an import,
-/// a same-name method of another class (and the line inside it), a docstring, a comment and a
+/// a same-name function (and its recursive call), a docstring, a comment and a
 /// string.
 #[test]
 fn python_lines_are_accounted_for_by_group() {
@@ -79,8 +79,7 @@ fn python_lines_are_accounted_for_by_group() {
         "{out}"
     );
     assert!(out.contains("callers of ~c:") && out.contains(":8 run c:"), "{out}");
-    // Only the guess keeps it from reading complete: comments, strings and the other class's
-    // method are counted, not listed.
+    // Comments, strings and the other function's lines count towards accounting without taking up rows.
     assert!(!out.contains("lib/other.py") && !out.contains("app/run.py:6") && !out.contains("unresolved mentions"), "{out}");
     // `refs` and `impact` account for the same lines.
     let out = fox_code(&p, "Fetcher.fetch_page", "refs", 2000);
@@ -154,6 +153,7 @@ fn a_stale_index_is_named() {
 fn common_names_list_a_few_rows_at_any_budget() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut files: Vec<(String, String)> = vec![
+        ("lib/__init__.py".into(), String::new()),
         ("lib/sock.py".into(), "def close_all(s):\n    return s\n".into()),
         ("app/use.py".into(), "from lib.sock import close_all\n\nclose_all(1)\n".into()),
     ];
@@ -216,7 +216,7 @@ fn go_and_typescript_groups() {
 }
 
 /// Python `@overload` stubs and a property's setter are no symbols of their own: the name
-/// resolves to the one definition, calls to it are certain, and the stub lines are declarations.
+/// resolves to one definition and the stub lines are declarations. The call is a guess.
 #[test]
 fn python_overload_stubs_and_setters_merge_into_one_symbol() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -228,11 +228,10 @@ fn python_overload_stubs_and_setters_merge_into_one_symbol() {
         ("app/use.py", "from lib.defer import must_defer\n\n\ndef run():\n    return must_defer(1)\n"),
     ]);
     let out = fox_code(&p, "must_defer", "callers", 2000);
-    assert!(!out.contains("matches") && !out.contains("guess"), "{out}");
+    assert!(!out.contains("matches") && out.contains("guess by name"), "{out}");
     assert!(out.contains("callers of ~c:") && out.contains("lib/defer.py:7"), "{out}");
-    assert_eq!(
-        first(&out),
-        "5 lines name `must_defer`: 1 call, 1 definition, 1 import, 2 declarations/prototypes; all accounted for in indexed Python code",
+    assert!(
+        first(&out).starts_with("5 lines name `must_defer`: 1 call (1 guessed), 1 definition, 1 import, 2 declarations/prototypes;"),
         "{out}"
     );
     let out = fox_code(&p, "Box.size", "callers", 2000);
@@ -334,8 +333,8 @@ fn qualified_calls_do_not_resolve_to_the_same_file_definition() {
         ),
     ]);
     let out = fox_code(&p, "core.plan", "callers", 2000);
-    // `import core` makes `core.plan()` that module's function, not a guess.
-    assert!(out.contains("wrap.py (2)") && !out.contains("guess"), "{out}");
+    // The module receiver selects core.plan as the likely target.
+    assert!(out.contains("wrap.py (2)") && certain_calls(&out) == 0, "{out}");
     let (_h, _r, p) = inline_project(&[
         (
             "Outer.kt",

@@ -1,0 +1,6 @@
+app.py:5 origin.py:1
+app.py:9 decoy.py:1
+decoy.py:18 decoy.py:1
+origin.py:10 origin.py:5
+reassigned.py:8 decoy.py:1
+star.py:6 decoy.py:1

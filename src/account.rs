@@ -525,6 +525,10 @@ fn changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, Str
     if let Some(w) = WALKS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _, at)| *k == key && at.elapsed() < RECHECK) {
         return w.1.clone();
     }
+    refresh_changed(c, p, indexed, key)
+}
+
+fn refresh_changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>, key: WalkKey) -> Changed {
     let v = Arc::new(changed_now(c, p, indexed));
     let mut walks = WALKS.lock().unwrap_or_else(|e| e.into_inner());
     walks.retain(|(k, ..)| k.0 != key.0 || k.1 != key.1);
@@ -611,6 +615,47 @@ fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64,
         out.extend(w.entries.into_iter().filter(|e| !known.contains(e.rel.as_str()) && family(&e.rel).is_some()).map(|e| (e.rel, e.size)));
     }
     Some(out)
+}
+
+/// A Python binding proof also depends on other modules that could write it.
+pub(crate) fn python_proof_current(c: &Connection, p: &Project) -> bool {
+    let Ok(indexed) = indexed_files(c, p.id) else { return false };
+    if indexed.iter().any(|(f, (size, _, hash))| f.ends_with(".py") && (*size < 0 || hash.is_empty())) {
+        return false;
+    }
+    let unindexed = c
+        .prepare_cached(
+            "SELECT 1 FROM node n WHERE n.project_id = ?1 AND n.kind = 'file' AND n.tier >= 2
+         AND n.path GLOB '*.py' AND NOT EXISTS (
+             SELECT 1 FROM ts_file f WHERE f.project_id = n.project_id AND f.path = n.path
+         ) LIMIT 1",
+        )
+        .and_then(|mut q| q.exists([p.id]));
+    if !matches!(unindexed, Ok(false)) {
+        return false;
+    }
+    // An edit can preserve timestamps and length. Limit the bytes and files a proof
+    // can ask us to hash, including modules that do not name the target.
+    const PYTHON_FILES_MAX: usize = 4_096;
+    const PYTHON_BYTES_MAX: u64 = 32 << 20;
+    let python: Vec<_> = indexed.iter().filter(|(f, _)| f.ends_with(".py")).collect();
+    if python.len() > PYTHON_FILES_MAX || python.iter().map(|(_, (size, _, _))| *size as u64).sum::<u64>() > PYTHON_BYTES_MAX {
+        return false;
+    }
+    let key = (c.path().unwrap_or_default().to_string(), p.id, crate::db::generation(c));
+    let files = refresh_changed(c, p, &indexed, key);
+    if files.as_ref().as_ref().is_none_or(|files| files.iter().any(|(f, _)| f.ends_with(".py") && !indexed.contains_key(f))) {
+        return false;
+    }
+    pool().install(|| {
+        use rayon::prelude::*;
+        python.par_iter().all(|(f, (size, _, hash))| {
+            let file = p.root.join(f);
+            !crate::tiers::is_denied_path(f)
+                && file.symlink_metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() == *size as u64)
+                && std::fs::read(file).is_ok_and(|raw| crate::tsindex::content_hash(&raw) == *hash)
+        })
+    })
 }
 
 /// Files of the family that the scan did not read but that name `name` now: added since

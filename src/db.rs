@@ -554,6 +554,22 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 33;",
         )?;
     }
+    if v < 34 {
+        // The schema version can lag behind restored tables.
+        if !c.prepare("SELECT 1 FROM pragma_table_info('ts_file') WHERE name = 'py_writes'")?.exists([])? {
+            c.execute_batch("ALTER TABLE ts_file ADD COLUMN py_writes TEXT")?;
+        }
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS ts_ref_py_proof ON ts_ref(project_id) WHERE kind = 'call' AND via GLOB 'py:*';
+             UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND ((project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang = 'python')
+                   OR dst IN (SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND lang = 'python'));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'python';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang = 'python';
+             PRAGMA user_version = 34;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -855,7 +871,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 33;
+pub const LATEST: i64 = 34;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

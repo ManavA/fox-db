@@ -486,7 +486,7 @@ fn impact_rows_show_the_use_line() {
     ]);
     let out = fox_code(&p, "HttpError", "impact", 2000);
     assert!(out.contains("  :3 check c:") && out.contains(" | :5 raise HttpError(401)"), "{out}");
-    assert!(out.contains("  :3 (top) | print(HttpError(500))"), "{out}");
+    assert!(out.contains("  :3 (top) guess by name | print(HttpError(500))"), "{out}");
 }
 
 /// A Go call through an embedded field (`pl.Evaluator.Preempt()`) reaches the method of the type
@@ -641,6 +641,7 @@ fn impact_lists_top_level_uses_as_file_dependents() {
         ("lib/run.c", "int run_one(int a) { return a; }\n"),
         ("builtin/add.c", "int cmd_add(int a) { return run_one(a); }\n"),
         ("git.c", "struct cmd { const char *n; int (*f)(int); };\nstatic struct cmd commands[] = {\n\t{ \"add\", cmd_add },\n};\n"),
+        ("tools/__init__.py", ""),
         ("tools/fmt.py", "def fmt(x):\n    return x\n"),
         ("tools/main.py", "from tools.fmt import fmt\n\nprint(fmt(1))\n"),
         ("src/utils/color.ts", "export function getColor(): boolean {\n  return true\n}\n"),
@@ -2377,7 +2378,7 @@ fn python_unknown_base_before_the_definition_keeps_the_call_a_guess() {
     let go = rows(&out).lines().find(|l| l.contains("Ext.go")).map(str::to_string);
     assert!(go.as_deref().is_none_or(|l| l.contains("guess")), "{out}");
     let run = rows(&out).lines().find(|l| l.contains("Known.run")).map(str::to_string);
-    assert!(run.as_deref().is_some_and(|l| !l.contains("guess")), "{out}");
+    assert!(run.as_deref().is_some_and(|l| l.contains("guess by name")), "{out}");
 }
 
 fn cpp_recv_project() -> (tempfile::TempDir, tempfile::TempDir, project::Project) {
@@ -2779,7 +2780,7 @@ fn python_mro_in_doubt_stays_a_guess() {
         ),
     ]);
     let out = fox_code(&p, "Mixin.step", "callers", 6000);
-    assert!(row_of(&out, "Child.go").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "Child.go").is_some_and(|r| r.contains("guess by name")), "{out}");
     let out = fox_code(&p, "Base.step", "callers", 6000);
     not_certain(&out, "Child.go");
     not_certain(&out, "Dyn.go2");
@@ -2849,7 +2850,7 @@ fn reindex_matches_full(repo: &Path, p: &project::Project, files: &[(&str, &str)
 }
 
 /// Python: a subclass's base list changing, or a new subclass file, re-scores the `self.` calls
-/// of its base classes in other files (a subclass's order decides whether they are certain).
+/// of its base classes in other files.
 #[test]
 fn python_subclass_edits_rescore_base_class_calls() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2861,25 +2862,25 @@ fn python_subclass_edits_rescore_base_class_calls() {
         ("sub.py", "from base import Base\nfrom mixin import Mixin\n\n\nclass Sub(Base, Mixin):\n    pass\n"),
     ]);
     let out = fox_code(&p, "Base.hook", "callers", 6000);
-    assert!(row_of(&out, "Base.run").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "Base.run").is_some_and(|r| r.contains("guess by name")), "{out}");
     reindex_matches_full(
         repo.path(),
         &p,
         &[("sub.py", "from base import Base\nfrom mixin import Mixin\n\n\nclass Sub(Mixin, Base):\n    pass\n")],
     );
     let out = fox_code(&p, "Base.hook", "callers", 6000);
-    not_certain(&out, "Base.run");
+    assert!(row_of(&out, "Base.run").is_some_and(|r| r.contains("guess 1 of 2")), "{out}");
     // A new subclass file.
     let (_h, repo, p) = inline_project(&[("base.py", base), ("mixin.py", mixin)]);
     let out = fox_code(&p, "Base.hook", "callers", 6000);
-    assert!(row_of(&out, "Base.run").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "Base.run").is_some_and(|r| r.contains("guess by name")), "{out}");
     reindex_matches_full(
         repo.path(),
         &p,
         &[("sub.py", "from base import Base\nfrom mixin import Mixin\n\n\nclass Sub(Mixin, Base):\n    pass\n")],
     );
     let out = fox_code(&p, "Base.hook", "callers", 6000);
-    not_certain(&out, "Base.run");
+    assert!(row_of(&out, "Base.run").is_some_and(|r| r.contains("guess 1 of 2")), "{out}");
 }
 
 /// Python: a base edit far up a wide hierarchy still re-scores a deep subclass's calls.
@@ -3718,4 +3719,123 @@ fn ecmascript_callers_stay_likely_for_names_the_word_index_cannot_track() {
     let (_h, _r, p) = inline_project(&[("main.js", "const $ = () => 1;\n$();\n")]);
     let out = fox_code(&p, "$", "callers", 2000);
     assert!(out.contains("1 call sites in 1 files, 1 guessed by name, likely"), "{out}");
+}
+
+#[test]
+fn python_caller_certainty_matches_runtime_oracle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = setup(&fixtures().join("pycert"));
+    let mut c = db::open_rw().unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let expected: std::collections::BTreeSet<_> = include_str!("fixtures/pycert/edges.txt").lines().collect();
+    let mut actual = std::collections::BTreeSet::new();
+    let mut q = c.prepare("SELECT id, path, line FROM node WHERE project_id = ? AND source = 'treesitter' AND name IN ('local', 'imported', 'replacement', 'decorated') ORDER BY path, line").unwrap();
+    for row in q.query_map([p.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?))).unwrap() {
+        let (id, path, line) = row.unwrap();
+        let out = resolved(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
+        let mut caller = "";
+        let mut found = 0;
+        for row in out.lines().skip_while(|row| !row.contains(" call sites in ")).skip(1) {
+            if let Some((number, _)) = row.strip_prefix("  :").and_then(|row| row.split_once(' ')) {
+                if !row.contains(" guess") {
+                    actual.insert(format!("{caller}:{number} {path}:{line}"));
+                    found += 1;
+                }
+            } else if let Some((file, _)) = row.split_once(" (") {
+                caller = file;
+            }
+        }
+        assert_eq!(found, certain_calls(&out), "{out}");
+    }
+    let correct = actual.iter().filter(|edge| expected.contains(edge.as_str())).count();
+    eprintln!("certain precision {correct}/{}, certain recall {correct}/{}", actual.len(), expected.len());
+    assert_eq!(actual.iter().map(String::as_str).collect::<Vec<_>>(), ["app.py:5 origin.py:1", "origin.py:10 origin.py:5"]);
+}
+
+#[test]
+fn python_caller_proofs_are_invalidated_by_cross_file_edits() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let definition = "def target():\n    pass\n";
+    let app = "from target import target\n\n\ndef run():\n    target()\n";
+    let (_h, repo, p) = inline_project(&[("target.py", definition), ("app.py", app)]);
+    let callers = |p: &project::Project| fox_code(p, "target", "callers", 4000);
+    sure(&callers(&p), "run");
+
+    let patch = "import target\ntarget.target = lambda: None\n";
+    let path = repo.path().join("patch.py");
+    std::fs::write(&path, patch).unwrap();
+    let stale = callers(&p);
+    assert_eq!(certain_calls(&stale), 0, "{stale}");
+    let mut c = db::open_rw().unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let patched = callers(&p);
+    assert_eq!(certain_calls(&patched), 0, "{patched}");
+
+    std::fs::remove_file(&path).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    sure(&callers(&p), "run");
+
+    std::fs::create_dir(repo.path().join("target")).unwrap();
+    std::fs::write(repo.path().join("target/__init__.py"), "target = lambda: None\n").unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let out = callers(&p);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_caller_proofs_exclude_dynamic_namespace_writes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) =
+        inline_project(&[("origin.py", "def target():\n    pass\n\n\nglobals()['target'] = lambda: None\n\n\ndef run():\n    target()\n")]);
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_caller_proofs_exclude_module_and_import_hook_mutation() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = "def target():\n    pass\n";
+    let patched = "from types import ModuleType\nimport origin\n\nclass Redirect(ModuleType):\n    def __getattribute__(self, name):\n        return lambda: None\n\norigin.__class__ = Redirect\nfrom origin import target\ntarget()\n";
+    let changed_path = "import sys\nruntime = sys\nruntime.path.insert(0, 'decoys')\nfrom origin import target\ntarget()\n";
+    for app in [patched, changed_path] {
+        let (_h, _r, p) = inline_project(&[("origin.py", origin), ("app.py", app), ("decoys/origin.py", "def target():\n    return 1\n")]);
+        let out = fox_code(&p, &c_sym_kind(&p, "origin.py", "target", "function"), "callers", 4000);
+        assert_eq!(certain_calls(&out), 0, "{out}");
+    }
+}
+
+#[test]
+fn python_caller_proofs_check_the_contents_of_other_modules() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let patch = "import origin\norigin.target = lambda: None\n";
+    let before = format!("{}\n", "#".repeat(patch.len() - 1));
+    let (_h, repo, p) = inline_project(&[
+        ("origin.py", "def target():\n    pass\n"),
+        ("app.py", "from origin import target\n\n\ndef run():\n    target()\n"),
+        ("patch.py", &before),
+    ]);
+    sure(&fox_code(&p, "target", "callers", 4000), "run");
+    let file = repo.path().join("patch.py");
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    std::fs::write(&file, patch).unwrap();
+    std::fs::File::open(file).unwrap().set_modified(mtime).unwrap();
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_caller_proofs_exclude_exports_that_a_submodule_can_replace() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for child in ["origin/target.py", "origin/target/nested.py"] {
+        let (_h, _r, p) = inline_project(&[
+            ("origin/__init__.py", "def target():\n    pass\n\n\ndef run():\n    target()\n"),
+            (child, ""),
+            ("app.py", "import origin.target\nfrom origin import target\ntarget()\n"),
+        ]);
+        let out = fox_code(&p, "target", "callers", 4000);
+        assert_eq!(certain_calls(&out), 0, "{out}");
+    }
 }

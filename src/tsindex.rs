@@ -18,6 +18,9 @@ use std::hash::{Hash, Hasher};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, QueryCursor};
 
+#[path = "python_calls.rs"]
+pub(crate) mod python_calls;
+
 pub const MAX_FILE: u64 = 2 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +59,8 @@ pub struct Def {
     pub virt: bool,
     /// Python: a class whose bases include an expression the index cannot follow (`make()`).
     pub dyn_bases: bool,
+    /// An undecorated Python module-level function with a stable local binding.
+    py_def: bool,
     /// C++: an `inline namespace`: its members are named from outside as if it were not there.
     pub inline_ns: bool,
 }
@@ -72,7 +77,7 @@ pub struct Ref {
     pub recv: bool,
     /// The receiver's last name (`a.inputs.f()` -> `inputs`), when it is a plain name; for an
     /// import, the module it names (`./errors`, `pkg.core`).
-    /// A proven bare JS/TS call records [`JS_LOCAL_CONST`] here.
+    /// A bare JS/TS or Python call can also record its binding evidence here.
     pub via: Option<String>,
     /// The receiver is a parameter or local (`user := ...; user.Save()`), not a package.
     pub recv_local: bool,
@@ -90,6 +95,7 @@ pub struct Ref {
 pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    py_writes: HashSet<String>,
 }
 
 impl Parsed {
@@ -1531,6 +1537,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 proto,
                 virt,
                 dyn_bases,
+                py_def: false,
                 inline_ns,
             });
         } else if let Some(k) = cn.strip_prefix("reference.") {
@@ -1616,6 +1623,8 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     nest(&mut out);
     if l.family == "js" {
         mark_js_local_calls(tree.root_node(), src, &mut out.refs);
+    } else if l.family == "python" {
+        out.py_writes = python_calls::mark(tree.root_node(), src, &mut out.defs, &mut out.refs);
     }
     if rust {
         rust_impl_modules(&mut out, &walk.rust_methods);
@@ -2452,8 +2461,8 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 sc_paths.insert(path.clone());
                 store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![p.id, path, lang, hash, size, mtime],
+                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![p.id, path, lang, hash, size, mtime, py_writes(&parsed)],
                 )?;
                 words_rows.push((path, words));
                 st.parsed += 1;
@@ -2743,6 +2752,9 @@ fn store_file(
         if d.dyn_bases {
             meta["db"] = 1.into();
         }
+        if d.py_def {
+            meta["py"] = 1.into();
+        }
         if matches!(d.kind.as_str(), "class" | "struct" | "union")
             && let Some(q) = p.outside_name(i)
         {
@@ -2876,6 +2888,7 @@ struct Cand {
     virt: bool,
     /// C++: a class's name from outside, past inline namespaces (`meta.cq`).
     outside: Option<String>,
+    py_def: bool,
 }
 
 /// One reference row to score.
@@ -3479,6 +3492,103 @@ fn stem_of(p: &str) -> &str {
     f.split('.').next().unwrap_or(f)
 }
 
+fn py_writes(parsed: &Parsed) -> Option<String> {
+    if parsed.py_writes.is_empty() {
+        return None;
+    }
+    let mut writes: Vec<&str> = parsed.py_writes.iter().map(String::as_str).collect();
+    writes.sort_unstable();
+    Some(writes.join("\n"))
+}
+
+#[derive(Default)]
+struct PythonCalls {
+    paths: HashSet<String>,
+    dirs: HashSet<String>,
+    writes: HashSet<String>,
+}
+
+impl PythonCalls {
+    fn load(tx: &Connection, pid: i64, refs: &[RefRow]) -> Result<Self> {
+        let mut out = Self::default();
+        if !refs.iter().any(|r| r.kind == "call" && r.via.as_deref().is_some_and(python_calls::is_proof)) {
+            return Ok(out);
+        }
+        let mut q = tx.prepare_cached("SELECT path, py_writes FROM ts_file WHERE project_id = ?1 AND lang = 'python'")?;
+        for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
+            let (path, writes) = row?;
+            if path.ends_with(".py") {
+                let mut dir = dir_of(&path);
+                while !dir.is_empty() && out.dirs.insert(dir.to_string()) {
+                    dir = dir_of(dir);
+                }
+                out.paths.insert(path);
+                if let Some(names) = writes {
+                    out.writes.extend(names.lines().map(str::to_string));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn target(&self, r: &RefRow, cands: &[Cand]) -> Option<i64> {
+        if r.kind != "call"
+            || r.recv
+            || !self.paths.contains(&r.path)
+            || self.writes.contains(python_calls::UNKNOWN_WRITE)
+            || self.writes.contains(&r.name)
+        {
+            return None;
+        }
+        let module_path;
+        let package_path;
+        let path = match r.via.as_deref()? {
+            python_calls::LOCAL => r.path.as_str(),
+            via => {
+                let module = via.strip_prefix(python_calls::IMPORT)?;
+                let first = module.split('.').next()?;
+                if python_calls::runtime_module(first) {
+                    return None;
+                }
+                let mut caller_dir = dir_of(&r.path);
+                while !caller_dir.is_empty() {
+                    if self.paths.contains(&format!("{caller_dir}/{first}.py"))
+                        || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
+                    {
+                        return None;
+                    }
+                    caller_dir = dir_of(caller_dir);
+                }
+                let name = module.replace('.', "/");
+                for (end, _) in name.match_indices('/') {
+                    let parent = &name[..end];
+                    if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
+                        return None;
+                    }
+                }
+                module_path = format!("{name}.py");
+                package_path = format!("{name}/__init__.py");
+                match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
+                    (true, false) => &module_path,
+                    (false, true) => &package_path,
+                    _ => return None,
+                }
+            }
+        };
+        // Importing a child module installs it as an attribute of its parent package,
+        // which can replace the package's function of the same name.
+        if (path == "__init__.py" || path.ends_with("/__init__.py"))
+            && let Some(prefix) = path.strip_suffix("__init__.py")
+            && (self.paths.contains(&format!("{prefix}{}.py", r.name)) || self.dirs.contains(&format!("{prefix}{}", r.name)))
+        {
+            return None;
+        }
+        let mut hits = cands.iter().filter(|s| s.path == path && s.py_def);
+        let target = hits.next()?;
+        hits.next().is_none().then_some(target.id)
+    }
+}
+
 /// Resolve a reference by language-specific proof or rank its same-name candidates.
 /// Returns (target or 0, ambiguity), with positive ambiguity for a guess.
 fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
@@ -3492,6 +3602,10 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
                 return (target.id, 0);
             }
         }
+        let (dst, amb) = score_name(r, cands, imp);
+        return (dst, if dst != 0 { amb.max(1) } else { 0 });
+    }
+    if r.kind == "call" && family == Some("python") {
         let (dst, amb) = score_name(r, cands, imp);
         return (dst, if dst != 0 { amb.max(1) } else { 0 });
     }
@@ -3838,6 +3952,7 @@ fn map_cand(r: &rusqlite::Row) -> rusqlite::Result<CandRow> {
             parent_full: r.get(5)?,
             virt: r.get::<_, Option<i64>>(13)?.is_some(),
             outside: r.get(14)?,
+            py_def: r.get::<_, Option<i64>>(15)?.is_some(),
             family: lang::by_name(&lang).map(|l| l.family).unwrap_or(""),
             local: false,
             decl: r.get::<_, Option<i64>>(7)?.is_some(),
@@ -3852,7 +3967,7 @@ fn map_cand(r: &rusqlite::Row) -> rusqlite::Result<CandRow> {
 
 const CAND_COLS: &str = "id, name, path, json_extract(meta,'$.k'), COALESCE(json_extract(meta,'$.pid'),0), \
      COALESCE(json_extract(meta,'$.parent'),''), lang, json_extract(meta,'$.d'), json_extract(meta,'$.s'), json_extract(meta,'$.f'), \
-     json_extract(meta,'$.t'), json_extract(meta,'$.ps'), json_extract(meta,'$.b'), json_extract(meta,'$.v'), json_extract(meta,'$.cq')";
+     json_extract(meta,'$.t'), json_extract(meta,'$.ps'), json_extract(meta,'$.b'), json_extract(meta,'$.v'), json_extract(meta,'$.cq'), json_extract(meta,'$.py')";
 const REF_COLS: &str = "rowid, path, src, name, kind, dst, recv, amb, line, via, rtype, slot";
 
 /// The C symbol a candidate row stands for, when it is one a type path may walk through.
@@ -4197,10 +4312,9 @@ fn mro_decide(m: &mut Mro, class: i64, name: &str, is_super: bool, defs: &HashMa
 
 /// Python: a call through `self`, `cls` or `super()` reaches the method Python would run: the
 /// first class of the calling class's method resolution order that defines it (`super()`: past
-/// the calling class itself), with certainty, when every subclass of the calling class would run
-/// the same one. Any doubt leaves a guess: a guessed base link, a base the index cannot follow,
-/// a class attribute of that name that is no method, a subclass that would run another
-/// definition, a hierarchy C3 rejects. `super().m()` never reaches a method of its own class; a
+/// the calling class itself) when every indexed subclass of the calling class would run
+/// the same one. If a base link or subclass may change the target, prefer the calling class's
+/// own order when it gives a definition. `super().m()` never reaches a method of its own class; a
 /// `super()` call no class of a fully known order defines stays unresolved.
 fn python_mro(
     tx: &Connection,
@@ -4285,7 +4399,7 @@ fn python_mro(
         };
         if first.is_some() {
             if let MroHit::Def(id) = hit {
-                scored[i] = (id, 0, scored[i].2);
+                scored[i] = (id, 1, scored[i].2);
                 continue;
             }
             if let (MroHit::Doubt, Some(MroHit::Def(id))) = (hit, first) {
@@ -4598,6 +4712,12 @@ pub(crate) fn resolve_scoped_c(
             // through the index, by a field on the way through a scan of the paths alone.
             // No `INDEXED BY`: a store may lack the index (see `db::migrate`), then it scans.
             let mut rowids: Vec<i64> = vec![];
+            // Another Python file can add/remove a module or write an attribute of it.
+            if paths.iter().any(|p| p.ends_with(".py")) {
+                let mut proofs =
+                    tx.prepare_cached("SELECT rowid FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND via GLOB 'py:*'")?;
+                rowids.extend(proofs.query_map([pid], |r| r.get::<_, i64>(0))?.flatten());
+            }
             let mut funcs: Vec<&String> = c.funcs.iter().collect();
             funcs.sort();
             if !funcs.is_empty() {
@@ -4826,6 +4946,7 @@ pub(crate) fn resolve_scoped_c(
         trace("resolve: C type paths", t0);
     }
     drop(ctypes);
+    let python_calls = PythonCalls::load(tx, pid, &refs)?;
     // 3. Score in parallel; write only what changed. A C call through a member reaches that
     //    member; a function stored in a member records it as its slot.
     let mut scored: Vec<(i64, i64, i64)> = refs
@@ -4838,6 +4959,9 @@ pub(crate) fn resolve_scoped_c(
                 return (d, a, 0);
             }
             let all = cands.get(&r.name).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(id) = python_calls.target(r, all) {
+                return (id, 0, 0);
+            }
             // A value stored in a member (`x->f = name`, `.f = name`) is a function or nothing.
             let (d, a) = if r.rtype.is_some() && r.kind == "ref" {
                 let callable: Vec<Cand> = all.iter().filter(|s| is_callable_kind(&s.kind)).cloned().collect();
@@ -4860,8 +4984,8 @@ pub(crate) fn resolve_scoped_c(
             if !by_path.contains_key(r.path.as_str()) {
                 by_path.insert(&r.path, crate::scip::targets(tx, pid, &r.path)?);
             }
-            if let Some(&(dst, js_target)) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
-                if r.kind == "call" && (js_target || lang::for_path(&r.path).is_some_and(|l| l.family == "js")) {
+            if let Some(&(dst, dynamic_target)) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
+                if r.kind == "call" && (dynamic_target || lang::for_path(&r.path).is_some_and(|l| matches!(l.family, "js" | "python"))) {
                     // A line/name hit may concern a different occurrence or an older module graph.
                     if s.0 == 0 || s.1 > 0 {
                         *s = (dst, 1, s.2);
@@ -4980,6 +5104,7 @@ mod via_tests {
             parent_full: parent.into(),
             virt: false,
             outside: None,
+            py_def: false,
         }
     }
 
