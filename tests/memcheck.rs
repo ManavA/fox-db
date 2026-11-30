@@ -389,7 +389,7 @@ fn stale_leaves_a_checkpointed_store_untouched() {
     assert!(!home.join("fox.db-wal").exists());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn stale_reads_a_store_at_a_non_utf8_path() {
     use std::os::unix::ffi::OsStrExt;
