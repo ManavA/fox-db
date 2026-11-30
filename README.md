@@ -1,8 +1,8 @@
 # fox-db
 
 fox-db gives coding agents a local code graph for large codebases like Linux and Kubernetes.
-Find callers and trace the transitive impact of a change through Rust, C and Go code, with
-graph results that distinguish links resolved with certainty from name guesses. Claude Code
+Find indexed callers and trace the transitive impact of a change through Rust, C and Go code.
+The graph marks name guesses and reports where results may be incomplete. Claude Code
 and Codex share project memory and handoffs in the same local store, and
 [fox-dev](https://github.com/ManavA/fox-dev) uses that context in planning, debugging and review.
 
@@ -102,8 +102,8 @@ brief, subagent hooks, opencode, T3 Code and multi-agent settings are in
 
 ## Benchmark results
 
-- **Linux callers.** In the 0.2.1 benchmark, mean file recall rose from 0.40 to 0.90 on 12
-  Linux caller queries against an `rg -w` oracle of call-shaped uses in indexed files.
+- **Linux callers.** Mean file recall rose from 0.40 before fox-db 0.2.1 to 0.90 with 0.2.1
+  on 12 Linux caller queries, using `rg -w` to count call-shaped uses in indexed files.
   [Caller recall results](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 - **Compiler-checked C callers.** Inkling-2-Mini went from a 0.42 pass rate with grep to 0.75
   with the `fox` CLI and 0.83 with a prebuilt fox packet (+0.33 F1 versus grep). The benchmark
@@ -112,7 +112,8 @@ brief, subagent hooks, opencode, T3 Code and multi-agent settings are in
   with grep plus whole-file reads capped at 2,000 lines. The gap narrowed with shorter excerpts.
   [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 - **Optional vector search.** On 25 vague queries for one Kotlin project in its own store,
-  adding the vector arm raised recall@5 from 0.56 to 0.68.
+  adding the vector arm raised recall@5 from 0.56 to 0.68. In a shared store, that project's
+  recall@5 stayed at 0.24.
   [Vector retrieval results](docs/benchmarks.md#vector-arm-milestone-8)
 
 ## Usage
@@ -142,14 +143,14 @@ generated code. `fox eval retrieval` measures search quality on a fixed query se
 ```
 fox code UploadWorker --rel outline       # members of a type or file
 fox code upload --rel callers             # who calls it (also callees, refs, overrides, subtypes, impact)
-fox code upload --rel impact --depth 3    # everything that transitively depends on it
+fox code upload --rel impact --depth 3    # indexed dependents up to three hops away
 fox code s:1a2 --rel src                  # the source of one symbol, budgeted
 fox packet 'who calls `upload`?'          # callers and 2-hop impact of each symbol a question names, in one answer
 ```
 
 The graph reports which links its resolver can establish from indexed evidence, where it
 guessed by name and where an answer may be incomplete. Its completeness verdict covers the
-indexed names it checked. A fresh SCIP import adds precise edges where it covers the code,
+indexed names it checked. A fresh SCIP import improves matching tree-sitter references,
 and covered Swift files use Xcode's index. See [graph limits](docs/usage.md#limitations).
 
 ### Docs, milestones and memory
@@ -251,17 +252,18 @@ Setup and caveats (Codex threads under one T3 app-server share one fox-db identi
 ### Scaling
 
 One store can hold multiple projects, and search defaults to the current project. In the
-Kubernetes scale benchmark, a cold index took 77 seconds and a one-file refresh took
-0.83 seconds. Run `foxd` to keep the call graph in memory and answer from a warm cache.
+Kubernetes scale benchmark on a shared 32-core host with the store on tmpfs, a cold
+index took 77 seconds and a one-file refresh took 0.83 seconds. Run `foxd` to keep
+the call graph in memory and answer from a warm cache.
 [Scale results](docs/benchmarks.md#scale-milestone-4)
 
 Three opt-in extras change nothing until you turn them on:
 
 | Extra | Turn on | What it gives |
 |---|---|---|
-| Precise tier (SCIP [2]) | `fox scip import index.scip` | exact definitions and call edges from an index your own build produced, replacing name guesses |
+| Precise tier (SCIP [2]) | `fox scip import index.scip` | resolves matching tree-sitter references to definitions from your build's SCIP index |
 | Tantivy [3] backend | `[search] backend = "auto"` in config.toml, then `fox index rebuild` | switches large indexes to Tantivy, which cut cold CLI p95 from 451 ms to 145 ms in one Linux lexical benchmark run |
-| Vector arm [8] | build with `--features vectors`, then `fox vectors setup` and `vectors = true` | optional semantic ranking for longer questions, with [mixed benchmark results](docs/benchmarks.md#vector-arm-milestone-8) |
+| Vector arm [8] | build with `--features vectors`, run `fox vectors setup` and `fox vectors build`, then set `vectors = true` | optional semantic ranking for longer questions, with [mixed benchmark results](docs/benchmarks.md#vector-arm-milestone-8) |
 
 Measured trade-offs and open targets, and the agent A/B harness [9]-[13]: [docs/benchmarks.md](docs/benchmarks.md),
 [docs/architecture.md](docs/architecture.md).

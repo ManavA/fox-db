@@ -1,7 +1,7 @@
 # Benchmarks
 
-On 12 Linux caller queries, mean file recall rose from 0.40 to 0.90 against an
-`rg -w` oracle of call-shaped uses in indexed files.
+On 12 Linux caller queries, mean file recall rose from 0.40 before fox-db 0.2.1 to
+0.90 with 0.2.1, using `rg -w` to count call-shaped uses in indexed files.
 [Caller recall results](#versus-grepread-and-caller-recall-021)
 
 In a separate benchmark with a compiler oracle, Inkling-2-Mini passed more C caller

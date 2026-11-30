@@ -132,7 +132,7 @@ works this way.
 
 ## Caller benchmarks and packet size
 
-On six compiler-oracle C caller tasks with two runs per arm, Inkling-2-Mini improved
+On six compiler-oracle C caller tasks with two runs per task per arm, Inkling-2-Mini improved
 from a 0.42 pass rate with grep to 0.75 with the `fox` CLI and 0.83 with a fox packet.
 
 Try a larger packet for local models with `fox packet "<question>" --budget 3200`.
