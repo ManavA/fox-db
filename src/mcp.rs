@@ -95,11 +95,11 @@ pub fn tools() -> Value {
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph", "_meta": always,
-         "description": "Who calls X, and what breaks if X changes? Callers, callees, refs, overrides, conformers or impact; tree-sitter callers, refs and impact rows carry the line of code. Use it before changing, renaming or deleting a function, field or type, even when a grep looks quicker: it follows qualified and aliased names. target: handle, name, Type.member or pkg.Name; impact without target = git diff; packet: target=question.",
+         "description": "Who calls X, and what breaks if X changes? Includes Rust trait implementors. Tree-sitter callers, refs and impact show source lines. Use before changing a symbol, even when a grep looks quicker. target: handle, name, Type.member or pkg.Name. Impact without a target uses the git diff. For packet, use target=question.",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
-            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "impact", "packet"]},
+            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "packet"]},
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read", "_meta": always,

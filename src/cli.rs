@@ -9,7 +9,7 @@ use std::path::Path;
 pub const USAGE: &str = "usage:
   fox --version
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
-  fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
+  fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
   fox check [--project P] [--no-fresh]   certain callers of changed signatures the diff missed (exit 3)
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
   fox watch [PATH]
@@ -616,9 +616,15 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let Some(p) = project::find(c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
-    // Graph answers come from the index alone, so a warm process caches them by generation like
-    // `find`. `src` reads files live and `impact` without a target reads the git diff: never cached.
-    let cacheable = !matches!(a.rel.as_str(), "src" | "impact") && !a.fallback;
+    let cacheable = served.is_some()
+        && !matches!(a.rel.as_str(), "src" | "impact" | "implementors")
+        && !a.fallback
+        && (!matches!(a.rel.as_str(), "callers" | "callees" | "refs")
+            || !c
+                .prepare_cached(
+                    "SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('javascript', 'typescript', 'tsx', 'python') LIMIT 1",
+                )?
+                .exists([p.id])?);
     let mut served = served;
     let out = match served.as_mut() {
         Some(s) if cacheable => {

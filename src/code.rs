@@ -143,7 +143,8 @@ pub struct CodeOpts<'a> {
     pub fallback: bool,
 }
 
-pub const RELS: &[&str] = &["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "outline", "src", "impact"];
+pub const RELS: &[&str] =
+    &["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "outline", "src", "impact"];
 
 /// Callers' call sites grouped by file.
 #[derive(Default)]
@@ -225,6 +226,9 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
     if !RELS.contains(&o.rel) {
         bail!("unknown --rel {:?}; one of {}", o.rel, RELS.join("|"));
     }
+    if o.rel == "implementors" {
+        return crate::tscode::rust_implementors(c, p.id, sym, o.cursor, o.budget);
+    }
     let t0 = std::time::Instant::now();
     let swift = crate::swiftimport::has_symbols(c, p.id);
     if std::env::var_os("FOXDB_TRACE").is_some() {
@@ -233,7 +237,10 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
     let cands = if sym.trim().is_empty() || !swift { vec![] } else { resolve(c, p.id, sym)? };
     if cands.is_empty() && !sym.trim().is_empty() && !o.rel.is_empty() && (!swift || !sym.starts_with("s:")) {
         // Kotlin/Java/Python/..., or a name the index store does not know: tree-sitter, labelled `~`.
-        if crate::config::get().codanna && crate::codanna::mirror_ready(p) {
+        if crate::config::get().codanna
+            && crate::codanna::mirror_ready(p)
+            && !(o.rel == "impact" && crate::tscode::rust_trait_impact(c, p.id, sym)?)
+        {
             if let Some(out) = codanna_code(p, sym, o) {
                 return Ok(out);
             }

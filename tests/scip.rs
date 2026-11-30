@@ -519,3 +519,210 @@ fn scip_call_into_typescript_from_go_is_a_hint() {
     let out = callers(&p, "Bridge");
     assert!(out.contains("1 guessed by name, likely") && out.contains("use.go"), "{out}");
 }
+
+#[test]
+fn rust_trait_implementors_oracle() {
+    let _serial = SERIAL.lock().unwrap();
+    let _home = home();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let lib = include_str!("fixtures/rust-traits/src/lib.rs");
+    let external = include_str!("fixtures/rust-traits/src/external.rs");
+    write(root, "Cargo.toml", include_str!("fixtures/rust-traits/Cargo.toml"));
+    write(root, "src/lib.rs", lib);
+    write(root, "src/external.rs", external);
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, root);
+    let run = |c: &Connection, target, rel| {
+        code::run(c, &p, target, &code::CodeOpts { rel, depth: 2, budget: 2000, cursor: 0, fallback: false }).unwrap()
+    };
+    let has = |out: &str, text: &str, certainty| out.lines().any(|l| l.contains(text) && l.ends_with(certainty));
+    let left = run(&c, "left::Speak", "implementors");
+    let right = run(&c, "right.Speak", "implementors");
+    assert!(has(&left, "for First", "certain") && has(&left, "for Fourth", "certain"), "{left}");
+    assert!(has(&right, "for Second", "certain"), "{right}");
+    assert!(has(&left, "for Third", "guess") && has(&right, "for Third", "guess"), "{left}\n{right}");
+    assert!(!left.contains("for Second"), "{left}");
+    assert!(!right.contains("for First") && !right.contains("for Fourth"), "{right}");
+    assert!(run(&c, "Speak", "implementors").contains("2 Rust traits match"));
+
+    let impact = run(&c, "left.Speak.speak", "impact");
+    assert!(impact.lines().any(|l| l.contains("First.speak") && l.contains("implements left.Speak.speak")), "{impact}");
+    assert!(impact.lines().any(|l| l.contains("Fourth.speak") && l.contains("implements left.Speak.speak")), "{impact}");
+    assert_eq!(impact.lines().filter(|l| l.contains("First.speak") && l.contains("implements")).count(), 1, "{impact}");
+    assert!(!impact.lines().any(|l| l.contains("Second.speak") && l.contains("implements")), "{impact}");
+
+    // Trait token ranges from rust-analyzer scip on the fixture, with the source embedded.
+    let symbol = |side| format!("rust-analyzer cargo trait-oracle 0.1.0 {side}/Speak#");
+    let item = |range, side, roles| Occurrence { range, symbol: symbol(side), roles };
+    let ix = Index {
+        tool: "rust-analyzer 1.95.0".into(),
+        project_root: String::new(),
+        documents: vec![
+            Document {
+                relative_path: "src/lib.rs".into(),
+                text: Some(lib.into()),
+                position_encoding: 1,
+                occurrences: vec![
+                    item(vec![1, 14, 19], "left", scip::DEFINITION),
+                    item(vec![6, 14, 19], "right", scip::DEFINITION),
+                    item(vec![13, 18, 23], "left", 0),
+                    item(vec![16, 19, 24], "right", 0),
+                    item(vec![19, 17, 22], "left", 0),
+                    item(vec![19, 26, 31], "left", 0),
+                    item(vec![20, 5, 10], "left", 0),
+                ],
+            },
+            Document {
+                relative_path: "src/external.rs".into(),
+                text: Some(external.into()),
+                position_encoding: 1,
+                occurrences: vec![item(vec![2, 18, 23], "left", 0)],
+            },
+        ],
+    };
+    let indexes = tempfile::tempdir().unwrap();
+    let oracle = save_index(indexes.path(), &ix);
+    scip::import(&mut c, &p, &oracle, false).unwrap();
+    let left = run(&c, "left.Speak", "implementors");
+    let right = run(&c, "right.Speak", "implementors");
+    assert_eq!(left.lines().filter(|l| l.ends_with("certain")).count(), 3, "{left}");
+    assert!(has(&left, "for Third", "certain") && !right.contains("for Third"), "{left}\n{right}");
+    let impact = run(&c, "left.Speak.speak", "impact");
+    assert!(impact.lines().any(|l| l.contains("Third.speak") && l.contains("implements") && !l.contains("guess")), "{impact}");
+
+    let mut unverified = ix.clone();
+    unverified.documents[1].text = None;
+    let partial = tempfile::tempdir().unwrap();
+    scip::import(&mut c, &p, &save_index(partial.path(), &unverified), false).unwrap();
+    let left = run(&c, "left.Speak", "implementors");
+    assert!(has(&left, "for Third", "guess"), "{left}");
+    scip::import(&mut c, &p, &oracle, false).unwrap();
+
+    write(root, "src/external.rs", &external.replace("super::left", "crate::right"));
+    index(&mut c, root);
+    let left = run(&c, "left.Speak", "implementors");
+    let right = run(&c, "right.Speak", "implementors");
+    assert!(has(&left, "for Third", "guess") && !left.contains("for Fourth"), "{left}");
+    assert!(has(&right, "for Fourth", "certain"), "{right}");
+
+    let _rebuilt_home = home();
+    let mut rebuilt = db::open_rw().unwrap();
+    index(&mut rebuilt, root);
+    scip::import(&mut rebuilt, &p, &oracle, false).unwrap();
+    for (target, incremental) in [("left.Speak", left), ("right.Speak", right)] {
+        let full = run(&rebuilt, target, "implementors");
+        assert_eq!(incremental.lines().skip(1).collect::<Vec<_>>(), full.lines().skip(1).collect::<Vec<_>>());
+    }
+    let methods = |out: String| {
+        out.lines()
+            .filter(|l| l.contains(" implements "))
+            .map(|l| l.split_whitespace().filter(|part| !part.starts_with("c:")).collect::<Vec<_>>().join(" "))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for target in ["left.Speak.speak", "right.Speak.speak"] {
+        assert_eq!(methods(run(&c, target, "impact")), methods(run(&rebuilt, target, "impact")));
+    }
+}
+
+#[test]
+fn rust_trait_paths_preserve_case_and_impl_offsets() {
+    let _serial = SERIAL.lock().unwrap();
+    let _home = home();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(root, "Cargo.toml", include_str!("fixtures/rust-traits/Cargo.toml"));
+    write(
+        root,
+        "src/lib.rs",
+        concat!(
+            "mod nested { pub trait Speak { fn run(&self); } } trait Speak { fn run(&self); }\n",
+            "trait SPEAK {}\n",
+            "impl crate::Speak for u8 { fn run(&self) {} } impl nested::Speak for u8 { fn run(&self) {} }\n",
+        ),
+    );
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, root);
+    let run = |c: &Connection, target, rel| {
+        code::run(c, &p, target, &code::CodeOpts { rel, depth: 1, budget: 1000, cursor: 0, fallback: false }).unwrap()
+    };
+    let root_trait = run(&c, "crate::Speak", "implementors");
+    assert_eq!(root_trait.lines().filter(|l| l.ends_with("certain")).count(), 1, "{root_trait}");
+    assert!(root_trait.contains("impl crate::Speak for u8"), "{root_trait}");
+    assert!(!root_trait.contains("impl nested::Speak for u8"), "{root_trait}");
+    let nested = run(&c, "nested::Speak", "implementors");
+    assert!(nested.contains("impl nested::Speak for u8") && nested.contains("certain"), "{nested}");
+    let impact = run(&c, "nested.Speak.run", "impact");
+    assert_eq!(impact.lines().filter(|l| l.contains("implements nested.Speak.run")).count(), 1, "{impact}");
+    let impact = run(&c, "crate::Speak::run", "impact");
+    assert_eq!(impact.lines().filter(|l| l.contains("implements Speak.run")).count(), 1, "{impact}");
+    assert!(!impact.contains("implements nested.Speak.run"), "{impact}");
+
+    // lib.rs is both a crate root and a module in the binary, with different crate::Speak bindings.
+    write(root, "src/lib.rs", "pub trait Speak {} pub struct Shared; impl crate::Speak for Shared {}\n");
+    write(root, "src/main.rs", concat!("#[path = \"lib.rs\"] mod shared;\n", "pub trait Speak {}\n", "fn main() {}\n",));
+    index(&mut c, root);
+    let output = run(&c, "lib.Speak", "implementors");
+    assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+
+    for main in ["share!(); fn main() {}", "fn main() { share!(); }"] {
+        write(
+            root,
+            "src/main.rs",
+            &format!("macro_rules! share {{ () => {{ #[path = \"lib.rs\"] mod shared; }} }}\npub trait Speak {{}}\n{main}\n"),
+        );
+        index(&mut c, root);
+        let output = run(&c, "lib.Speak", "implementors");
+        assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+    }
+
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    write(root, "src/lib.rs", "pub trait Speak {} mod bin { pub mod shared; }\n");
+    write(root, "src/bin/shared.rs", "pub trait Speak {} struct Shared; impl crate::Speak for Shared {} fn main() {}\n");
+    index(&mut c, root);
+    let output = run(&c, "lib.Speak", "implementors");
+    assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+
+    fs::remove_file(root.join("src/bin/shared.rs")).unwrap();
+    let manifest = include_str!("fixtures/rust-traits/Cargo.toml");
+    write(root, "Cargo.toml", &format!("{manifest}\n[[bin]]\nname = \"shared\"\npath = \"src/shared.rs\"\n"));
+    write(root, "src/lib.rs", "pub trait Speak {} mod shared;\n");
+    write(root, "src/shared.rs", "pub trait Speak {} struct Shared; impl crate::Speak for Shared {} fn main() {}\n");
+    index(&mut c, root);
+    let output = run(&c, "lib.Speak", "implementors");
+    assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+}
+
+#[test]
+fn rust_trait_impl_fallback_respects_conditional_items() {
+    let _serial = SERIAL.lock().unwrap();
+    let _home = home();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(root, "Cargo.toml", include_str!("fixtures/rust-traits/Cargo.toml"));
+    write(
+        root,
+        "src/lib.rs",
+        concat!(
+            "pub trait Speak { fn run(&self) {} }\n",
+            "#[cfg(any())] impl Speak for u8 { fn run(&self) {} }\n",
+            "impl Speak for i8 { #![cfg(any())] fn run(&self) {} }\n",
+            "mod disabled { #![cfg(any())] impl super::Speak for u16 {} }\n",
+            "mod disabled_file;\n",
+            "impl Speak for u32 { #[cfg(any())] fn run(&self) {} }\n",
+            "impl Speak for u64 { fn run(&self) {} }\n",
+            "const MANIFEST: &str = include_str!(\"../Cargo.toml\");\n",
+        ),
+    );
+    write(root, "src/disabled_file.rs", "#![cfg(any())]\nimpl crate::Speak for u128 {}\n");
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, root);
+    let run = |target, rel| code::run(&c, &p, target, &code::CodeOpts { rel, depth: 1, budget: 1000, cursor: 0, fallback: false }).unwrap();
+    let implementors = run("Speak", "implementors");
+    let certain: Vec<_> = implementors.lines().filter(|line| line.ends_with("certain")).collect();
+    assert_eq!(certain.len(), 2, "{implementors}");
+    assert!(certain.iter().any(|line| line.contains("for u32")), "{implementors}");
+    assert!(certain.iter().any(|line| line.contains("for u64")), "{implementors}");
+    let impact = run("Speak.run", "impact");
+    assert_eq!(impact.lines().filter(|line| line.contains("implements Speak.run") && !line.contains("guess")).count(), 1, "{impact}");
+}

@@ -655,3 +655,36 @@ fn historical_python_call_is_only_a_guess_when_a_module_was_too_large_to_index()
         assert_eq!(sites(&report.guesses), ["caller.py:5"]);
     }
 }
+
+#[test]
+fn cached_check_revalidates_a_typescript_reexport() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[
+        ("first.ts", "export function first(value: string) { return value; }\n"),
+        ("bridge.ts", "export { first } from './first';\n"),
+        ("use.ts", "import { first } from './bridge';\nfirst('one');\n"),
+    ]);
+    edit(repo.path(), "first.ts", "value: string", "value: number");
+    let report = run(repo.path());
+    assert_eq!(sites(&report.missed), ["use.ts:2"], "{}", check::render(&report));
+
+    edit(repo.path(), "bridge.ts", "export { first } from './first';", "export function first(value: string) { return value; }");
+    let mut c = db::open_rw().unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
+    let report = check::run(&mut c, &p, repo.path(), false).unwrap();
+    assert!(report.missed.is_empty(), "{}", check::render(&report));
+}
+
+#[test]
+fn historical_check_rejects_an_unindexed_typescript_resolution_candidate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let shadow = format!("export function first(value: string) {{ return value; }}\n//{}", " ".repeat(tsindex::MAX_FILE as usize));
+    let (_home, repo) = setup(&[
+        ("impl.js", "export function first(value) { return value; }\n"),
+        ("impl.ts", &shadow),
+        ("use.ts", "import { first } from './impl.js';\nfirst('one');\n"),
+    ]);
+    fs::remove_file(repo.path().join("impl.js")).unwrap();
+    let report = run(repo.path());
+    assert!(report.missed.is_empty(), "{}", check::render(&report));
+}

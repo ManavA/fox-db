@@ -570,6 +570,24 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 34;",
         )?;
     }
+    if v < 35 {
+        add_column(c, "ts_file", "rust_traits", "TEXT")?;
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'rust';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'reindex:' || project_id, 1 FROM ts_file WHERE lang = 'rust';
+             PRAGMA user_version = 35;",
+        )?;
+    }
+    if v < 36 {
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('javascript', 'typescript', 'tsx');
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('javascript', 'typescript', 'tsx');
+             CREATE INDEX IF NOT EXISTS ts_ref_js_import ON ts_ref(project_id) WHERE kind = 'call' AND via GLOB 'js:import:*';
+             PRAGMA user_version = 36;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -871,7 +889,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 34;
+pub const LATEST: i64 = 36;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

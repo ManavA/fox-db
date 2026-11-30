@@ -33,6 +33,7 @@ pub mod qpacket;
 pub mod query;
 pub mod redact;
 pub mod report;
+mod rusttrait;
 pub mod savings;
 pub mod scip;
 pub mod search;
@@ -46,6 +47,7 @@ pub mod tiers;
 pub mod toolhook;
 pub mod tscode;
 pub mod tsindex;
+mod tsjs;
 #[cfg(feature = "vectors")]
 pub mod vectors;
 pub mod walkcache;

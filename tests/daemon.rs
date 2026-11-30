@@ -194,3 +194,27 @@ fn an_idle_daemon_merges_full_text_segments() {
     unsafe { std::env::remove_var("FOXDB_IDLE_SECS") };
     assert!(after < before, "segments {before} -> {after}");
 }
+
+#[test]
+fn warm_ecmascript_callers_recheck_the_export_chain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("FOXDB_HOME", home.path()) };
+    write(repo.path(), "first.ts", "export function first() {}\n");
+    write(repo.path(), "bridge.ts", "export { first as entry } from './first';\n");
+    write(repo.path(), "use.ts", "import { entry } from './bridge';\nentry();\n");
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let ro = db::open_ro().unwrap();
+    let mut warm = foxdb::search::Warm::default();
+    let args = cli::parse(argv(&["code", "first", "--rel", "callers"])).unwrap();
+    let ask = |warm: &mut foxdb::search::Warm| cli::code(&args, repo.path(), Some(cli::Served { ro: &ro, rw: None, warm })).unwrap();
+    let first = ask(&mut warm);
+    assert!(first.contains("use.ts") && !first.contains("guess by name"), "{first}");
+    write(repo.path(), "bridge.ts", "export function entry() {}\n");
+    let after = ask(&mut warm);
+    assert!(after.contains("guess by name"), "{after}");
+}

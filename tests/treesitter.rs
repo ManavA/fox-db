@@ -658,7 +658,7 @@ fn impact_lists_top_level_uses_as_file_dependents() {
     let out = fox_code(&p, "fmt", "impact", 2000);
     assert!(out.contains(" tools/main.py\n  :3 (top) | print(fmt(1))\n"), "{out}");
     let out = fox_code(&p, "getColor", "impact", 2000);
-    assert!(out.contains(" src/utils/color.test.ts\n  :5 (top) guess by name | expect(getColor()).toBe(true)\n"), "{out}");
+    assert!(out.contains(" src/utils/color.test.ts\n  :5 (top) | expect(getColor()).toBe(true)\n"), "{out}");
 }
 
 /// A function passed as an argument (a C callback, a Go function value, a Python bound method
@@ -3599,15 +3599,8 @@ fn rust_own_functions_beat_glob_imports() {
     sure(&out, "tests.t");
     assert!(row_of(&out, "top").is_none(), "{out}");
     sure(&fox_code(&p, &c_sym_kind(&p, "src/h.rs", "helper", "function"), "callers", 6000), "a.g");
-    let c = db::open_ro().unwrap();
-    let methods: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM node WHERE project_id = ?1 AND path = 'src/h.rs' AND name = 'helper' AND json_extract(meta,'$.k') = 'method'",
-            [p.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(methods, 1);
+    let out = fox_code(&p, "a.Tr.helper", "impact", 6000);
+    assert!(out.lines().any(|l| l.contains(" implements a.Tr.helper")), "{out}");
 }
 
 /// Rust: a bare call through a renaming `use` (`use crate::db::open as start; start()`) reaches
@@ -3661,8 +3654,9 @@ fn ecmascript_caller_certainty_matches_compiler_oracle() {
     let expected: Vec<_> = include_str!("fixtures/tscert/edges.txt").lines().map(|line| line.split_once(' ').unwrap()).collect();
     let mut certain = 0;
     let mut correct = 0;
+    let mut original = 0;
     let mut answers = Vec::new();
-    let mut q = c.prepare("SELECT id, path, line FROM node WHERE project_id = ? AND source = 'treesitter' AND name IN ('direct', 'directJs', 'invoke', 'forward') ORDER BY path, line").unwrap();
+    let mut q = c.prepare("SELECT id, path, line FROM node WHERE project_id = ? AND source = 'treesitter' AND name IN ('direct', 'directJs', 'invoke', 'forward', 'measure', 'declared', 'sample') ORDER BY path, line").unwrap();
     for row in q.query_map([p.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?))).unwrap() {
         let (id, path, line) = row.unwrap();
         let declaration = format!("{path}:{line}");
@@ -3672,16 +3666,165 @@ fn ecmascript_caller_certainty_matches_compiler_oracle() {
             if target == declaration {
                 let (file, line) = call.split_once(':').unwrap();
                 let rows = out.lines().skip_while(|row| !row.starts_with(&format!("{file} ("))).skip(1);
-                correct += usize::from(
-                    rows.take_while(|row| row.starts_with("  :"))
-                        .any(|row| row.starts_with(&format!("  :{line} ")) && !row.contains(" guess")),
-                );
+                let proved = rows
+                    .take_while(|row| row.starts_with(' '))
+                    .filter_map(|row| row.strip_prefix("  :"))
+                    .filter_map(|row| row.split_once(' '))
+                    .any(|(lines, row)| lines.split(',').any(|n| n == line) && !row.contains(" guess"));
+                correct += usize::from(proved);
+                if matches!(call, "app.ts:4" | "app.ts:15" | "app.ts:18" | "local.js:2") {
+                    original += usize::from(proved);
+                }
             }
         }
         answers.push(out);
     }
-    eprintln!("certain precision {correct}/{certain}, certain recall {correct}/{}", expected.len());
-    assert_eq!((correct, certain), (2, 2), "{}", answers.join("\n"));
+    eprintln!("certain precision {correct}/{certain}, certain recall {correct}/{}, original recall {original}/4", expected.len());
+    assert_eq!((correct, certain, original), (9, 9, 3), "{}", answers.join("\n"));
+}
+
+#[test]
+fn ecmascript_constructed_receiver_can_change_dispatch_at_one_site() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) = inline_project(&[(
+        "dispatch.js",
+        "function replacement() {}\nclass Worker { invoke() { Object.getPrototypeOf(this).invoke = replacement; } }\n\
+         const worker = new Worker();\nlet count = 2;\nwhile (count--) worker.invoke();\n",
+    )]);
+    assert_eq!(certain_calls(&fox_code(&p, "Worker.invoke", "callers", 2000)), 0);
+}
+
+#[test]
+fn ecmascript_exported_class_dispatch_can_change_in_another_module() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) = inline_project(&[
+        ("provider.ts", "export class Service { invoke() {} }\nexport function run() { new Service().invoke(); }\n"),
+        ("consumer.ts", "import { Service, run } from './provider';\nService.prototype.invoke = () => {};\nrun();\n"),
+    ]);
+    assert_eq!(certain_calls(&fox_code(&p, "Service.invoke", "callers", 2000)), 0);
+}
+
+#[test]
+fn ecmascript_classic_script_classes_share_global_scope() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) = inline_project(&[
+        ("main.js", "class Service { invoke() {} }\nreplace();\nnew Service().invoke();\n"),
+        ("other.js", "function replace() { Service.prototype.invoke = () => {}; }\n"),
+    ]);
+    assert_eq!(certain_calls(&fox_code(&p, "Service.invoke", "callers", 2000)), 0);
+}
+
+#[test]
+fn ecmascript_cyclic_const_import_stays_uncertain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) =
+        inline_project(&[("a.ts", "import './b';\nexport const start = () => 1;\n"), ("b.ts", "import { start } from './a';\nstart();\n")]);
+    let out = fox_code(&p, "start", "callers", 2000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn ecmascript_module_suffix_override_stays_uncertain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) = inline_project(&[
+        ("tsconfig.json", r#"{"compilerOptions":{"moduleSuffixes":[".native", ""]}}"#),
+        ("app.ts", "import { start } from './impl';\nstart();\n"),
+        ("impl.ts", "export function start() { return 'plain'; }\n"),
+        ("impl.native.ts", "export function start() { return 'native'; }\n"),
+    ]);
+    let target = c_sym_kind(&p, "impl.ts", "start", "function");
+    let out = fox_code(&p, &target, "callers", 2000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn ecmascript_unsupported_import_forms_stay_uncertain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _repo, p) = inline_project(&[
+        ("origin.ts", "export function start() {}\n"),
+        ("barrel.ts", "export * from './origin';\n"),
+        ("namespace.ts", "import * as origin from './origin';\norigin.start();\n"),
+        ("types.ts", "import type { start } from './origin';\nstart();\n"),
+        ("dynamic.ts", "async function load() { (await import('./origin')).start(); }\n"),
+        ("require.js", "const source = require('./origin');\nsource.start();\n"),
+        ("star.ts", "import { start } from './barrel';\nstart();\n"),
+        ("alias.ts", "import { start } from './origin';\nconst alias = start;\nalias();\n"),
+    ]);
+    let out = fox_code(&p, "start", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn ecmascript_barrel_edits_rescore_aliased_calls() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[
+        ("consumer.ts", "import { publicName as call } from './bridge';\nexport { call };\nexport function entry() { call(); }\n"),
+        ("bridge.ts", "export { publicName } from './barrel';\n"),
+        ("barrel.ts", "export { first as publicName } from './first';\n"),
+        ("first.ts", "export function first() {}\n"),
+        ("second.ts", "export function second() {}\n"),
+    ]);
+    let answer = |name| fox_code(&p, name, "callers", 2000);
+    assert_eq!(certain_calls(&answer("first")), 1);
+    assert!(!fox_code(&p, "entry", "callees", 2000).contains("guessed by name"));
+    let changed = "export { second as publicName } from './second';\n";
+    std::fs::write(repo.path().join("barrel.ts"), changed).unwrap();
+    assert_eq!(certain_calls(&answer("first")), 0);
+    assert!(fox_code(&p, "entry", "callees", 2000).contains("guessed by name"));
+    reindex_matches_full(repo.path(), &p, &[("barrel.ts", changed)]);
+    assert_eq!(certain_calls(&answer("first")), 0);
+    assert_eq!(certain_calls(&answer("second")), 1);
+
+    let shadow = "export { first as publicName } from './first';\n";
+    std::fs::create_dir(repo.path().join("bridge")).unwrap();
+    std::fs::write(repo.path().join("bridge/index.ts"), shadow).unwrap();
+    assert_eq!(certain_calls(&answer("second")), 0);
+    reindex_matches_full(repo.path(), &p, &[]);
+    assert_eq!(certain_calls(&answer("second")), 0);
+
+    std::fs::remove_file(repo.path().join("bridge/index.ts")).unwrap();
+    reindex_matches_full(repo.path(), &p, &[]);
+    assert_eq!(certain_calls(&answer("second")), 1);
+
+    let directory_manifest = repo.path().join("bridge/package.json");
+    std::fs::write(&directory_manifest, "{}").unwrap();
+    reindex_matches_full(repo.path(), &p, &[]);
+    assert_eq!(certain_calls(&answer("second")), 0);
+    std::fs::remove_file(directory_manifest).unwrap();
+    reindex_matches_full(repo.path(), &p, &[]);
+    assert_eq!(certain_calls(&answer("second")), 1);
+
+    let edges = |c: &rusqlite::Connection| {
+        let mut q = c
+            .prepare(
+                "SELECT r.path, r.name, r.line, n.path, n.name, n.line, r.amb
+             FROM ts_ref r JOIN node n ON n.id = r.dst WHERE r.kind = 'call' ORDER BY 1, 2, 3, 4, 5, 6, 7",
+            )
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, u32>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let incremental = edges(&db::open_rw().unwrap());
+    let clean = tempfile::tempdir().unwrap();
+    // SAFETY: the test holds SERIAL.
+    unsafe { std::env::set_var("FOXDB_HOME", clean.path()) };
+    let mut c = db::open_rw().unwrap();
+    let rebuilt = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c, &rebuilt).unwrap();
+    tsindex::index_project(&mut c, &rebuilt).unwrap();
+    assert_eq!(edges(&c), incremental);
 }
 
 #[test]
