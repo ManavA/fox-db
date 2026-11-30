@@ -1,0 +1,311 @@
+# Pinned public workspace tasks. Gold artifacts are generated under bench/private/.
+
+[repos.rust-analyzer]
+url = "https://github.com/rust-lang/rust-analyzer.git"
+revision = "4a2b38f49f2c15f4302502027b6ac09914679a8f"
+check = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets"]
+metadata = ["cargo", "+stable", "metadata", "--offline", "--locked", "--format-version", "1", "--filter-platform", "x86_64-unknown-linux-gnu"]
+
+[repos.tokio]
+url = "https://github.com/tokio-rs/tokio.git"
+revision = "556820ff84030b37e74e11b86b7733f5795770ea"
+check = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets", "--features", "tokio/full,tokio/test-util,tokio-stream/full,tokio-util/full"]
+metadata = ["cargo", "+stable", "metadata", "--offline", "--locked", "--format-version", "1", "--filter-platform", "x86_64-unknown-linux-gnu", "--features", "tokio/full,tokio/test-util,tokio-stream/full,tokio-util/full"]
+
+[[task]]
+id = "ra-impact-parser"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "We are planning an API migration starting in parser. Use the pinned Linux workspace with Cargo default features and all targets. Determine which dependency edges apply. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Preserve the starting crate and scope in a handoff for a fresh session, using workspace notes or available shared memory. Do not modify source.",
+  "Continue the migration investigation from the handoff. Map immediate reverse dependencies. Record them and the edge policy for another fresh session. Do not modify source.",
+  "Continue the migration investigation. Follow the immediate dependents to find the full transitive impact set. Preserve the results and scope in the handoff. Do not modify source.",
+  "Recover the previous investigation and audit its boundary conditions. Give the final impact set. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "parser"
+exclude = []
+fresh_sessions = true
+
+[[task]]
+id = "ra-impact-span"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in span. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace with Cargo default features and all targets. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "span"
+exclude = []
+fresh_sessions = false
+
+[[task]]
+id = "ra-impact-hir-expand"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in hir-expand. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace with Cargo default features and all targets. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Leave these packages out of the final answer while still traversing through them: hir, hir-def. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "hir-expand"
+exclude = ["hir", "hir-def"]
+fresh_sessions = false
+
+[[task]]
+id = "ra-impact-base-db"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in base-db. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace with Cargo default features and all targets. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "base-db"
+exclude = []
+fresh_sessions = false
+
+[[task]]
+id = "ra-impact-vfs"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in vfs. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace with Cargo default features and all targets. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "vfs"
+exclude = []
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impact-tokio-macros"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in tokio-macros. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Leave these packages out of the final answer while still traversing through them: tokio. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "tokio-macros"
+exclude = ["tokio"]
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impact-tokio"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in tokio. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "tokio"
+exclude = []
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impact-tokio-util"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "An incompatible API change starts in tokio-util. Which workspace packages are in its reverse dependency impact set? Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Follow only active normal workspace dependency edges (exclude build, dev and external edges). Include direct and transitive reverse dependents, even if the shortest path is several hops. Exclude the changed crate. Return only Cargo package names. Return a JSON array of distinct strings with no surrounding prose.",
+]
+seed_crate = "tokio-util"
+exclude = []
+fresh_sessions = false
+
+[[task]]
+id = "ra-impl-ast-node"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of syntax::AstNode declared in crates/syntax/src/ast.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "crates/syntax/src/ast.rs"
+symbol = "AstNode"
+declaration = "^pub trait AstNode\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "ra-impl-has-module"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of hir_def::HasModule declared in crates/hir-def/src/lib.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "crates/hir-def/src/lib.rs"
+symbol = "HasModule"
+declaration = "^pub trait HasModule\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "ra-impl-has-source"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of hir_def::src::HasSource declared in crates/hir-def/src/src.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "crates/hir-def/src/src.rs"
+symbol = "HasSource"
+declaration = "^pub trait HasSource\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impl-async-read"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of tokio::io::AsyncRead declared in tokio/src/io/async_read.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "tokio/src/io/async_read.rs"
+symbol = "AsyncRead"
+declaration = "^pub trait AsyncRead\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impl-async-seek"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of tokio::io::AsyncSeek declared in tokio/src/io/async_seek.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "tokio/src/io/async_seek.rs"
+symbol = "AsyncSeek"
+declaration = "^pub trait AsyncSeek\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "tokio-impl-decoder"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Find all explicit workspace implementations of tokio_util::codec::Decoder declared in tokio-util/src/codec/decoder.rs, including blanket, generic, test and cross-crate impls. Report the trait identifier in each impl header, including macro templates with a source location. Exclude bounds, imports, dyn types and downstream implementations outside this workspace. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "impl"
+anchor = "tokio-util/src/codec/decoder.rs"
+symbol = "Decoder"
+declaration = "^pub trait Decoder\\s*\\{"
+fresh_sessions = false
+
+[[task]]
+id = "ra-calls-resolve-path"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Suppose hir::Semantics::resolve_path declared in crates/hir/src/semantics.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "crates/hir/src/semantics.rs"
+symbol = "resolve_path"
+declaration = "(?<=    )pub fn resolve_path\\("
+fresh_sessions = false
+
+[[task]]
+id = "ra-calls-parse-or-expand"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Suppose hir::Semantics::parse_or_expand declared in crates/hir/src/semantics.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "crates/hir/src/semantics.rs"
+symbol = "parse_or_expand"
+declaration = "(?<=    )pub fn parse_or_expand\\("
+fresh_sessions = false
+
+[[task]]
+id = "ra-calls-bridge"
+repo = "rust-analyzer"
+kind = "set"
+prompts = [
+  "Suppose syntax_bridge::syntax_node_to_token_tree declared in crates/syntax-bridge/src/lib.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace with Cargo default features and all targets. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "crates/syntax-bridge/src/lib.rs"
+symbol = "syntax_node_to_token_tree"
+declaration = "^pub fn syntax_node_to_token_tree<"
+fresh_sessions = false
+
+[[task]]
+id = "tokio-calls-spawn-blocking"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Suppose tokio::task::spawn_blocking declared in tokio/src/task/blocking.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. First identify the exact declaration and disambiguate name collisions. Leave a handoff for a fresh session through notes or available shared memory. Do not modify source.",
+  "Recover the handoff and map uses in the declaring crate. Preserve the investigation, including the target, scope and candidate source locations, for a fresh session. Do not modify source.",
+  "Recover the handoff and extend the investigation to other workspace crates and compiled tests/examples. Preserve the complete candidate set for a fresh session. Do not modify source.",
+  "Recover the investigation, remove unrelated locations and return the final set. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "tokio/src/task/blocking.rs"
+symbol = "spawn_blocking"
+declaration = "(?<=    )pub fn spawn_blocking<"
+fresh_sessions = true
+
+[[task]]
+id = "tokio-calls-timeout-at"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Suppose tokio::time::timeout_at declared in tokio/src/time/timeout.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "tokio/src/time/timeout.rs"
+symbol = "timeout_at"
+declaration = "^pub fn timeout_at<"
+fresh_sessions = false
+
+[[task]]
+id = "tokio-calls-read-buf-advance"
+repo = "tokio"
+kind = "set"
+prompts = [
+  "Suppose tokio::io::ReadBuf::advance declared in tokio/src/io/read_buf.rs gains an extra required argument. Find all compiled calls to that exact definition across the workspace, including test and example targets. Exclude imports, reexports, function values, declarations, and different functions or methods with the same name. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Report each as path:line:column, using the repo-relative path and the one-based line and byte column of the named identifier. Count a source location once across targets and macro expansions. Exclude rustdoc and inactive cfg branches. Return a JSON array of distinct strings with no surrounding prose.",
+]
+probe = "call"
+anchor = "tokio/src/io/read_buf.rs"
+symbol = "advance"
+declaration = "(?<=    )pub fn advance\\("
+fresh_sessions = false
+
+[[task]]
+id = "ra-edit-discover-single"
+repo = "rust-analyzer"
+kind = "edit"
+prompts = [
+  "Rename project_model::ProjectManifest::discover_single in crates/project-model/src/lib.rs to discover_one_manifest and update all its workspace Rust references. Use the pinned Linux workspace with Cargo default features and all targets. Make the edits in the checkout. Preserve existing behavior, signatures, tests and formatting. Change only occurrences of the API identifier, including in Rust documentation where appropriate. Summarize the changes.",
+]
+anchor = "crates/project-model/src/lib.rs"
+rename = ["discover_single", "discover_one_manifest"]
+edit_command = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets"]
+edit_test = ["cargo", "+stable", "test", "--offline", "--locked", "-p", "project-model", "--lib", "--", "--skip", "smoke_test_real_sysroot_cargo"]
+
+[[task]]
+id = "ra-edit-load-workspace-at"
+repo = "rust-analyzer"
+kind = "edit"
+prompts = [
+  "Rename load_cargo::load_workspace_at in crates/load-cargo/src/lib.rs to load_workspace_from_path and update all its workspace Rust references. Use the pinned Linux workspace with Cargo default features and all targets. Make the edits in the checkout. Preserve existing behavior, signatures, tests and formatting. Change only occurrences of the API identifier, including in Rust documentation where appropriate. Summarize the changes.",
+]
+anchor = "crates/load-cargo/src/lib.rs"
+rename = ["load_workspace_at", "load_workspace_from_path"]
+edit_command = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets"]
+edit_test = ["cargo", "+stable", "test", "--offline", "--locked", "-p", "load-cargo", "--lib", "test_loading_rust_analyzer"]
+
+[[task]]
+id = "tokio-edit-try-reserve-many"
+repo = "tokio"
+kind = "edit"
+prompts = [
+  "Rename tokio::sync::mpsc::Sender::try_reserve_many in tokio/src/sync/mpsc/bounded.rs to try_reserve_batch and update all its workspace Rust references. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Make the edits in the checkout. Preserve existing behavior, signatures, tests and formatting. Change only occurrences of the API identifier, including in Rust documentation where appropriate. Summarize the changes.",
+]
+anchor = "tokio/src/sync/mpsc/bounded.rs"
+rename = ["try_reserve_many", "try_reserve_batch"]
+edit_command = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets", "--features", "tokio/full,tokio/test-util,tokio-stream/full,tokio-util/full"]
+edit_test = ["cargo", "+stable", "test", "--offline", "--locked", "-p", "tokio@1.48.0", "--features", "full,test-util", "--test", "sync_mpsc"]
+
+[[task]]
+id = "tokio-edit-try-reserve-owned"
+repo = "tokio"
+kind = "edit"
+prompts = [
+  "Rename tokio::sync::mpsc::Sender::try_reserve_owned in tokio/src/sync/mpsc/bounded.rs to try_reserve_owned_slot and update all its workspace Rust references. Use the pinned Linux workspace, all targets and features tokio/full, tokio/test-util, tokio-stream/full and tokio-util/full. Make the edits in the checkout. Preserve existing behavior, signatures, tests and formatting. Change only occurrences of the API identifier, including in Rust documentation where appropriate. Summarize the changes.",
+]
+anchor = "tokio/src/sync/mpsc/bounded.rs"
+rename = ["try_reserve_owned", "try_reserve_owned_slot"]
+edit_command = ["cargo", "+stable", "check", "--offline", "--locked", "--workspace", "--all-targets", "--features", "tokio/full,tokio/test-util,tokio-stream/full,tokio-util/full"]
+edit_test = ["cargo", "+stable", "test", "--offline", "--locked", "-p", "tokio@1.48.0", "--features", "full,test-util", "--test", "sync_mpsc"]

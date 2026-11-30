@@ -1,34 +1,14 @@
 # fox-db
 
-A local code graph for agents that marks resolved and guessed links.
+fox-db gives coding agents a local code graph for large codebases like Linux and Kubernetes.
+Find callers and trace the transitive impact of a change through Rust, C and Go code, with
+graph results that distinguish links resolved with certainty from name guesses. Claude Code
+and Codex share project memory and handoffs in the same local store, and
+[fox-dev](https://github.com/ManavA/fox-dev) uses that context in planning, debugging and review.
 
-- **Four tools, one binary.** `fox` is the CLI and an MCP server with four tools; `foxd` is an
-  optional daemon.
-- **No cloud, no language servers.** One SQLite db on your machine indexes code (Swift from
-  Xcode's index store, 18 more languages through built-in tree-sitter [1]), Markdown docs,
-  milestone logs and agent memory. Nothing is written into your repositories.
-- **Certain or guess.** Call graph rows say whether a link is resolved or name-guessed
-  (`guess 1 of N`), so an agent knows when to check.
-- **Short answers.** Budgeted rows that end in `path:line`, not whole files.
+## Quickstart
 
-On 6 compiler-checked C caller tasks (2 reps each, a small sample), the local model
-Inkling-2-Mini had a pass rate of 0.42 with grep alone, 0.75 with the `fox` CLI
-and 0.83 with a pre-built fox packet (F1 up 0.33). Qwen3-8B Q4 scored 0 with
-grep, the `fox` CLI and a fox packet across 6 C caller tasks. Haiku showed no
-meaningful accuracy gain (F1 +0.02).
-
-Use a model that can already make tool calls reliably.
-
-See [docs/benchmarks.md](docs/benchmarks.md) for results and reproduction commands,
-and [docs/local-models.md](docs/local-models.md) for setup with OpenCode, Goose,
-Cline and Continue using Ollama or llama.cpp.
-
-It also keeps a handoff board for several agents; see
-[Multi-agent work](#multi-agent-work) below.
-
-**AI agents:** to set fox-db up, read [AGENTS-SETUP.md](AGENTS-SETUP.md).
-
-## Install with your agent (recommended)
+### Install with your agent (recommended)
 
 Paste this into Claude Code, Codex, opencode or any coding agent:
 
@@ -40,7 +20,7 @@ The agent checks prerequisites, installs `fox` and `foxd` into `~/.foxdb/bin` (n
 your projects, registers the MCP server and skill for each harness it finds, backs up every
 settings file first, verifies the result and tells you how to undo it. No GitHub login is needed.
 
-## Install as a plugin (Claude Code or Codex)
+### Install as a plugin (Claude Code or Codex)
 
 Install `fox` and `foxd` into `~/.foxdb/bin` (no root; a prebuilt binary where the release has
 one for your machine, else a source build with cargo), then add the plugin. It brings the four
@@ -53,20 +33,20 @@ claude plugin marketplace add ManavA/fox-db && claude plugin install foxdb@foxdb
 codex plugin marketplace add ManavA/fox-db && codex plugin add foxdb@foxdb         # Codex
 ```
 
-Index a project with `~/.foxdb/bin/fox index .` (step 2 below), start a new session there and
-ask the agent to "use fox_find to find <a function>". Codex asks you to review the plugin's hooks
-(`/hooks`) before they run. Use either the plugin or the manual setup for a harness, not both, or
-the tools and hooks run twice.
+Run these commands from your project directory, replacing `load_config` with a function in your code.
 
-## What it can do
+```sh
+~/.foxdb/bin/fox index .
+~/.foxdb/bin/fox code load_config --rel callers
+```
 
-- **Search**: ranked search over symbols, files, doc sections, milestones and memory in milliseconds; plain questions also search doc comments and function bodies.
-- **Call graph**: callers, callees, references, overrides, conformances and transitive impact of a change, plus outlines and source of one symbol. Name-guessed links are labelled `guess 1 of N`.
-- **Docs, milestones and memory**: Markdown sections and milestone logs as searchable rows, Claude Code memory notes, read-only digests of past Claude Code and Codex sessions, and `fox drift` / `fox pack` for docs that cite code.
-- **Token sparing**: answers are budgeted rows with handles instead of file dumps, repeated reads come back as one-line references, and every hook output is capped and stable so it stays in the prompt cache.
-- **Scales up when you need it**: shared stores of many projects, trees the size of Kubernetes and Linux, and three opt-in extras that change nothing until you turn them on (see Scaling).
+Start a new session there and ask the agent to use `fox_graph` to find callers of the function you chose.
+In Codex, review the plugin's hooks with `/hooks` before running them. Pick one setup path per
+harness to avoid duplicate tools and hooks.
 
-## Manual install (5 minutes)
+<a id="manual-install-5-minutes"></a>
+
+### Manual install
 
 You need Linux or macOS and git. Where the release has a prebuilt binary for your machine (from v0.2.4:
 Linux and macOS, x86_64 and arm64; v0.2.2: Linux x86_64 only), the installer downloads it with
@@ -120,6 +100,21 @@ Start a new session and ask the agent to "use fox_find to find load_config". The
 brief, subagent hooks, opencode, T3 Code and multi-agent settings are in
 [AGENTS-SETUP.md](AGENTS-SETUP.md).
 
+## Benchmark results
+
+- **Linux callers.** In the 0.2.1 benchmark, mean file recall rose from 0.40 to 0.90 on 12
+  Linux caller queries against an `rg -w` oracle of call-shaped uses in indexed files.
+  [Caller recall results](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
+- **Compiler-checked C callers.** Inkling-2-Mini went from a 0.42 pass rate with grep to 0.75
+  with the `fox` CLI and 0.83 with a prebuilt fox packet (+0.33 F1 versus grep). The benchmark
+  ran six tasks twice per arm. [Model results and limits](docs/benchmarks.md#local-models)
+- **Lookup size.** A scripted simulation estimated 97–99% fewer tokens per lookup compared
+  with grep plus whole-file reads capped at 2,000 lines. The gap narrowed with shorter excerpts.
+  [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
+- **Optional vector search.** On 25 vague queries for one Kotlin project in its own store,
+  adding the vector arm raised recall@5 from 0.56 to 0.68.
+  [Vector retrieval results](docs/benchmarks.md#vector-arm-milestone-8)
+
 ## Usage
 
 Agents call the four MCP tools (`fox_find`, `fox_graph`, `fox_read`, `fox_memory`); you and your
@@ -152,9 +147,10 @@ fox code s:1a2 --rel src                  # the source of one symbol, budgeted
 fox packet 'who calls `upload`?'          # callers and 2-hop impact of each symbol a question names, in one answer
 ```
 
-Swift links come from Xcode's index and are exact. Other languages are linked by name; a link
-picked among several same-name definitions says `guess 1 of N`. Import a SCIP index to make them
-exact (see Scaling).
+The graph reports which links its resolver can establish from indexed evidence, where it
+guessed by name and where an answer may be incomplete. Its completeness verdict covers the
+indexed names it checked. A fresh SCIP import adds precise edges where it covers the code,
+and covered Swift files use Xcode's index. See [graph limits](docs/usage.md#limitations).
 
 ### Docs, milestones and memory
 
@@ -254,30 +250,34 @@ Setup and caveats (Codex threads under one T3 app-server share one fox-db identi
 
 ### Scaling
 
-One store holds every project; search stays inside the current project unless you pass `--all`.
-Kubernetes-sized trees index in about a minute and a one-file save re-checks only what changed;
-trees of 50,000 files or more skip the full file walk on save. Run `foxd` to keep the call graph
-in memory and answer from a warm cache (the CLI falls back to direct reads without it).
+One store can hold multiple projects, and search defaults to the current project. In the
+Kubernetes scale benchmark, a cold index took 77 seconds and a one-file refresh took
+0.83 seconds. Run `foxd` to keep the call graph in memory and answer from a warm cache.
+[Scale results](docs/benchmarks.md#scale-milestone-4)
 
 Three opt-in extras change nothing until you turn them on:
 
 | Extra | Turn on | What it gives |
 |---|---|---|
 | Precise tier (SCIP [2]) | `fox scip import index.scip` | exact definitions and call edges from an index your own build produced, replacing name guesses |
-| Tantivy [3] backend | `[search] backend = "auto"` in config.toml, then `fox index rebuild` | about 3x faster keyword search on Linux-sized projects (about 1M rows and up) |
-| Vector arm [8] | build with `--features vectors`, then `fox vectors setup` and `vectors = true` | meaning-based matches for long, vague questions |
+| Tantivy [3] backend | `[search] backend = "auto"` in config.toml, then `fox index rebuild` | switches large indexes to Tantivy, which cut cold CLI p95 from 451 ms to 145 ms in one Linux lexical benchmark run |
+| Vector arm [8] | build with `--features vectors`, then `fox vectors setup` and `vectors = true` | optional semantic ranking for longer questions, with [mixed benchmark results](docs/benchmarks.md#vector-arm-milestone-8) |
 
 Measured trade-offs and open targets, and the agent A/B harness [9]-[13]: [docs/benchmarks.md](docs/benchmarks.md),
 [docs/architecture.md](docs/architecture.md).
 
-## Multi-agent work
+## The fox package
 
-fox-db keeps a handoff board, so several agents in Claude Code, Codex, opencode or T3 Code can
-share findings, hand work over and run as a supervised swarm: a shared board, handoff packets,
-leased takes, writer leases, `fox dispatch` / `fox wait` for Codex and Claude workers, `fox switch`
-across harnesses, and `fox swarm` for a whole plan with dependencies and a review panel
-([docs/swarm.md](docs/swarm.md)). Works under [T3 Code](docs/t3code.md) too; see
-[docs/multi-agent.md](docs/multi-agent.md).
+- `fox` indexes projects, serves MCP and runs the CLI. `foxd` is the optional daemon for a warm graph cache.
+- [fox-dev](https://github.com/ManavA/fox-dev) supplies development skills for Claude Code and Codex.
+  With fox-db connected, the skills can look up earlier decisions, check a change's impact and
+  pass reviewers the code a spec cites.
+
+### Multi-agent work
+
+Agents using the same store can post findings, hand off work across harnesses and run
+workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
+[T3 Code setup](docs/t3code.md).
 
 ## Docs
 
@@ -294,13 +294,12 @@ across harnesses, and `fox swarm` for a whole plan with dependencies and a revie
 - [docs/roadmap.md](docs/roadmap.md) and [docs/adr/](docs/adr/): where it is going and why
 - [CHANGELOG.md](CHANGELOG.md)
 
-## Status
+## Limits
 
-0.2.6, used daily by one developer on large Kotlin, Swift and Rust codebases. It is
-single-machine and single-user, the call graph outside Swift is name-resolved unless you import
-a SCIP index (treat `callers` as a lower bound), and some performance targets are still open;
-see [docs/benchmarks.md](docs/benchmarks.md) and the limitations in
-[docs/usage.md](docs/usage.md#limitations).
+fox-db is single-machine and single-user. With the built-in tree-sitter index, treat
+`callers` and `impact` as a lower bound. Aliases, dynamic calls and code outside the index
+can leave gaps. See the [resolution and completeness rules](docs/usage.md#limitations)
+and [open performance targets](docs/benchmarks.md#status-of-the-targets).
 
 ## Acknowledgements
 

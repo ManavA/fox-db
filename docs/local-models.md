@@ -1,16 +1,8 @@
 # fox-db with local models
 
-In the C caller benchmark, Inkling-2-Mini improved from a 0.42 pass rate with grep
-to 0.75 with the `fox` CLI and 0.83 with a fox packet. Qwen3-8B Q4 scored 0 on all
-three arms across 6 C caller tasks. Haiku showed no meaningful accuracy gain
-(F1 +0.02). See the [benchmark results](benchmarks.md#local-models).
-
-Use a model that can already make tool calls reliably.
-
-For local models, pass a larger packet: `fox packet "<question>" --budget 3200`. On the
-oracle caller tasks a local model passed 59 of 224 runs at 3200 tokens against 37 at the
-800-token default, for 9% more tokens. Haiku showed no difference (27 and 26 of 66), so
-the default stays at 800.
+Connect fox-db to OpenCode, Goose, Cline or Continue to give a local model indexed
+code search, callers and transitive impact over MCP. Serve a model with tool-call
+support through Ollama or llama.cpp.
 
 Every config below starts the same stdio MCP server: `<home>/.foxdb/bin/fox mcp`. Use the
 absolute path to `fox`; write your own home in place of `/path/to/home`. Index each project first
@@ -137,3 +129,11 @@ Continue also reads a Cline-style JSON file placed in `.continue/mcpServers/`. D
 If your model can run shell commands reliably, put `fox` on PATH and tell it to use
 `fox find WORDS`, `fox code NAME --rel callers` and `fox code NAME --rel impact`; the benchmark's `fox-cli` arm
 works this way.
+
+## Caller benchmarks and packet size
+
+On six compiler-oracle C caller tasks with two runs per arm, Inkling-2-Mini improved
+from a 0.42 pass rate with grep to 0.75 with the `fox` CLI and 0.83 with a fox packet.
+
+Try a larger packet for local models with `fox packet "<question>" --budget 3200`.
+See the [model and packet-budget results](benchmarks.md#local-models).
