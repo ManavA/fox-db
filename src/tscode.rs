@@ -194,6 +194,36 @@ pub fn qual_matches_at(path: &str, parent: Option<&str>, qual: &str) -> Option<(
 /// (sites, their files, their lines, guessed sites, weak guesses left out).
 type Sites = (usize, HashSet<String>, HashSet<account::Line>, usize, usize);
 
+pub(crate) struct JsCallProofs<'a> {
+    db: &'a Connection,
+    root: &'a Path,
+    current: HashMap<(i64, String), bool>,
+    modules: HashMap<i64, crate::tsjs::Modules<'a>>,
+}
+
+impl<'a> JsCallProofs<'a> {
+    pub(crate) fn new(db: &'a Connection, root: &'a Path) -> Self {
+        Self { db, root, current: HashMap::new(), modules: HashMap::new() }
+    }
+
+    pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, amb: i64) -> i64 {
+        if amb > 0 || crate::lang::for_path(path).is_none_or(|l| l.family != "js") {
+            return amb;
+        }
+        let proved = if let Some((specifier, export)) = crate::tsindex::js_import_marker(via) {
+            self.modules.entry(pid).or_insert_with(|| crate::tsjs::Modules::live(self.db, self.root, pid)).resolve(path, specifier, export)
+                == Some(dst)
+        } else {
+            crate::tsindex::js_local_proof(via)
+                && *self
+                    .current
+                    .entry((pid, path.to_owned()))
+                    .or_insert_with(|| crate::tsjs::source_unchanged(self.db, self.root, pid, path))
+        };
+        i64::from(!proved)
+    }
+}
+
 /// Call or reference sites of `targets`, grouped by file: `path (n)` then `  :line Caller c:h`.
 /// A site whose target was guessed by name among several same-name definitions ends in
 /// `guess 1 of N`; one guessed among more than [`WEAK_GUESS`] is only counted. A site of a
@@ -214,7 +244,7 @@ fn sites(
     let kind = if calls_only { "AND r.kind = 'call'" } else { "" };
     let sql = format!(
         "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.recv, r.via, json_extract(d.meta,'$.parent'),
-                d.path, r.project_id, r.dst
+                d.path, r.project_id, r.dst, r.name, r.kind
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src LEFT JOIN node d ON d.id = r.dst
          WHERE r.dst != 0 AND r.dst IN ({ids}) {kind} ORDER BY r.path, r.line, r.amb DESC"
     );
@@ -227,9 +257,9 @@ fn sites(
     let (mut n, mut guessed, mut weak) = (0, 0, 0);
     let mut at: HashSet<(String, i64)> = HashSet::new();
     let mut imports = FileImportNames::default();
-    let mut proof_files = HashMap::new();
     let mut python_proof_current = None;
-    for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst) in q
+    let mut proofs = JsCallProofs::new(c, root);
+    for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst, spelling, kind) in q
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -244,6 +274,8 @@ fn sites(
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, i64>(10)?,
                 r.get::<_, i64>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
             ))
         })?
         .flatten()
@@ -251,21 +283,15 @@ fn sites(
         if !seen.insert((path.clone(), line, src)) || macros.contains_key(&src) {
             continue;
         }
+        let js = kind == "call" && crate::lang::for_path(&path).is_some_and(|l| l.family == "js");
+        let amb = if js { proofs.ambiguity(&path, pid, dst, via.as_deref(), amb) } else { amb };
         let family = |path: &str| crate::lang::for_path(path).map(|l| l.family);
-        let mut current =
-            |file: &str| *proof_files.entry((pid, file.to_string())).or_insert_with(|| call_source_unchanged(c, root, pid, file));
-        let amb = if calls_only && amb <= 0 {
-            if family(&path) == Some("python") || dpath.as_deref().and_then(family) == Some("python") {
-                let proven = via.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
-                    && path.ends_with(".py")
-                    && dpath.as_deref().is_some_and(|path| path.ends_with(".py"))
-                    && *python_proof_current.get_or_insert_with(|| account::python_proof_current(c, project));
-                i64::from(!proven)
-            } else if family(&path) == Some("js") {
-                i64::from(!current(&path))
-            } else {
-                amb
-            }
+        let amb = if calls_only && amb <= 0 && (family(&path) == Some("python") || dpath.as_deref().and_then(family) == Some("python")) {
+            let proven = via.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
+                && path.ends_with(".py")
+                && dpath.as_deref().is_some_and(|path| path.ends_with(".py"))
+                && *python_proof_current.get_or_insert_with(|| account::python_proof_current(c, project));
+            i64::from(!proven)
         } else {
             amb
         };
@@ -286,10 +312,11 @@ fn sites(
                 who = format!("{who} via macro {m}");
                 m.clone()
             }
+            None if js => spelling,
             None => name.to_string(),
         };
         let e = by.entry(path).or_default();
-        match e.iter_mut().find(|(w, ..)| *w == who) {
+        match e.iter_mut().find(|(w, _, a, n)| *w == who && (!js || (*a > 0) == (amb > 0) && *n == named)) {
             Some((_, ls, a, _)) => {
                 ls.push(line);
                 *a = (*a).max(amb);
@@ -322,17 +349,6 @@ fn sites(
         lines,
     );
     Ok((n, files, at, guessed, weak))
-}
-
-fn call_source_unchanged(c: &Connection, root: &Path, pid: i64, path: &str) -> bool {
-    let hash: rusqlite::Result<String> =
-        c.query_row("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2", params![pid, path], |r| r.get(0));
-    let file = root.join(path);
-    hash.is_ok_and(|hash| {
-        !crate::tiers::is_denied_path(path)
-            && file.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= crate::tsindex::MAX_FILE)
-            && std::fs::read(file).is_ok_and(|bytes| crate::tsindex::content_hash(&bytes) == hash)
-    })
 }
 
 /// Bytes kept for the accounting line that leads `callers`, `refs` and `impact`.
@@ -871,11 +887,33 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
         }
         "callees" => {
             let mut q = c.prepare_cached(&format!(
-                "SELECT {COLS}, group_concat(r.line), MIN(r.amb) FROM ts_ref r JOIN node n ON n.id = r.dst
-                 WHERE r.src = ?1 AND r.src != 0 AND r.kind = 'call' GROUP BY n.id ORDER BY n.path, n.line"
+                "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via FROM ts_ref r JOIN node n ON n.id = r.dst
+                 WHERE r.src = ?1 AND r.src != 0 AND r.kind = 'call' ORDER BY n.path, n.line, n.id, r.line"
             ))?;
-            let v: Vec<(TSym, String, i64)> =
-                q.query_map([top.id], |r| Ok((map(r)?, r.get::<_, String>(7)?, r.get::<_, i64>(8)?)))?.flatten().collect();
+            let mut proofs = JsCallProofs::new(c, &p.root);
+            let mut v: Vec<(TSym, String, i64)> = Vec::new();
+            for (target, line, amb, path, pid, via) in q
+                .query_map([top.id], |r| {
+                    Ok((
+                        map(r)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                    ))
+                })?
+                .flatten()
+            {
+                let amb = proofs.ambiguity(&path, pid, target.id, via.as_deref(), amb);
+                if let Some((_, at, a)) = v.last_mut().filter(|x| x.0.id == target.id) {
+                    at.push(',');
+                    at.push_str(&line.to_string());
+                    *a = (*a).min(amb);
+                } else {
+                    v.push((target, line.to_string(), amb));
+                }
+            }
             // A target counts as a guess only when every call to it was resolved by name alone.
             let guessed = v.iter().filter(|x| x.2 > 0).count();
             lines.push(format!("callees of {}", top.row()));
@@ -1098,6 +1136,7 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
     let mut weak: HashSet<(i64, String, usize)> = HashSet::new();
     let mut parents: HashMap<i64, (String, Option<String>)> = HashMap::new();
     let mut imports = FileImportNames::default();
+    let mut proofs = JsCallProofs::new(c, root);
     let mut disp: HashMap<i64, Disp> = HashMap::new();
     let mut disp_top: HashMap<String, Disp> = HashMap::new();
     // A first-level dependent's first line using `top`, shown as its row's code.
@@ -1130,12 +1169,12 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
         }
         let ids = frontier.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let mut q = c.prepare(&format!(
-            "SELECT src, dst, amb, path, line, kind, recv, via FROM ts_ref WHERE dst != 0 AND dst IN ({ids}) AND (src != 0 OR kind != 'import') ORDER BY path, line"
+            "SELECT src, dst, amb, path, line, kind, recv, via, project_id FROM ts_ref WHERE dst != 0 AND dst IN ({ids}) AND (src != 0 OR kind != 'import') ORDER BY path, line"
         ))?;
         let mut lvl = if d == 0 { std::mem::take(&mut first) } else { Level::default() };
         let mut found: HashMap<i64, Guess> = HashMap::new();
         let mut tops: BTreeMap<String, (Vec<i64>, Guess)> = BTreeMap::new();
-        for (src, dst, amb, path, line, kind, recv, rvia) in q
+        for (src, dst, amb, path, line, kind, recv, rvia, ref_pid) in q
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1146,10 +1185,12 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
                     r.get::<_, String>(5)?,
                     r.get::<_, bool>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })?
             .flatten()
         {
+            let amb = if kind == "call" { proofs.ambiguity(&path, ref_pid, dst, rvia.as_deref(), amb) } else { amb };
             if amb > WEAK_GUESS && {
                 let (dpath, parent) =
                     parents.entry(dst).or_insert_with(|| by_id(c, dst).map(|t| (t.path, t.parent)).unwrap_or_default()).clone();
@@ -1352,7 +1393,7 @@ fn dispatch(c: &Connection, pid: i64, top: &TSym) -> Result<Dispatch> {
         let mut by_path: BTreeMap<&str, HashMap<u32, bool>> = BTreeMap::new();
         for block in &blocks {
             let methods = by_path.entry(&block.path).or_default();
-            methods.extend(block.methods().iter().map(|&start| (start, block.certain)));
+            methods.extend(block.methods());
         }
         for (path, methods) in by_path {
             for row in q.query_map(params![pid, top.name, path], |r| Ok((map(r)?, r.get::<_, Option<u32>>(7)?)))? {

@@ -26,7 +26,11 @@ for (const name of files) {
         if (ts.isCallExpression(node)) {
             const declaration = checker.getResolvedSignature(node)?.getDeclaration();
             if (!declaration) throw new Error(`Unresolved signature at ${location(node)}`);
-            edges.push(`${location(node)} ${location(declaration)}`);
+            // Overload signatures share the runtime function targeted by the call graph.
+            const implementation = ts.isFunctionDeclaration(declaration) && !declaration.body && declaration.name
+                ? checker.getSymbolAtLocation(declaration.name)?.declarations?.find(d => ts.isFunctionDeclaration(d) && d.body)
+                : undefined;
+            edges.push(`${location(node)} ${location(implementation ?? declaration)}`);
         }
         ts.forEachChild(node, visit);
     };

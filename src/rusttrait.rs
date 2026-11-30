@@ -35,6 +35,8 @@ struct Block {
     line: u32,
     end: u32,
     methods: Vec<u32>,
+    #[serde(default)]
+    attributed_methods: Vec<u32>,
 }
 
 fn site(n: Node<'_>) -> Site {
@@ -53,11 +55,35 @@ fn attributed(mut n: Node<'_>) -> bool {
     false
 }
 
+fn conditional_scope(node: Node<'_>, src: &[u8]) -> bool {
+    node.named_children(&mut node.walk())
+        .take_while(|child| matches!(child.kind(), "inner_attribute_item" | "line_comment" | "block_comment"))
+        .filter(|child| child.kind() == "inner_attribute_item")
+        .filter_map(|child| child.named_child(0)?.named_child(0)?.utf8_text(src).ok())
+        .any(|name| matches!(name, "cfg" | "cfg_attr"))
+}
+
+fn item_macro(node: Node<'_>) -> bool {
+    let Some(mut parent) = node.parent() else { return false };
+    if parent.kind() == "expression_statement" {
+        let Some(scope) = parent.parent() else { return false };
+        parent = scope;
+    }
+    matches!(parent.kind(), "source_file" | "block")
+        || parent.kind() == "declaration_list" && parent.parent().is_some_and(|item| item.kind() == "mod_item")
+}
+
 /// A module path within the file, excluding blocks and modules selected by attributes.
 fn module_of(mut n: Node<'_>, src: &[u8]) -> Option<Module> {
+    if attributed(n) || n.child_by_field_name("body").is_some_and(|body| conditional_scope(body, src)) {
+        return None;
+    }
     let mut path = vec![];
     loop {
         let parent = n.parent()?;
+        if conditional_scope(parent, src) {
+            return None;
+        }
         if parent.kind() == "source_file" {
             path.reverse();
             return Some(path);
@@ -79,7 +105,7 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
         let field = |k| node.child_by_field_name(k);
         match node.kind() {
             "mod_item" if field("body").is_none() => {
-                let Some(mut module) = module_of(node, src).filter(|_| !attributed(node)) else {
+                let Some(mut module) = module_of(node, src) else {
                     out.opaque_modules = true;
                     continue;
                 };
@@ -89,7 +115,10 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                 }
             }
             "macro_invocation" => {
-                if field("macro").and_then(|n| n.utf8_text(src).ok()).is_some_and(|name| name.rsplit("::").next() == Some("include")) {
+                let includes_file = field("macro")
+                    .and_then(|n| n.utf8_text(src).ok())
+                    .is_some_and(|name| name.rsplit("::").next().is_some_and(|last| last.trim() == "include"));
+                if includes_file || item_macro(node) {
                     out.opaque_modules = true;
                 }
             }
@@ -101,7 +130,7 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                         start: node.start_byte() as u32,
                         site: site(name),
                         name: text.to_string(),
-                        module: (!attributed(node)).then(|| module_of(node, src)).flatten(),
+                        module: module_of(node, src),
                     });
                 }
             }
@@ -121,8 +150,12 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                 let hint = hint(node, &segments);
                 let segments = if path.utf8_text(src).unwrap_or("").starts_with("::") { vec![] } else { segments };
                 let header = String::from_utf8_lossy(&src[node.start_byte()..body.start_byte()]);
-                let methods =
-                    body.named_children(&mut body.walk()).filter(|n| n.kind() == "function_item").map(|n| n.start_byte() as u32).collect();
+                let mut methods = vec![];
+                let mut attributed_methods = vec![];
+                for method in body.named_children(&mut body.walk()).filter(|n| n.kind() == "function_item") {
+                    let offsets = if attributed(method) { &mut attributed_methods } else { &mut methods };
+                    offsets.push(method.start_byte() as u32);
+                }
                 out.impls.push(Block {
                     site: site(token),
                     module: module_of(node, src),
@@ -132,6 +165,7 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                     line: node.start_position().row as u32 + 1,
                     end: node.end_position().row as u32 + 1,
                     methods,
+                    attributed_methods,
                 });
             }
             _ => {}
@@ -306,7 +340,7 @@ fn start(c: &Connection, pid: i64, id: i64) -> Result<Option<u32>> {
 pub(crate) struct Implementor {
     pub path: String,
     block: Block,
-    pub certain: bool,
+    certain: bool,
 }
 
 impl Implementor {
@@ -321,8 +355,12 @@ impl Implementor {
         )
     }
 
-    pub(crate) fn methods(&self) -> &[u32] {
-        &self.block.methods
+    pub(crate) fn methods(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.block
+            .methods
+            .iter()
+            .map(|&offset| (offset, self.certain))
+            .chain(self.block.attributed_methods.iter().map(|&offset| (offset, false)))
     }
 }
 

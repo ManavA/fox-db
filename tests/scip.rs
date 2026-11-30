@@ -665,6 +665,17 @@ fn rust_trait_paths_preserve_case_and_impl_offsets() {
     let output = run(&c, "lib.Speak", "implementors");
     assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
 
+    for main in ["share!(); fn main() {}", "fn main() { share!(); }"] {
+        write(
+            root,
+            "src/main.rs",
+            &format!("macro_rules! share {{ () => {{ #[path = \"lib.rs\"] mod shared; }} }}\npub trait Speak {{}}\n{main}\n"),
+        );
+        index(&mut c, root);
+        let output = run(&c, "lib.Speak", "implementors");
+        assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+    }
+
     fs::remove_file(root.join("src/main.rs")).unwrap();
     write(root, "src/lib.rs", "pub trait Speak {} mod bin { pub mod shared; }\n");
     write(root, "src/bin/shared.rs", "pub trait Speak {} struct Shared; impl crate::Speak for Shared {} fn main() {}\n");
@@ -680,4 +691,38 @@ fn rust_trait_paths_preserve_case_and_impl_offsets() {
     index(&mut c, root);
     let output = run(&c, "lib.Speak", "implementors");
     assert!(output.lines().any(|l| l.contains("for Shared") && l.ends_with("guess")), "{output}");
+}
+
+#[test]
+fn rust_trait_impl_fallback_respects_conditional_items() {
+    let _serial = SERIAL.lock().unwrap();
+    let _home = home();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(root, "Cargo.toml", include_str!("fixtures/rust-traits/Cargo.toml"));
+    write(
+        root,
+        "src/lib.rs",
+        concat!(
+            "pub trait Speak { fn run(&self) {} }\n",
+            "#[cfg(any())] impl Speak for u8 { fn run(&self) {} }\n",
+            "impl Speak for i8 { #![cfg(any())] fn run(&self) {} }\n",
+            "mod disabled { #![cfg(any())] impl super::Speak for u16 {} }\n",
+            "mod disabled_file;\n",
+            "impl Speak for u32 { #[cfg(any())] fn run(&self) {} }\n",
+            "impl Speak for u64 { fn run(&self) {} }\n",
+            "const MANIFEST: &str = include_str!(\"../Cargo.toml\");\n",
+        ),
+    );
+    write(root, "src/disabled_file.rs", "#![cfg(any())]\nimpl crate::Speak for u128 {}\n");
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, root);
+    let run = |target, rel| code::run(&c, &p, target, &code::CodeOpts { rel, depth: 1, budget: 1000, cursor: 0, fallback: false }).unwrap();
+    let implementors = run("Speak", "implementors");
+    let certain: Vec<_> = implementors.lines().filter(|line| line.ends_with("certain")).collect();
+    assert_eq!(certain.len(), 2, "{implementors}");
+    assert!(certain.iter().any(|line| line.contains("for u32")), "{implementors}");
+    assert!(certain.iter().any(|line| line.contains("for u64")), "{implementors}");
+    let impact = run("Speak.run", "impact");
+    assert_eq!(impact.lines().filter(|line| line.contains("implements Speak.run") && !line.contains("guess")).count(), 1, "{impact}");
 }

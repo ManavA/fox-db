@@ -616,8 +616,15 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let Some(p) = project::find(c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
-    // Cache index-only graph answers. Implementors can inspect Cargo target paths.
-    let cacheable = !matches!(a.rel.as_str(), "src" | "impact" | "implementors") && !a.fallback;
+    let cacheable = served.is_some()
+        && !matches!(a.rel.as_str(), "src" | "impact" | "implementors")
+        && !a.fallback
+        && (!matches!(a.rel.as_str(), "callers" | "callees" | "refs")
+            || !c
+                .prepare_cached(
+                    "SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('javascript', 'typescript', 'tsx', 'python') LIMIT 1",
+                )?
+                .exists([p.id])?);
     let mut served = served;
     let out = match served.as_mut() {
         Some(s) if cacheable => {

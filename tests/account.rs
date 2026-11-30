@@ -208,11 +208,7 @@ fn go_and_typescript_groups() {
         "{out}"
     );
     let out = fox_code(&p, "stamp", "callers", 2000);
-    assert_eq!(
-        first(&out),
-        "3 lines name `stamp`: 1 call (1 guessed), 1 definition, 1 import; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it",
-        "{out}"
-    );
+    assert_eq!(first(&out), "3 lines name `stamp`: 1 call, 1 definition, 1 import; all accounted for in indexed JS/TS code", "{out}");
 }
 
 /// Python `@overload` stubs and a property's setter are no symbols of their own: the name

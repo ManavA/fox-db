@@ -47,6 +47,7 @@ pub mod tiers;
 pub mod toolhook;
 pub mod tscode;
 pub mod tsindex;
+mod tsjs;
 #[cfg(feature = "vectors")]
 pub mod vectors;
 pub mod walkcache;

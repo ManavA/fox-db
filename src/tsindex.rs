@@ -96,7 +96,7 @@ pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
     py_writes: HashSet<String>,
-    rust_traits: Option<crate::rusttrait::File>,
+    rust_traits: Option<Box<crate::rusttrait::File>>,
 }
 
 impl Parsed {
@@ -1623,74 +1623,256 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     }
     nest(&mut out, rust);
     if l.family == "js" {
-        mark_js_local_calls(tree.root_node(), src, &mut out.refs);
+        mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
     } else if l.family == "python" {
         out.py_writes = python_calls::mark(tree.root_node(), src, &mut out.defs, &mut out.refs);
     }
     if rust {
         rust_impl_modules(&mut out, &walk.rust_methods);
-        out.rust_traits = Some(crate::rusttrait::extract(walk.rust_items.iter().copied(), src, |node, segments| {
+        out.rust_traits = Some(Box::new(crate::rusttrait::extract(walk.rust_items.iter().copied(), src, |node, segments| {
             let at = walk.rust_place(node);
             rust_qualifier(segments, &at.mods, &at.blocks, None, &rust_scopes, 0)
                 .and_then(|path| path.rsplit("::").next().map(str::to_string))
-        }));
+        })));
     }
     out
 }
 
 const JS_LOCAL_CONST: &str = "js:local-const";
+const JS_LOCAL_DECL: &str = "js:local-decl";
+const JS_METHOD: &str = "js:method:";
 
-/// Mark bare call statements after a top-level const function declaration.
-/// Skip files with escapes and names that appear anywhere else.
-fn mark_js_local_calls(root: tree_sitter::Node, src: &[u8], refs: &mut [Ref]) {
-    if root.has_error() || src.contains(&b'\\') || std::str::from_utf8(src).is_err() {
-        return;
+pub(crate) fn js_local_proof(via: Option<&str>) -> bool {
+    via.is_some_and(|marker| matches!(marker, JS_LOCAL_CONST | JS_LOCAL_DECL) || marker.starts_with(JS_METHOD))
+}
+
+pub(crate) fn js_import_marker(via: Option<&str>) -> Option<(&str, &str)> {
+    let (export, specifier) = via?.strip_prefix("js:import:")?.split_once(':')?;
+    Some((specifier, export))
+}
+
+type JsNode<'a> = tree_sitter::Node<'a>;
+
+fn js_identifier(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn js_new(mut node: JsNode<'_>) -> Option<JsNode<'_>> {
+    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
+        node = node.named_child(0)?;
     }
-    let mut bindings = HashMap::new();
-    let mut calls = HashSet::new();
-    for statement in root.named_children(&mut root.walk()) {
-        if statement.kind() == "expression_statement"
-            && let Some(call) = statement.named_child(0).filter(|n| n.kind() == "call_expression")
-            && let Some(name) = call.child_by_field_name("function").filter(|n| n.kind() == "identifier")
-        {
-            calls.insert(name.start_byte());
-        }
-        let declaration =
-            if statement.kind() == "export_statement" { statement.child_by_field_name("declaration") } else { Some(statement) };
-        let Some(declaration) = declaration.filter(|n| n.kind() == "lexical_declaration") else { continue };
-        if declaration.child_by_field_name("kind").is_none_or(|n| n.kind() != "const") {
-            continue;
-        }
-        for item in declaration.named_children(&mut declaration.walk()) {
-            if let Some(name) = item.child_by_field_name("name").filter(|n| n.kind() == "identifier")
-                && item.child_by_field_name("value").is_some_and(|n| matches!(n.kind(), "arrow_function" | "function_expression"))
-                && let Ok(text) = name.utf8_text(src)
-                // The caller ledger needs a spelling it can find in the word index.
-                && text.len() <= 100
-                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                bindings.insert(text, (name.start_byte(), declaration.end_byte()));
+    (node.kind() == "new_expression").then_some(node.child_by_field_name("constructor")?).filter(|n| n.kind() == "identifier")
+}
+
+fn js_imports<'a>(statement: JsNode<'a>, src: &'a [u8]) -> Vec<(JsNode<'a>, &'a str, &'a str)> {
+    let Some(specifier) = statement.child_by_field_name("source").and_then(|n| n.utf8_text(src).ok()) else { return vec![] };
+    let Some(specifier) = specifier.get(1..specifier.len().saturating_sub(1)).filter(|s| s.starts_with("./") || s.starts_with("../"))
+    else {
+        return vec![];
+    };
+    if statement.children(&mut statement.walk()).any(|n| matches!(n.kind(), "type" | "typeof" | "import_attribute")) {
+        return vec![];
+    }
+    let Some(clause) = statement.named_children(&mut statement.walk()).find(|n| n.kind() == "import_clause") else { return vec![] };
+    let mut imports = Vec::new();
+    for item in clause.named_children(&mut clause.walk()) {
+        if item.kind() == "identifier" {
+            imports.push((item, "default", specifier));
+        } else if item.kind() == "named_imports" {
+            for entry in item.named_children(&mut item.walk()).filter(|n| n.kind() == "import_specifier") {
+                if entry.children(&mut entry.walk()).any(|n| matches!(n.kind(), "type" | "typeof")) {
+                    continue;
+                }
+                if let Some(name) = entry.child_by_field_name("name").filter(|n| matches!(n.kind(), "identifier" | "default"))
+                    && let Ok(export) = name.utf8_text(src)
+                {
+                    imports.push((entry.child_by_field_name("alias").unwrap_or(name), export, specifier));
+                }
             }
         }
     }
-    if bindings.is_empty() || calls.is_empty() {
+    imports
+}
+
+fn js_class_body_provable(body: JsNode<'_>, src: &[u8]) -> bool {
+    let mut nodes = Vec::new();
+    for method in body.named_children(&mut body.walk()).filter(|n| n.kind() != "comment") {
+        if method.kind() != "method_definition"
+            || method
+                .child_by_field_name("name")
+                .is_none_or(|name| name.kind() != "property_identifier" || name.utf8_text(src) == Ok("constructor"))
+            || method.children(&mut method.walk()).any(|n| n.kind() == "decorator")
+        {
+            return false;
+        }
+        nodes.push(method);
+    }
+    // Even one syntactic call can execute repeatedly. Giving a method access to its receiver
+    // can change dispatch on the next iteration, including through changes to its prototype.
+    while let Some(node) = nodes.pop() {
+        if matches!(node.kind(), "this" | "super") {
+            return false;
+        }
+        nodes.extend(node.named_children(&mut node.walk()));
+    }
+    true
+}
+
+/// Record only bindings whose uses the syntax scan can account for.
+fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
+    if root.has_error() || src.contains(&b'\\') || std::str::from_utf8(src).is_err() {
         return;
     }
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.named_child_count() != 0 {
-            stack.extend(node.named_children(&mut node.walk()));
-        } else if let Ok(text) = node.utf8_text(src)
-            && let Some(&(binding, end)) = bindings.get(text)
-            && node.start_byte() != binding
-            && !(node.start_byte() >= end && calls.contains(&node.start_byte()))
+    let module = root.named_children(&mut root.walk()).any(|n| matches!(n.kind(), "import_statement" | "export_statement"));
+    let mut occurrences: HashMap<&str, HashSet<usize>> = HashMap::new();
+    let mut export_mentions = HashMap::new();
+    let mut nodes = vec![root];
+    let mut calls = Vec::new();
+    let mut instances = HashMap::new();
+    let mut classes = HashMap::new();
+    let mut functions = HashMap::new();
+    let mut imports = HashMap::new();
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.named_children(&mut node.walk()));
+        if node.named_child_count() == 0
+            && let Ok(name) = node.utf8_text(src)
+            && js_identifier(name)
         {
-            bindings.remove(text);
+            occurrences.entry(name).or_default().insert(node.start_byte());
+            if node.parent().is_some_and(|n| n.kind() == "export_specifier") {
+                *export_mentions.entry(name).or_insert(0) += 1;
+            }
+        }
+        if node.kind() == "with_statement" {
+            return;
+        }
+        if node.kind() == "call_expression" {
+            calls.push(node);
+        }
+        let scope = node.parent();
+        if node.kind() == "import_statement" {
+            for (local, export, specifier) in js_imports(node, src) {
+                if let Ok(name) = local.utf8_text(src) {
+                    imports.insert(name, (local, export, specifier));
+                }
+            }
+        }
+        if node.kind() == "class_declaration"
+            && scope.is_some_and(|n| n.kind() == "statement_block" || module && n == root)
+            && let Some(name) = node.child_by_field_name("name")
+            && let Ok(text) = name.utf8_text(src)
+            && let Some(body) = node.child_by_field_name("body")
+            && node.named_children(&mut node.walk()).all(|n| n == name || n == body)
+            && js_class_body_provable(body, src)
+        {
+            classes.insert(text, (name, body, scope));
+        }
+        if node.kind() == "function_declaration"
+            && node.parent().is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root))
+            && let Some(name) = node.child_by_field_name("name")
+            && let Ok(text) = name.utf8_text(src)
+        {
+            functions.insert(text, (name, 0, JS_LOCAL_DECL));
+        }
+        if node.kind() == "variable_declarator"
+            && let Some(declaration) = node.parent().filter(|n| n.kind() == "lexical_declaration")
+            && declaration.child_by_field_name("kind").is_some_and(|n| n.kind() == "const")
+            && let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier")
+            && let Ok(text) = name.utf8_text(src)
+            && let Some(value) = node.child_by_field_name("value")
+        {
+            let scope = declaration.parent();
+            let module_level = scope == Some(root) || scope.is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root));
+            if module_level && matches!(value.kind(), "arrow_function" | "function_expression") {
+                functions.insert(text, (name, declaration.end_byte(), JS_LOCAL_CONST));
+            }
+            if let Some(constructor) = js_new(value) {
+                instances.insert(text, (name, constructor, declaration.end_byte(), scope));
+            }
+        }
+    }
+    if occurrences.contains_key("eval") {
+        return;
+    }
+    let mut bare = HashMap::<&str, Vec<JsNode<'_>>>::new();
+    for call in &calls {
+        if let Some(name) = call.child_by_field_name("function").filter(|n| n.kind() == "identifier")
+            && let Ok(text) = name.utf8_text(src)
+        {
+            bare.entry(text).or_default().push(name);
+        }
+    }
+    let mut proofs = HashMap::new();
+    for (text, sites) in bare {
+        let Some(uses) = occurrences.get(text) else { continue };
+        let known = sites.len() + 1 + export_mentions.get(text).copied().unwrap_or(0);
+        if let Some(&(binding, end, marker)) = functions.get(text)
+            && uses.len() == known
+            && uses.contains(&binding.start_byte())
+        {
+            for site in &sites {
+                if site.start_byte() >= end {
+                    proofs.insert(site.start_byte(), marker.to_string());
+                }
+            }
+        }
+        if let Some(&(binding, export, specifier)) = imports.get(text)
+            && uses.len() == known
+            && uses.contains(&binding.start_byte())
+        {
+            for site in sites {
+                proofs.insert(site.start_byte(), format!("js:import:{export}:{specifier}"));
+            }
+        }
+    }
+    for call in calls {
+        let Some(member) = call.child_by_field_name("function").filter(|n| n.kind() == "member_expression") else { continue };
+        let Some(object) = member.child_by_field_name("object") else { continue };
+        let Some(method) = member.child_by_field_name("property").filter(|n| n.kind() == "property_identifier") else { continue };
+        let scope = std::iter::successors(call.parent(), |n| n.parent()).find(|n| {
+            matches!(n.kind(), "program" | "statement_block" | "arrow_function" | "switch_body" | "for_statement" | "for_in_statement")
+        });
+        let Some(constructor) = js_new(object).or_else(|| {
+            let text = object.utf8_text(src).ok()?;
+            let &(binding, constructor, end, declared) = instances.get(text)?;
+            let uses = occurrences.get(text)?;
+            (object.kind() == "identifier"
+                && uses.len() == 2
+                && uses.contains(&binding.start_byte())
+                && binding.start_byte() != object.start_byte()
+                && object.start_byte() >= end
+                && scope.is_some()
+                && scope == declared)
+                .then_some(constructor)
+        }) else {
+            continue;
+        };
+        let Ok(class) = constructor.utf8_text(src) else { continue };
+        let Some(&(binding, body, declared)) = classes.get(class) else { continue };
+        let Some(uses) = occurrences.get(class) else { continue };
+        if uses.len() != 2
+            || !uses.contains(&binding.start_byte())
+            || binding.start_byte() >= constructor.start_byte()
+            || declared != Some(root) && declared != scope
+        {
+            continue;
+        }
+        let mut cursor = body.walk();
+        let mut methods = body
+            .named_children(&mut cursor)
+            .filter(|n| n.child_by_field_name("name").is_some_and(|name| name.utf8_text(src) == method.utf8_text(src)));
+        if let Some(target) = methods.next()
+            && methods.next().is_none()
+            && !target.children(&mut target.walk()).any(|n| matches!(n.kind(), "static" | "get" | "set" | "decorator"))
+        {
+            proofs.insert(method.start_byte(), format!("{JS_METHOD}{class}"));
         }
     }
     for r in refs {
-        if r.kind == "call" && !r.recv && calls.contains(&r.pos) && bindings.contains_key(r.name.as_str()) {
-            r.via = Some(JS_LOCAL_CONST.into());
+        if r.kind == "call"
+            && let Some(proof) = proofs.remove(&r.pos)
+        {
+            r.via = Some(proof);
         }
     }
 }
@@ -3602,8 +3784,14 @@ impl PythonCalls {
 fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
     let family = lang::for_path(&r.path).map(|l| l.family);
     if r.kind == "call" && family == Some("js") {
-        if r.via.as_deref() == Some(JS_LOCAL_CONST) {
-            let mut local = cands.iter().filter(|s| s.path == r.path && s.pid == 0 && s.kind == "function");
+        if let Some(marker) = r.via.as_deref() {
+            let mut local = cands.iter().filter(|s| {
+                s.path == r.path
+                    && match marker {
+                        JS_LOCAL_CONST | JS_LOCAL_DECL => s.pid == 0 && s.kind == "function",
+                        _ => marker.strip_prefix(JS_METHOD).is_some_and(|class| s.parent == class && s.kind == "method"),
+                    }
+            });
             if let Some(target) = local.next()
                 && local.next().is_none()
             {
@@ -4771,6 +4959,13 @@ pub(crate) fn resolve_scoped_c(
                     refs.extend(one.query_map([id], map_ref)?.flatten());
                 }
             }
+            if paths.iter().any(|path| lang::for_path(path).is_some_and(|l| l.family == "js")) {
+                // A changed barrel can redirect calls whose local spelling never changed.
+                let mut q = tx.prepare_cached(&format!(
+                    "SELECT {REF_COLS} FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND via GLOB 'js:import:*'"
+                ))?;
+                refs.extend(q.query_map([pid], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
+            }
             refs.retain(|r| r.kind != "import");
             let files: HashSet<&str> = refs.iter().map(|r| r.path.as_str()).collect();
             let mut q = tx.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")?;
@@ -4981,6 +5176,18 @@ pub(crate) fn resolve_scoped_c(
             (d, a, slot)
         })
         .collect();
+    if refs.iter().any(|r| r.kind == "call" && js_import_marker(r.via.as_deref()).is_some()) {
+        let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let mut modules = crate::tsjs::Modules::indexed(tx, std::path::Path::new(&root), pid);
+        for (r, score) in refs.iter().zip(&mut scored) {
+            if r.kind == "call"
+                && let Some((specifier, export)) = js_import_marker(r.via.as_deref())
+                && let Some(dst) = modules.resolve(&r.path, specifier, export)
+            {
+                *score = (dst, 0, 0);
+            }
+        }
+    }
     trace("resolve: scored", t0);
     python_mro(tx, pid, &refs, &cands, &mut scored)?;
     trace("resolve: python mro", t0);

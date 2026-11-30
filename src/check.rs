@@ -370,7 +370,7 @@ fn historical_sites(
     let cache_path = crate::db::home().join("check-head").join(format!("{}.db", p.id));
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, id, &p.root, diff, removed, true, head)
+        && let Ok(mut sites) = collect_sites(&c, id, &p.root, diff, removed, Some(&tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -394,7 +394,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, at_head.id, &p.root, diff, removed, true, head)?;
+    let mut sites = collect_sites(&c, at_head.id, &p.root, diff, removed, Some(&tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -501,9 +501,10 @@ fn collect_sites(
     root: &Path,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
-    historical: bool,
+    baseline: Option<&Path>,
     head: &str,
 ) -> Result<Sites> {
+    let historical = baseline.is_some();
     let mut sites = Sites::default();
     let mut targets = HashMap::new();
     let mut q = c.prepare(
@@ -528,12 +529,13 @@ fn collect_sites(
     }
     let list = targets.keys().map(i64::to_string).collect::<Vec<_>>().join(",");
     let mut q = c.prepare(&format!(
-        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash
+        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
          WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst IN ({list}) ORDER BY r.path, r.line"
     ))?;
     let mut hashes = HashMap::new();
+    let mut js_proofs = crate::tscode::JsCallProofs::new(c, baseline.unwrap_or(root));
     let mut same_line =
         c.prepare("SELECT count(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND kind = 'call' AND name = ?4")?;
     let rows = q.query_map([project_id], |r| {
@@ -548,10 +550,12 @@ fn collect_sites(
             r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?,
             r.get::<_, String>(9)?,
+            r.get::<_, Option<String>>(10)?,
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash) = row?;
+        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via) = row?;
+        let amb = js_proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
         let target = targets[&dst];
         if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
             continue;
@@ -619,7 +623,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
     if fresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p.id, &p.root, &files, &defs.current, false, head)?;
+    let mut sites = collect_sites(c, p.id, &p.root, &files, &defs.current, None, head)?;
     if sites.certain.keys().any(|(path, _)| path.ends_with(".py")) && !crate::account::python_proof_current(c, p) {
         sites.downgrade_python();
     }
