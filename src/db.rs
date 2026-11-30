@@ -543,6 +543,17 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 32;",
         )?;
     }
+    if v < 33 {
+        // A SCIP line/name match could mark calls from another language into JS/TS as certain.
+        c.execute_batch(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb < 0
+               AND dst IN (
+                 SELECT n.id FROM ts_file f JOIN node n ON n.project_id = f.project_id AND n.path = f.path
+                   WHERE f.lang IN ('javascript', 'typescript', 'tsx') AND n.kind = 'symbol' AND n.source = 'treesitter'
+               );
+             PRAGMA user_version = 33;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -844,7 +855,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 32;
+pub const LATEST: i64 = 33;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

@@ -600,10 +600,13 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
     Ok(st)
 }
 
-/// The precise targets for the references in `path`, keyed by (line, name): only when `path` and
+pub(crate) type Targets = HashMap<(i64, String), (i64, bool)>;
+
+/// The targets for the references in `path`, keyed by (line, name): only when `path` and
 /// the definition's file are both unchanged since the import, the definition maps to exactly one
 /// tree-sitter symbol, and the line holds no other same-name occurrence with another target.
-pub(crate) fn targets(c: &Connection, pid: i64, path: &str) -> Result<HashMap<(i64, String), i64>> {
+/// Each target has its node ID and whether its definition is in the JS/TS family.
+pub(crate) fn targets(c: &Connection, pid: i64, path: &str) -> Result<Targets> {
     let fresh = |path: &str| -> Result<bool> {
         Ok(c.prepare_cached(
             "SELECT 1 FROM scip_doc d JOIN ts_file f ON f.project_id = d.project_id AND f.path = d.path AND f.hash = d.hash
@@ -611,23 +614,27 @@ pub(crate) fn targets(c: &Connection, pid: i64, path: &str) -> Result<HashMap<(i
         )?
         .exists(params![pid, path])?)
     };
-    let mut out: HashMap<(i64, String), Option<i64>> = HashMap::new();
+    let mut out = HashMap::new();
     if !fresh(path)? {
         return Ok(HashMap::new());
     }
     let mut q = c.prepare_cached(
         "SELECT o.line, o.name,
            (SELECT n.id FROM node n WHERE n.project_id = s.project_id AND n.path = s.path AND n.kind = 'symbol'
-              AND n.source = 'treesitter' AND n.name = s.name AND n.line = s.line ORDER BY n.id LIMIT 1)
+              AND n.source = 'treesitter' AND n.name = s.name AND n.line = s.line ORDER BY n.id LIMIT 1),
+           f.lang IN ('javascript', 'typescript', 'tsx')
          FROM scip_occ o
          JOIN scip_sym s ON s.project_id = o.project_id AND s.symbol = o.symbol
          JOIN scip_doc d ON d.project_id = s.project_id AND d.path = s.path
          JOIN ts_file f ON f.project_id = d.project_id AND f.path = d.path AND f.hash = d.hash
          WHERE o.project_id = ?1 AND o.path = ?2",
     )?;
-    for (line, name, id) in q.query_map(params![pid, path], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?)))?.flatten() {
-        let e = out.entry((line, name)).or_insert(id);
-        if *e != id {
+    for (line, name, id, js) in
+        q.query_map(params![pid, path], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, bool>(3)?)))?.flatten()
+    {
+        let target = id.map(|id| (id, js));
+        let e = out.entry((line, name)).or_insert(target);
+        if *e != target {
             *e = None;
         }
     }

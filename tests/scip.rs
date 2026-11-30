@@ -473,3 +473,49 @@ fn ts_callers_with_scip_still_report_possible_dispatch_through_an_overridden_met
     let out = callers(&p, "D.m");
     assert!(out.contains("may be incomplete") && out.contains("u.ts"), "{out}");
 }
+
+#[test]
+fn scip_call_into_typescript_from_go_is_a_hint() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    let ts = "export function Bridge() {}\n";
+    let go = "package demo\n\nfunc Use() { Bridge() }\n";
+    write(r, "bridge.ts", ts);
+    write(r, "use.go", go);
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, r);
+    let symbol = "scip-typescript npm demo 1.0.0 `bridge.ts`/Bridge().";
+    let ix = Index {
+        tool: "test-indexer".into(),
+        project_root: format!("file://{}", r.display()),
+        documents: vec![
+            Document {
+                relative_path: "bridge.ts".into(),
+                occurrences: vec![occ(0, 16, 22, symbol, true)],
+                text: Some(ts.into()),
+                position_encoding: 1,
+            },
+            Document {
+                relative_path: "use.go".into(),
+                occurrences: vec![occ(2, 13, 19, symbol, false)],
+                text: Some(go.into()),
+                position_encoding: 1,
+            },
+        ],
+    };
+    let out_dir = tempfile::tempdir().unwrap();
+    let f = save_index(out_dir.path(), &ix);
+    scip::import(&mut c, &p, &f, false).unwrap();
+
+    let out = callers(&p, "Bridge");
+    assert!(out.contains("1 guessed by name, likely") && out.contains("use.go"), "{out}");
+
+    c.execute("UPDATE ts_ref SET amb = -1 WHERE path = 'use.go' AND name = 'Bridge' AND kind = 'call'", []).unwrap();
+    c.pragma_update(None, "user_version", 32).unwrap();
+    drop(c);
+    let _c = db::open_rw().unwrap();
+    let out = callers(&p, "Bridge");
+    assert!(out.contains("1 guessed by name, likely") && out.contains("use.go"), "{out}");
+}

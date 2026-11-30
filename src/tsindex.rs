@@ -4855,13 +4855,13 @@ pub(crate) fn resolve_scoped_c(
     let mut out = Resolved { rescored: refs.len(), ..Default::default() };
     // 4. The precise tier: a fresh SCIP import overrides the name resolution where it knows the target.
     if crate::scip::active(tx, pid) {
-        let mut by_path: HashMap<&str, HashMap<(i64, String), i64>> = HashMap::new();
+        let mut by_path: HashMap<&str, crate::scip::Targets> = HashMap::new();
         for (r, s) in refs.iter().zip(scored.iter_mut()) {
             if !by_path.contains_key(r.path.as_str()) {
                 by_path.insert(&r.path, crate::scip::targets(tx, pid, &r.path)?);
             }
-            if let Some(&dst) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
-                if r.kind == "call" && lang::for_path(&r.path).is_some_and(|l| l.family == "js") {
+            if let Some(&(dst, js_target)) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
+                if r.kind == "call" && (js_target || lang::for_path(&r.path).is_some_and(|l| l.family == "js")) {
                     // A line/name hit may concern a different occurrence or an older module graph.
                     if s.0 == 0 || s.1 > 0 {
                         *s = (dst, 1, s.2);
