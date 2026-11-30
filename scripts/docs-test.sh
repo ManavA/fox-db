@@ -105,6 +105,7 @@ run_doc() {
     blocks=$(grep -c '^```sh runnable' "$repo/$doc")
     if (cd "$repo" && env -i HOME="$home" FOXDB_HOME="$home/.foxdb" PATH="$clean_path" \
         CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" LANG=C.UTF-8 TERM=dumb \
+ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}" \
         FOXDB_RELEASE_URL="file://$scratch/no-release" bash -euo pipefail "$script") >"$log" 2>&1; then
         echo "PASS $doc: $blocks runnable blocks, $(grep -c '^SKIPPED' "$log" || true) skipped"
     else

@@ -7,7 +7,7 @@ use crate::project::Project;
 use crate::query::{clip, page};
 use crate::tsindex::{is_callable_kind, is_type_kind};
 use anyhow::{Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -692,13 +692,81 @@ pub fn group_by_dir(files: impl Iterator<Item = (String, usize, Vec<String>)>, l
     }
 }
 
+pub(crate) fn rust_implementors(c: &Connection, pid: i64, target: &str, cursor: usize, budget: usize) -> Result<String> {
+    let target = target.trim();
+    let qualified = target.replace("::", ".");
+    let mut candidates = if let Some(path) = target.strip_prefix("crate::") {
+        crate::rusttrait::crate_traits(c, pid, path)?
+    } else {
+        resolve(c, pid, &qualified)?.into_iter().filter(|s| s.kind == "interface" && s.path.ends_with(".rs")).collect()
+    };
+    if let Some(leaf) = qualified.rsplit('.').next()
+        && candidates.iter().any(|s| s.name == leaf)
+    {
+        candidates.retain(|s| s.name == leaf);
+    }
+    if !target.starts_with("crate::")
+        && let Some((qualifier, _)) = qualified.rsplit_once('.')
+        && let Some(first) = candidates.first()
+    {
+        let best = qual_matches(first, qualifier);
+        candidates.retain(|s| qual_matches(s, qualifier) == best);
+    }
+    if candidates.len() > 1 {
+        let mut lines = vec![format!("{} Rust traits match {target:?}; choose a qualified name or handle", candidates.len())];
+        lines.extend(candidates.iter().map(TSym::row));
+        return Ok(page(&lines, cursor, budget));
+    }
+    let Some(trait_decl) = candidates.first() else {
+        return Ok(format!("no Rust trait matches {target:?}\n"));
+    };
+    let blocks = crate::rusttrait::implementors(c, pid, trait_decl)?;
+    let mut lines = vec![format!("{} impl blocks for {}", blocks.len(), trait_decl.row())];
+    lines.extend(blocks.iter().map(crate::rusttrait::Implementor::row));
+    Ok(page(&lines, cursor, budget))
+}
+
+fn resolve_impact(c: &Connection, pid: i64, sym: &str) -> Result<Vec<TSym>> {
+    if let Some(path) = sym.strip_prefix("crate::")
+        && let Some((owner, method)) = path.rsplit_once("::")
+    {
+        let traits = crate::rusttrait::crate_traits(c, pid, owner)?;
+        let [owner] = traits.as_slice() else { return Ok(vec![]) };
+        let mut q = c.prepare_cached(&format!(
+            "SELECT {COLS} FROM node n WHERE n.kind = 'symbol' AND n.name = ?1 AND json_extract(n.meta,'$.pid') = ?2 ORDER BY n.id"
+        ))?;
+        return Ok(q.query_map(params![method, owner.id], map)?.collect::<rusqlite::Result<_>>()?);
+    }
+    if sym.contains("::") {
+        let path = sym.trim_start_matches("crate::").replace("::", ".");
+        return Ok(resolve(c, pid, &path)?.into_iter().filter(|s| s.path.ends_with(".rs")).collect());
+    }
+    resolve(c, pid, sym)
+}
+
+fn rust_trait_owner(c: &Connection, method: &TSym) -> Result<Option<TSym>> {
+    if method.kind != "method" || !method.path.ends_with(".rs") {
+        return Ok(None);
+    }
+    Ok(c.query_row(
+        &format!("SELECT {COLS} FROM node n JOIN node m ON n.id = json_extract(m.meta,'$.pid') WHERE m.id = ?1 AND json_extract(n.meta,'$.k') = 'interface'"),
+        [method.id],
+        map,
+    ).optional()?)
+}
+
+pub(crate) fn rust_trait_impact(c: &Connection, pid: i64, sym: &str) -> Result<bool> {
+    let Some(top) = resolve_impact(c, pid, sym.trim())?.into_iter().next() else { return Ok(false) };
+    Ok(rust_trait_owner(c, &top)?.is_some())
+}
+
 /// Entry point: `fox code` when the symbol lives in the tree-sitter index.
 pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, cursor: usize, budget: usize) -> Result<Option<String>> {
     let sym = sym.trim();
     if rel == "outline" && (sym.contains('/') || crate::lang::for_path(sym).is_some()) && !sym.starts_with("c:") {
         return outline_file(c, p, sym.trim_start_matches("./"), cursor, budget);
     }
-    let cands = resolve(c, p.id, sym)?;
+    let cands = if rel == "impact" { resolve_impact(c, p.id, sym)? } else { resolve(c, p.id, sym)? };
     let Some(top) = cands.first() else {
         let bare = sym.split('(').next().unwrap_or(sym);
         if sym.starts_with("c:") || bare.contains(['.', ':', '/']) {
@@ -1258,6 +1326,34 @@ fn dispatch(c: &Connection, pid: i64, top: &TSym) -> Result<Dispatch> {
     }
     let mut d = Dispatch { up: vec![], down: vec![], guessed: HashSet::new(), capped: None };
     if !is_callable_kind(&top.kind) || top.parent.as_deref().is_none_or(str::is_empty) {
+        return Ok(d);
+    }
+    if let Some(owner) = rust_trait_owner(c, top)? {
+        let blocks = crate::rusttrait::implementors(c, pid, &owner)?;
+        let mut q = c.prepare_cached(&format!(
+            "SELECT {COLS}, json_extract(n.meta,'$.rs_start') FROM node n
+             WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter'
+               AND n.name = ?2 COLLATE NOCASE AND n.path = ?3 AND json_extract(n.meta,'$.k') = 'method'
+             ORDER BY n.line, n.id"
+        ))?;
+        let mut by_path: BTreeMap<&str, HashMap<u32, bool>> = BTreeMap::new();
+        for block in &blocks {
+            let methods = by_path.entry(&block.path).or_default();
+            methods.extend(block.methods().iter().map(|&start| (start, block.certain)));
+        }
+        for (path, methods) in by_path {
+            for row in q.query_map(params![pid, top.name, path], |r| Ok((map(r)?, r.get::<_, Option<u32>>(7)?)))? {
+                let (method, start) = row?;
+                if method.name == top.name
+                    && let Some(certain) = start.and_then(|s| methods.get(&s))
+                {
+                    if !certain {
+                        d.guessed.insert(method.id);
+                    }
+                    d.down.push(method);
+                }
+            }
+        }
         return Ok(d);
     }
     // Same-name symbols with their containers, interface members (which have one) first.

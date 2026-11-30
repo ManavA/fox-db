@@ -33,6 +33,7 @@ pub mod qpacket;
 pub mod query;
 pub mod redact;
 pub mod report;
+mod rusttrait;
 pub mod savings;
 pub mod scip;
 pub mod search;

@@ -106,7 +106,7 @@ fn mcp_tool_definitions_are_frozen() {
     assert_eq!(tools, mcp::tools().to_string());
 }
 
-const FROZEN_TOOLS_HASH: &str = "756354eaa0d0475c";
+const FROZEN_TOOLS_HASH: &str = "80261198e9cab9f3";
 
 fn fnv_hex(s: &str) -> String {
     // FNV-1a 64: dependency-free and stable across platforms; collisions are irrelevant here.
@@ -524,7 +524,7 @@ fn tool_wording_routes_literals_and_decisions() {
         assert!(t.contains(literal), "{what}: {t}");
     }
     assert!(!desc("fox_find").contains("past decision") && desc("fox_find").contains("fox_memory op=recall"), "{}", desc("fox_find"));
-    assert!(desc("fox_graph").contains("tree-sitter"), "{}", desc("fox_graph"));
+    assert!(desc("fox_graph").to_ascii_lowercase().contains("tree-sitter"), "{}", desc("fox_graph"));
     assert!(desc("fox_find").contains("~ = not compiler-resolved (tree-sitter, or Swift changed since the build)"), "{}", desc("fox_find"));
     assert!(!skill.contains("rg` command") && !skill.contains("Rows carry the code at each call site."), "{skill}");
 }

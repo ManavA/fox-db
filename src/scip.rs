@@ -18,6 +18,7 @@ use crate::tsindex;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = r#"
@@ -33,6 +34,13 @@ CREATE INDEX IF NOT EXISTS scip_sym_name ON scip_sym(project_id, name COLLATE NO
 CREATE TABLE IF NOT EXISTS scip_occ(
   project_id INTEGER NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, symbol TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS scip_occ_path ON scip_occ(project_id, path);
+CREATE TABLE IF NOT EXISTS scip_rust_state(
+  project_id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scip_rust_occ(
+  project_id INTEGER NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL,
+  start_col INTEGER NOT NULL, end_col INTEGER NOT NULL, definition INTEGER NOT NULL, symbol TEXT NOT NULL,
+  PRIMARY KEY(project_id, path, line, start_col, end_col, definition, symbol)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS scip_rust_def ON scip_rust_occ(project_id, symbol) WHERE definition = 1;
 "#;
 
 /// Minimal protobuf reader for the SCIP schema (scip.proto): only the fields foxdb uses.
@@ -392,6 +400,36 @@ fn range_text(line: &str, start: i64, end: i64, encoding: i64) -> Option<String>
     }
 }
 
+/// Convert a same-line SCIP token range to a one-based line and UTF-8 byte columns.
+fn rust_site(lines: &[&str], o: &Occurrence, encoding: i64) -> Option<(u32, u32, u32)> {
+    let (&line, &start, &end) = match o.range.as_slice() {
+        [line, start, end] => (line, start, end),
+        [line, start, end_line, end] if line == end_line => (line, start, end),
+        _ => return None,
+    };
+    let line = usize::try_from(line).ok()?;
+    let text = lines.get(line)?;
+    let byte_col = |col: i64| {
+        let col = usize::try_from(col).ok()?;
+        if encoding == 1 {
+            return text.is_char_boundary(col).then_some(col);
+        }
+        if !matches!(encoding, 2 | 3) {
+            return None;
+        }
+        let mut units = 0;
+        for (offset, ch) in text.char_indices() {
+            if units >= col {
+                return (units == col).then_some(offset);
+            }
+            units += if encoding == 2 { ch.len_utf16() } else { 1 };
+        }
+        (units == col).then_some(text.len())
+    };
+    let (start, end) = (byte_col(start)?, byte_col(end)?);
+    (start < end).then_some((u32::try_from(line + 1).ok()?, u32::try_from(start).ok()?, u32::try_from(end).ok()?))
+}
+
 /// The occurrence's name: its source text when that is an identifier, else the last descriptor.
 fn occ_name(lines: &[&str], o: &Occurrence, encoding: i64) -> Option<String> {
     let (line, start, end) = match o.range.as_slice() {
@@ -499,16 +537,20 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
     let built = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     let abs = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let mut st = Stats { documents: ix.documents.len(), ..Default::default() };
-    // Per document: (path, hash or "" when stale, occurrences as (line, name, symbol, roles)).
     type Occ = (i64, String, String, i64);
-    let mut docs: Vec<(String, String, Vec<Occ>)> = vec![];
+    type RustOcc<'a> = ((u32, u32, u32), bool, &'a str);
+    let mut docs: Vec<(String, String, Vec<Occ>, Vec<RustOcc<'_>>)> = vec![];
+    let rust_analyzer = ix.tool.split_whitespace().next() == Some("rust-analyzer");
+    let mut stale_rust = false;
     for d in &ix.documents {
         let Some(path) = project_path(&p.root, &ix.project_root, &d.relative_path) else {
             st.outside += 1;
             continue;
         };
+        let rust = rust_analyzer && Path::new(&path).extension().is_some_and(|ext| ext == "rs");
         let full = p.root.join(&path);
         let Ok(src) = std::fs::read(&full) else {
+            stale_rust |= rust;
             st.outside += 1;
             continue;
         };
@@ -528,9 +570,18 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
         let text = String::from_utf8_lossy(&src);
         let lines: Vec<&str> = text.lines().collect();
         let mut occs = vec![];
+        let mut rust_occurrences = vec![];
+        stale_rust |= rust && !fresh;
+        let exact_rust = rust && fresh && matches!(text, std::borrow::Cow::Borrowed(_));
         for o in &d.occurrences {
             if o.symbol.is_empty() || o.range.len() < 3 {
                 continue;
+            }
+            if exact_rust
+                && !o.symbol.starts_with("local ")
+                && let Some(site) = rust_site(&lines, o, d.position_encoding)
+            {
+                rust_occurrences.push((site, o.roles & DEFINITION != 0, o.symbol.as_str()));
             }
             let Some(name) = occ_name(&lines, o, d.position_encoding) else { continue };
             // Local symbols are numbered per document.
@@ -542,7 +593,7 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
         } else if d.text.is_some() || trust_mtime {
             st.stale += 1;
         }
-        docs.push((path, if fresh { tsindex::content_hash(&src) } else { String::new() }, occs));
+        docs.push((path, if fresh { tsindex::content_hash(&src) } else { String::new() }, occs, rust_occurrences));
     }
     let tx = c.transaction()?;
     tx.execute_batch(SCHEMA)?;
@@ -554,7 +605,7 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
         let mut q = tx.prepare("SELECT symbol, path, prev_path, moved_at FROM scip_sym WHERE project_id = ?1")?;
         q.query_map([p.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.flatten().collect()
     };
-    for t in ["scip_doc", "scip_sym", "scip_occ"] {
+    for t in ["scip_doc", "scip_sym", "scip_occ", "scip_rust_occ", "scip_rust_state"] {
         tx.execute(&format!("DELETE FROM {t} WHERE project_id = ?1"), [p.id])?;
     }
     let now = crate::db::now();
@@ -564,9 +615,18 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
             "INSERT OR IGNORE INTO scip_sym(project_id, symbol, name, parent, path, line, prev_path, moved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         )?;
         let mut ins_occ = tx.prepare("INSERT INTO scip_occ(project_id, path, line, name, symbol) VALUES (?1,?2,?3,?4,?5)")?;
-        for (path, hash, occs) in &docs {
+        let mut ins_rust_occ = tx.prepare(
+            "INSERT OR IGNORE INTO scip_rust_occ(project_id, path, line, start_col, end_col, definition, symbol)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )?;
+        for (path, hash, occs, rust_occurrences) in &docs {
             ins_doc.execute(params![p.id, path, hash])?;
             paths.insert(path.clone());
+            if !stale_rust {
+                for ((line, start, end), definition, symbol) in rust_occurrences {
+                    ins_rust_occ.execute(params![p.id, path, line, start, end, definition, symbol])?;
+                }
+            }
             for (line, name, sym, roles) in occs {
                 if roles & DEFINITION != 0 {
                     let names = descriptor_names(sym);
@@ -587,6 +647,14 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
             }
         }
     }
+    if rust_analyzer && !stale_rust {
+        let (snapshot, newest_config) = rust_snapshot(&tx, p.id)?;
+        if newest_config.is_none_or(|mtime| {
+            built.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|t| (mtime as u128) <= t.as_millis())
+        }) {
+            tx.execute("INSERT INTO scip_rust_state(project_id, snapshot) VALUES (?1, ?2)", params![p.id, snapshot])?;
+        }
+    }
     let tool = if ix.tool.is_empty() { "unknown".to_string() } else { ix.tool.clone() };
     tx.execute(
         "INSERT OR REPLACE INTO scip_import(project_id, file, tool, imported_at, docs, occs) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -598,6 +666,73 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
     tx.commit()?;
     st.ms = t0.elapsed().as_millis();
     Ok(st)
+}
+
+fn rust_snapshot(c: &Connection, pid: i64) -> Result<(String, Option<i64>)> {
+    let mut hash = DefaultHasher::new();
+    let mut sources = c.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang = 'rust' ORDER BY path")?;
+    let mut rows = sources.query([pid])?;
+    while let Some(r) = rows.next()? {
+        (r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?).hash(&mut hash);
+    }
+    let mut config = c.prepare_cached(
+        "SELECT path, size, mtime FROM node WHERE project_id = ?1 AND kind = 'file' AND
+            (name IN ('Cargo.toml', 'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml')
+             OR path GLOB '*/.cargo/config*' OR path GLOB '.cargo/config*') ORDER BY path",
+    )?;
+    let mut newest = None;
+    let mut rows = config.query([pid])?;
+    while let Some(r) = rows.next()? {
+        let stamp = r.get::<_, Option<i64>>(2)?;
+        (r.get_ref(0)?.as_str()?, r.get::<_, Option<i64>>(1)?, stamp).hash(&mut hash);
+        newest = newest.max(stamp);
+    }
+    Ok((format!("{:016x}", hash.finish()), newest))
+}
+
+/// Exact Rust resolution can depend on other source files and Cargo configuration.
+pub(crate) fn rust_fresh(c: &Connection, pid: i64) -> Result<bool> {
+    if !c.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scip_rust_state'")?.exists([])? {
+        return Ok(false);
+    }
+    let prior: Option<String> =
+        c.query_row("SELECT snapshot FROM scip_rust_state WHERE project_id = ?1", [pid], |r| r.get(0)).optional()?;
+    let Some(prior) = prior else { return Ok(false) };
+    if rust_snapshot(c, pid)?.0 != prior {
+        return Ok(false);
+    }
+    let mut q = c.prepare_cached(
+        "SELECT 1 FROM scip_doc d
+         LEFT JOIN ts_file f ON f.project_id = d.project_id AND f.path = d.path AND f.hash = d.hash
+         WHERE d.project_id = ?1 AND d.path GLOB '*.rs' AND f.path IS NULL",
+    )?;
+    Ok(!q.exists([pid])?)
+}
+
+/// Look up a single global Rust symbol at an exact token in a fresh SCIP document.
+pub(crate) fn rust_symbol_at(c: &Connection, pid: i64, path: &str, site: (u32, u32, u32), definition: bool) -> Result<Option<String>> {
+    let mut query = c.prepare_cached(
+        "SELECT o.symbol FROM scip_rust_occ o
+         JOIN scip_doc d ON d.project_id = o.project_id AND d.path = o.path
+         JOIN ts_file f ON f.project_id = d.project_id AND f.path = d.path AND f.hash = d.hash
+         WHERE o.project_id = ?1 AND o.path = ?2 AND o.line = ?3
+           AND o.start_col = ?4 AND o.end_col = ?5 AND o.definition = ?6
+         LIMIT 2",
+    )?;
+    let (line, start, end) = site;
+    let mut rows = query.query(params![pid, path, line, start, end, definition])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let symbol = row.get(0)?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    if definition {
+        let mut q = c.prepare_cached("SELECT COUNT(*) FROM scip_rust_occ WHERE project_id = ?1 AND symbol = ?2 AND definition = 1")?;
+        if q.query_row(params![pid, symbol], |r| r.get::<_, i64>(0))? != 1 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(symbol))
 }
 
 pub(crate) type Targets = HashMap<(i64, String), (i64, bool)>;

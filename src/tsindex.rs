@@ -90,6 +90,7 @@ pub struct Ref {
 pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    rust_traits: Option<crate::rusttrait::File>,
 }
 
 impl Parsed {
@@ -1063,17 +1064,17 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
             tparams.insert(t.to_string());
         }
         if rust {
-            if matches!(n.kind(), "use_declaration" | "mod_item" | "macro_invocation") {
+            if matches!(n.kind(), "use_declaration" | "mod_item" | "macro_invocation" | "impl_item" | "trait_item") {
                 rust_items.push(n);
             }
             let here = rust_ctx.last().map_or(0, |c| c.1);
-            if matches!(n.kind(), "use_declaration" | "mod_item" | "token_tree")
+            if matches!(n.kind(), "use_declaration" | "mod_item" | "token_tree" | "impl_item")
                 || n.kind() == "identifier"
                     && anc.last().is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "call_expression" | "generic_function"))
             {
                 rust_at.insert(n.id(), here);
             }
-            if n.kind() == "function_item" {
+            if matches!(n.kind(), "function_item" | "function_signature_item") {
                 let up = |i: usize| anc.len().checked_sub(i).map(|j| anc[j].kind());
                 if matches!(up(2), Some("impl_item" | "trait_item")) && up(1) == Some("declaration_list") {
                     rust_methods.insert(n.start_byte());
@@ -1613,12 +1614,17 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             .collect();
         out.defs.retain(|d| stubs.get(&d.start).is_none_or(|k| !real.contains(k)));
     }
-    nest(&mut out);
+    nest(&mut out, rust);
     if l.family == "js" {
         mark_js_local_calls(tree.root_node(), src, &mut out.refs);
     }
     if rust {
         rust_impl_modules(&mut out, &walk.rust_methods);
+        out.rust_traits = Some(crate::rusttrait::extract(walk.rust_items.iter().copied(), src, |node, segments| {
+            let at = walk.rust_place(node);
+            rust_qualifier(segments, &at.mods, &at.blocks, None, &rust_scopes, 0)
+                .and_then(|path| path.rsplit("::").next().map(str::to_string))
+        }));
     }
     out
 }
@@ -1778,7 +1784,7 @@ fn rust_type_name(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
 
 /// Rust: a path's names, generic arguments left out (`crate::a::Vec::<u8>` -> `crate`, `a`,
 /// `Vec`). None for a path through a qualified type (`<T as Tr>::f`) or a raw identifier.
-fn rust_segments(text: &str) -> Option<Vec<String>> {
+pub(crate) fn rust_segments(text: &str) -> Option<Vec<String>> {
     if text.starts_with('<') {
         return None;
     }
@@ -2076,14 +2082,15 @@ fn rust_token_calls<'t>(
 }
 
 /// Dedupe definitions, link each to its innermost enclosing definition, and refs to theirs.
-fn nest(p: &mut Parsed) {
+fn nest(p: &mut Parsed, rust: bool) {
     p.defs.sort_by_key(|d| (d.start, std::cmp::Reverse(d.end)));
     // Same name on the same line from two patterns (declaration vs definition): keep the widest,
     // and an explicit container name from either.
-    let mut first: HashMap<(String, u32), usize> = HashMap::new();
+    let mut first: HashMap<(String, usize), usize> = HashMap::new();
     let mut keep = vec![true; p.defs.len()];
     for (i, k) in keep.iter_mut().enumerate() {
-        match first.get(&(p.defs[i].name.clone(), p.defs[i].line)) {
+        let key = (p.defs[i].name.clone(), if rust { p.defs[i].start } else { p.defs[i].line as usize });
+        match first.get(&key) {
             Some(&j) => {
                 *k = false;
                 if p.defs[j].container_name.is_none() {
@@ -2091,7 +2098,7 @@ fn nest(p: &mut Parsed) {
                 }
             }
             None => {
-                first.insert((p.defs[i].name.clone(), p.defs[i].line), i);
+                first.insert(key, i);
             }
         }
     }
@@ -2452,8 +2459,8 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 sc_paths.insert(path.clone());
                 store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![p.id, path, lang, hash, size, mtime],
+                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![p.id, path, lang, hash, size, mtime, parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
                 )?;
                 words_rows.push((path, words));
                 st.parsed += 1;
@@ -2716,6 +2723,9 @@ fn store_file(
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
         let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1});
+        if lang == "rust" && matches!(d.kind.as_str(), "method" | "interface") {
+            meta["rs_start"] = d.start.into();
+        }
         if d.decl {
             meta["d"] = 1.into();
         }

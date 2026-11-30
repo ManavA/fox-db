@@ -3598,15 +3598,8 @@ fn rust_own_functions_beat_glob_imports() {
     sure(&out, "tests.t");
     assert!(row_of(&out, "top").is_none(), "{out}");
     sure(&fox_code(&p, &c_sym_kind(&p, "src/h.rs", "helper", "function"), "callers", 6000), "a.g");
-    let c = db::open_ro().unwrap();
-    let methods: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM node WHERE project_id = ?1 AND path = 'src/h.rs' AND name = 'helper' AND json_extract(meta,'$.k') = 'method'",
-            [p.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(methods, 1);
+    let out = fox_code(&p, "a.Tr.helper", "impact", 6000);
+    assert!(out.lines().any(|l| l.contains(" implements a.Tr.helper")), "{out}");
 }
 
 /// Rust: a bare call through a renaming `use` (`use crate::db::open as start; start()`) reaches
