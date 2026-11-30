@@ -22,7 +22,7 @@ class GradeSetTests(unittest.TestCase):
 
 
 class GradeEditTests(unittest.TestCase):
-    def test_rejects_a_rename_that_leaves_a_stale_doc_link(self):
+    def test_requires_the_rename_and_no_other_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory)
             source = checkout / "lib.rs"
@@ -44,3 +44,5 @@ class GradeEditTests(unittest.TestCase):
             self.assertFalse(grade(task, "", checkout, gold, os.environ)["pass"])
             source.write_text("/// Use [new].\npub fn new() {}\n")
             self.assertTrue(grade(task, "", checkout, gold, os.environ)["pass"])
+            source.chmod(0o755)
+            self.assertFalse(grade(task, "", checkout, gold, os.environ)["pass"])

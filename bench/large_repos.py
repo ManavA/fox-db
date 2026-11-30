@@ -276,8 +276,22 @@ def run_cell(args, cell, task, repo, gold, root):
                         exit_code = result.returncode
                     except subprocess.TimeoutExpired:
                         exit_code = None
-                raw = log.with_suffix(".json").read_text()
-                usage = ab.usage_from_claude(raw)
+                raw = log.with_suffix(".json").read_text(errors="replace")
+                try:
+                    usage = ab.usage_from_claude(raw)
+                    invalid_counts = any(
+                        usage.get(field) is not None
+                        and (type(usage[field]) is not int or usage[field] < 0)
+                        for field in USAGE_FIELDS if field != "cost_usd"
+                    )
+                    cost = usage.get("cost_usd")
+                    invalid_cost = cost is not None and (
+                        type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0
+                    )
+                    if invalid_counts or invalid_cost or not isinstance(usage.get("answer", ""), str):
+                        usage = {"parse_error": True}
+                except (AttributeError, OverflowError, RecursionError, TypeError, ValueError):
+                    usage = {"parse_error": True}
                 answer = usage.pop("answer", "")
                 stage = {"stage": index + 1, "session": session, "fresh": fresh, "exit": exit_code,
                          "secs": round(time.monotonic() - stage_start, 3), **usage}
@@ -287,7 +301,14 @@ def run_cell(args, cell, task, repo, gold, root):
                 if exit_code or usage.get("parse_error") or json.loads(raw).get("is_error"):
                     raise RuntimeError(f"Claude stage {index + 1} failed")
             grade_start = time.monotonic()
-            row.update(grade(task, answer, checkout, gold, env))
+            if task["kind"] == "set" and row["fresh_sessions"] and (
+                git_value(checkout, "diff", "--name-only", repo["revision"]) != ""
+                or git_value(checkout, "ls-files", "--others", "--exclude-standard") != ""
+                or ab.sha256_file(checkout / "Cargo.lock") != row["cargo_lock_sha256"]
+            ):
+                row.update(failure_score(), grade_detail="staged set task modified the source checkout")
+            else:
+                row.update(grade(task, answer, checkout, gold, env))
             row["grade_secs"] = round(time.monotonic() - grade_start, 3)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         row.update(failure_score(), error=str(exc))

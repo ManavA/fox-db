@@ -69,8 +69,10 @@ def grade(task, answer, checkout, gold, env):
         base = gold["revision"]
         changed = set(tracked(checkout, "diff", "--name-only", "-z", base)) - {""}
         extra = set(tracked(checkout, "ls-files", "--others", "--exclude-standard", "-z")) - {""}
-        okay = changed == set(gold["paths"]) and not extra and lock_digest(checkout) == gold["lock_sha256"]
-        reason = "unexpected modified or untracked paths or changed Cargo.lock"
+        metadata_changes = checked(["git", "diff", "--summary", base], checkout)
+        okay = (changed == set(gold["paths"]) and not extra and not metadata_changes
+                and lock_digest(checkout) == gold["lock_sha256"])
+        reason = "unexpected modified or untracked paths, file modes, or Cargo.lock"
     if okay:
         reason = "changes outside the requested identifier rename"
         pattern = rb"\b" + re.escape(old.encode()) + rb"\b"
