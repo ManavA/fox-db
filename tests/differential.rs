@@ -436,3 +436,231 @@ fn python_proof_invalidation_matches_a_full_index() {
         ],
     );
 }
+
+/// Compare the stored graph as well as reference resolution, including unresolved and
+/// ambiguous references. Tree-sitter keys contain the project id and per-file symbol ordinal.
+fn semantic_snapshot(repo: &Path, home: &Path) -> Vec<String> {
+    set_home(home);
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo)).unwrap();
+    let stats = inventory::index_inventory(&mut c, &p).unwrap();
+    tsindex::index_project_with(&mut c, &p, stats.delta.as_ref()).unwrap();
+    inventory::mark_indexed(&c, &p).unwrap();
+
+    let mut q = c
+        .prepare(
+            "WITH symbols AS (
+                 SELECT *, substr(key, length('t:' || project_id || ':') + 1) AS identity
+                 FROM node WHERE kind = 'symbol' AND source = 'treesitter'
+             ), snapshot(row) AS (
+                 SELECT json_array('symbol', s.identity, s.path, s.name, s.line, s.end_line, s.sig, s.lang, s.stale,
+                                   json_remove(s.meta, '$.pid'), parent.identity)
+                 FROM symbols s LEFT JOIN symbols parent ON parent.id = json_extract(s.meta, '$.pid')
+                 UNION ALL
+                 SELECT json_array('ref', r.path, r.line, r.name, r.kind, r.recv, r.via, r.rtype, r.amb,
+                                   CASE WHEN r.src != 0 THEN COALESCE(src.identity, '!missing') END,
+                                   CASE WHEN r.dst != 0 THEN COALESCE(dst.identity, '!missing') END,
+                                   sign(r.slot), slot.identity)
+                 FROM ts_ref r LEFT JOIN symbols src ON src.id = r.src
+                               LEFT JOIN symbols dst ON dst.id = r.dst
+                               LEFT JOIN symbols slot ON slot.id = abs(r.slot)
+                 UNION ALL
+                 SELECT json_array('edge', src.identity, dst.identity, e.kind, e.confidence)
+                 FROM edge e LEFT JOIN symbols src ON src.id = e.src
+                             LEFT JOIN symbols dst ON dst.id = e.dst
+                 WHERE e.source = 'treesitter'
+             ) SELECT row FROM snapshot ORDER BY row",
+        )
+        .unwrap();
+    q.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// A sorted difference preserves multiplicity when identical references occur on one line.
+fn snapshot_difference<'a>(left: &'a [String], right: &[String]) -> Vec<&'a str> {
+    let mut right = right.iter().peekable();
+    let mut difference = Vec::new();
+    for row in left {
+        while right.peek().is_some_and(|next| *next < row) {
+            right.next();
+        }
+        if right.next_if_eq(&row).is_none() {
+            difference.push(row.as_str());
+        }
+    }
+    difference
+}
+
+struct Seeded(u64);
+
+impl Seeded {
+    fn pick(&mut self, size: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 32) % size as u64) as usize
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=Index Test", "-c", "user.email=index-test@example.invalid", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn commit_fixture(repo: &Path) {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "Update fixture", "--allow-empty"]);
+}
+
+struct Fixture {
+    dir: &'static str,
+    primary: &'static str,
+    renamed: &'static str,
+    caller: &'static str,
+    caller_text: &'static str,
+    definitions: [&'static str; 3],
+}
+
+impl Fixture {
+    fn write_definition(&self, repo: &Path, name: &str, variant: usize) {
+        std::fs::write(repo.join(self.dir).join(name), self.definitions[variant]).unwrap();
+    }
+}
+
+const LANGUAGES: [Fixture; 5] = [
+    Fixture {
+        dir: "rust",
+        primary: "tools.rs",
+        renamed: "helper.rs",
+        caller: "lib.rs",
+        caller_text: "mod tools;\npub fn run() -> u32 { tools::count() }\n",
+        definitions: ["pub fn count() -> u32 { 1 }\n", "pub fn other_count() -> u32 { 2 }\n", "\npub fn count() -> u32 { 300 }\n"],
+    },
+    Fixture {
+        dir: "c",
+        primary: "tools.c",
+        renamed: "helper.c",
+        caller: "main.c",
+        caller_text: "int run(void) { return count(); }\n",
+        definitions: ["int count(void) { return 1; }\n", "int other_count(void) { return 2; }\n", "\nint count(void) { return 300; }\n"],
+    },
+    Fixture {
+        dir: "go",
+        primary: "tools.go",
+        renamed: "helper.go",
+        caller: "main.go",
+        caller_text: "package sample\nfunc Run() int { return Count() }\n",
+        definitions: [
+            "package sample\nfunc Count() int { return 1 }\n",
+            "package sample\nfunc OtherCount() int { return 2 }\n",
+            "package sample\n\nfunc Count() int { return 300 }\n",
+        ],
+    },
+    Fixture {
+        dir: "ts",
+        primary: "tools.ts",
+        renamed: "helper.ts",
+        caller: "main.ts",
+        caller_text: "import { count } from './tools';\nexport function run() { return count(); }\n",
+        definitions: [
+            "export function count() { return 1; }\n",
+            "export function otherCount() { return 2; }\n",
+            "\nexport function count() { return 300; }\n",
+        ],
+    },
+    Fixture {
+        dir: "python",
+        primary: "tools.py",
+        renamed: "helper.py",
+        caller: "main.py",
+        caller_text: "from tools import count\n\ndef run():\n    return count()\n",
+        definitions: ["def count():\n    return 1\n", "def other_count():\n    return 2\n", "\ndef count():\n    return 300\n"],
+    },
+];
+
+#[test]
+fn seeded_repository_edits_match_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for seed in [1, 47, 7229] {
+        let mut rng = Seeded(seed);
+        let inc_home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-qb", "main"]);
+        for fixture in &LANGUAGES {
+            let dir = root.join(fixture.dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(fixture.caller), fixture.caller_text).unwrap();
+            fixture.write_definition(root, fixture.primary, 0);
+        }
+        std::fs::write(root.join("c/spare.c"), "int count(void) { return 4; }\n").unwrap();
+        commit_fixture(root);
+        git(root, &["checkout", "-qb", "alternate"]);
+        for fixture in &LANGUAGES {
+            fixture.write_definition(root, fixture.primary, 1);
+        }
+        commit_fixture(root);
+        git(root, &["checkout", "-q", "main"]);
+
+        let initial = semantic_snapshot(root, inc_home.path());
+        assert!(initial.iter().any(|row| row.starts_with("[\"edge\",")));
+        let mut branch = "main";
+        let mut history = Vec::new();
+        let mut next_checkout = 1 + rng.pick(4);
+        for step in 0..20 {
+            let action = if step == next_checkout {
+                next_checkout += 2 + rng.pick(4);
+                commit_fixture(root);
+                branch = if branch == "main" { "alternate" } else { "main" };
+                git(root, &["checkout", "-q", branch]);
+                format!("checkout {branch}")
+            } else {
+                let fixture = &LANGUAGES[rng.pick(LANGUAGES.len())];
+                let dir = root.join(fixture.dir);
+                let (name, other) = if dir.join(fixture.renamed).exists() {
+                    (fixture.renamed, fixture.primary)
+                } else {
+                    (fixture.primary, fixture.renamed)
+                };
+                let action = match (dir.join(name).exists(), rng.pick(3)) {
+                    (true, 0) => {
+                        std::fs::rename(dir.join(name), dir.join(other)).unwrap();
+                        format!("rename {name} to {other}")
+                    }
+                    (true, 1) => {
+                        std::fs::remove_file(dir.join(name)).unwrap();
+                        format!("delete {name}")
+                    }
+                    _ => {
+                        let current = std::fs::read(dir.join(name)).ok();
+                        // Different sizes make these edits detectable even with coarse file timestamps.
+                        let choices: Vec<_> = (0..fixture.definitions.len())
+                            .filter(|&i| current.as_ref().is_none_or(|bytes| bytes.len() != fixture.definitions[i].len()))
+                            .collect();
+                        let variant = choices[rng.pick(choices.len())];
+                        fixture.write_definition(root, name, variant);
+                        format!("write {name} variant {variant}")
+                    }
+                };
+                format!("{}/{branch}: {action}", fixture.dir)
+            };
+            history.push(action);
+            let inc = semantic_snapshot(root, inc_home.path());
+            let full_home = tempfile::tempdir().unwrap();
+            let full = semantic_snapshot(root, full_home.path());
+            if inc != full {
+                let only_inc = snapshot_difference(&inc, &full);
+                let only_full = snapshot_difference(&full, &inc);
+                panic!("seed {seed}, step {step}, operations {history:#?}\nincremental only: {only_inc:#?}\nfull only: {only_full:#?}");
+            }
+        }
+        set_home(inc_home.path());
+    }
+}
