@@ -570,6 +570,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 34;",
         )?;
     }
+    if v < 35 {
+        add_column(c, "ts_file", "rust_traits", "TEXT")?;
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'rust';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'reindex:' || project_id, 1 FROM ts_file WHERE lang = 'rust';
+             PRAGMA user_version = 35;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;

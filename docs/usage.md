@@ -97,7 +97,7 @@ can search the checked-out files. A separately registered worktree has its own
 ```
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
-fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
+fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
 fox check [--project P] [--no-fresh]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
@@ -124,6 +124,12 @@ fox daemon status|stop
 foxd [--version]
 fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 ```
+
+For a Rust trait, run `fox code module::Trait --rel implementors` or call
+`fox_graph` with `rel=implementors`. Each row shows the impl header and source
+range. An exact trait path or a fresh rust-analyzer SCIP match earns `certain`.
+Unresolved matching names appear as `guess`. Rust trait method impact includes
+methods defined in the corresponding impl blocks.
 
 Examples, on the fox-db repository itself (Rust, about 100 code files):
 

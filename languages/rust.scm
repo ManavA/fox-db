@@ -26,6 +26,10 @@
         (function_item
             name: (identifier) @name) @definition.method))
 
+(trait_item
+body: (declaration_list
+(function_signature_item
+name: (identifier) @name) @definition.method))
 ; function definitions
 
 (function_item
