@@ -520,3 +520,138 @@ fn a_cached_check_reports_untouched_callers_of_a_removed_definition() {
     assert_eq!(sites(&fresh.missed), ["caller.py:3"], "{}", check::render(&fresh));
     assert_eq!(sites(&cached.missed), sites(&fresh.missed), "{}", check::render(&cached));
 }
+
+#[test]
+#[cfg(unix)]
+fn head_index_is_reused_until_the_commit_or_indexed_sources_change() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def leaf(x):\n    return x\n"), ("caller.py", "from api import leaf\n\nleaf(1)\n")]);
+    let api = repo.path().join("api.py");
+    fs::remove_file(&api).unwrap();
+    let first = run(repo.path());
+
+    let cache_dir = home.path().join("check-head");
+    let entries: Vec<_> = fs::read_dir(&cache_dir).expect("HEAD index cache was not created").map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(entries.len(), 1);
+    let cache = &entries[0];
+    let first_file = fs::File::open(cache).unwrap();
+    let first_inode = first_file.metadata().unwrap().ino();
+    let first_bytes = fs::read(cache).unwrap();
+    assert_eq!(sites(&first.missed), ["caller.py:3"]);
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{first:?}"));
+    assert_eq!(fs::metadata(cache).unwrap().ino(), first_inode);
+    assert_eq!(fs::read(cache).unwrap(), first_bytes);
+
+    git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "Advance HEAD"]);
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{first:?}"));
+    let empty_commit_file = fs::File::open(cache).unwrap();
+    let empty_commit_inode = empty_commit_file.metadata().unwrap().ino();
+    assert_ne!(empty_commit_inode, first_inode);
+
+    git(repo.path(), &["restore", "api.py"]);
+    edit(repo.path(), "caller.py", "leaf(1)", "\nleaf(1)");
+    git(repo.path(), &["commit", "-qam", "Move the caller"]);
+    fs::remove_file(api).unwrap();
+    let after_commit = run(repo.path());
+    let second_file = fs::File::open(cache).unwrap();
+    let second_inode = second_file.metadata().unwrap().ino();
+    assert_ne!(second_inode, empty_commit_inode);
+    assert_eq!(sites(&after_commit.missed), ["caller.py:4"]);
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{after_commit:?}"));
+
+    fs::write(repo.path().join(".git/info/attributes"), "api.py filter=check-head\n").unwrap();
+    git(repo.path(), &["config", "filter.check-head.smudge", "sed 's/def leaf/def twig/'"]);
+    let after_filter = run(repo.path());
+    assert_ne!(fs::metadata(cache).unwrap().ino(), second_inode);
+    assert!(after_filter.missed.is_empty(), "{}", check::render(&after_filter));
+    fs::remove_file(cache).unwrap();
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{after_filter:?}"));
+
+    fs::remove_file(repo.path().join(".git/info/attributes")).unwrap();
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{after_commit:?}"));
+    let restored_file = fs::File::open(cache).unwrap();
+    let restored_inode = restored_file.metadata().unwrap().ino();
+
+    let projects = home.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let c = db::open_rw().unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
+    fs::write(projects.join(format!("{}.toml", p.name)), "skip = [\"api.py\"]\n").unwrap();
+    let after_override = run(repo.path());
+    assert_ne!(fs::metadata(cache).unwrap().ino(), restored_inode);
+    assert!(after_override.missed.is_empty(), "{}", check::render(&after_override));
+    fs::remove_dir_all(cache_dir).unwrap();
+    assert_eq!(format!("{:?}", run(repo.path())), format!("{after_override:?}"));
+}
+
+#[test]
+fn check_rebuilds_an_unusable_head_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def leaf(x):\n    return x\n"), ("caller.py", "from api import leaf\n\nleaf(1)\n")]);
+    fs::remove_file(repo.path().join("api.py")).unwrap();
+    assert_eq!(sites(&run(repo.path()).missed), ["caller.py:3"]);
+
+    let cache = fs::read_dir(home.path().join("check-head")).unwrap().next().unwrap().unwrap().path();
+    for damage in ["UPDATE check_head_cache SET project_id = -1", "DROP TABLE ts_ref"] {
+        let c = rusqlite::Connection::open(&cache).unwrap();
+        c.execute_batch(damage).unwrap();
+        drop(c);
+
+        assert_eq!(sites(&run(repo.path()).missed), ["caller.py:3"], "{damage}");
+    }
+}
+
+#[test]
+fn cached_check_rebuilds_head_index_with_missing_file_table() {
+    let _serial = SERIAL.lock().unwrap();
+    let (home, repo) = setup(&[("api.py", "def leaf(x):\n    return x\n"), ("caller.py", "from api import leaf\n\nleaf(1)\n")]);
+    let mut c = db::open_rw().unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
+    let projects = home.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join(format!("{}.toml", p.name)), "skip = [\"api.py\"]\n").unwrap();
+    fs::remove_file(repo.path().join("api.py")).unwrap();
+    let first = check::run(&mut c, &p, repo.path(), false).unwrap();
+    assert!(first.missed.is_empty(), "{first:?}");
+
+    let cache = fs::read_dir(home.path().join("check-head")).unwrap().next().unwrap().unwrap().path();
+    rusqlite::Connection::open(cache).unwrap().execute_batch("DROP TABLE ts_file").unwrap();
+    let rebuilt = check::run(&mut c, &p, repo.path(), false).unwrap();
+    assert!(rebuilt.missed.is_empty(), "{rebuilt:?}");
+}
+
+#[test]
+fn cached_python_call_is_only_a_guess_after_a_module_can_rebind_it() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_home, repo) = setup(&[
+        ("origin.py", "def target(a):\n    return a\n"),
+        ("caller.py", "import bootstrap\nfrom origin import target\n\ndef caller():\n    return target(1)\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
+    edit(repo.path(), "origin.py", "def target(a):", "def target(a, b=0):");
+    let initial = check::run(&mut c, &p, repo.path(), true).unwrap();
+    assert_eq!(initial.missed.len(), 1, "{initial:?}");
+    fs::write(repo.path().join("bootstrap.py"), "import origin\norigin.target = lambda a: 0\n").unwrap();
+    let cached = check::run(&mut c, &p, repo.path(), false).unwrap();
+    assert!(cached.missed.is_empty(), "{cached:?}");
+}
+
+#[test]
+fn historical_python_call_is_only_a_guess_when_a_module_was_too_large_to_index() {
+    let _serial = SERIAL.lock().unwrap();
+    let bootstrap = format!("import origin\norigin.target = lambda a: 0\n#{}\n", "x".repeat(tsindex::MAX_FILE as usize));
+    let (_home, repo) = setup(&[
+        ("origin.py", "def target(a):\n    return a\n"),
+        ("caller.py", "import bootstrap\nfrom origin import target\n\ndef caller():\n    return target(1)\n"),
+        ("bootstrap.py", &bootstrap),
+    ]);
+    fs::remove_file(repo.path().join("origin.py")).unwrap();
+    for _ in 0..2 {
+        let report = run(repo.path());
+        assert!(report.missed.is_empty(), "{report:?}");
+        assert_eq!(sites(&report.guesses), ["caller.py:5"]);
+    }
+}

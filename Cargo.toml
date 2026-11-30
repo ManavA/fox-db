@@ -12,11 +12,11 @@ libc = "0.2.191"
 notify = "8.2.0"
 rayon = "1.12.0"
 regex = "1.13.1"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["backup", "bundled"] }
 ruzstd = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha2 = { version = "0.10.9", optional = true }
+sha2 = "0.10.9"
 streaming-iterator = "0.1.9"
 tempfile = "3.27.0"
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap"], optional = true }
@@ -52,7 +52,7 @@ tantivy = ["dep:tantivy"]
 # An opt-in vector arm for questions in words (docs/architecture.md#vector-arm): static
 # model2vec embeddings, a flat in-process index, `fox vectors setup` to fetch the model.
 # Not in the default build.
-vectors = ["dep:unicode-normalization", "dep:ureq", "dep:sha2"]
+vectors = ["dep:unicode-normalization", "dep:ureq"]
 
 [lib]
 name = "foxdb"

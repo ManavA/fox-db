@@ -8,7 +8,8 @@
 
 use crate::project::Project;
 use anyhow::{Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -299,37 +300,110 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
     Ok(out)
 }
 
+// Bump the cache version when a change can alter the historical resolver's output.
+const HEAD_INDEX_VERSION: &str = concat!("1:", env!("CARGO_PKG_VERSION"));
+
+fn head_cache_key(head: &str, tree: &Path, files: &[crate::inventory::Entry]) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    for file in files {
+        let bytes = std::fs::read(tree.join(&file.rel))?;
+        hash.update(file.rel.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    Ok(format!("{HEAD_INDEX_VERSION}:{}:{head}:{:x}", crate::db::LATEST, hash.finalize()))
+}
+
+fn open_head_cache(path: &Path, key: &str) -> Option<(Connection, i64)> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let id = c
+        .query_row("SELECT p.id FROM check_head_cache h JOIN project p ON p.id = h.project_id WHERE h.key = ?1", [key], |r| r.get(0))
+        .ok()?;
+    // A check can read file hashes even when the historical lookup finds no target.
+    c.prepare("SELECT project_id, path, hash FROM ts_file LIMIT 0").ok()?;
+    Some((c, id))
+}
+
+fn save_head_cache(c: &Connection, path: &Path, key: &str, id: i64) -> Result<()> {
+    let dir = path.parent().expect("HEAD cache directory");
+    std::fs::create_dir_all(dir)?;
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    c.execute_batch("CREATE TABLE check_head_cache(key TEXT PRIMARY KEY, project_id INTEGER NOT NULL)")?;
+    c.execute("INSERT INTO check_head_cache VALUES (?1, ?2)", rusqlite::params![key, id])?;
+    c.backup(rusqlite::MAIN_DB, file.path(), None)?;
+    // Readers see a complete database even when checks for different commits overlap.
+    file.persist(path)?;
+    Ok(())
+}
+
 // Use the ordinary resolver on HEAD so a rename or deletion has the same evidence on later runs.
-fn head_index(root: &Path, head: &str, project_name: &str) -> Result<(tempfile::TempDir, Connection, Project)> {
+fn historical_sites(
+    p: &Project,
+    head: &str,
+    diff: &BTreeMap<String, FileDiff>,
+    removed: &[(String, String, i64)],
+) -> Result<(Connection, i64, Sites)> {
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     std::fs::create_dir(&tree)?;
     let mut git = Command::new("git");
-    git.arg("-C").arg(root).args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
-    git_output(Command::new("git").arg("-C").arg(root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
+    git.arg("-C").arg(&p.root).args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
+    git_output(Command::new("git").arg("-C").arg(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
     git_output(git.args(["checkout-index", "--all", "--prefix", &format!("{}/", tree.display())]))?;
+
+    let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));
+    let mut files = crate::inventory::walk(&tree, &overrides, None).entries;
+    let oversized_python = files.iter().any(|entry| {
+        entry.rel.ends_with(".py")
+            && entry.size > crate::tsindex::MAX_FILE
+            && crate::tiers::classify_file(&entry.rel, entry.size, &overrides) != crate::tiers::Tier::Skip
+    });
+    files.retain(|entry| {
+        crate::tsindex::is_indexable(&entry.rel, entry.size)
+            && crate::tiers::classify_file(&entry.rel, entry.size, &overrides) == crate::tiers::Tier::Code
+    });
+    files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+    // Hash the actual checkout rather than the Git blobs: filters and ignore rules can change
+    // what the resolver sees even when the commit is unchanged.
+    let key = head_cache_key(head, &tree, &files).ok();
+    let cache_path = crate::db::home().join("check-head").join(format!("{}.db", p.id));
+    if let Some(key) = &key
+        && let Some((c, id)) = open_head_cache(&cache_path, key)
+        && let Ok(mut sites) = collect_sites(&c, id, &p.root, diff, removed, true, head)
+    {
+        if oversized_python {
+            sites.downgrade_python();
+        }
+        return Ok((c, id, sites));
+    }
+
     let mut c = Connection::open_in_memory()?;
     crate::db::migrate(&c)?;
-    let p = crate::project::ensure(&c, &crate::project::locate(&tree))?;
-    let overrides = std::sync::Arc::new(crate::inventory::overrides_for(project_name));
+    let at_head = crate::project::ensure(&c, &crate::project::locate(&tree))?;
     {
         let tx = c.transaction()?;
         let mut add = tx.prepare(
             "INSERT INTO node(project_id,kind,key,name,path,size,mtime,tier,source,updated_at)
              VALUES (?1,'file',?2,?2,?2,?3,?4,3,'filesystem',0)",
         )?;
-        for entry in crate::inventory::walk(&tree, &overrides, None).entries {
-            if crate::lang::for_path(&entry.rel).is_some()
-                && crate::tiers::classify_file(&entry.rel, entry.size, &overrides) == crate::tiers::Tier::Code
-            {
-                add.execute(rusqlite::params![p.id, entry.rel, entry.size as i64, entry.mtime])?;
-            }
+        for entry in &files {
+            add.execute(rusqlite::params![at_head.id, entry.rel, entry.size as i64, entry.mtime])?;
         }
         drop(add);
         tx.commit()?;
     }
-    crate::tsindex::index_project(&mut c, &p)?;
-    Ok((dir, c, p))
+    let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
+    let mut sites = collect_sites(&c, at_head.id, &p.root, diff, removed, true, head)?;
+    if oversized_python || indexed.parsed != files.len() {
+        sites.downgrade_python();
+    }
+    if let Some(key) = &key
+        && indexed.parsed == files.len()
+    {
+        let _ = save_head_cache(&c, &cache_path, key, at_head.id);
+    }
+    Ok((c, at_head.id, sites))
 }
 
 fn index(c: &mut Connection, p: &Project) -> Result<()> {
@@ -404,9 +478,26 @@ struct Sites {
     guesses: BTreeMap<(String, i64), Site>,
 }
 
+impl Sites {
+    fn downgrade_python(&mut self) {
+        self.certain.retain(|key, (site, hit)| {
+            if !site.path.ends_with(".py") {
+                return true;
+            }
+            if !*hit {
+                let guess = self.guesses.entry(key.clone()).or_insert_with(|| Site { amb: 1, ..site.clone() });
+                for target in site.target.split(", ") {
+                    guess.add_target(target);
+                }
+            }
+            false
+        });
+    }
+}
+
 fn collect_sites(
     c: &Connection,
-    p: &Project,
+    project_id: i64,
     root: &Path,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
@@ -421,7 +512,7 @@ fn collect_sites(
     )?;
     for (path, key, line) in defs {
         let name = key.rsplit('.').next().unwrap_or(key);
-        let ids = q.query_map(rusqlite::params![p.id, path, line], |r| {
+        let ids = q.query_map(rusqlite::params![project_id, path, line], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?))
         })?;
         for id in ids {
@@ -445,7 +536,7 @@ fn collect_sites(
     let mut hashes = HashMap::new();
     let mut same_line =
         c.prepare("SELECT count(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND kind = 'call' AND name = ?4")?;
-    let rows = q.query_map([p.id], |r| {
+    let rows = q.query_map([project_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
@@ -462,7 +553,7 @@ fn collect_sites(
     for row in rows {
         let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash) = row?;
         let target = targets[&dst];
-        if historical && same_line.query_row(rusqlite::params![p.id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
+        if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
             continue;
         }
         let file = files.get(&path);
@@ -528,10 +619,12 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
     if fresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p, &p.root, &files, &defs.current, false, head)?;
+    let mut sites = collect_sites(c, p.id, &p.root, &files, &defs.current, false, head)?;
+    if sites.certain.keys().any(|(path, _)| path.ends_with(".py")) && !crate::account::python_proof_current(c, p) {
+        sites.downgrade_python();
+    }
     if !defs.removed.is_empty() {
-        let (_scratch, baseline, at_head) = head_index(&p.root, head, &p.name)?;
-        let old_sites = collect_sites(&baseline, &at_head, &p.root, &files, &defs.removed, true, head)?;
+        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &files, &defs.removed)?;
         let mut live_calls = c.prepare(
             "SELECT r.name, r.dst, f.hash, d.path, d.line, d.name, json_extract(d.meta,'$.parent'), t.hash FROM ts_ref r
              JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
@@ -554,7 +647,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
             for (path, name, line) in &defs.removed {
                 let short = name.rsplit('.').next().unwrap_or(name);
                 if !alternate.query_row(rusqlite::params![p.id, short, path], |r| r.get::<_, bool>(0))?
-                    && let Ok(hash) = head_hash.query_row(rusqlite::params![at_head.id, path], |r| r.get::<_, String>(0))
+                    && let Ok(hash) = head_hash.query_row(rusqlite::params![head_project_id, path], |r| r.get::<_, String>(0))
                 {
                     removed.insert((path.as_str(), name.as_str(), *line), hash);
                 }

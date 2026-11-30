@@ -2281,6 +2281,10 @@ pub fn split_words(text: &str) -> String {
     out
 }
 
+pub(crate) fn is_indexable(path: &str, size: u64) -> bool {
+    lang::for_path(path).is_some() && size <= MAX_FILE && !crate::tiers::is_denied_path(path)
+}
+
 /// Incrementally (re)index the project's code files from the inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     index_project_with(c, p, None)
@@ -2313,11 +2317,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         for path in paths {
             v.extend(q.query_map(params![p.id, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten());
         }
-        v.into_iter()
-            .filter(|(path, size, _): &(String, i64, i64)| {
-                lang::for_path(path).is_some() && (*size as u64) <= MAX_FILE && !crate::tiers::is_denied_path(path)
-            })
-            .collect()
+        v.into_iter().filter(|(path, size, _): &(String, i64, i64)| is_indexable(path, *size as u64)).collect()
     } else {
         let mut q = c.prepare(
             "SELECT f.path, COALESCE(f.size,0), COALESCE(f.mtime,0) FROM node f WHERE f.project_id = ?1 AND f.kind = 'file' AND f.tier >= 2
@@ -2325,9 +2325,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         )?;
         q.query_map([p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .flatten()
-            .filter(|(path, size, _): &(String, i64, i64)| {
-                lang::for_path(path).is_some() && (*size as u64) <= MAX_FILE && !crate::tiers::is_denied_path(path)
-            })
+            .filter(|(path, size, _): &(String, i64, i64)| is_indexable(path, *size as u64))
             .collect()
     };
     // Path order, not the directory listing's: new definitions get ids in that order, and ids
