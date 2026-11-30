@@ -168,17 +168,33 @@ fn automatic_index_uses_linked_checkout() {
 #[test]
 fn automatic_index_refuses_a_registered_huge_root_under_another_home() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("former-home");
-    let home = temp.path().join("home");
-    let store = temp.path().join("store");
+    assert_automatic_index_refuses_registered_huge_root(temp.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_index_refuses_a_registered_huge_root_through_a_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    assert_automatic_index_refuses_registered_huge_root(&alias);
+}
+
+fn assert_automatic_index_refuses_registered_huge_root(parent: &Path) {
+    let root = parent.join("former-home");
+    let home = parent.join("home");
+    let store = parent.join("store");
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(&home).unwrap();
     std::fs::write(root.join("main.rs"), "fn home_leaf() {}\n").unwrap();
     assert!(!call(&root, &root, &store, "fox_find", json!({"q": "home_leaf", "project": "all"})).0);
     let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    let registered_root = root.canonicalize().unwrap();
     c.execute(
         "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES (?1, ?2, ?2, 'huge', 0)",
-        ["former-home", root.to_str().unwrap()],
+        ["former-home", registered_root.to_str().unwrap()],
     )
     .unwrap();
     let (error, answer) = call(&root, &home, &store, "fox_find", json!({"q": "home_leaf"}));
