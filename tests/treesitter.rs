@@ -3795,6 +3795,28 @@ fn python_caller_proofs_exclude_dynamic_namespace_writes() {
 }
 
 #[test]
+fn python_caller_proofs_exclude_frame_namespace_writes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[(
+        "origin.py",
+        "from sys import _getframe\n\ndef target():\n    pass\n\n_getframe().f_globals['target'] = lambda: None\n\ndef run():\n    target()\n",
+    )]);
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_caller_proofs_exclude_source_encoding_that_changes_the_parse() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[(
+        "origin.py",
+        "# coding: unicode_escape\ndef target():\n    pass\n# \\ntarget = lambda: None\n\ndef run():\n    target()\n",
+    )]);
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
 fn python_caller_proofs_exclude_module_and_import_hook_mutation() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let origin = "def target():\n    pass\n";
@@ -3805,6 +3827,31 @@ fn python_caller_proofs_exclude_module_and_import_hook_mutation() {
         let out = fox_code(&p, &c_sym_kind(&p, "origin.py", "target", "function"), "callers", 4000);
         assert_eq!(certain_calls(&out), 0, "{out}");
     }
+}
+
+#[test]
+fn python_caller_proofs_exclude_package_search_path_mutation() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("pkg/__init__.py", "__path__ = ['alternate']\n"),
+        ("pkg/child.py", "def target():\n    pass\n"),
+        ("alternate/child.py", "def target():\n    return 1\n"),
+        ("app.py", "from pkg.child import target\ntarget()\n"),
+    ]);
+    let out = fox_code(&p, &c_sym_kind(&p, "pkg/child.py", "target", "function"), "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_caller_proofs_exclude_search_path_mutation_through_os_sys() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("origin.py", "def target():\n    pass\n"),
+        ("alternate/origin.py", "def target():\n    return 1\n"),
+        ("app.py", "import os\nos.sys.path.insert(0, 'alternate')\nfrom origin import target\ntarget()\n"),
+    ]);
+    let out = fox_code(&p, &c_sym_kind(&p, "origin.py", "target", "function"), "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
 }
 
 #[test]

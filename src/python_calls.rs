@@ -40,6 +40,30 @@ fn word(name: &str) -> bool {
     !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn utf8_source(src: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(src) else { return false };
+    // Python's encoding cookie can make the interpreter see different tokens in ASCII bytes.
+    let lines = text.trim_start_matches('\u{feff}').lines().flat_map(|line| line.split('\r'));
+    for line in lines.take(2) {
+        let line = line.trim_start_matches([' ', '\t', '\x0c']);
+        if !line.starts_with('#') {
+            if !line.is_empty() {
+                break;
+            }
+            continue;
+        }
+        for (i, marker) in line.match_indices("coding") {
+            let Some(codec) = line[i + marker.len()..].strip_prefix([':', '=']) else { continue };
+            let codec = codec.trim_start_matches([' ', '\t']);
+            let name = codec.split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c)).next().unwrap_or("");
+            if !name.is_empty() {
+                return name.eq_ignore_ascii_case("utf-8") || name.eq_ignore_ascii_case("utf8") || name.eq_ignore_ascii_case("utf_8");
+            }
+        }
+    }
+    true
+}
+
 fn opens_scope(kind: &str) -> bool {
     matches!(
         kind,
@@ -111,7 +135,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
     let mut path_receivers = HashSet::new();
     let mut escaped_names = HashSet::new();
     let tracks_sys = src.windows(3).any(|token| token == b"sys");
-    let mut blocked = root.has_error() || std::str::from_utf8(src).is_err();
+    let mut blocked = root.has_error() || !utf8_source(src);
     // An unreadable or invalid AST cannot rule out a write in this file.
     if blocked {
         writes.insert(UNKNOWN_WRITE.to_string());
@@ -158,7 +182,8 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
             match name {
                 "globals" | "locals" => blocked = true,
                 "__dict__" | "__globals__" | "__builtins__" | "__code__" | "__prepare__" | "__import__" | "__setattr__" | "__delattr__"
-                | "exec" | "eval" | "getattr" | "setattr" | "delattr" | "vars" | "monkeypatch" | "patch" | "reload" => {
+                | "__path__" | "f_globals" | "f_builtins" | "f_locals" | "exec" | "eval" | "getattr" | "setattr" | "delattr" | "vars"
+                | "monkeypatch" | "patch" | "reload" => {
                     writes.insert(UNKNOWN_WRITE.to_string());
                 }
                 "modules" | "path" | "meta_path" | "path_hooks" | "path_importer_cache"
@@ -177,7 +202,8 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 escaped_names.insert(name);
             }
             if parent.kind() == "attribute" && field(parent, "attribute", node) {
-                if matches!(name, "modules" | "meta_path" | "path_hooks" | "path_importer_cache") {
+                // Other modules can expose the sys namespace as an attribute, as os.sys does.
+                if matches!(name, "sys" | "modules" | "meta_path" | "path_hooks" | "path_importer_cache") {
                     writes.insert(UNKNOWN_WRITE.to_string());
                 }
                 if name == "path"

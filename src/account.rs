@@ -625,12 +625,12 @@ pub(crate) fn python_proof_current(c: &Connection, p: &Project) -> bool {
     }
     let unindexed = c
         .prepare_cached(
-            "SELECT 1 FROM node n WHERE n.project_id = ?1 AND n.kind = 'file' AND n.tier >= 2
+            "SELECT 1 FROM node n WHERE n.project_id = ?1 AND n.kind = 'file' AND (n.tier >= 2 OR n.size > ?2)
          AND n.path GLOB '*.py' AND NOT EXISTS (
              SELECT 1 FROM ts_file f WHERE f.project_id = n.project_id AND f.path = n.path
          ) LIMIT 1",
         )
-        .and_then(|mut q| q.exists([p.id]));
+        .and_then(|mut q| q.exists(rusqlite::params![p.id, crate::tsindex::MAX_FILE as i64]));
     if !matches!(unindexed, Ok(false)) {
         return false;
     }
