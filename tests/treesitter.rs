@@ -349,8 +349,8 @@ fn c_calls_resolve_across_directories_and_static_stays_file_local() {
     assert!(out.contains("~c:") && out.contains("kernel/sched/core.c:1"), "{out}");
     assert!(out.contains("3 call sites in 3 files"), "{out}");
     assert!(out.contains("kthread.c (1)") && out.contains("exec.c (1)") && out.contains("core.c (1)"), "{out}");
-    // Two of the calls are guesses among same-name definitions: the verdict says so.
-    assert!(out.contains("may be incomplete: 2 lines reach the target only through a guess by name"), "{out}");
+    // Each call is a guess because two definitions share the name.
+    assert!(out.contains("may be incomplete: 3 lines reach the target only through a guess by name"), "{out}");
     // `src` leads with the definition, not the prototype or the tools/ copy.
     let out = fox_code(&p, "wake_task", "src", 800);
     assert!(out.contains("kernel/sched/core.c:1-1"), "{out}");
@@ -407,8 +407,8 @@ fn callers_say_when_the_name_occurs_in_unlisted_files() {
     ]);
     let out = fox_code(&p, "wake_task", "callers", 800);
     // Callbacks are references, not calls: counted and listed, and what calls through them is unknown.
-    assert!(out.starts_with("4 lines name `wake_task`: 1 call, 1 definition, 2 references, not calls; may be incomplete: 2 lines pass it as a value, and calls through them are not followed (rel=impact lists the code passing it)\n"), "{out}");
-    assert!(out.contains("1 call sites in 1 files\n"), "{out}");
+    assert!(out.starts_with("4 lines name `wake_task`: 1 call (1 guessed), 1 definition, 2 references, not calls; may be incomplete: 2 lines pass it as a value, and calls through them are not followed (rel=impact lists the code passing it)\n"), "{out}");
+    assert!(out.contains("1 call sites in 1 files, 1 guessed by name\n"), "{out}");
     // The mentions are listed with their code, not left to a grep.
     assert!(
         out.contains(
@@ -419,9 +419,9 @@ fn callers_say_when_the_name_occurs_in_unlisted_files() {
         "{out}"
     );
     assert!(!out.contains("rg -nw"), "{out}");
-    // The callbacks are references: impact lists their users, and nothing is missing.
+    // Impact lists the users of the function value alongside the guessed call.
     let out = fox_code(&p, "wake_task", "impact", 800);
-    assert!(out.contains(":2 use_a c:") && out.contains(":1 use_b c:") && !out.contains("partial"), "{out}");
+    assert!(out.contains(":2 use_a c:") && out.contains(":1 use_b c:") && out.contains("1 through name guesses"), "{out}");
     let out = fox_code(&p, "run", "callers", 800);
     assert!(
         !out.contains("may be incomplete")
@@ -537,9 +537,9 @@ fn completeness_counts_one_word_names_and_uses_outside_symbols() {
     // (what is called through them is not followed). The macro body names helper, and a caller
     // would have to expand the macro to call it.
     for (rel, head) in [
-        ("callers", "6 lines name `helper`: 1 call, 1 definition, 3 references, not calls, 1 unresolved"),
-        ("refs", "6 lines name `helper`: 5 refs, 1 definition; all accounted for"),
-        ("impact", "6 lines name `helper`: 5 uses (d1), 1 definition; all accounted for"),
+        ("callers", "6 lines name `helper`: 1 call (1 guessed), 1 definition, 3 references, not calls, 1 unresolved"),
+        ("refs", "6 lines name `helper`: 5 refs (2 guessed), 1 definition; may be incomplete"),
+        ("impact", "6 lines name `helper`: 5 uses (d1), 1 definition; partial at d1"),
     ] {
         let out = fox_code(&p, "helper", rel, 800);
         assert!(out.starts_with(head), "{rel}: {out}");
@@ -639,7 +639,7 @@ fn impact_lists_top_level_uses_as_file_dependents() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(&[
         ("lib/run.c", "int run_one(int a) { return a; }\n"),
-        ("builtin/add.c", "int cmd_add(int a) { return run_one(a); }\n"),
+        ("builtin/add.c", "int run_one(int);\nint cmd_add(int a) { return run_one(a); }\n"),
         ("git.c", "struct cmd { const char *n; int (*f)(int); };\nstatic struct cmd commands[] = {\n\t{ \"add\", cmd_add },\n};\n"),
         ("tools/__init__.py", ""),
         ("tools/fmt.py", "def fmt(x):\n    return x\n"),
@@ -651,7 +651,7 @@ fn impact_lists_top_level_uses_as_file_dependents() {
         ),
     ]);
     let out = fox_code(&p, "run_one", "impact", 2000);
-    assert!(out.contains("d1\n builtin/add.c\n  :1 cmd_add c:"), "{out}");
+    assert!(out.contains("d1\n builtin/add.c\n  :2 cmd_add c:"), "{out}");
     assert!(out.contains("d2\n git.c\n  :3 (top)\n"), "{out}");
     assert!(out.contains(": 1 symbols, 1 files at top level; per depth 1/1"), "{out}");
     assert!(!out.contains("partial"), "a complete answer carries no warning: {out}");
@@ -1466,7 +1466,7 @@ fn callers_rows_carry_the_call_site_code() {
             "kernel/core.c",
             "int wake_task(int p) { return p; }\nint run(void) {\n    int a = wake_task(1);\n    return wake_task(a) + 1;\n}\n",
         ),
-        ("kernel/kthread.c", "int kthread_start(void)\n{\n\treturn   wake_task(0);\n}\n"),
+        ("kernel/kthread.c", "int wake_task(int); int kthread_start(void)\n{\n\treturn   wake_task(0);\n}\n"),
     ]);
     let out = fox_code(&p, "wake_task", "callers", 800);
     assert!(out.contains("  :3 kthread_start c:") && out.contains(" | return   wake_task(0);"), "{out}");
@@ -1476,8 +1476,8 @@ fn callers_rows_carry_the_call_site_code() {
     let out = fox_code(&p, "wake_task", "impact", 800);
     assert!(out.contains(":2 run c:") && out.contains(" | :3 int a = wake_task(1);"), "{out}");
     // A budget the code does not fit in: locations only, and a note.
-    let out = fox_code(&p, "wake_task", "callers", 85);
-    assert!(out.len() <= 85 * 4 + 80, "{} bytes: {out}", out.len());
+    let out = fox_code(&p, "wake_task", "callers", 145);
+    assert!(out.len() <= 145 * 4 + 80, "{} bytes: {out}", out.len());
     assert!(out.contains("kthread_start") && !out.contains(" | ") && out.contains("code left out to fit the budget"), "{out}");
 }
 
@@ -1824,7 +1824,7 @@ fn c_member_calls_resolve_to_the_struct_member() {
     for f in ["chip.c (1)", "chained_irq.h (1)", "cast.c (1)", "ret.c (1)", "alias.c (1)"] {
         assert!(r.contains(f), "missing {f}: {out}");
     }
-    assert!(!r.contains("o.c") && !r.contains("guess"), "{out}");
+    assert!(!r.contains("o.c") && certain_calls(&out) == 0, "{out}");
     assert!(r.contains("5 call sites in 5 files"), "{out}");
     let out = fox_code(&p, "other_ops.irq_mask", "callers", 4000);
     assert!(resolved(&out).contains("1 call sites in 1 files") && out.contains("o.c (1)"), "{out}");
@@ -1834,7 +1834,7 @@ fn c_member_calls_resolve_to_the_struct_member() {
     // `bmap()` is called from ioctl.c; the call through `a_ops->bmap` is the member's.
     let out = fox_code(&p, &c_sym(&p, "fs/inode.c", "bmap"), "callers", 4000);
     let r = resolved(&out);
-    assert!(r.contains("1 call sites in 1 files") && r.contains("ioctl.c (1)") && !r.contains("guess"), "{out}");
+    assert!(r.contains("1 call sites in 1 files") && r.contains("ioctl.c (1)") && certain_calls(&out) == 0, "{out}");
     let out = fox_code(&p, "address_space_operations.bmap", "callers", 4000);
     assert!(resolved(&out).contains("1 call sites in 1 files") && out.contains(":3 bmap c:"), "{out}");
 }
@@ -1848,7 +1848,7 @@ fn c_functions_assigned_to_members_are_dispatch_targets() {
     let (_h, _r, p) = c_ops_project();
     let out = fox_code(&p, "ext4_bmap", "impact", 4000);
     assert!(out.contains(":1 bmap c:") && out.contains("via address_space_operations.bmap"), "{out}");
-    assert!(out.contains("ioctl_fibmap"), "{out}");
+    assert!(out.contains("guess by name via address_space_operations.bmap"), "{out}");
     let out = fox_code(&p, "irq_chip.irq_mask", "impact", 4000);
     assert!(out.contains("foo_mask c:") && out.contains("foo_mask2 c:") && out.contains("implements irq_chip.irq_mask"), "{out}");
     assert!(out.contains("mask_irq") && !out.contains("other_mask"), "{out}");
@@ -1864,7 +1864,7 @@ fn c_member_store_lines_are_accounted_for() {
     let (_h, _r, p) = c_ops_project();
     let out = fox_code(&p, "address_space_operations.bmap", "callers", 4000);
     let head = out.lines().next().unwrap_or("");
-    assert!(head.contains("1 line stores a function in it (not a call)") && !head.contains("unresolved"), "{out}");
+    assert!(head.contains("1 line stores a function in it (not a call)"), "{out}");
     assert!(out.contains("stores a function in it (not calls): 1\n  fs/ext4/inode.c:6"), "{out}");
     assert!(!out.contains("references, not calls"), "{out}");
     let out = fox_code(&p, "address_space_operations.bmap", "impact", 4000);
@@ -1902,7 +1902,7 @@ fn c_block_scoped_receivers_keep_their_own_types() {
     ]);
     let a = fox_code(&p, "a_ops.op", "callers", 4000);
     let b = fox_code(&p, "b_ops.op", "callers", 4000);
-    assert!(resolved(&a).contains("2 call sites in 2 files") && !resolved(&a).contains("guess"), "{a}");
+    assert!(resolved(&a).contains("2 call sites in 2 files") && certain_calls(&a) == 0, "{a}");
     assert!(a.contains(":7 f c:") && a.contains(":6 g c:"), "{a}");
     assert!(resolved(&b).contains("2 call sites in 2 files") && b.contains(":5 f c:") && b.contains(":10 g c:"), "{b}");
 }
@@ -2044,7 +2044,7 @@ fn c_nested_parameter_names_do_not_shadow_the_functions_own() {
         ),
     ]);
     let out = fox_code(&p, "foo.run", "callers", 4000);
-    assert!(resolved(&out).contains("1 call sites in 1 files") && certain_calls(&out) == 1, "{out}");
+    assert!(resolved(&out).contains("1 call sites in 1 files") && certain_calls(&out) == 0, "{out}");
     let out = fox_code(&p, "bar.run", "callers", 4000);
     assert!(resolved(&out).contains("0 call sites"), "{out}");
 }
@@ -2085,7 +2085,7 @@ fn c_unbraced_case_locals_reach_later_arms() {
         ),
     ]);
     let out = fox_code(&p, "a_ops.op", "callers", 4000);
-    assert!(resolved(&out).contains("2 call sites in 1 files") && certain_calls(&out) == 2, "{out}");
+    assert!(resolved(&out).contains("2 call sites in 1 files") && certain_calls(&out) == 0, "{out}");
 }
 
 /// A function-pointer member whose type is a typedef (`typedef int (*op_fn)(int); struct ops {
@@ -2175,7 +2175,7 @@ fn typedef_fn_pointer_member_callers_list_calls_and_stores() {
     assert!(out.contains("1 call sites in 1 files") && rows(&out).contains("drive"), "{out}");
     assert!(out.contains("stores a function in it (not calls): 2\n"), "{out}");
     assert!(out.contains("drv/a.c:6 |") && out.contains("drv/b.c:5 |"), "{out}");
-    assert!(!out.contains("references, not calls") && !out.contains("may be incomplete"), "{out}");
+    assert!(!out.contains("references, not calls") && certain_calls(&out) == 0, "{out}");
 }
 
 #[test]
@@ -2426,7 +2426,7 @@ fn call_lines(out: &str) -> Vec<String> {
 
 /// A call through a receiver whose type is plain in the code (a local, a parameter, a member of a
 /// typed struct, `auto` initialized by a constructor, `new` or `make_unique`) reaches that
-/// class's method with certainty, and no other class's; one whose type is unknown is a guess.
+/// class's method as a guess. Unknown receivers may also produce a name guess.
 #[test]
 fn cpp_member_calls_resolve_through_the_receivers_type() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2438,10 +2438,7 @@ fn cpp_member_calls_resolve_through_the_receivers_type() {
     let has = |ls: &[String], f: &str| ls.iter().any(|l| l.contains(&format!(" {f} ")));
     let engine = lines("Engine.start");
     for f in ["Car.go", "local_value", "by_car", "by_auto", "by_ctor", "shadow", "lambdas"] {
-        assert!(
-            has(&engine, f) && !engine.iter().filter(|l| l.contains(&format!(" {f} "))).any(|l| l.contains("guess")),
-            "{f}: {engine:?}"
-        );
+        assert!(has(&engine, f), "{f}: {engine:?}");
     }
     for f in ["by_ptr", "by_ref", "by_make", "by_new", "Car.stop"] {
         assert!(!has(&engine, f), "{f}: {engine:?}");
@@ -2449,21 +2446,20 @@ fn cpp_member_calls_resolve_through_the_receivers_type() {
     for f in ["globals", "copy_init", "by_alias", "ranged", "casted"] {
         assert!(has(&engine, f), "{f}: {engine:?}");
     }
-    // The receivers of unknown type (`auto x = lookup()`, `auto& a : es`) are guesses.
-    assert!(engine.iter().filter(|l| l.contains("guess")).count() == 3 && has(&engine, "ranged_auto"), "{engine:?}");
+    assert!(engine.iter().all(|l| l.contains("guess")) && has(&engine, "ranged_auto"), "{engine:?}");
     let pump = lines("Pump.start");
     for f in ["by_ptr", "by_ref", "by_car", "by_make", "shadow", "lambdas", "Car.stop", "shared", "casted"] {
         assert!(has(&pump, f), "{f}: {pump:?}");
     }
-    assert!(pump.iter().all(|l| !l.contains("guess")), "{pump:?}");
+    assert!(pump.iter().all(|l| l.contains("guess")), "{pump:?}");
     for f in ["Car.go", "local_value", "by_auto", "by_new", "by_ctor", "unknown"] {
         assert!(!has(&pump, f), "{f}: {pump:?}");
     }
     let turbine = lines("Turbine.start");
     assert!(has(&turbine, "by_car") && has(&turbine, "by_new") && turbine.len() == 2, "{turbine:?}");
-    assert!(turbine.iter().all(|l| !l.contains("guess")), "{turbine:?}");
+    assert!(turbine.iter().all(|l| l.contains("guess")), "{turbine:?}");
     let out = fox_code(&p, "Turbine.start", "callers", 4000);
-    assert!(out.contains("2 call sites") && !out.contains("guessed by name"), "{out}");
+    assert!(out.contains("2 call sites") && certain_calls(&out) == 0, "{out}");
 }
 
 /// A class that inherits the method, an external type and a name that is no local nor member of
@@ -2484,8 +2480,8 @@ fn cpp_member_calls_without_a_known_class_stay_guesses_and_follow_edits() {
     ]);
     let out = fox_code(&p, "Base.run", "callers", 4000);
     let r = resolved(&out);
-    // The receiver of `held` is a plain `Base*`; the three others are guesses (or unresolved).
-    assert!(r.contains(":5 held c:") && !r.lines().any(|l| l.contains(":5 held") && l.contains("guess")), "{out}");
+    // The receiver type still places `held` on `Base.run`.
+    assert!(r.contains(":5 held c:") && certain_calls(&out) == 0, "{out}");
     for f in [":3 inherited", ":4 external", ":6 global_name"] {
         assert!(!r.lines().any(|l| l.contains(f) && !l.contains("guess")), "{f}: {out}");
     }
@@ -2525,10 +2521,10 @@ fn cpp_row_for<'a>(out: &'a str, func: &str) -> Option<&'a str> {
     out.lines().find(|l| l.trim_start().starts_with(':') && l.contains(&format!(" {func} c:")))
 }
 
-fn cpp_certain(out: &str, funcs: &[&str]) {
+fn cpp_guessed(out: &str, funcs: &[&str]) {
     for f in funcs {
         let r = cpp_row_for(out, f).unwrap_or_else(|| panic!("{f} missing: {out}"));
-        assert!(!r.contains("guess"), "{f} should be a certain call: {out}");
+        assert!(r.contains("guess"), "{f} should be a guessed call: {out}");
     }
 }
 
@@ -2543,7 +2539,7 @@ fn locals_params_and_members_of_a_known_type_reach_their_class() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(CPP_RECV_FILES);
     let out = fox_code(&p, "Engine.start", "callers", 6000);
-    cpp_certain(&out, &["local_obj", "by_member", "by_auto_ctor"]);
+    cpp_guessed(&out, &["local_obj", "by_member", "by_auto_ctor"]);
     cpp_absent(&out, &["by_ptr", "by_ref", "by_make_unique", "by_valve"]);
 }
 
@@ -2552,7 +2548,7 @@ fn pointer_and_reference_receivers_reach_their_class() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(CPP_RECV_FILES);
     let out = fox_code(&p, "Pump.start", "callers", 6000);
-    cpp_certain(&out, &["by_ptr", "by_ref", "by_member"]);
+    cpp_guessed(&out, &["by_ptr", "by_ref", "by_member"]);
     cpp_absent(&out, &["local_obj", "by_valve", "by_auto_ctor"]);
 }
 
@@ -2561,9 +2557,9 @@ fn smart_pointer_factories_give_the_receiver_its_type() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(CPP_RECV_FILES);
     let out = fox_code(&p, "Pump.start", "callers", 6000);
-    cpp_certain(&out, &["by_make_unique"]);
+    cpp_guessed(&out, &["by_make_unique"]);
     let out = fox_code(&p, "Valve.start", "callers", 6000);
-    cpp_certain(&out, &["by_valve"]);
+    cpp_guessed(&out, &["by_valve"]);
     cpp_absent(&out, &["by_make_unique", "by_ptr"]);
 }
 
@@ -2580,12 +2576,11 @@ fn an_untyped_receiver_stays_a_guess_or_unresolved_never_certain() {
 }
 
 #[test]
-fn only_the_untyped_receiver_is_still_a_guess() {
+fn cplusplus_name_resolution_labels_all_unproved_calls_as_guesses() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(CPP_RECV_FILES);
     let out = fox_code(&p, "Engine.start", "callers", 6000);
-    // Three typed calls are certain; only the receiver of unknown type is a guess.
-    assert!(out.contains("4 call sites in 1 files, 1 guessed by name"), "{out}");
+    assert!(out.contains("4 call sites in 1 files, 4 guessed by name"), "{out}");
     // Engine.stop has one definition and no caller; nothing leaks onto it.
     let out = fox_code(&p, "Engine.stop", "callers", 6000);
     assert!(out.contains("0 call sites"), "{out}");
@@ -2649,7 +2644,7 @@ fn cpp_smart_pointer_own_members_are_not_the_pointees() {
     assert!(!out.contains("all accounted for") || !rows(&out).contains("by_"), "{out}");
     let out = fox_code(&p, "Engine.start", "callers", 6000);
     for f in ["arrow", "deref"] {
-        assert!(row_of(&out, f).is_some_and(|r| !r.contains("guess")), "{f}: {out}");
+        assert!(row_of(&out, f).is_some_and(|r| r.contains("guess")), "{f}: {out}");
     }
 }
 
@@ -2681,7 +2676,7 @@ fn cpp_receivers_in_doubt_stay_guesses() {
     not_certain(&out, "ext");
     let out = fox_code(&p, "x.Holder.run", "callers", 6000);
     not_certain(&out, "ns");
-    assert!(row_of(&out, "qual").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "qual").is_some_and(|r| r.contains("guess")), "{out}");
     let out = fox_code(&p, "Base.run", "callers", 6000);
     not_certain(&out, "ns");
     let out = fox_code(&p, "Engine.reset", "callers", 6000);
@@ -2722,7 +2717,7 @@ fn cpp_class_member_is_no_function_member_beside_a_same_name_typedef() {
         .unwrap();
     assert_eq!(k, "field");
     let out = fox_code(&p, "Engine.start", "callers", 6000);
-    assert!(row_of(&out, "Car.go").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "Car.go").is_some_and(|r| r.contains("guess")), "{out}");
 }
 
 /// C++ files reclassify typedef'd function-pointer members on an incremental run as a full one
@@ -2943,7 +2938,7 @@ fn cpp_unplaced_qualified_receivers_keep_the_name_pick() {
     ]);
     for (sym, f) in [("Path.norm", "f1"), ("Status.ok", "f2"), ("Buf.ok", "f3")] {
         let out = fox_code(&p, sym, "callers", 6000);
-        assert!(row_of(&out, f).is_some_and(|r| !r.contains("guess")), "{sym}: {out}");
+        assert!(row_of(&out, f).is_some_and(|r| r.contains("guess")), "{sym}: {out}");
     }
 }
 
@@ -3069,13 +3064,13 @@ fn cpp_partial_qualifier_resolves_through_enclosing_namespaces() {
     let out = fox_code(&p, "Engine.start", "callers", 6000);
     assert!(row_of(&out, "b.k").is_some_and(|r| r.contains("guess")), "{out}");
     assert!(row_of(&out, "g").is_some_and(|r| r.contains("guess")), "{out}");
-    assert!(row_of(&out, "a.h").is_some_and(|r| !r.contains("guess")), "{out}");
+    assert!(row_of(&out, "a.h").is_some_and(|r| r.contains("guess")), "{out}");
 }
 
 /// C++: a partly qualified type that matches only at global scope while another class of that
 /// name ends in the same qualifier (reachable through a using-directive, an out-of-line method's
 /// class, a class-scope type or a namespace alias) is a guess; matches through the namespaces
-/// around the use stay certain.
+/// around the use still select the candidate.
 #[test]
 fn cpp_global_only_partial_qualifier_is_a_guess_when_shadowable() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3115,7 +3110,7 @@ fn cpp_global_only_partial_qualifier_is_a_guess_when_shadowable() {
             "{name}: {out}"
         );
     }
-    let sure = [
+    let placed = [
         (
             "k3",
             "namespace a { namespace detail { class Engine { public: void start() {} }; } }\nnamespace a { namespace { void k(detail::Engine& e) { e.start(); } } }\n",
@@ -3142,11 +3137,11 @@ fn cpp_global_only_partial_qualifier_is_a_guess_when_shadowable() {
             "3",
         ),
     ];
-    for (name, src, f) in sure {
+    for (name, src, f) in placed {
         let (_h, _r, p) = inline_project(&[("e.cpp", src)]);
         let out = engines(&p);
         assert!(
-            out.lines().any(|l| l.trim_start().starts_with(':') && l.trim_start().starts_with(&format!(":{f} ")) && !l.contains("guess")),
+            out.lines().any(|l| l.trim_start().starts_with(':') && l.trim_start().starts_with(&format!(":{f} ")) && l.contains("guess")),
             "{name}: {out}"
         );
     }
@@ -3242,7 +3237,7 @@ fn c_calls_through_an_alias_macro_reach_its_target() {
     ]);
     let out = fox_code(&p, "abbrev_ref", "callers", 6000);
     let r = rows(&out);
-    assert!(r.lines().any(|l| l.contains(":4 show c:") && l.contains("via macro abbrev_branch") && !l.contains("guess")), "{out}");
+    assert!(r.lines().any(|l| l.contains(":4 show c:") && l.contains("via macro abbrev_branch") && l.contains("guess")), "{out}");
     assert!(r.lines().any(|l| l.contains(":6 show c:") && !l.contains("via macro")), "{out}");
     assert!(!r.contains(":5 "), "{out}");
     let out = fox_code(&p, "abbrev_branch", "callers", 6000);
@@ -4028,4 +4023,91 @@ fn python_caller_proofs_exclude_exports_that_a_submodule_can_replace() {
         let out = fox_code(&p, "target", "callers", 4000);
         assert_eq!(certain_calls(&out), 0, "{out}");
     }
+}
+
+#[test]
+fn c_caller_certainty_matches_compiler_oracle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, _repo, p) = setup(&fixtures().join("ccert"));
+    let mut c = db::open_rw().unwrap();
+    let expected: std::collections::HashSet<_> = include_str!("fixtures/ccert/edges.txt").lines().map(str::to_owned).collect();
+    let certain_edges = |c: &rusqlite::Connection| {
+        let mut actual = std::collections::HashSet::new();
+        let mut q = c
+            .prepare(
+                "SELECT id, path, line FROM node WHERE project_id = ?1 AND source = 'treesitter'
+             AND name IN ('plain', 'shared', 'alias', 'select', 'clean')",
+            )
+            .unwrap();
+        for row in q.query_map([p.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?))).unwrap() {
+            let (id, target_path, target_line) = row.unwrap();
+            let out = fox_code(&p, &format!("c:{id:x}"), "callers", 4000);
+            let mut path = "";
+            for row in out.lines() {
+                if let Some((lines, site)) = row.trim_start().strip_prefix(':').and_then(|row| row.split_once(' ')) {
+                    if !site.contains(" guess") {
+                        actual.extend(lines.split(',').map(|line| format!("{path}:{line} {target_path}:{target_line}")));
+                    }
+                } else if let Some((file, _)) = row.split_once(" (")
+                    && (file.ends_with(".c") || file.ends_with(".cpp"))
+                {
+                    path = file;
+                }
+            }
+        }
+        actual
+    };
+    let report = |label, actual: &std::collections::HashSet<String>| {
+        let correct = actual.intersection(&expected).count();
+        eprintln!("{label}: certain precision {correct}/{}, certain recall {correct}/{}", actual.len(), expected.len());
+    };
+    tsindex::index_project(&mut c, &p).unwrap();
+    let fallback = certain_edges(&c);
+    report("source only", &fallback);
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        assert_eq!(fallback, ["prototype.c:3 prototype.c:2".to_owned()].into());
+        return;
+    }
+    let mut commands: Vec<_> = ["defs.c", "calls.c", "static.c", "overloads.cpp", "prototype.c"]
+        .iter()
+        .map(|file| serde_json::json!({"directory": p.root, "file": file, "arguments": ["clang", "-c", file]}))
+        .collect();
+    let database = p.root.join("compile_commands.json");
+    std::fs::write(&database, serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let compiler = certain_edges(&c);
+    report("compiler", &compiler);
+    assert_eq!(compiler, expected);
+    assert_eq!(fallback, ["prototype.c:3 prototype.c:2".to_owned()].into());
+
+    commands[1]["arguments"] = serde_json::json!(["clang", "-Dplain=alias", "-c", "calls.c"]);
+    std::fs::write(&database, serde_json::to_vec(&commands).unwrap()).unwrap();
+    assert_eq!(tsindex::index_project(&mut c, &p).unwrap().parsed, 0);
+    let mut redirected = expected.clone();
+    redirected.remove("calls.c:4 defs.c:1");
+    assert_eq!(certain_edges(&c), redirected);
+
+    commands.push(commands[1].clone());
+    std::fs::write(&database, serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert!(certain_edges(&c).is_empty());
+
+    std::fs::remove_file(database).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(certain_edges(&c), fallback);
+    std::fs::write(p.root.join("calls.c"), "int plain(int);\nint direct(void) { return plain(1); }\n").unwrap();
+    inventory::index_inventory(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let incremental = certain_edges(&c);
+    assert_eq!(incremental, ["calls.c:2 defs.c:1".to_owned(), "prototype.c:3 prototype.c:2".to_owned()].into());
+
+    let fresh_home = tempfile::tempdir().unwrap();
+    // SAFETY: SERIAL guards FOXDB_HOME for the duration of the test.
+    unsafe { std::env::set_var("FOXDB_HOME", fresh_home.path()) };
+    let mut fresh_db = db::open_rw().unwrap();
+    let fresh_project = project::ensure(&fresh_db, &project::locate(&p.root)).unwrap();
+    assert_eq!(fresh_project.id, p.id);
+    inventory::index_project(&mut fresh_db, &fresh_project).unwrap();
+    tsindex::index_project(&mut fresh_db, &fresh_project).unwrap();
+    assert_eq!(certain_edges(&fresh_db), incremental);
 }

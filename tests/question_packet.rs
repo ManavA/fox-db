@@ -73,26 +73,24 @@ fn path_hint_picks_the_definition() {
     ]);
     let out = packet(&p, "List every caller of `helper` (defined at drivers/tty/tty.c:1).", 2000);
     assert!(out.contains("drivers/tty/tty.c:1 | static int helper"), "{out}");
-    assert!(out.contains("tty_open") && !out.contains("do_exec"), "{out}");
+    assert!(out.contains("drivers/tty/tty.c:2 tty_open c:") && !out.contains("fs/exec.c:2 do_exec c:"), "{out}");
 }
 
 #[test]
 fn guess_rows_sit_apart_from_certain_rows() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(&[
-        ("include/linux/sched.h", "struct task;\nint wake_task(struct task *p);\n"),
-        ("kernel/sched/core.c", "int wake_task(struct task *p) { return 1; }\nstatic int pick(void) { return wake_task(0); }\n"),
+        ("kernel/sched/core.c", "int wake_task(int p) { return 1; }\nstatic int pick(void) { return wake_task(0); }\n"),
         ("kernel/kthread.c", "int kthread_start(void) { return wake_task(0); }\n"),
         ("fs/exec.c", "int do_exec(void) { return wake_task(0); }\n"),
-        ("tools/perf/util/wake.c", "int wake_task(void *p) { return 0; }\n"),
     ]);
     let out = packet(&p, "Who calls `wake_task` (defined at kernel/sched/core.c:1)?", 2000);
     let split = out.find("guesses by name").unwrap_or_else(|| panic!("{out}"));
     let (certain, guesses) = out.split_at(split);
-    assert!(!certain.lines().any(|l| l.starts_with("  :") && l.contains(" guess 1 of ")), "{out}");
+    assert!(!certain.lines().any(|l| l.starts_with("  :") && l.contains(" guess by name")), "{out}");
     assert!(certain.contains(" pick c:"), "{out}");
     assert!(guesses.contains("kernel/kthread.c:1 kthread_start") && guesses.contains("fs/exec.c:1 do_exec"), "{out}");
-    assert!(guesses.contains("guess 1 of 2"), "{out}");
+    assert!(guesses.contains("guess by name"), "{out}");
     assert!(!certain.contains(" exec.c (1)") && !certain.contains("\nd2\n"), "{out}");
     assert!(out.contains("may be incomplete"), "{out}");
 }

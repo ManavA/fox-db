@@ -315,8 +315,9 @@ fn sites(
             None if js => spelling,
             None => name.to_string(),
         };
+        let split_confidence = js || crate::ccalls::applies(&path);
         let e = by.entry(path).or_default();
-        match e.iter_mut().find(|(w, _, a, n)| *w == who && (!js || (*a > 0) == (amb > 0) && *n == named)) {
+        match e.iter_mut().find(|(w, _, a, n)| *w == who && (!split_confidence || (*a > 0) == (amb > 0) && *n == named)) {
             Some((_, ls, a, _)) => {
                 ls.push(line);
                 *a = (*a).max(amb);
@@ -687,7 +688,7 @@ fn alias_macros(c: &Connection, top: &TSym) -> Result<HashMap<i64, String>> {
     }
     let mut q = c.prepare_cached(
         "SELECT m.id, m.name FROM ts_ref r JOIN node m ON m.id = r.src
-         WHERE r.dst = ?1 AND r.dst != 0 AND r.kind = 'call' AND r.amb = 0 AND json_extract(m.meta,'$.k') = 'macro' AND m.lang = 'c'",
+         WHERE r.dst = ?1 AND r.dst != 0 AND r.kind = 'call' AND r.amb <= 1 AND json_extract(m.meta,'$.k') = 'macro' AND m.lang = 'c'",
     )?;
     Ok(q.query_map([top.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.flatten().filter(|(id, _)| *id != top.id).collect())
 }

@@ -114,7 +114,7 @@ fn c_prototypes_are_declarations_and_unknown_uses_are_listed() {
     let out = fox_code(&p, "plan_query", "callers", 2000);
     assert_eq!(
         first(&out),
-        "7 lines name `plan_query`: 2 calls, 1 definition, 2 declarations/prototypes, 1 comment, 1 unresolved; may be incomplete: 1 unresolved line may use it",
+        "7 lines name `plan_query`: 2 calls (2 guessed), 1 definition, 2 declarations/prototypes, 1 comment, 1 unresolved; may be incomplete: 1 unresolved line may use it",
         "{out}"
     );
     assert!(out.contains("unresolved mentions:\n  src/other.c:3 | #define PQ(x) (plan_query(x) + 1)"), "{out}");
@@ -122,7 +122,7 @@ fn c_prototypes_are_declarations_and_unknown_uses_are_listed() {
     assert!(out.contains("include/plan.h:3 "), "{out}");
     // Without that line, every line is accounted for.
     let (_h, _r, p) = inline_project(&[
-        ("include/plan.h", "int plan_query(int q);\nstruct plan_query;\n"),
+        ("src/plan.h", "int plan_query(int q);\nstruct plan_query;\n"),
         ("src/plan.c", "#include \"plan.h\"\nint plan_query(int q) { return q; }\nint run(void) { return plan_query(1); }\n"),
     ]);
     let out = fox_code(&p, "plan_query", "callers", 2000);
@@ -760,7 +760,7 @@ fn c_member_stores_are_their_own_group_and_docs_are_only_counted() {
     let out = fox_code(&p, "dev_ops.op_mask", "callers", 4000);
     assert_eq!(
         first(&out),
-        "4 lines name `op_mask`: 1 call, 1 definition, 2 lines store a function in it (not calls); all accounted for in indexed C/C++/Objective-C/Swift code; plus 3 in docs (not code, not listed)",
+        "4 lines name `op_mask`: 1 call (1 guessed), 1 definition, 2 lines store a function in it (not calls); may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it; plus 3 in docs (not code, not listed)",
         "{out}"
     );
     // The call site comes first; the stores follow under their own title.

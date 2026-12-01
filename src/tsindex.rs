@@ -2672,9 +2672,12 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     trace("ts parse+store", t0);
     // A store upgraded past the ambiguity column re-scores every reference once.
     let rescore = db::rescore_pending(&tx, p.id);
-    if st.parsed > 0 || st.removed > 0 || rescore {
+    let c_calls = crate::ccalls::has_files(&tx, p.id)?;
+    let mut call_proofs_changed = false;
+    if st.parsed > 0 || st.removed > 0 || rescore || c_calls {
         let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange)?;
         (st.rescored, st.resolved) = (r.rescored, r.resolved);
+        call_proofs_changed = r.call_proofs_changed;
     }
     if rescore {
         db::rescore_done(&tx, p.id)?;
@@ -2694,7 +2697,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         st.files = tx.query_row("SELECT COUNT(*) FROM ts_file WHERE project_id = ?1", [p.id], |r| r.get::<_, i64>(0))? as usize;
     }
     trace("ts resolve", t0);
-    let changed = st.parsed > 0 || st.removed > 0 || rescore || reindex;
+    let changed = st.parsed > 0 || st.removed > 0 || rescore || reindex || call_proofs_changed;
     if changed {
         db::bump_project(&tx, p.id)?;
     }
@@ -4621,6 +4624,8 @@ fn python_mro(
 /// What resolution did: references scored, and how many of those now have a target.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Resolved {
+    /// Whether C or C++ call evidence changed a stored resolution.
+    pub call_proofs_changed: bool,
     pub rescored: usize,
     pub resolved: usize,
     /// References whose target came from a fresh SCIP import (`amb = -1`).
@@ -4872,6 +4877,17 @@ pub(crate) fn resolve_scoped_c(
     scope: Option<(&HashSet<String>, &HashSet<String>)>,
     c: &CChange,
 ) -> Result<Resolved> {
+    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid)).transpose()?;
+    resolve_with_proofs(tx, pid, scope, c, call_proofs.as_ref())
+}
+
+fn resolve_with_proofs(
+    tx: &Connection,
+    pid: i64,
+    scope: Option<(&HashSet<String>, &HashSet<String>)>,
+    c: &CChange,
+    call_proofs: Option<&crate::ccalls::CallProofs>,
+) -> Result<Resolved> {
     let t0 = std::time::Instant::now();
     c_typedef_members(tx, pid, scope.map(|s| s.0).filter(|_| !c.all))?;
     // 1. The references to score, and the imports of their files.
@@ -4965,6 +4981,17 @@ pub(crate) fn resolve_scoped_c(
                     "SELECT {REF_COLS} FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND via GLOB 'js:import:*'"
                 ))?;
                 refs.extend(q.query_map([pid], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
+            }
+            // A prototype, included file or compile command can change an otherwise untouched call.
+            if let Some(proofs) = call_proofs {
+                let mut q = tx.prepare_cached(&format!(
+                    "SELECT {REF_COLS} FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND dst != 0 AND amb <= 0
+                     AND path IN (SELECT path FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp'))"
+                ))?;
+                refs.extend(q.query_map([pid], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
+                for path in proofs.paths() {
+                    refs.extend(by_path.query_map(params![pid, path], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
+                }
             }
             refs.retain(|r| r.kind != "import");
             let files: HashSet<&str> = refs.iter().map(|r| r.path.as_str()).collect();
@@ -5200,7 +5227,11 @@ pub(crate) fn resolve_scoped_c(
                 by_path.insert(&r.path, crate::scip::targets(tx, pid, &r.path)?);
             }
             if let Some(&(dst, dynamic_target)) = by_path[r.path.as_str()].get(&(r.line, r.name.clone())) {
-                if r.kind == "call" && (dynamic_target || lang::for_path(&r.path).is_some_and(|l| matches!(l.family, "js" | "python"))) {
+                if r.kind == "call"
+                    && (dynamic_target
+                        || crate::ccalls::applies(&r.path)
+                        || lang::for_path(&r.path).is_some_and(|l| matches!(l.family, "js" | "python")))
+                {
                     // A line/name hit may concern a different occurrence or an older module graph.
                     if s.0 == 0 || s.1 > 0 {
                         *s = (dst, 1, s.2);
@@ -5215,6 +5246,19 @@ pub(crate) fn resolve_scoped_c(
             }
         }
         trace("resolve: scip overlay", t0);
+    }
+    if let Some(proofs) = call_proofs {
+        for (r, score) in refs.iter().zip(&mut scored) {
+            if r.kind == "call" && crate::ccalls::applies(&r.path) {
+                let target = proofs.target(&r.path, r.line, &r.name);
+                if let Some(dst) = target {
+                    *score = (dst, 0, 0);
+                } else if score.0 != 0 {
+                    score.1 = score.1.max(1);
+                }
+                out.call_proofs_changed |= (r.dst, r.amb, r.slot) != *score;
+            }
+        }
     }
     let mut upd = tx.prepare_cached("UPDATE ts_ref SET dst = ?2, amb = ?3, slot = ?4 WHERE rowid = ?1")?;
     let class = |k: &str| if k == "call" { "CALLS" } else { "REFERENCES" };
@@ -5285,10 +5329,11 @@ pub(crate) fn resolve_scoped_c(
     if !py_extra.is_empty() {
         let none = HashSet::new();
         let more = CChange { extra: py_extra, ..Default::default() };
-        let r = resolve_scoped_c(tx, pid, Some((&none, &none)), &more)?;
+        let r = resolve_with_proofs(tx, pid, Some((&none, &none)), &more, call_proofs)?;
         out.rescored += r.rescored;
         out.resolved += r.resolved;
         out.precise += r.precise;
+        out.call_proofs_changed |= r.call_proofs_changed;
         out.upgraded += r.upgraded;
     }
     Ok(out)

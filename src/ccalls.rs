@@ -1,0 +1,79 @@
+mod clang;
+mod fallback;
+
+use crate::{lang, tsindex};
+use rusqlite::{Connection, params};
+use std::collections::HashMap;
+use std::path::Path;
+
+type Proofs = HashMap<(String, u32, String), (String, u32)>;
+
+pub(crate) fn applies(path: &str) -> bool {
+    lang::for_path(path).is_some_and(|l| matches!(l.name, "c" | "cpp"))
+}
+
+pub(crate) fn has_files(db: &Connection, pid: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp') LIMIT 1")?.exists([pid])
+}
+
+type SiteTargets = HashMap<u32, HashMap<String, i64>>;
+
+pub(crate) struct CallProofs {
+    targets: HashMap<String, SiteTargets>,
+}
+
+impl CallProofs {
+    pub(crate) fn load(db: &Connection, pid: i64) -> anyhow::Result<Self> {
+        let mut targets = HashMap::<String, SiteTargets>::new();
+        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let root = Path::new(&root);
+        let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
+        let mut files = Vec::new();
+        for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (path, hash) = row?;
+            let Ok(src) = std::fs::read(root.join(&path)) else { return Ok(Self { targets }) };
+            if tsindex::content_hash(&src) != hash {
+                return Ok(Self { targets });
+            }
+            files.push((path, src));
+        }
+        let proofs = clang::proofs(root).unwrap_or_else(|| fallback::proofs(&files));
+        if proofs.is_empty() {
+            return Ok(Self { targets });
+        }
+        let mut sites = db.prepare_cached(
+            "SELECT COUNT(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND name = ?4 AND kind = 'call'",
+        )?;
+        let mut definitions = db.prepare_cached(
+            "SELECT id FROM node WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND name = ?4
+             AND kind = 'symbol' AND source = 'treesitter' AND json_extract(meta, '$.d') IS NULL
+             AND json_extract(meta, '$.k') IN ('function', 'method') LIMIT 2",
+        )?;
+        let mut ids = HashMap::new();
+        for ((path, line, name), (def_path, def_line)) in proofs {
+            let key = (def_path, def_line, name);
+            let id = match ids.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut rows = definitions.query(params![pid, key.0, key.1, key.2])?;
+                    let first = rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()?;
+                    *entry.insert(if rows.next()?.is_none() { first } else { None })
+                }
+            };
+            if let Some(id) = id
+                && sites.query_row(params![pid, path, line, key.2], |r| r.get::<_, i64>(0))? == 1
+            {
+                targets.entry(path).or_default().entry(line).or_default().insert(key.2, id);
+            }
+        }
+        Ok(Self { targets })
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.targets.keys().map(String::as_str)
+    }
+
+    pub(crate) fn target(&self, path: &str, line: i64, name: &str) -> Option<i64> {
+        self.targets.get(path)?.get(&u32::try_from(line).ok()?)?.get(name).copied()
+    }
+}

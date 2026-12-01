@@ -588,6 +588,13 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 36;",
         )?;
     }
+    if v < 37 {
+        c.execute_batch(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND (project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang IN ('c', 'cpp'));
+             PRAGMA user_version = 37;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -889,7 +896,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 36;
+pub const LATEST: i64 = 37;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
