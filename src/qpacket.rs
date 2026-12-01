@@ -4,8 +4,8 @@
 //! 2-hop `impact`, with implementors for Rust traits, trait methods and types.
 //!
 //! Rows resolved only by a guess by name move under a `guesses by name` heading after the certain
-//! rows of their answer. Over the budget, guesses go first, then deeper rows, then code and direct rows. A question naming no indexed symbol gets `fox find`
-//! results instead, and the packet says so.
+//! rows of their answer. The budget drops guesses first and prioritizes proven Rust implementors
+//! and affected functions. A question naming no indexed symbol gets `fox find` results instead.
 
 use crate::code::{self, CodeOpts};
 use crate::project::Project;
@@ -174,7 +174,7 @@ fn resolve(c: &Connection, p: &Project, name: &str, question: &str, rust_type_on
         return Ok(Resolution::Missing);
     }
     let mut cands: Vec<Target> = vec![];
-    if !rust_type_only && !name.starts_with("crate::") && crate::swiftimport::has_symbols(c, p.id) {
+    if !rust_type_only && crate::swiftimport::has_symbols(c, p.id) {
         // The graph resolver only checks the final qualifier component. Check the whole name
         // against the indexed container and module before using a graph answer as evidence.
         let base = q.rsplit('.').next().unwrap_or(&q);
@@ -191,35 +191,34 @@ fn resolve(c: &Connection, p: &Project, name: &str, question: &str, rust_type_on
     if crate::tsindex::has_symbols(c, p.id) {
         let mut is_definition = c.prepare_cached("SELECT json_extract(meta, '$.d') IS NULL FROM node WHERE id = ?1")?;
         let mut tree_defs = Vec::new();
-        let mut resolved = if let Some(path) = name.strip_prefix("crate::") {
+        let mut resolved = crate::tscode::resolve(c, p.id, &q)?;
+        let crate_path = name.strip_prefix("crate::");
+        let rust_candidates = if let Some(path) = crate_path {
             crate::tscode::rust_packet_crate_target(c, p.id, path)?
         } else {
-            crate::tscode::resolve(c, p.id, &q)?
+            rust_file_candidates(c, p, name, question)?
         };
-        let file_candidates = if name.starts_with("crate::") { vec![] } else { rust_file_candidates(c, p, name, question)? };
-        let file_ids: Vec<_> = file_candidates.iter().map(|s| s.id).collect();
-        for candidate in file_candidates {
+        let rust_ids: Vec<_> = rust_candidates.iter().map(|s| s.id).collect();
+        for candidate in rust_candidates {
             if !resolved.iter().any(|s| s.id == candidate.id) {
                 resolved.push(candidate);
             }
         }
-        let rust_only = rust_type_only || name.starts_with("crate::");
         for s in resolved {
             if s.path.ends_with(".rs") {
                 if !q.starts_with("c:") && s.name != q.rsplit('.').next().unwrap_or(&q) {
                     continue;
                 }
-                if !name.starts_with("crate::")
-                    && let Some((qualifier, _)) = q.rsplit_once('.')
-                    && !file_ids.contains(&s.id)
-                    && !crate::tscode::qual_matches(&s, qualifier).is_some_and(|(exact, _)| exact)
+                if let Some((qualifier, _)) = q.rsplit_once('.')
+                    && !rust_ids.contains(&s.id)
+                    && (crate_path.is_some() || !crate::tscode::qual_matches(&s, qualifier).is_some_and(|(exact, _)| exact))
                 {
                     continue;
                 }
                 if rust_type_only && !crate::tsindex::is_type_kind(&s.kind) {
                     continue;
                 }
-            } else if rust_only {
+            } else if rust_type_only {
                 continue;
             }
             if (s.path.ends_with(".rs") && (s.kind == "method" || crate::tsindex::is_type_kind(&s.kind)))
@@ -500,9 +499,8 @@ fn file_heading(l: &str) -> Option<&str> {
 /// Characters kept for the note saying what the trim left out.
 const NOTE_ROOM: usize = 170;
 
-/// Drop guesses, then deeper rows, then code and direct rows until `lines` fit `room`
-/// characters with the note. Headings left with no row go too. Returns (rows dropped, rows whose
-/// code was dropped).
+/// Drop guesses and low-priority rows, then strip code before dropping remaining rows.
+/// Headings left with no row go too. Returns (rows dropped, rows whose code was dropped).
 fn trim(lines: &mut [Line], room: usize) -> (usize, usize) {
     let mut size: usize = lines.iter().filter(|l| l.kept).map(|l| l.text.len() + 1).sum();
     if size <= room {
@@ -662,10 +660,7 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
             (d, 0) => format!("{d} rows"),
             (d, s) => format!("{d} rows and the code of {s} more"),
         };
-        out.insert(
-            1,
-            format!("{what} left out to fit the budget (guesses and deeper rows first); a larger --budget or fox code NAME --rel callers|impact|implementors shows them"),
-        );
+        out.insert(1, format!("{what} left out to fit the budget (guesses first). Try a larger --budget."));
     }
     Ok(fit_budget(out.join("\n") + "\n", room))
 }

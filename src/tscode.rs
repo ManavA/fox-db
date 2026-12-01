@@ -194,20 +194,29 @@ pub fn qual_matches_at(path: &str, parent: Option<&str>, qual: &str) -> Option<(
 /// (sites, their files, their lines, guessed sites, weak guesses left out).
 type Sites = (usize, HashSet<String>, HashSet<account::Line>, usize, usize);
 
-pub(crate) struct JsCallProofs<'a> {
+pub(crate) struct CallProofFreshness<'a> {
     db: &'a Connection,
     root: &'a Path,
     current: HashMap<(i64, String), bool>,
     modules: HashMap<i64, crate::tsjs::Modules<'a>>,
+    compile_commands: HashMap<i64, bool>,
 }
 
-impl<'a> JsCallProofs<'a> {
+impl<'a> CallProofFreshness<'a> {
     pub(crate) fn new(db: &'a Connection, root: &'a Path) -> Self {
-        Self { db, root, current: HashMap::new(), modules: HashMap::new() }
+        Self { db, root, current: HashMap::new(), modules: HashMap::new(), compile_commands: HashMap::new() }
     }
 
     pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, amb: i64) -> i64 {
-        if amb > 0 || crate::lang::for_path(path).is_none_or(|l| l.family != "js") {
+        if amb > 0 {
+            return amb;
+        }
+        let Some(lang) = crate::lang::for_path(path) else { return amb };
+        if matches!(lang.name, "c" | "cpp") {
+            let current = self.compile_commands.entry(pid).or_insert_with(|| crate::ccalls::proof_current(self.db, pid, self.root));
+            return if *current { amb } else { 1 };
+        }
+        if lang.family != "js" {
             return amb;
         }
         let proved = if let Some((specifier, export)) = crate::tsindex::js_import_marker(via) {
@@ -258,7 +267,7 @@ fn sites(
     let mut at: HashSet<(String, i64)> = HashSet::new();
     let mut imports = FileImportNames::default();
     let mut python_proof_current = None;
-    let mut proofs = JsCallProofs::new(c, root);
+    let mut proofs = CallProofFreshness::new(c, root);
     for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst, spelling, kind) in q
         .query_map([], |r| {
             Ok((
@@ -284,7 +293,7 @@ fn sites(
             continue;
         }
         let js = kind == "call" && crate::lang::for_path(&path).is_some_and(|l| l.family == "js");
-        let amb = if js { proofs.ambiguity(&path, pid, dst, via.as_deref(), amb) } else { amb };
+        let amb = if kind == "call" { proofs.ambiguity(&path, pid, dst, via.as_deref(), amb) } else { amb };
         let family = |path: &str| crate::lang::for_path(path).map(|l| l.family);
         let amb = if calls_only && amb <= 0 && (family(&path) == Some("python") || dpath.as_deref().and_then(family) == Some("python")) {
             let proven = via.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
@@ -917,7 +926,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
                 "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via FROM ts_ref r JOIN node n ON n.id = r.dst
                  WHERE r.src = ?1 AND r.src != 0 AND r.kind = 'call' ORDER BY n.path, n.line, n.id, r.line"
             ))?;
-            let mut proofs = JsCallProofs::new(c, &p.root);
+            let mut proofs = CallProofFreshness::new(c, &p.root);
             let mut v: Vec<(TSym, String, i64)> = Vec::new();
             for (target, line, amb, path, pid, via) in q
                 .query_map([top.id], |r| {
@@ -1166,7 +1175,7 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
     let mut weak: HashSet<(i64, String, usize)> = HashSet::new();
     let mut parents: HashMap<i64, (String, Option<String>)> = HashMap::new();
     let mut imports = FileImportNames::default();
-    let mut proofs = JsCallProofs::new(c, root);
+    let mut proofs = CallProofFreshness::new(c, root);
     let mut disp: HashMap<i64, Disp> = HashMap::new();
     let mut disp_top: HashMap<String, Disp> = HashMap::new();
     // A first-level dependent's first line using `top`, shown as its row's code.

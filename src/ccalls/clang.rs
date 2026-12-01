@@ -49,17 +49,12 @@ struct Source {
     line_starts: Vec<usize>,
 }
 
-pub(super) fn proofs(root: &Path) -> Option<Proofs> {
+pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<Item = &'a str>) -> Option<Proofs> {
     let root = root.canonicalize().ok()?;
-    let database = match fs::read(root.join("compile_commands.json")) {
-        Ok(database) => Some(database),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => None,
-    };
-    let entries = database.as_deref().and_then(|database| serde_json::from_slice::<Vec<CompileEntry>>(database).ok()).unwrap_or_default();
+    let entries: Vec<CompileEntry> = serde_json::from_slice(database).ok()?;
     let mut seen = HashSet::new();
     let mut compilers = HashMap::new();
-    let entries: Vec<_> = entries
+    let entries = entries
         .into_iter()
         .map(|entry| {
             let arguments = entry.arguments.or_else(|| split_command(&entry.command?))?;
@@ -80,12 +75,18 @@ pub(super) fn proofs(root: &Path) -> Option<Proofs> {
             }
             Some((clang, arguments, directory, file))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
+    // An omitted translation unit can bind a call in a shared header differently.
+    for path in indexed {
+        let extension = Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "h" | "hh" | "hpp" | "hxx") && !seen.contains(&root.join(path).canonicalize().ok()?) {
+            return None;
+        }
+    }
     let mut sources = Sources { root: &root, files: HashMap::new() };
     let mut units = Vec::new();
-    for entry in entries {
-        let Some((clang, arguments, directory, mut file)) = entry else { return Some(Proofs::new()) };
-        let Some((ast, c_language)) = compile(&clang, &arguments[1..], &directory, &file) else { return Some(Proofs::new()) };
+    for (clang, arguments, directory, mut file) in entries {
+        let (ast, c_language) = compile(&clang, &arguments[1..], &directory, &file)?;
         let mut unit = Unit { c_language, ..Unit::default() };
         unit.walk(&ast, &directory, &mut file, false, false, &mut sources);
         units.push(unit);
@@ -335,7 +336,8 @@ impl Unit {
                         // Clang omits the virtual flag on implicit overrides.
                         || (kind(node) == "CXXMethodDecl" && derived_record && node["storageClass"] != "static")
                         || children(node).any(|child| kind(child) == "OverrideAttr"),
-                    redirected: children(node).any(|child| matches!(kind(child), "AliasAttr" | "IFuncAttr" | "WeakAttr" | "WeakRefAttr")),
+                    redirected: children(node)
+                        .any(|child| matches!(kind(child), "AliasAttr" | "IFuncAttr" | "WeakAttr" | "WeakImportAttr" | "WeakRefAttr")),
                 },
             );
         }

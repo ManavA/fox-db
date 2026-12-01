@@ -535,7 +535,7 @@ fn collect_sites(
          WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst IN ({list}) ORDER BY r.path, r.line"
     ))?;
     let mut hashes = HashMap::new();
-    let mut js_proofs = crate::tscode::JsCallProofs::new(c, baseline.unwrap_or(root));
+    let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));
     let mut same_line =
         c.prepare("SELECT count(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND kind = 'call' AND name = ?4")?;
     let rows = q.query_map([project_id], |r| {
@@ -555,7 +555,7 @@ fn collect_sites(
     })?;
     for row in rows {
         let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via) = row?;
-        let amb = js_proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
+        let amb = proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
         let target = targets[&dst];
         if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
             continue;

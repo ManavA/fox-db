@@ -4082,6 +4082,7 @@ fn c_caller_certainty_matches_compiler_oracle() {
 
     commands[1]["arguments"] = serde_json::json!(["clang", "-Dplain=alias", "-c", "calls.c"]);
     std::fs::write(&database, serde_json::to_vec(&commands).unwrap()).unwrap();
+    assert!(certain_edges(&c).is_empty(), "changed compile commands must invalidate stored certainty");
     assert_eq!(tsindex::index_project(&mut c, &p).unwrap().parsed, 0);
     let mut redirected = expected.clone();
     redirected.remove("calls.c:4 defs.c:1");
@@ -4110,4 +4111,47 @@ fn c_caller_certainty_matches_compiler_oracle() {
     inventory::index_project(&mut fresh_db, &fresh_project).unwrap();
     tsindex::index_project(&mut fresh_db, &fresh_project).unwrap();
     assert_eq!(certain_edges(&fresh_db), incremental);
+}
+
+#[test]
+fn c_header_call_certainty_requires_all_indexed_translation_units() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let (_home, _repo, p) = inline_project(&[
+        ("shared.h", "static inline int helper(void) { return target(); }\n"),
+        ("first.c", "static int target(void) { return 1; }\n#include \"shared.h\"\nint first(void) { return helper(); }\n"),
+        ("second.c", "static int target(void) { return 2; }\n#include \"shared.h\"\nint second(void) { return helper(); }\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let commands = [serde_json::json!({"directory": p.root, "file": "first.c", "arguments": ["clang", "-c", "first.c"]})];
+    std::fs::write(p.root.join("compile_commands.json"), serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+
+    let target = c_sym_kind(&p, "first.c", "target", "function");
+    let out = fox_code(&p, &target, "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn c_weak_import_is_not_a_certain_call() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let (_home, _repo, p) = inline_project(&[
+        ("defs.c", "int target(void) { return 1; }\n"),
+        ("calls.c", "int target(void) __attribute__((weak_import));\nint run(void) { return target(); }\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let commands: Vec<_> = ["defs.c", "calls.c"]
+        .iter()
+        .map(|file| serde_json::json!({"directory": p.root, "file": file, "arguments": ["clang", "-target", "x86_64-apple-darwin", "-c", file]}))
+        .collect();
+    std::fs::write(p.root.join("compile_commands.json"), serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
 }

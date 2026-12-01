@@ -4,6 +4,7 @@ mod fallback;
 use crate::{lang, tsindex};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 type Proofs = HashMap<(String, u32, String), (String, u32)>;
@@ -14,6 +15,25 @@ pub(crate) fn applies(path: &str) -> bool {
 
 pub(crate) fn has_files(db: &Connection, pid: i64) -> rusqlite::Result<bool> {
     db.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp') LIMIT 1")?.exists([pid])
+}
+
+fn compile_database(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(root.join("compile_commands.json")) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn compile_fingerprint(database: Option<&[u8]>) -> String {
+    database.map_or_else(|| "absent".to_owned(), |bytes| format!("hash:{}", tsindex::content_hash(bytes)))
+}
+
+pub(crate) fn proof_current(db: &Connection, pid: i64, root: &Path) -> bool {
+    let Ok(database) = compile_database(root) else { return false };
+    let fingerprint = compile_fingerprint(database.as_deref());
+    db.query_row("SELECT v FROM meta WHERE k = 'ccompile:' || ?1", [pid], |row| row.get::<_, String>(0))
+        .is_ok_and(|indexed| indexed == fingerprint)
 }
 
 type SiteTargets = HashMap<u32, HashMap<String, i64>>;
@@ -27,6 +47,14 @@ impl CallProofs {
         let mut targets = HashMap::<String, SiteTargets>::new();
         let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
         let root = Path::new(&root);
+        let Ok(database) = compile_database(root) else {
+            db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
+            return Ok(Self { targets });
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)",
+            params![pid, compile_fingerprint(database.as_deref())],
+        )?;
         let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
         let mut files = Vec::new();
         for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -37,7 +65,10 @@ impl CallProofs {
             }
             files.push((path, src));
         }
-        let proofs = clang::proofs(root).unwrap_or_else(|| fallback::proofs(&files));
+        let proofs = match database {
+            Some(database) => clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
+            None => fallback::proofs(&files),
+        };
         if proofs.is_empty() {
             return Ok(Self { targets });
         }

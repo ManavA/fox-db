@@ -335,3 +335,15 @@ fn rust_packet_keeps_proven_impls_and_agrees_with_a_rebuild() {
     tsindex::index_project(&mut c, &rebuilt).unwrap();
     assert_eq!(incremental, packet(&rebuilt, q, 600));
 }
+
+#[test]
+fn packet_resolves_cpp_namespace_named_crate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("box.cpp", "namespace crate { int open() { return 0; } }\n"),
+        ("src/lib.rs", "#[path = \"crate.rs\"] mod nested;\n"),
+        ("src/crate.rs", "pub fn open() {}\n"),
+    ]);
+    let out = packet(&p, "Who calls `crate::open`?", 2000);
+    assert!(out.contains("== crate::open") && out.contains("box.cpp:1"), "{out}");
+}
