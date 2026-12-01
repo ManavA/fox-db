@@ -286,10 +286,11 @@ Measured trade-offs and open targets, and the agent A/B harness [9]-[13]: [docs/
 
 ## The fox package
 
-- `fox` indexes projects, serves MCP and runs the CLI. `foxd` is the optional daemon for a warm graph cache.
-- [fox-dev](https://github.com/ManavA/fox-dev) supplies development skills for Claude Code and Codex.
-  With fox-db connected, the skills can look up earlier decisions, check a change's impact and
-  pass reviewers the code a spec cites.
+| Part | What it does |
+| --- | --- |
+| [fox-db](https://github.com/ManavA/fox-db) | `fox` indexes projects, serves MCP and runs the CLI. `foxd` is the optional daemon for a warm graph cache. |
+| [fox-dev](https://github.com/ManavA/fox-dev) | Development skills for Claude Code and Codex, from spec to PR. With fox-db connected, the skills look up earlier decisions, check a change's impact and pass reviewers the code a spec cites. |
+| Fox app | A desktop and web app for coding agents, derived from T3 Code, with fox-db and fox-dev built in. In private preview. |
 
 ### Multi-agent work
 
