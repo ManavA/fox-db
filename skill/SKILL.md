@@ -1,6 +1,6 @@
 ---
 name: foxdb
-description: Before grepping for callers, use fox_graph rel=callers. Before changing a signature, use fox_graph rel=impact. After a signature change, rename or removal, run fox check in the checkout before stopping to list untouched certain callers. Use fox_find for definitions and docs, fox_read for source, and fox_memory for decisions and handoffs.
+description: Navigate an indexed codebase by name - where X is defined, what calls X, what breaks if X changes, which doc or past session covers X. Use when asked to find, trace, change, rename or delete a function, type, field or file, or to recall a past decision or handoff, even when a grep looks quicker, because the fox_* tools return ranked path:line rows with the code at each call site and a call graph that follows qualified and aliased names. After a signature change, rename or removal, run fox check before stopping.
 ---
 
 # fox-db
