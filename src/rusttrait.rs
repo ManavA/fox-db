@@ -10,7 +10,9 @@ type Module = Vec<String>;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct File {
-    traits: Vec<Trait>,
+    traits: Vec<Declaration>,
+    #[serde(default)]
+    types: Vec<Declaration>,
     impls: Vec<Block>,
     modules: Vec<Module>,
     #[serde(default)]
@@ -18,7 +20,7 @@ pub(crate) struct File {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Trait {
+struct Declaration {
     start: u32,
     site: Site,
     name: String,
@@ -32,6 +34,8 @@ struct Block {
     segments: Vec<String>,
     hint: Option<String>,
     header: String,
+    #[serde(default)]
+    self_type: Option<String>,
     line: u32,
     end: u32,
     methods: Vec<u32>,
@@ -122,11 +126,12 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                     out.opaque_modules = true;
                 }
             }
-            "trait_item" => {
+            "trait_item" | "struct_item" | "enum_item" | "union_item" | "type_item" => {
                 if let Some(name) = field("name")
                     && let Ok(text) = name.utf8_text(src)
                 {
-                    out.traits.push(Trait {
+                    let declarations = if node.kind() == "trait_item" { &mut out.traits } else { &mut out.types };
+                    declarations.push(Declaration {
                         start: node.start_byte() as u32,
                         site: site(name),
                         name: text.to_string(),
@@ -162,6 +167,7 @@ pub(crate) fn extract<'a>(nodes: impl Iterator<Item = Node<'a>>, src: &[u8], hin
                     segments,
                     hint: hint.or_else(|| token.utf8_text(src).ok().map(str::to_string)),
                     header: header.split_whitespace().collect::<Vec<_>>().join(" "),
+                    self_type: field("type").and_then(|ty| crate::tsindex::rust_type_name(ty, src)),
                     line: node.start_position().row as u32 + 1,
                     end: node.end_position().row as u32 + 1,
                     methods,
@@ -258,28 +264,47 @@ fn add_modules<'a>(files: &'a Files, at: &'a str, base: &str, module: &[String],
     }
 }
 
-fn declaration<'a>(file: &'a File, path: &[String]) -> Option<&'a Trait> {
+fn declaration<'a>(declarations: &'a [Declaration], path: &[String]) -> Option<&'a Declaration> {
     let (name, module) = path.split_last()?;
-    let mut matches = file.traits.iter().filter(|t| t.name == *name && t.module.as_deref() == Some(module));
+    let mut matches = declarations.iter().filter(|t| t.name == *name && t.module.as_deref() == Some(module));
     let found = matches.next()?;
     matches.next().is_none().then_some(found)
 }
 
-fn crate_decl<'a>(files: &'a Files, krate: &Crate<'a>, path: &[String]) -> Option<(&'a str, &'a Trait)> {
+fn crate_decl<'a>(
+    files: &'a Files,
+    krate: &Crate<'a>,
+    path: &[String],
+    declarations: impl Fn(&File) -> &[Declaration],
+) -> Option<(&'a str, &'a Declaration)> {
     (0..path.len()).rev().find_map(|n| {
         let file = *krate.get(&path[..n])?;
-        declaration(&files[file], &path[n..]).map(|decl| (file, decl))
+        declaration(declarations(&files[file]), &path[n..]).map(|decl| (file, decl))
     })
 }
 
 pub(crate) fn crate_traits(c: &Connection, pid: i64, path: &str) -> Result<Vec<TSym>> {
+    crate_types(c, pid, path, false)
+}
+
+pub(crate) fn crate_types(c: &Connection, pid: i64, path: &str, include_concrete: bool) -> Result<Vec<TSym>> {
     let Some(segments) = crate::tsindex::rust_segments(path) else { return Ok(vec![]) };
     let Some(name) = segments.last() else { return Ok(vec![]) };
     let files = load(c, pid)?;
-    let positions: std::collections::HashSet<_> =
-        crates(&files).iter().filter_map(|krate| crate_decl(&files, krate, &segments).map(|(file, decl)| (file, decl.start))).collect();
+    let mut positions = std::collections::HashSet::new();
+    for krate in crates(&files) {
+        if let Some((file, decl)) = crate_decl(&files, &krate, &segments, |f| &f.traits) {
+            positions.insert((file, decl.start));
+        }
+        if include_concrete && let Some((file, decl)) = crate_decl(&files, &krate, &segments, |f| &f.types) {
+            positions.insert((file, decl.start));
+        }
+    }
     let mut matches = vec![];
-    for decl in crate::tscode::resolve(c, pid, name)?.into_iter().filter(|s| s.kind == "interface" && s.name == *name) {
+    for decl in crate::tscode::resolve(c, pid, name)?
+        .into_iter()
+        .filter(|s| s.name == *name && (s.kind == "interface" || include_concrete && crate::tsindex::is_type_kind(&s.kind)))
+    {
         if start(c, pid, decl.id)?.is_some_and(|offset| positions.contains(&(decl.path.as_str(), offset))) {
             matches.push(decl);
         }
@@ -293,7 +318,7 @@ fn exact_path<'a>(
     contexts: &Contexts<'_>,
     file: &'a str,
     block: &Block,
-) -> Option<(&'a str, &'a Trait)> {
+) -> Option<(&'a str, &'a Declaration)> {
     let scope = block.module.as_deref()?;
     let (first, tail) = block.segments.split_first()?;
     let local = match first.as_str() {
@@ -306,7 +331,7 @@ fn exact_path<'a>(
         _ => Some([scope, &block.segments].concat()),
     };
     if let Some(local) = &local
-        && let Some(decl) = declaration(&files[file], local)
+        && let Some(decl) = declaration(&files[file].traits, local)
     {
         return Some((file, decl));
     }
@@ -321,7 +346,7 @@ fn exact_path<'a>(
             let external = ups - scope.len();
             [&prefix[..prefix.len().checked_sub(external)?], &block.segments[ups..]].concat()
         };
-        let (target, decl) = crate_decl(files, &crates[index], &full)?;
+        let (target, decl) = crate_decl(files, &crates[index], &full, |f| &f.traits)?;
         if found.is_some_and(|(path, start)| path != target || start != decl.start) {
             return None;
         }
@@ -340,7 +365,7 @@ fn start(c: &Connection, pid: i64, id: i64) -> Result<Option<u32>> {
 pub(crate) struct Implementor {
     pub path: String,
     block: Block,
-    certain: bool,
+    pub certain: bool,
 }
 
 impl Implementor {
@@ -397,4 +422,14 @@ pub(crate) fn implementors(c: &Connection, pid: i64, target: &TSym) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+pub(crate) fn type_impl_candidates(c: &Connection, pid: i64, name: &str) -> Result<Vec<Implementor>> {
+    let mut candidates = vec![];
+    for (path, file) in load(c, pid)? {
+        for block in file.impls.into_iter().filter(|block| block.self_type.as_deref() == Some(name)) {
+            candidates.push(Implementor { path: path.clone(), block, certain: false });
+        }
+    }
+    Ok(candidates)
 }

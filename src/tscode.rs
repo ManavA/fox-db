@@ -755,16 +755,30 @@ pub(crate) fn rust_implementors(c: &Connection, pid: i64, target: &str, cursor: 
     Ok(page(&lines, cursor, budget))
 }
 
+fn rust_trait_members(c: &Connection, owner: i64, name: &str) -> Result<Vec<TSym>> {
+    let mut q = c.prepare_cached(&format!(
+        "SELECT {COLS} FROM node n WHERE n.kind = 'symbol' AND n.name = ?1 AND json_extract(n.meta,'$.pid') = ?2 ORDER BY n.id"
+    ))?;
+    Ok(q.query_map(params![name, owner], map)?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn rust_packet_crate_target(c: &Connection, pid: i64, path: &str) -> Result<Vec<TSym>> {
+    let mut targets = crate::rusttrait::crate_types(c, pid, path, true)?;
+    if let Some((owner, method)) = path.rsplit_once("::") {
+        for owner in crate::rusttrait::crate_traits(c, pid, owner)? {
+            targets.extend(rust_trait_members(c, owner.id, method)?.into_iter().filter(|s| s.kind == "method"));
+        }
+    }
+    Ok(targets)
+}
+
 fn resolve_impact(c: &Connection, pid: i64, sym: &str) -> Result<Vec<TSym>> {
     if let Some(path) = sym.strip_prefix("crate::")
         && let Some((owner, method)) = path.rsplit_once("::")
     {
         let traits = crate::rusttrait::crate_traits(c, pid, owner)?;
         let [owner] = traits.as_slice() else { return Ok(vec![]) };
-        let mut q = c.prepare_cached(&format!(
-            "SELECT {COLS} FROM node n WHERE n.kind = 'symbol' AND n.name = ?1 AND json_extract(n.meta,'$.pid') = ?2 ORDER BY n.id"
-        ))?;
-        return Ok(q.query_map(params![method, owner.id], map)?.collect::<rusqlite::Result<_>>()?);
+        return rust_trait_members(c, owner.id, method);
     }
     if sym.contains("::") {
         let path = sym.trim_start_matches("crate::").replace("::", ".");
@@ -782,6 +796,18 @@ fn rust_trait_owner(c: &Connection, method: &TSym) -> Result<Option<TSym>> {
         [method.id],
         map,
     ).optional()?)
+}
+
+pub(crate) fn rust_packet_impls(c: &Connection, pid: i64, target: &TSym) -> Result<Vec<crate::rusttrait::Implementor>> {
+    if target.kind == "interface" {
+        crate::rusttrait::implementors(c, pid, target)
+    } else if let Some(owner) = rust_trait_owner(c, target)? {
+        crate::rusttrait::implementors(c, pid, &owner)
+    } else if is_type_kind(&target.kind) && target.kind != "module" {
+        crate::rusttrait::type_impl_candidates(c, pid, &target.name)
+    } else {
+        Ok(vec![])
+    }
 }
 
 pub(crate) fn rust_trait_impact(c: &Connection, pid: i64, sym: &str) -> Result<bool> {
@@ -989,12 +1015,15 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
     {
         lines[at].push_str(if proved && l.complete() { ", certain" } else { ", likely" });
     }
-    if matches!(rel, "callers" | "refs" | "impact") {
+    if budget != usize::MAX && matches!(rel, "callers" | "refs" | "impact") {
         fit_code(&mut lines, budget);
     }
     if let Some((l, guessed)) = accounting {
         lines.insert(0, l.head(guessed).unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name)));
         ledger_rows(&mut lines, &l);
+    }
+    if budget == usize::MAX {
+        return Ok(Some(lines.join("\n") + "\n"));
     }
     Ok(Some(page(&lines, cursor, budget)))
 }
