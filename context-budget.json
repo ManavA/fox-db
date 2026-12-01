@@ -6,11 +6,11 @@
   "session_brief_budget_tokens": 400,
   "subagent_brief_budget_tokens": 250,
   "tools_list_bytes": 4413,
-  "instructions_bytes": 533,
+  "instructions_bytes": 503,
   "dispatch_brief_bytes": 511,
   "report_schema_bytes": 677,
   "brief_tools_line_bytes": 241,
-  "agent_context_bytes": 5187,
+  "agent_context_bytes": 5157,
   "always_load_tools": [
     "fox_find",
     "fox_graph",

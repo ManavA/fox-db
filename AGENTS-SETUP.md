@@ -1,8 +1,15 @@
 # Setting up fox-db (for AI agents)
 
-This file is for an agent asked to "set up fox-db from <repo>". Follow it top to bottom. Every
-command block marked `sh` below can be run as written; replace only what a comment tells you to
-replace. `scripts/docs-test.sh` runs these same blocks in a scratch home, so they are known to work.
+fox-db gives Claude Code, Codex and other coding agents a local code graph for
+finding callers and tracing change impact. Use `fox_graph` with `rel=callers`
+before grepping for callers and `rel=impact` before changing a signature. After a
+signature change, run `fox check` before stopping to catch certain callers the diff
+missed. Claude Code and Codex share project memory and handoffs through the same
+local store. [Command reference](docs/usage.md) · [Shared workflows](docs/multi-agent.md)
+
+Follow this guide from top to bottom. Run the `sh` blocks as written except where
+a comment gives a substitution. `scripts/docs-test.sh` exercises those blocks in
+a scratch home.
 
 ## Rules (read first)
 

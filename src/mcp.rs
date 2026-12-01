@@ -64,12 +64,12 @@ fn warm() -> &'static std::sync::Mutex<crate::search::Warm> {
 
 /// Short server instructions, sent once in `initialize`. Frozen with the tool list (see the
 /// hash test): both sit in every request's cached prefix.
-pub const INSTRUCTIONS: &str = "foxdb answers code questions from an index of this repo. \
-Where is X, or what the docs say about X: fox_find q=X. Who calls X, what breaks if X changes: fox_graph target=X rel=callers or impact. \
-X's body, or a file's declarations: fox_read target=X. A past decision or handoff: fox_memory op=recall. \
-Call them first, even when a grep looks quicker: they resolve qualified names and show each call site. \
-For a literal string, error message or config value, use Grep. \
-Rows end in path:line; pass a row's handle to fox_read or fox_graph.";
+pub const INSTRUCTIONS: &str = "Use fox_graph target=X rel=callers first, even when a grep looks quicker. \
+Rows give path:line and mark proven links as certain. Before changing a signature, trace rel=impact. \
+After a signature change, rename or removal, run fox check in the shell before stopping to catch missed certain callers. \
+Find definitions and docs with fox_find q=X. Read source by handle with fox_read. \
+Recall a shared decision or handoff with fox_memory op=recall. \
+For a literal string, error message or config value, use Grep.";
 
 /// Protocol versions this server implements, newest first. `initialize` answers with the
 /// client's version when it is one of these, else with the newest.

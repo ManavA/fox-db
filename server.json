@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ManavA/fox-db",
   "title": "fox-db",
-  "description": "Search local code and docs, trace callers, and see which call graph links are guesses.",
+  "description": "Find proven callers before grep. Trace impact before edits. Run fox check to catch missed calls.",
   "repository": {
     "url": "https://github.com/ManavA/fox-db",
     "source": "github"

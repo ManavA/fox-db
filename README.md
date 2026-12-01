@@ -1,10 +1,34 @@
 # fox-db
 
-fox-db gives coding agents a local code graph for large codebases like Linux and Kubernetes.
-Find indexed callers and trace the transitive impact of a change through Rust, C and Go code.
-The graph marks name guesses and reports where results may be incomplete. Claude Code
-and Codex share project memory and handoffs in the same local store, and
-[fox-dev](https://github.com/ManavA/fox-dev) uses that context in planning, debugging and review.
+On 40 compiler-checked direct-call tasks, **fox-db reached 99.6% recall vs. 69.8% for GitNexus**.
+fox-db scored **94.1% precision vs. 90.0%** on the same caller and impact tasks in Git, ripgrep and fzf.
+[Paired caller and impact results](docs/compare-gitnexus.md#paired-direct-call-retrieval)
+
+Rows fox-db marked `certain` were **100% precise** on those tasks (200 of 200).
+[Certain rows and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
+
+fox-db gives coding agents a local code graph for finding callers and tracing change impact.
+
+## Why fox
+
+- **Find proven callers.** fox-db marks calls it can prove as `certain` in Rust, Go,
+  TypeScript and Python. It replays Clang compile commands to prove C and C++ calls.
+  [Call graph changes](CHANGELOG.md#call-graph) · [Resolution rules](docs/usage.md#limitations)
+- **Put callers and impact in one packet.** `fox packet` defaults to an estimated
+  800-token budget. [Packet command](CHANGELOG.md#commands-and-integrations)
+  Inkling-2-Mini passed 10 of 12 compiler-checked C caller runs with a prebuilt packet,
+  up from 5 of 12 with grep. [Local model benchmark](docs/benchmarks.md#local-models)
+- **Run `fox check` before stopping after a signature change.** The check lists
+  certain callers missing from the diff. The opt-in Stop hook gives the agent a chance to fix them.
+  [Example and exit codes](docs/usage.md#edit-completeness-gate-fox-check)
+- **Carry work across sessions.** Claude Code and Codex share project memory and
+  handoffs in the local store. The fox-dev impact-first workflow lists call sites
+  before editing a signature, then checks the diff with `fox check`.
+  [Shared workflows](docs/multi-agent.md) · [fox-dev](https://github.com/ManavA/fox-dev)
+- **Read fewer tokens per lookup.** A simulation on a Kotlin app, Kubernetes and Linux
+  estimated 97–99% fewer tokens with fox-db versus grep plus whole-file reads capped
+  at 2,000 lines.
+  [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 
 ## Quickstart
 
@@ -105,12 +129,6 @@ brief, subagent hooks, opencode, T3 Code and multi-agent settings are in
 - **Linux callers.** Mean file recall rose from 0.40 before fox-db 0.2.1 to 0.90 with 0.2.1
   on 12 Linux caller queries, using `rg -w` to count call-shaped uses in indexed files.
   [Caller recall results](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
-- **Compiler-checked C callers.** Inkling-2-Mini went from a 0.42 pass rate with grep to 0.75
-  with the `fox` CLI and 0.83 with a prebuilt fox packet (+0.33 F1 versus grep). The benchmark
-  ran six tasks twice per arm. [Model results and limits](docs/benchmarks.md#local-models)
-- **Lookup size.** A scripted simulation estimated 97–99% fewer tokens per lookup compared
-  with grep plus whole-file reads capped at 2,000 lines. The gap narrowed with shorter excerpts.
-  [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 - **Optional vector search.** On 25 vague queries for one Kotlin project in its own store,
   adding the vector arm raised recall@5 from 0.56 to 0.68. In a shared store, that project's
   recall@5 stayed at 0.24.
@@ -297,15 +315,25 @@ workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
 - [docs/architecture.md](docs/architecture.md): storage, search pipeline, daemon, caching, and why not Postgres, a graph database or Qdrant yet
 - [docs/search-quality.md](docs/search-quality.md): the search backend seam and the retrieval eval
 - [docs/benchmarks.md](docs/benchmarks.md): measured numbers and open targets
+- [fox-db and GitNexus retrieval comparison](docs/compare-gitnexus.md)
 - [docs/roadmap.md](docs/roadmap.md) and [docs/adr/](docs/adr/): where it is going and why
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Limits
 
-fox-db is single-machine and single-user. With the built-in tree-sitter index, treat
-`callers` and `impact` as a lower bound. Aliases, dynamic calls and code outside the index
-can leave gaps. See the [resolution and completeness rules](docs/usage.md#limitations)
-and [open performance targets](docs/benchmarks.md#status-of-the-targets).
+fox-db is single-machine and single-user. Treat `callers` and `impact` as a lower
+bound. Aliases, dynamic dispatch and code outside the index can leave gaps.
+C and C++ compiler proofs cover the recorded Clang invocations. Changing
+`compile_commands.json` makes those proofs stale until reindexing.
+[Resolution and completeness rules](docs/usage.md#limitations)
+
+The GitNexus comparison measured direct-call retrieval from prebuilt indexes for
+known definitions. The `certain` rows covered 77.5% of the expected functions.
+[Confidence and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
+
+Shorter excerpts narrowed the simulated token savings.
+[Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021) ·
+[Open performance targets](docs/benchmarks.md#status-of-the-targets)
 
 ## Acknowledgements
 

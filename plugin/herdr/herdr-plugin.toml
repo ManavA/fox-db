@@ -5,7 +5,7 @@ id = "foxdb.crew"
 name = "foxdb crew"
 version = "0.3.0"
 min_herdr_version = "0.7.0"
-description = "New fox session: a native claude or codex CLI in its own worktree, indexed by foxdb"
+description = "Open Claude Code or Codex in its own indexed worktree. Find proven callers and share handoffs across sessions."
 platforms = ["linux", "macos"]
 
 [[actions]]

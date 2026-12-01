@@ -1,6 +1,6 @@
 ---
 name: foxdb
-description: Navigate an indexed codebase by name - where X is defined, what calls X, what breaks if X changes, which doc or past session covers X. Use when asked to find, trace, change, rename or delete a function, type, field or file, or to recall a past decision or handoff, even when a grep looks quicker, because the fox_* tools return ranked path:line rows with the code at each call site and a call graph that follows qualified and aliased names.
+description: Use fox_graph for callers first, even when a grep looks quicker. It returns path:line results and marks proven links as certain. Before changing, renaming or removing a signature, trace impact. After the signature edit, run fox check before stopping to catch certain callers missed by the diff. Use fox_find for definitions and docs, fox_read for source, and fox_memory for decisions and handoffs shared across Claude Code and Codex.
 ---
 
 # fox-db
