@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 (2026-11-30)
+
+### Commands and integrations
+
+- `fox check` compares parsed signatures with Git HEAD and refreshes the working-tree index when it finds a changed or removed definition. It also checks renamed and deleted definitions, including Rust definitions with doc comments. Exit 3 lists untouched certain callers, exit 0 means it found none, and exit 1 means the check failed. Guessed callers are advisory. The opt-in Stop and SubagentStop hooks use the same check and preserve subagent reports across retries.
+- Checks that need historical callers can reuse a cached HEAD index keyed by commit, eligible source contents and index version. The check revalidates historical Python caller evidence against the working tree before letting it block.
+- `fox packet "<question>"` (MCP `fox_graph rel=packet`) combines definitions, callers and two-hop impact for up to four named symbols. Qualified names and valid source locations can disambiguate definitions. Guesses are shown separately and repeated direct dependents are counted once. The default budget is 800 estimated tokens. The packet trims output to fit, reports omissions and falls back to search when it has no unique definition to expand. The local-model guide suggests trying 3200 tokens for models that benefit from more context.
+- The first project-scoped MCP search, graph or read can index a small checkout automatically. File, walk, content and time limits bound that work. Linked worktrees have separate MCP indexes, and saved handles can be read from a ready store without waiting for migration.
+- `fox mem stale` checks imported Claude auto-memory against its own project indexes for anchored citations that no longer resolve. It reports findings without changing the notes, handles inline backticks and tolerates non-UTF-8 store paths on systems that support them.
+- `fox crew` starts native Claude Code and Codex sessions in separate worktrees, with tmux or Herdr integration. This release includes writer-lease, pane ownership, launch and hook fixes. The SubagentStart board instructions remain opt-in, with a regression test for the on-disk setting.
+- An opt-in fact gate checks tool calls with a bounded work budget and skips uncertain suggestions. Added `server.json` and a registry guide for listing the local stdio server through the manual-install path.
+
+### Call graph
+
+- JavaScript and TypeScript caller certainty requires evidence for the target, including supported relative module paths. Ambiguous bindings and cross-language SCIP calls into JS/TS remain guesses.
+- Python caller certainty requires binding evidence. Calls exposed to runtime rebinding or unresolved dispatch can remain guesses even when a name matches.
+- `fox code module::Trait --rel implementors` (MCP `rel=implementors`) lists Rust trait impl headers and source ranges. Unconditional source paths the index can resolve and fresh rust-analyzer SCIP matches can earn certainty. Unresolved matching names remain guesses. Trait method impact includes methods in the corresponding impls.
+- Rust call resolution follows supported qualified paths, aliases and scoped imports, accounts for local shadowing, and separates macros, functions and methods. Calls written in macro arguments can contribute evidence. Unknown receiver types and unresolved paths can yield guesses.
+- C indexes nested function declarators, function-pointer assignments and simple forwarding macros, and excludes calls that only appear inside other macro bodies or name a macro parameter. Same-name shell helpers no longer outrank C definitions. Go recognizes references in positional composite literals and methods on generic receivers, and distinguishes value receivers from package qualifiers.
+
+### Verification and docs
+
+- Seeded differential tests compare incremental indexing with full rebuilds through repository edits. Fixture setup accounts for macOS path handling, and the non-UTF-8 store-path regression runs on Linux.
+- Added compiler-oracle caller and function-pointer tasks, two-hop impact labels, large Rust repository evals with grading rules, and a replay runner for `fox check`. The benchmark harness adds resumable runs, local-model and subagent arms, packet-budget comparisons, isolated clones and stores, provenance, precision and recall, and paired uncertainty reporting.
+- Expanded setup and local-model guidance, added references for the indexing and retrieval approach, and qualified graph and benchmark claims by their measured scope.
+
 ## 0.2.6 (2026-11-23)
 
 - The project is now called fox-db and lives at github.com/ManavA/fox-db (the old URL redirects). The crate, the `fox` and `foxd` binaries, `~/.foxdb`, the `FOXDB_*` variables, the `foxdb` MCP server, the `fox_*` tools, the `foxdb@foxdb` plugin and the release tarball names are unchanged.
