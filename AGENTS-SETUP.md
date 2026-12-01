@@ -3,8 +3,8 @@
 fox-db gives Claude Code, Codex and other coding agents a local code graph for
 finding callers and tracing change impact. Use `fox_graph` with `rel=callers`
 before grepping for callers and `rel=impact` before changing a signature. After a
-signature change, run `fox check` before stopping to catch certain callers the diff
-missed. Claude Code and Codex share project memory and handoffs through the same
+signature change, run `fox check` before stopping to list untouched `certain` callers.
+Claude Code and Codex share project memory and handoffs through the same
 local store. [Command reference](docs/usage.md) · [Shared workflows](docs/multi-agent.md)
 
 Follow this guide from top to bottom. Run the `sh` blocks as written except where

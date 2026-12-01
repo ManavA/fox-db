@@ -1,34 +1,28 @@
 # fox-db
 
-On 40 compiler-checked direct-call tasks, **fox-db reached 99.6% recall vs. 69.8% for GitNexus**.
-fox-db scored **94.1% precision vs. 90.0%** on the same caller and impact tasks in Git, ripgrep and fzf.
-[Paired caller and impact results](docs/compare-gitnexus.md#paired-direct-call-retrieval)
+**fox-db is a local code graph for Claude Code and Codex that finds proven callers and traces change impact across large codebases.**
 
-Rows fox-db marked `certain` were **100% precise** on those tasks (200 of 200).
-[Certain rows and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
+- **99.6% recall vs. 69.8% for GitNexus** across 40 compiler-checked direct-call tasks in Git, ripgrep and fzf. [Paired results](docs/compare-gitnexus.md#paired-direct-call-retrieval)
+- **200 of 200 `certain` results were correct** on those tasks, covering 77.5% of the expected functions. [Confidence and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
+- **10 of 12 runs passed with a fox packet vs. 5 of 12 with bash and grep** for Inkling-2-Mini on compiler-checked C caller tasks. [Local model benchmark](docs/benchmarks.md#local-models)
+- **About 97–99% fewer estimated tokens per lookup** in a simulation against grep plus whole-file reads capped at 2,000 lines. [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 
-fox-db gives coding agents a local code graph for finding callers and tracing change impact.
+**Install.** `curl -fsSL https://raw.githubusercontent.com/ManavA/fox-db/main/scripts/install.sh | sh` · [Connect Claude Code or Codex](AGENTS-SETUP.md)
 
 ## Why fox
 
 - **Find proven callers.** fox-db marks calls it can prove as `certain` in Rust, Go,
-  TypeScript and Python. It replays Clang compile commands to prove C and C++ calls.
+  TypeScript and Python. It can prove supported C and C++ direct calls by replaying recorded Clang commands.
   [Call graph changes](CHANGELOG.md#call-graph) · [Resolution rules](docs/usage.md#limitations)
-- **Put callers and impact in one packet.** `fox packet` defaults to an estimated
-  800-token budget. [Packet command](CHANGELOG.md#commands-and-integrations)
-  Inkling-2-Mini passed 10 of 12 compiler-checked C caller runs with a prebuilt packet,
-  up from 5 of 12 with grep. [Local model benchmark](docs/benchmarks.md#local-models)
+- **Put definitions, callers and two-hop impact in one packet.** `fox packet` defaults to a budget of
+  800 estimated tokens. [Packet command](CHANGELOG.md#commands-and-integrations)
 - **Run `fox check` before stopping after a signature change.** The check lists
-  certain callers missing from the diff. The opt-in Stop hook gives the agent a chance to fix them.
+  untouched `certain` callers. The opt-in Stop hook gives the agent a chance to fix them.
   [Example and exit codes](docs/usage.md#edit-completeness-gate-fox-check)
 - **Carry work across sessions.** Claude Code and Codex share project memory and
   handoffs in the local store. The fox-dev impact-first workflow lists call sites
   before editing a signature, then checks the diff with `fox check`.
   [Shared workflows](docs/multi-agent.md) · [fox-dev](https://github.com/ManavA/fox-dev)
-- **Read fewer tokens per lookup.** A simulation on a Kotlin app, Kubernetes and Linux
-  estimated 97–99% fewer tokens with fox-db versus grep plus whole-file reads capped
-  at 2,000 lines.
-  [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 
 ## Quickstart
 
@@ -323,13 +317,15 @@ workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
 
 fox-db is single-machine and single-user. Treat `callers` and `impact` as a lower
 bound. Aliases, dynamic dispatch and code outside the index can leave gaps.
-C and C++ compiler proofs cover the recorded Clang invocations. Changing
-`compile_commands.json` makes those proofs stale until reindexing.
+C and C++ compiler proofs cover the recorded Clang invocations. Adding, removing
+or changing `compile_commands.json` makes those proofs stale until reindexing.
 [Resolution and completeness rules](docs/usage.md#limitations)
 
 The GitNexus comparison measured direct-call retrieval from prebuilt indexes for
-known definitions. The `certain` rows covered 77.5% of the expected functions.
-[Confidence and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
+known definitions. In separate rust-analyzer and Tokio probes, fox-db found 7 of
+133 expected call positions across six probes.
+[Comparison scope and Rust probes](docs/compare-gitnexus.md#tasks-outside-the-paired-scores) ·
+[Large Rust eval methodology](docs/evals-large-repos.md#subjects-and-correctness)
 
 Shorter excerpts narrowed the simulated token savings.
 [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021) ·

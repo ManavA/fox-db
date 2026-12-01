@@ -2,7 +2,7 @@
   "name": "foxdb",
   "displayName": "fox-db",
   "version": "0.3.0",
-  "description": "Find proven callers with fox_graph before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to catch missed call sites. Share memory and handoffs with Codex. Install fox first with scripts/install.sh.",
+  "description": "Find proven callers with fox_graph before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to list untouched certain callers. Share memory and handoffs with Codex. Install fox first with scripts/install.sh.",
   "author": {
     "name": "ManavA",
     "url": "https://github.com/ManavA"

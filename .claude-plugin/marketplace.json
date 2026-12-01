@@ -1,6 +1,6 @@
 {
   "name": "foxdb",
-  "description": "Find proven callers before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to catch missed call sites. Share memory and handoffs across Claude Code and Codex.",
+  "description": "Find proven callers before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to list untouched certain callers. Share memory and handoffs across Claude Code and Codex.",
   "owner": {
     "name": "ManavA",
     "url": "https://github.com/ManavA"
@@ -9,7 +9,7 @@
     {
       "name": "foxdb",
       "source": "./plugin",
-      "description": "Find proven callers with fox_graph before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to catch missed call sites. Includes the foxdb skill and session hooks. Install fox first with scripts/install.sh.",
+      "description": "Find proven callers with fox_graph before grepping. Trace impact before changing a signature. After a signature change, run fox check before stopping to list untouched certain callers. Includes the foxdb skill and session hooks. Install fox first with scripts/install.sh.",
       "category": "development"
     }
   ]

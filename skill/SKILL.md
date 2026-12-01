@@ -1,6 +1,6 @@
 ---
 name: foxdb
-description: Use fox_graph for callers first, even when a grep looks quicker. It returns path:line results and marks proven links as certain. Before changing, renaming or removing a signature, trace impact. After the signature edit, run fox check before stopping to catch certain callers missed by the diff. Use fox_find for definitions and docs, fox_read for source, and fox_memory for decisions and handoffs shared across Claude Code and Codex.
+description: Before grepping for callers, use fox_graph rel=callers. Before changing a signature, use fox_graph rel=impact. After a signature change, rename or removal, run fox check in the checkout before stopping to list untouched certain callers. Use fox_find for definitions and docs, fox_read for source, and fox_memory for decisions and handoffs.
 ---
 
 # fox-db
