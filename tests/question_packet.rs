@@ -262,3 +262,76 @@ fn review_packet_handle_respects_project_ownership() {
     assert!(out.starts_with("no name in the question resolves"), "{out}");
     assert!(!out.contains("lib/core.c") && !out.contains(" mid c:"), "{out}");
 }
+
+#[test]
+fn rust_packet_lists_impls_and_affected_functions() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("Cargo.toml", "[package]\nname = \"packet-fixture\"\nversion = \"0.1.0\"\n"),
+        (
+            "src/lib.rs",
+            "pub trait Speak { fn speak(&self); }\n\
+             pub struct Speaker();\n\
+             impl Speak for Speaker { fn speak(&self) {} }\n\
+             pub fn invoke_speaker() { let value = Speaker(); Speak::speak(&value); }\n\
+             pub fn outer_caller() { invoke_speaker(); }\n\
+             #[cfg(any())] impl Speak for u8 { fn speak(&self) {} }\n",
+        ),
+    ]);
+    let trait_packet = packet(&p, "What depends on Speak?", 2000);
+    assert!(trait_packet.contains("impl Speak for Speaker  src/lib.rs:3-3  certain"), "{trait_packet}");
+    assert!(trait_packet.contains("impl Speak for u8  src/lib.rs:6-6  guess"), "{trait_packet}");
+    let method_packet = packet(&p, "What depends on `crate::Speak::speak`?", 2000);
+    assert!(method_packet.contains("impl Speak for Speaker  src/lib.rs:3-3  certain"), "{method_packet}");
+    assert!(
+        method_packet.lines().any(|l| l.contains("Speaker.speak") && l.contains("implements Speak.speak") && l.contains("certain")),
+        "{method_packet}"
+    );
+    let wrong_case = packet(&p, "What depends on `speak::speak`?", 2000);
+    assert!(wrong_case.contains("not indexed: speak::speak"), "{wrong_case}");
+    assert!(!wrong_case.contains("== speak::speak"), "{wrong_case}");
+    let qualified_type = packet(&p, "What depends on `crate::Speaker`?", 2000);
+    assert!(qualified_type.lines().any(|l| l.starts_with("def ") && l.contains("Speaker  src/lib.rs:2")), "{qualified_type}");
+    let qualified_method = packet(&p, "What depends on packet_fixture::Speak::speak declared in src/lib.rs?", 2000);
+    assert!(qualified_method.contains("impl Speak for Speaker  src/lib.rs:3-3  certain"), "{qualified_method}");
+    let wrong_crate = packet(&p, "What depends on `other::Speak::speak` declared in src/lib.rs?", 2000);
+    assert!(wrong_crate.contains("not indexed: other::Speak::speak"), "{wrong_crate}");
+    let type_packet = packet(&p, "What depends on Speaker?", 2000);
+    assert!(type_packet.contains("impl Speak for Speaker  src/lib.rs:3-3  guess"), "{type_packet}");
+    assert!(type_packet.lines().any(|l| l.contains("invoke_speaker c:") && l.contains("certain")), "{type_packet}");
+    assert!(type_packet.lines().any(|l| l.contains("outer_caller c:") && l.contains("certain")), "{type_packet}");
+}
+
+#[test]
+fn rust_packet_keeps_proven_impls_and_agrees_with_a_rebuild() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[
+        ("Cargo.toml", "[package]\nname = \"packet-fixture\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub trait Speak {}\npub struct Voice;\nmod impls;\n"),
+        ("src/impls.rs", "impl crate::Speak for crate::Voice {}\n"),
+    ]);
+    let q = "What implements `crate::Speak`?";
+    let first = packet(&p, q, 2000);
+    assert!(first.contains("impl crate::Speak for crate::Voice  src/impls.rs:1-1  certain"), "{first}");
+
+    let guesses = (0..60).map(|i| format!("#[cfg(any())] impl crate::Speak for Other{i} {{}}\n")).collect::<String>();
+    std::fs::write(repo.path().join("src/impls.rs"), format!("{guesses}impl crate::Speak for crate::Voice {{}}\n")).unwrap();
+    let mut c = db::open_rw().unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    drop(c);
+    let incremental = packet(&p, q, 600);
+    assert!(incremental.len() <= 2400, "{incremental}");
+    assert!(incremental.contains("impl crate::Speak for crate::Voice  src/impls.rs:61-61  certain"), "{incremental}");
+    assert!(!incremental.contains("src/impls.rs:1-1  certain"), "{incremental}");
+    assert!(!incremental.contains("Other59"), "{incremental}");
+
+    let rebuilt_home = tempfile::tempdir().unwrap();
+    // SAFETY: every test in this file holds SERIAL.
+    unsafe { std::env::set_var("FOXDB_HOME", rebuilt_home.path()) };
+    let mut c = db::open_rw().unwrap();
+    let rebuilt = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c, &rebuilt).unwrap();
+    tsindex::index_project(&mut c, &rebuilt).unwrap();
+    assert_eq!(incremental, packet(&rebuilt, q, 600));
+}

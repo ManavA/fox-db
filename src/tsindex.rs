@@ -1070,7 +1070,18 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
             tparams.insert(t.to_string());
         }
         if rust {
-            if matches!(n.kind(), "use_declaration" | "mod_item" | "macro_invocation" | "impl_item" | "trait_item") {
+            if matches!(
+                n.kind(),
+                "use_declaration"
+                    | "mod_item"
+                    | "macro_invocation"
+                    | "impl_item"
+                    | "trait_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "type_item"
+            ) {
                 rust_items.push(n);
             }
             let here = rust_ctx.last().map_or(0, |c| c.1);
@@ -1964,7 +1975,7 @@ struct RustScopes {
 }
 
 /// Rust: the last name of a type (`Vec<u8>` -> `Vec`, `a::Engine` -> `Engine`).
-fn rust_type_name(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
+pub(crate) fn rust_type_name(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
     match t.kind() {
         "type_identifier" => t.utf8_text(src).ok().map(str::to_string),
         "generic_type" => rust_type_name(t.child_by_field_name("type")?, src),
@@ -2915,7 +2926,7 @@ fn store_file(
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
         let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1});
-        if lang == "rust" && matches!(d.kind.as_str(), "method" | "interface") {
+        if lang == "rust" && (d.kind == "method" || is_type_kind(&d.kind)) {
             meta["rs_start"] = d.start.into();
         }
         if d.decl {

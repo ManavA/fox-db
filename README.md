@@ -148,6 +148,10 @@ fox code s:1a2 --rel src                  # the source of one symbol, budgeted
 fox packet 'who calls `upload`?'          # callers and 2-hop impact of each symbol a question names, in one answer
 ```
 
+Rust packets also show trait implementors for named traits and trait methods. For a Rust
+type, impl blocks matched by type name are marked `guess`. The packet keeps certain rows
+ahead of guesses when the budget runs out.
+
 The graph reports which links its resolver can establish from indexed evidence, where it
 guessed by name and where an answer may be incomplete. Its completeness verdict covers the
 indexed names it checked. A fresh SCIP import improves matching tree-sitter references,

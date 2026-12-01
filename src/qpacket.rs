@@ -1,7 +1,7 @@
 //! `fox packet "<question>"` (MCP: `fox_graph rel=packet target=<question>`): the answer context
 //! for a question, computed up front. A small model rarely chains graph calls itself, so the packet
 //! does the hops for it: for each symbol the question names, the definition line, `callers` and
-//! 2-hop `impact`, as `fox code` prints them (accounting line and verdict included).
+//! 2-hop `impact`, with implementors for Rust traits, trait methods and types.
 //!
 //! Rows resolved only by a guess by name move under a `guesses by name` heading after the certain
 //! rows of their answer. Over the budget, guesses go first, then deeper rows, then code and direct rows. A question naming no indexed symbol gets `fox find`
@@ -30,9 +30,11 @@ pub struct Name {
 }
 
 static CODE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"`([^`\s]+)`|\b([A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)+|[a-z]\w*_\w+|[A-Z][a-z0-9]+[A-Z]\w*|[a-z][a-z0-9]+[A-Z]\w*)\b")
-        .unwrap()
+    Regex::new(r"`([^`\s]+)`|\b([A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)+|[a-z]\w*_\w+|[A-Z][a-z0-9]+[A-Z]\w*|[a-z][a-z0-9]+[A-Z]\w*|[A-Z][a-z0-9]+)\b").unwrap()
 });
+static PASCAL_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][a-z0-9]+$").unwrap());
+static RUST_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:declared in|defined (?:at|in)) `?((?:[\w.-]+/)*[\w.-]+\.rs)\b").unwrap());
 static PATH_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]+):(\d+)`|`([^`]+)`:(\d+)|([\w./-]+\.\w+):(\d+)").unwrap());
 
 fn location_captures(question: &str) -> impl Iterator<Item = regex::Captures<'_>> {
@@ -46,7 +48,7 @@ fn looks_like_source_file(s: &str) -> bool {
 }
 
 /// Candidate symbol names in the question, in order: backticked names, `a::b` and `a.b` paths,
-/// snake_case and camelCase words.
+/// snake_case, camelCase and PascalCase words.
 pub fn names(question: &str) -> Vec<Name> {
     let mut out: Vec<Name> = vec![];
     let locations: Vec<_> = location_captures(question).filter_map(|m| m.get(0)).collect();
@@ -122,8 +124,47 @@ enum LocationMatch {
     NoMatch,
 }
 
+/// A declaration file can locate a Rust symbol qualified by its Cargo crate name.
+fn rust_file_candidates(c: &Connection, project: &Project, name: &str, question: &str) -> Result<Vec<crate::tscode::TSym>> {
+    let Some((qualifier, leaf)) = name.rsplit_once("::") else { return Ok(vec![]) };
+    let (krate, qualifier) = qualifier.split_once("::").unwrap_or((qualifier, ""));
+    let qualifier = qualifier.replace("::", ".");
+    let paths: Vec<_> = RUST_FILE.captures_iter(question).filter_map(|m| m.get(1)).map(|path| path.as_str()).collect();
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(crate::tscode::resolve(c, project.id, leaf)?
+        .into_iter()
+        .filter(|s| {
+            if s.name != leaf || !paths.contains(&s.path.as_str()) {
+                return false;
+            }
+            let (manifest, source) = if let Some(source) = s.path.strip_prefix("src/") {
+                ("Cargo.toml".to_string(), source)
+            } else if let Some((package, source)) = s.path.rsplit_once("/src/") {
+                (format!("{package}/Cargo.toml"), source)
+            } else {
+                return false;
+            };
+            let qualified = if qualifier.is_empty() {
+                matches!(source, "lib.rs" | "main.rs") && s.parent.as_deref().is_none_or(str::is_empty)
+            } else {
+                crate::tscode::qual_matches(s, &qualifier).is_some_and(|(exact, _)| exact)
+            };
+            qualified && cargo_crate_name(project, &manifest).is_some_and(|name| name == krate)
+        })
+        .collect())
+}
+
+fn cargo_crate_name(project: &Project, path: &str) -> Option<String> {
+    let text = crate::guard::read_text(&project.root.join(path), path, 1 << 20, false)?;
+    let manifest = toml::from_str::<toml::Value>(&text).ok()?;
+    let target = |section: &str| manifest.get(section)?.get("name")?.as_str();
+    Some(target("lib").or_else(|| target("package"))?.replace('-', "_"))
+}
+
 /// A location hint can break a tie among indexed definitions.
-fn resolve(c: &Connection, p: &Project, name: &str, question: &str) -> Result<Resolution> {
+fn resolve(c: &Connection, p: &Project, name: &str, question: &str, rust_type_only: bool) -> Result<Resolution> {
     let q = name.replace("::", ".");
     if let Some((prefix, hex)) = q.split_once(':')
         && matches!(prefix, "c" | "s")
@@ -133,7 +174,7 @@ fn resolve(c: &Connection, p: &Project, name: &str, question: &str) -> Result<Re
         return Ok(Resolution::Missing);
     }
     let mut cands: Vec<Target> = vec![];
-    if crate::swiftimport::has_symbols(c, p.id) {
+    if !rust_type_only && !name.starts_with("crate::") && crate::swiftimport::has_symbols(c, p.id) {
         // The graph resolver only checks the final qualifier component. Check the whole name
         // against the indexed container and module before using a graph answer as evidence.
         let base = q.rsplit('.').next().unwrap_or(&q);
@@ -150,8 +191,40 @@ fn resolve(c: &Connection, p: &Project, name: &str, question: &str) -> Result<Re
     if crate::tsindex::has_symbols(c, p.id) {
         let mut is_definition = c.prepare_cached("SELECT json_extract(meta, '$.d') IS NULL FROM node WHERE id = ?1")?;
         let mut tree_defs = Vec::new();
-        for s in crate::tscode::resolve(c, p.id, &q)? {
-            if is_definition.query_row([s.id], |row| row.get::<_, bool>(0))? {
+        let mut resolved = if let Some(path) = name.strip_prefix("crate::") {
+            crate::tscode::rust_packet_crate_target(c, p.id, path)?
+        } else {
+            crate::tscode::resolve(c, p.id, &q)?
+        };
+        let file_candidates = if name.starts_with("crate::") { vec![] } else { rust_file_candidates(c, p, name, question)? };
+        let file_ids: Vec<_> = file_candidates.iter().map(|s| s.id).collect();
+        for candidate in file_candidates {
+            if !resolved.iter().any(|s| s.id == candidate.id) {
+                resolved.push(candidate);
+            }
+        }
+        let rust_only = rust_type_only || name.starts_with("crate::");
+        for s in resolved {
+            if s.path.ends_with(".rs") {
+                if !q.starts_with("c:") && s.name != q.rsplit('.').next().unwrap_or(&q) {
+                    continue;
+                }
+                if !name.starts_with("crate::")
+                    && let Some((qualifier, _)) = q.rsplit_once('.')
+                    && !file_ids.contains(&s.id)
+                    && !crate::tscode::qual_matches(&s, qualifier).is_some_and(|(exact, _)| exact)
+                {
+                    continue;
+                }
+                if rust_type_only && !crate::tsindex::is_type_kind(&s.kind) {
+                    continue;
+                }
+            } else if rust_only {
+                continue;
+            }
+            if (s.path.ends_with(".rs") && (s.kind == "method" || crate::tsindex::is_type_kind(&s.kind)))
+                || is_definition.query_row([s.id], |row| row.get::<_, bool>(0))?
+            {
                 tree_defs.push(Target { handle: s.h(), row: s.row(), path: s.path, line: s.line });
             }
         }
@@ -279,7 +352,7 @@ enum Dest {
 /// Split one `fox code` answer into lines, moving guessed rows (with their full path) under a
 /// `guesses by name` heading at the end of the answer. Impact d1 rows naming a symbol in
 /// `callers` are counted, not repeated. Returns the handles of the certain rows.
-fn parse(answer: &str, impact: bool, callers: &[String], lines: &mut Vec<Line>) -> Vec<String> {
+fn parse(answer: &str, impact: bool, rust: bool, callers: &[String], lines: &mut Vec<Line>) -> Vec<String> {
     let mut certain: Vec<Line> = vec![];
     let mut guessed: Vec<Line> = vec![];
     let (mut dir, mut file, mut depth) = (String::new(), String::new(), 1usize);
@@ -315,6 +388,7 @@ fn parse(answer: &str, impact: bool, callers: &[String], lines: &mut Vec<Line>) 
         {
             let guess = group.is_none() && is_guess(l);
             let r = rank(impact, depth, guess, group.as_deref());
+            let r = if rust && group.is_none() && !guess && depth > 1 { 5 } else { r };
             let heads: Vec<usize> = [h_depth, h_dir, h_file, h_group].into_iter().flatten().collect();
             let code = l.contains(" | ");
             let h = row_handle(l);
@@ -333,6 +407,14 @@ fn parse(answer: &str, impact: bool, callers: &[String], lines: &mut Vec<Line>) 
                 guessed.push(Line { text: format!("  {d}{at}"), part: Part::Guess { rank: r }, heads: vec![], code, kept: true });
             } else {
                 handles.extend(h.map(String::from));
+                let text = if rust && group.is_none() && h.is_some() {
+                    match l.split_once(" | ") {
+                        Some((row, source)) => format!("{row} certain | {source}"),
+                        None => format!("{l} certain"),
+                    }
+                } else {
+                    text
+                };
                 certain.push(Line { text, part: Part::Row { rank: r }, heads, code, kept: true });
             }
             continue;
@@ -519,7 +601,7 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
         if targets.len() == MAX_TARGETS {
             break;
         }
-        match resolve(c, p, &n.text, question)? {
+        match resolve(c, p, &n.text, question, !n.explicit && PASCAL_WORD.is_match(&n.text))? {
             Resolution::Unique(t) if !targets.iter().any(|(_, x)| x.handle == t.handle) => targets.push((n.text, t)),
             Resolution::Ambiguous => ambiguous.push(n.text),
             Resolution::Missing if n.explicit && !looks_like_source_file(&n.text) => missing.push(n.text),
@@ -544,15 +626,31 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
             .and_then(|s| s.lines().nth((t.line as usize).saturating_sub(1)).map(|l| clip(l.trim(), 160)));
         lines.push(note(format!("== {name}")));
         lines.push(note(format!("def {}{}", t.row, src.map(|s| format!(" | {s}")).unwrap_or_default())));
+        let rust = t.path.ends_with(".rs") && t.handle.starts_with("c:");
         let mut callers: Vec<String> = vec![];
         for (rel, depth) in [("callers", 1), ("impact", 2)] {
             let o = CodeOpts { rel, depth, budget: ANSWER_BUDGET, cursor: 0, fallback: false };
             let out = if t.handle.starts_with("c:") {
-                crate::tscode::run(c, p, &t.handle, rel, depth, 0, ANSWER_BUDGET)?.unwrap_or_default()
+                let budget = if rust { usize::MAX } else { ANSWER_BUDGET };
+                crate::tscode::run(c, p, &t.handle, rel, depth, 0, budget)?.unwrap_or_default()
             } else {
                 code::run(c, p, &t.handle, &o)?
             };
-            callers = parse(&out, rel == "impact", &callers, &mut lines);
+            callers = parse(&out, rel == "impact", rust, &callers, &mut lines);
+        }
+        if rust
+            && let Ok(id) = i64::from_str_radix(&t.handle[2..], 16)
+            && let Some(symbol) = crate::tscode::by_id(c, id)
+        {
+            let blocks = crate::tscode::rust_packet_impls(c, p.id, &symbol)?;
+            if !blocks.is_empty() {
+                let heading = lines.len();
+                lines.push(Line { text: "Rust trait implementors:".into(), part: Part::Head, heads: vec![], code: false, kept: true });
+                for block in blocks.iter().filter(|block| block.certain).chain(blocks.iter().filter(|block| !block.certain)) {
+                    let part = if block.certain { Part::Row { rank: 6 } } else { Part::Guess { rank: 3 } };
+                    lines.push(Line { text: format!("  {}", block.row()), part, heads: vec![heading], code: false, kept: true });
+                }
+            }
         }
     }
     prune(&mut lines);
@@ -566,7 +664,7 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
         };
         out.insert(
             1,
-            format!("{what} left out to fit the budget (guesses and deeper rows first); a larger --budget or fox code NAME --rel callers|impact shows them"),
+            format!("{what} left out to fit the budget (guesses and deeper rows first); a larger --budget or fox code NAME --rel callers|impact|implementors shows them"),
         );
     }
     Ok(fit_budget(out.join("\n") + "\n", room))
@@ -616,7 +714,7 @@ mod tests {
             .into_iter()
             .map(|n| n.text)
             .collect();
-        assert_eq!(got, ["set_helper_option", "db::open_ro", "Graph.walk", "getUser", "diff.c", "c:4", "s:8"]);
+        assert_eq!(got, ["Who", "set_helper_option", "db::open_ro", "Graph.walk", "getUser", "See", "diff.c", "c:4", "s:8"]);
         assert_eq!(
             hints("defined at transport-helper.c:331 and ./src/a.rs:9", &[]),
             [("transport-helper.c".into(), 331), ("src/a.rs".into(), 9)]
@@ -630,14 +728,14 @@ mod review_regressions {
 
     #[test]
     fn explicit_single_character_names_are_kept() {
-        assert_eq!(names("Who calls `f` and A.b?").len(), 2);
+        assert_eq!(names("calls `f` and A.b?").len(), 2);
     }
 
     #[test]
     fn trimming_drops_guesses_before_certain_rows() {
         let mut lines = vec![];
-        parse(&format!("d2\n  1 certain c:aa {}\n", "a".repeat(200)), true, &[], &mut lines);
-        parse(&format!("  1 uncertain c:bb guess by name {}\n", "b".repeat(200)), false, &[], &mut lines);
+        parse(&format!("d2\n  1 certain c:aa {}\n", "a".repeat(200)), true, false, &[], &mut lines);
+        parse(&format!("  1 uncertain c:bb guess by name {}\n", "b".repeat(200)), false, false, &[], &mut lines);
         let room = lines.iter().map(|l| l.text.len() + 1).sum::<usize>() - 1;
         trim(&mut lines, room);
         assert!(lines.iter().any(|l| l.kept && l.text.contains("certain c:aa")));
@@ -647,14 +745,14 @@ mod review_regressions {
     #[test]
     fn guessed_rows_keep_paths_with_spaces() {
         let mut lines = vec![];
-        parse("first.c (1)\n  :1 one c:aa\nfile with spaces.c (1)\n  :2 two c:bb guess by name\n", false, &[], &mut lines);
+        parse("first.c (1)\n  :1 one c:aa\nfile with spaces.c (1)\n  :2 two c:bb guess by name\n", false, false, &[], &mut lines);
         assert!(lines.iter().any(|l| l.text.contains("file with spaces.c:2")));
     }
 
     #[test]
     fn swift_depth_and_dedup_accounting_are_preserved() {
         let mut lines = vec![];
-        parse("depth 1: 1 symbols\n  1 caller s:aa\ndepth 2: 1 symbols\n  1 indirect s:bb\n", true, &["s:aa".into()], &mut lines);
+        parse("depth 1: 1 symbols\n  1 caller s:aa\ndepth 2: 1 symbols\n  1 indirect s:bb\n", true, false, &["s:aa".into()], &mut lines);
         assert!(lines.iter().any(|l| l.text.contains("not repeated")));
         assert!(lines.iter().any(|l| l.text.contains("s:bb") && l.part == Part::Row { rank: 1 }));
     }
