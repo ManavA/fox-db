@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -18,7 +19,8 @@ import tomllib
 from large_oracle import generic_suffix, task_digest
 from oracle.foxcli import CUT, OUTLINE, parse_graph
 
-HIGH_CONFIDENCE = 0.90
+GITNEXUS_NON_FUZZY = 0.80
+LEGACY_GITNEXUS_CONFIDENCE = 0.90
 LARGE_SPEC = Path(__file__).with_name("large_repos.toml")
 IMPL = re.compile(r"^(?:unsafe )?impl\b.*?  (\S+):(\d+)-(\d+)  (certain|guess)$")
 
@@ -253,24 +255,28 @@ def fox_rows(cmd, task, handle, scope, path, symbol):
 def gnx_rows(cmd, kind, handle, scope, path, symbol, confidence):
     uid = json.dumps(handle)
     relation = "IMPLEMENTS" if kind == "impl-sites" else "CALLS"
-    one = cypher(cmd, "MATCH (a)-[r:CodeRelation]->(b) "
-                 f"WHERE b.id={uid} AND r.type='{relation}' "
-                 "RETURN a.filePath AS path, a.name AS name, r.confidence AS score")
-    for row in one:
-        if (scope is None or row["path"] in scope) and row["path"] and row["name"]:
-            item = function(row["path"], row["name"])
-            if kind != "impact2" or item != function(path, symbol):
-                yield item, float(row["score"]) >= confidence
-    if kind != "impact2":
-        return
-    two = cypher(cmd, "MATCH (a)-[r:CodeRelation]->(v)-[s:CodeRelation]->(b) "
-                 f"WHERE b.id={uid} AND r.type='CALLS' AND s.type='CALLS' "
-                 "RETURN a.filePath AS path, a.name AS name, v.filePath AS via, "
-                 "r.confidence AS score, s.confidence AS via_score")
-    for row in two:
+    statement = (
+        "MATCH (a)-[r:CodeRelation]->(b) "
+        f"WHERE b.id={uid} AND r.type='{relation}' "
+        "RETURN a.filePath AS path, a.name AS name, a.filePath AS via, "
+        "r.confidence AS score, r.confidence AS via_score"
+    )
+    if kind == "impact2":
+        statement += (
+            " UNION ALL MATCH (a)-[r:CodeRelation]->(v)-[s:CodeRelation]->(b) "
+            f"WHERE b.id={uid} AND r.type='CALLS' AND s.type='CALLS' "
+            "RETURN a.filePath AS path, a.name AS name, v.filePath AS via, "
+            "r.confidence AS score, s.confidence AS via_score"
+        )
+    for row in cypher(cmd, statement):
+        if not row["path"] or not row["name"]:
+            continue
+        if scope is not None and (row["path"] not in scope or row["via"] not in scope):
+            continue
         item = function(row["path"], row["name"])
-        if row["path"] in scope and row["via"] in scope and item != function(path, symbol):
-            yield item, min(float(row["score"]), float(row["via_score"])) >= confidence
+        if kind != "impact2" or item != function(path, symbol):
+            scores = (row["score"], row["via_score"])
+            yield item, all(score and float(score) >= confidence for score in scores)
 
 
 def unsupported(tool, kind):
@@ -340,9 +346,13 @@ def disk_sizes(*paths):
 
 
 def summarize(results):
-    thresholds = {result.get("gitnexus_confidence", HIGH_CONFIDENCE) for result in results.values()}
+    thresholds = {result.get("gitnexus_confidence", LEGACY_GITNEXUS_CONFIDENCE)
+                  for result in results.values()}
     if len(thresholds) != 1:
         raise ValueError("cannot pool runs with different GitNexus confidence thresholds")
+    protocols = {result.get("timing_protocol", "legacy-cli") for result in results.values()}
+    if len(protocols) != 1:
+        raise ValueError("cannot pool different timing protocols")
 
     def latency(tasks):
         samples = sorted(sample for task in tasks for sample in task.get("samples", []))
@@ -350,7 +360,7 @@ def summarize(results):
                 "p50_ms": 1000 * median(samples) if samples else None,
                 "p95_ms": 1000 * samples[math.ceil(0.95 * len(samples)) - 1] if samples else None}
 
-    def totals(tasks):
+    def totals(tasks, timed=None):
         counts = Counter()
         for task in tasks:
             counts.update(task["counts"])
@@ -359,17 +369,36 @@ def summarize(results):
                                                  ("recall", "hits", "gold"),
                                                  ("high_precision", "high_hits", "high")):
             counts[metric] = counts[numerator] / counts[denominator] if counts.get(denominator) else None
-        return {"tasks": len(tasks), "counts": counts, **latency(tasks)}
+        return {"tasks": len(tasks), "counts": counts, **(latency(timed) if timed is not None else {})}
 
-    report = {"gitnexus_confidence": thresholds.pop(), "repos": {}}
+    report = {"gitnexus_confidence": thresholds.pop(), "timing_protocol": protocols.pop(), "repos": {}}
     pooled = {"fox": {}, "gitnexus": {}}
+    pooled_timed = set()
     probes = {task["id"] for task in tomllib.loads(LARGE_SPEC.read_text())["task"] if "probe" in task}
     for name, result in results.items():
         arms = result["tools"]
-        tasks = {tool: arms.get(tool, {}).get("tasks", {}) for tool in pooled}
-        paired = [key for key in tasks["fox"].keys() & tasks["gitnexus"].keys()
+        for tool in pooled:
+            if arms.get(tool, {}).get("index", {}).get("status") != "ok":
+                raise ValueError(f"{name}: {tool} index did not complete")
+        tasks = {tool: arms[tool]["tasks"] for tool in pooled}
+        expected = set(result.get("expected_tasks", tasks["fox"]))
+        for tool, arm in tasks.items():
+            if arm.keys() != expected:
+                raise ValueError(f"{name}: {tool} has an incomplete task set")
+            for key, task in arm.items():
+                if task["status"] not in {"ok", "unsupported"}:
+                    raise ValueError(f"{name}: {tool} {key}: {task['status']}")
+        paired = [key for key in expected
                   if all(arm[key]["status"] == "ok" for arm in tasks.values())]
-        repo = report["repos"][name] = {"revision": result["revision"], "tools": {}}
+        timed = [key for key in paired if all(arm[key].get("samples") for arm in tasks.values())]
+        if any(len(tasks["fox"][key]["samples"]) != len(tasks["gitnexus"][key]["samples"])
+               for key in timed):
+            raise ValueError(f"{name}: paired tasks must have equal sample counts")
+        if report["timing_protocol"] == "legacy-cli":
+            timed = []
+        pooled_timed.update((name, key) for key in timed)
+        repo = report["repos"][name] = {"revision": result["revision"],
+                                      "started_at": result.get("started_at"), "tools": {}}
         for tool, arm in tasks.items():
             shared = [arm[key] for key in paired]
             for key in paired:
@@ -379,15 +408,18 @@ def summarize(results):
             repo["tools"][tool] = {
                 "index": arms.get(tool, {}).get("index"),
                 "statuses": dict(Counter(task["status"] for task in arm.values())),
-                "paired": totals(shared),
+                "paired": totals(shared, (arm[key] for key in timed)),
                 "unpaired": {key: totals([task]) for key, task in unpaired.items()},
-                "probe_latency": latency(probe_results.values()),
                 "probe_candidates": {key: len(task["predictions"]) for key, task in probe_results.items()
                                      if "predictions" in task},
             }
-    report["pooled_paired"] = {tool: totals(list(tasks.values())) for tool, tasks in pooled.items()}
+    report["pooled_paired"] = {
+        tool: totals(list(tasks.values()), (tasks[key] for key in pooled_timed))
+        for tool, tasks in pooled.items()
+    }
     report["pooled_by_relation"] = {
-        rel: {tool: totals([task for (_, key), task in tasks.items() if key.startswith(rel + "-")])
+        rel: {tool: totals([task for (_, key), task in tasks.items() if key.startswith(rel + "-")],
+                           (tasks[key] for key in pooled_timed if key[1].startswith(rel + "-")))
               for tool, tasks in pooled.items()}
         for rel in ("callers", "impact2")
     }
@@ -400,7 +432,11 @@ def main():
         report_args.add_argument("--report", type=Path, nargs="+", required=True)
         results = {}
         for directory in report_args.parse_args().report:
-            for path in sorted(directory.glob("*/results.json")):
+            paths = sorted(directory.glob("*/results.json"))
+            manifest = directory / "repos.json"
+            if manifest.exists() and {path.parent.name for path in paths} != set(load(manifest)):
+                report_args.error(f"{directory}: incomplete repository set")
+            for path in paths:
                 if path.parent.name in results:
                     report_args.error(f"duplicate result for {path.parent.name}")
                 results[path.parent.name] = load(path)
@@ -419,7 +455,7 @@ def main():
     parser.add_argument("--gold", type=Path, required=True, help="parent of <repo>/gold/")
     parser.add_argument("--out", type=Path, required=True, help="new raw-output directory")
     parser.add_argument("--iterations", type=int, default=5)
-    parser.add_argument("--gitnexus-confidence", type=float, default=HIGH_CONFIDENCE)
+    parser.add_argument("--gitnexus-confidence", type=float, default=GITNEXUS_NON_FUZZY)
     parser.add_argument("names", nargs="+", help="checkout directory names")
     args = parser.parse_args()
     if args.iterations < 1:
@@ -435,6 +471,7 @@ def main():
     if any(output.is_relative_to(home.resolve()) for home in live):
         parser.error("--out must be outside the live tool state")
     output.mkdir(parents=True, exist_ok=False)
+    save(output / "repos.json", args.names)
     rng = random.Random(1)
     for i, name in enumerate(args.names):
         root = (args.repos / name).resolve()
@@ -445,7 +482,10 @@ def main():
             raise ValueError(f"{name}: checkout already has a GitNexus index")
         tasks, scope = tasks_for(name, args.gold / name / "gold", revision)
         rng.shuffle(tasks)
-        result = {"revision": revision, "gitnexus_confidence": args.gitnexus_confidence, "tools": {}}
+        result = {"revision": revision, "gitnexus_confidence": args.gitnexus_confidence,
+                  "started_at": datetime.now(timezone.utc).isoformat(),
+                  "timing_protocol": "fresh-cli-single-cypher",
+                  "expected_tasks": sorted(key for key, _, _, _ in tasks), "tools": {}}
         fox_home = output / name / "fox-home"
         gnx_home = output / name / "gitnexus-home"
         commands = {
@@ -461,16 +501,20 @@ def main():
             cmd = commands[tool]
             tool_out = output / name / tool
             index = ("index", str(root), "--quiet", "--no-global") if tool == "fox" else (
-                "analyze", "--index-only")
+                "analyze", "--index-only", "--skip-fts")
             stores = (fox_home,) if tool == "fox" else (root / ".gitnexus", gnx_home)
             entry = result["tools"][tool] = {"index": {}, "tasks": {}}
             print(f"{name}: indexing with {tool}", flush=True)
             try:
                 version = cmd.run("--version").strip()
                 cmd.run(*index)
+                if tool == "gitnexus":
+                    meta = load(root / ".gitnexus" / "meta.json")
+                    if not isinstance(meta, dict) or meta.get("lastCommit") != revision:
+                        raise ValueError(f"{name}: GitNexus index revision differs from checkout")
                 entry["index"] = {"status": "ok", "version": version,
                                   "seconds": cmd.raw[-1]["seconds"], **disk_sizes(*stores)}
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 entry["index"] = {"status": "error", "reason": str(error)}
             finally:
                 save(tool_out / "index.json", cmd.raw)
