@@ -44,7 +44,7 @@ with that directory in every command and snippet below, and make sure each harne
 
 If the user named a local checkout (for example "set up fox-db from ~/fox-db"), `cd` into it and
 run `scripts/install.sh --source` instead of the block below, so that checkout is what gets built
-(without `--source` the installer prefers the v0.2.6 release asset where there is one).
+(without `--source` the installer prefers the v0.3.0 release asset where there is one).
 Otherwise clone the repository and run the installer from inside the clone:
 
 ```sh
@@ -60,16 +60,16 @@ fox --version
 `scripts/install.sh` picks the release asset for this machine (`uname`: Linux or macOS, x86_64 or
 arm64; releases from v0.2.4 have all four, v0.2.2 only Linux x86_64), downloads it and its `.sha256`
 from the GitHub release with curl or wget (no login) and checks the checksum; without an asset it
-builds `fox` and `foxd` from source with cargo (cloning tag v0.2.6 when run outside a checkout).
+builds `fox` and `foxd` from source with cargo (cloning tag v0.3.0 when run outside a checkout).
 `FOXDB_RELEASE_URL` overrides where the asset is downloaded from.
 It copies them to `~/.foxdb/bin` (or `$FOXDB_HOME/bin`) and the skill to `~/.foxdb/skill/`, and
 touches nothing else. `--source` forces a source build; `--tarball FILE` installs a tarball you
 already downloaded. The prebuilt Linux binary needs glibc 2.35 or newer (2.39 for v0.2.2); on an
-older system the installer falls back to a source build. Expected last line: `fox 0.2.6`.
+older system the installer falls back to a source build. Expected last line: `fox 0.3.0`.
 
 A source build takes several minutes (over 5 on a busy machine). If your tool calls have a time
 limit, run `scripts/install.sh` in the background with its output going to a log file, and poll
-the log until it prints `installed fox 0.2.6`.
+the log until it prints `installed fox 0.3.0`.
 
 Ask the user whether to add `export PATH="$HOME/.foxdb/bin:$PATH"` to their shell profile.
 The harness entries below use absolute paths, so they work without it.
@@ -264,18 +264,21 @@ The uninstall step below removes these too (their commands contain `.foxdb/bin/f
 
 ### Stop gate (opt-in)
 
-With `stop_check = true` under `[hooks]`, the `Stop` and `SubagentStop` hooks run `fox check`
-before the agent stops: it re-indexes the files in the git diff, finds the functions whose
-signature lines the diff changed, and lists each caller resolved with certainty whose enclosing
-function the diff does not touch. If there is one, the hook answers
-`{"decision": "block", "reason": "<the missed path:line rows>"}`, so the agent keeps working
-with that list as its next instruction. It blocks once: when the input says
-`stop_hook_active: true` (the agent is already continuing because of a stop hook) it lets the
-stop through. Callers guessed by name are listed in the reason but never block. Off, `Stop`
-prints nothing and `SubagentStop` only saves the report. It runs in the main checkout only (a
-linked worktree's files are not indexed). The stop hooks allow 25 s internally and use a 30 s
-harness timeout. SubagentStop saves its report before checking and updates the same report on retry.
-Offer it only when the user wants it; a block costs one extra turn.
+Run `fox check` in the indexed Git checkout after changing, renaming or removing a function.
+It compares parsed signatures against HEAD and refreshes the working-tree index when it
+finds a changed or removed definition. Exit 3 lists certain
+callers that still need attention because the diff did not touch their enclosing function
+(or their line at file scope). Guessed callers are advisory. Exit 0 means no missed certain
+callers were found, and exit 1 signals an error.
+
+With `stop_check = true` under `[hooks]`, the `Stop` and `SubagentStop` hooks run the same
+check. When they find a missed certain caller, they return `"decision": "block"` with the
+check report as the reason. Run the hooks in the indexed checkout. A linked worktree
+whose project resolves to the main checkout cannot run this check.
+If the input has `stop_hook_active: true`, the hooks let the agent stop. With the gate off,
+`Stop` prints nothing and `SubagentStop` only saves the report. The hooks allow 25 s internally
+and use a 30 s harness timeout. SubagentStop saves its report before checking and updates the
+same report on retry.
 
 ```json
 {"hooks": {
@@ -335,7 +338,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 echo '{"hook_event_name":"SessionStart","source":"startup","session_id":"setup-check"}' | fox hook session-start --harness claude | cut -c1-60
 ```
 
-Expected: `fox 0.2.6`; the project with `*` and `indexed ... ago`; rows that start with a
+Expected: `fox 0.3.0`; the project with `*` and `indexed ... ago`; rows that start with a
 handle (`c:`, `f:`, `d:` …) and end in `path:line`; exactly four tool names (`fox_find`,
 `fox_graph`, `fox_memory`, `fox_read`); and a JSON line starting
 `{"hookSpecificOutput":{"additionalContext":"foxdb · `.
@@ -350,6 +353,9 @@ codex mcp list | grep foxdb
 
 Expected: `foxdb: … fox mcp - ✔ Connected` for Claude Code and an `enabled` fox-db row for Codex.
 Finally ask the user to start a new session and run `fox_find` on a symbol they know.
+For a Rust trait, try `fox code module::Trait --rel implementors` or MCP
+`fox_graph target=module::Trait rel=implementors`. Read the impl header and source range
+and verify rows marked `guess` before using them.
 
 ## 9. Uninstall and rollback
 

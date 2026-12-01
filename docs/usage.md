@@ -218,7 +218,7 @@ deadline also covers time spent traversing ignored entries. Set `[index].auto_ma
 | Tool | Arguments | Does |
 |---|---|---|
 | `fox_find` | `q`, `kind?` (any/symbol/file/dir/doc/milestone/memory), `project?` (name or `all`), `budget?`, `cursor?` | Ranked search |
-| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/impact/packet), `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=packet` takes a question as `target` (see `fox packet`) |
+| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/implementors/impact/packet), `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=packet` takes a question as `target` (see `fox packet`) |
 | `fox_read` | `target`, `mode?` (outline/signature/body/section/context), `lines?` (`a-b`), `budget?`, `cursor?` | Read a handle or path compactly; `h:` handoffs and `x:` session digests too |
 | `fox_memory` | `op` (brief/recall/note/check/post/read/pickup/take/packet/agents/dispatch/wait), `q?`, `text?`, `kind?`, `topic?`, `since?`, `evidence?`, `next?`, `id?`, `harness?`, `writer?`, `reviewer?`, `any?`, `timeout?`, `budget?` | Session brief, recall, notes, the handoff board, packets, the agent tree, dispatch and bounded wait (see [multi-agent.md](multi-agent.md)) |
 
@@ -372,12 +372,11 @@ To find or trace code, run `~/.foxdb/bin/fox` first, even when a grep looks quic
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh]` asks one question of the working tree: did the diff update
-every caller of the functions whose signature it changed? It re-indexes the changed files first
-(skip with `--no-fresh`), so callers the diff itself added or moved are seen at their new lines.
-The check compares parsed signatures against HEAD, including signatures in new files. An edit
-confined to the body does not change the signature. A caller counts as updated when the diff
-touches its enclosing function, or its own line at file top level.
+`fox check [--project P] [--no-fresh]` compares parsed signatures against HEAD, including
+signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
+a changed or removed definition, it refreshes the project index before looking up callers.
+Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
+enclosing function, or its own line at file top level.
 
 ```
 $ fox check
@@ -394,7 +393,10 @@ wording. The exit code is 3 when a certain caller is missed, 0 when every one is
 (`fox check: ok; all 3 certain callers of the changed definitions are in the diff`), and 1 on an
 error. It reads the tree-sitter index only (no Swift index-store edges yet), runs in the
 checkout the project indexes. For a renamed or deleted definition, it checks HEAD for calls
-that still exist and lack a certain target in the working tree. With `--no-fresh`, stale
+that still exist and lack a certain target in the working tree. That historical index is
+cached using the HEAD commit, eligible source contents and index version. Later checks can
+reuse the index when those inputs match. Python caller evidence from HEAD is checked against
+the working tree before it can block. With `--no-fresh`, stale
 caller rows are used only when their indexed source can be checked against the working tree or HEAD.
 
 The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.md step 6) runs

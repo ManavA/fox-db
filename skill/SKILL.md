@@ -10,10 +10,14 @@ Every session starts with a `foxdb · <project> ...` brief. The index is local a
 ## The loop
 
 1. **Find.** `fox_find q=<name or words>` for where X is; `kind=doc` for what the docs or README say about X (Markdown, reST and AsciiDoc sections, read with `fox_read target=d:...`). A row ends in `path:line` and starts with a handle (`c:1f3`).
-2. **Trace.** `fox_graph target=<handle or name> rel=callers` for who calls X, `rel=impact` for what breaks if X changes, `rel=overrides` for subclass methods. In tree-sitter languages, callers, refs and impact rows carry the line of code.
+2. **Trace.** `fox_graph target=<handle or name> rel=callers` for who calls X, `rel=impact` for what breaks if X changes, `rel=overrides` for subclass methods, and `rel=implementors` for Rust trait impls (`fox code module::Trait --rel implementors`). Check rows labelled `guess` against the source before relying on them. In tree-sitter languages, callers, refs and impact rows carry the line of code.
 3. **Read.** `fox_read target=<handle>` returns that symbol's body; `fox_read target=<path>` returns the file's declarations with line ranges. Read a file whole only for lines these do not give you.
 
 Done when: every call site from `rel=callers` (or every `d1` row of `rel=impact`) is accounted for before you change a signature. The first line counts every line naming the target (what `rg -w` finds in code) by group: calls, imports, declarations/prototypes, same-name definitions elsewhere, comments, strings. If it says `all accounted for in indexed <language> code`, no grep of that code is needed (other languages, such as templates, are out of its scope); on `may be incomplete` or `partial`, check the unresolved mentions it lists with their code; if it says the index is stale, reindex first.
+
+After changing, renaming or removing a function signature, run `fox check` in the indexed Git checkout. Exit 3 lists certain callers the diff missed. Guessed callers are listed separately and do not block. Exit 0 means the check found no missed certain callers, and exit 1 means it failed.
+
+For a small model that needs definition, caller and impact context in one call, use `fox packet "<question>"` or `fox_graph rel=packet target=<question>`. The packet defaults to an estimated 800 tokens.
 
 For a literal string, error message or config value, use Grep.
 
