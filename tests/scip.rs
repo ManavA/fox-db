@@ -369,6 +369,95 @@ fn a_scip_go_index_with_typed_ranges_imports() {
     assert!(st.definitions > 0 && st.precise > 0, "{st:?}");
 }
 
+#[test]
+fn go_scip_impact_requires_a_compatible_interface_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scip");
+    write(r, "go.mod", "module example.com/shapes\n\ngo 1.21\n");
+    write(r, "shapes.go", &fs::read_to_string(fx.join("shapes.go")).unwrap());
+    write(r, "fake.go", "package shapes\ntype Fake struct{}\nfunc (Fake) Area() string { return \"\" }\n");
+    let mut c = db::open_rw().unwrap();
+    let p = index(&mut c, r);
+    let scip = r.join("shapes.scip");
+    fs::copy(fx.join("shapes-scip-go-0.2.9.scip"), &scip).unwrap();
+    scip::import(&mut c, &p, &scip, true).unwrap();
+
+    for (target, expected) in [
+        ("Total", &[("useTotal", true)][..]),
+        ("Square.Area", &[("Total", true), ("useTotal", true)][..]),
+        ("Fake.Area", &[("Total", false), ("useTotal", false)][..]),
+        ("Shape.Area", &[("Square.Area", true), ("Fake.Area", false)][..]),
+    ] {
+        assert_go_impact(r, target, expected);
+    }
+}
+
+fn assert_go_impact(root: &Path, target: &str, expected: &[(&str, bool)]) {
+    let report = |json: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fox"));
+        cmd.current_dir(root).args(["code", target, "--rel", "impact", "--depth", "2"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = report(false);
+    let json = report(true);
+    let graph: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for &(name, certain) in expected {
+        let row = text.lines().find(|row| row.split_whitespace().nth(1) == Some(name)).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(!row.contains(" guess"), certain, "{text}");
+        let edges = graph["edges"].as_array().unwrap();
+        let edge = edges.iter().find(|edge| edge["name"] == name).unwrap_or_else(|| panic!("{json}"));
+        assert_eq!(edge["certainty"], if certain { "certain" } else { "guessed" }, "{json}");
+    }
+}
+
+#[test]
+fn go_impact_distinguishes_channel_syntax_from_a_named_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/streams\n\ngo 1.21\n");
+    write(
+        r,
+        "streams.go",
+        "package streams\ntype Stream interface { Read() chan int }\ntype Channel struct{}\nfunc (Channel) Read() chan int { return nil }\ntype chanint int\ntype Named struct{}\nfunc (Named) Read() chanint { return 1 }\n",
+    );
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(r, "Stream.Read", &[("Channel.Read", true), ("Named.Read", false)]);
+}
+
+#[test]
+fn go_impact_requires_fresh_proven_interface_embeddings() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/shapes\n\ngo 1.21\n");
+    write(
+        r,
+        "shapes.go",
+        "package shapes\ntype Shape interface { Area() int; Intermediate }\ntype Square struct{}\nfunc (Square) Area() int { return 1 }\n",
+    );
+    write(r, "embed.go", "package shapes\ntype Base interface{}\ntype Intermediate interface { Base }\n");
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(r, "Shape.Area", &[("Square.Area", true)]);
+    assert_eq!(c.execute("UPDATE ts_ref SET amb = 1 WHERE kind = 'impl' AND name = 'Base'", []).unwrap(), 1);
+    assert_go_impact(r, "Shape.Area", &[("Square.Area", false)]);
+    assert_eq!(c.execute("UPDATE ts_ref SET amb = 0 WHERE kind = 'impl' AND name = 'Base'", []).unwrap(), 1);
+    write(r, "embed.go", "package shapes\ntype Base interface{}\ntype Intermediate interface { Base; Perimeter() int }\n");
+    assert_go_impact(r, "Shape.Area", &[("Square.Area", false)]);
+}
+
 const SHAPE: &str = "export interface Shape {\n  area(): number;\n}\n";
 const SQ: &str = "import { Shape } from \"./i\";\nexport class Sq implements Shape {\n  area() { return 1; }\n}\n";
 const TOTAL: &str = "import { Shape } from \"./i\";\nexport function total(x: Shape) {\n  return x.area();\n}\n";

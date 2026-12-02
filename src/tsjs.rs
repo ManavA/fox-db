@@ -147,7 +147,7 @@ pub(crate) fn source_unchanged(db: &Connection, root: &Path, pid: i64, path: &st
     indexed_source(db, root, pid, path).is_some()
 }
 
-fn indexed_source(db: &Connection, root: &Path, pid: i64, path: &str) -> Option<Vec<u8>> {
+pub(crate) fn indexed_source(db: &Connection, root: &Path, pid: i64, path: &str) -> Option<Vec<u8>> {
     if crate::tiers::is_denied_path(path) {
         return None;
     }

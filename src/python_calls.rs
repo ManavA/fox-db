@@ -2,6 +2,8 @@
 
 use super::{Def, Ref};
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::Path;
 use tree_sitter::Node;
 
 pub(super) const LOCAL: &str = "py:local-def";
@@ -10,6 +12,69 @@ pub(super) const UNKNOWN_WRITE: &str = "*";
 
 pub(crate) fn is_proof(via: &str) -> bool {
     via == LOCAL || via.starts_with(IMPORT)
+}
+
+fn exists_or_unknown(path: &Path) -> bool {
+    !matches!(path.symlink_metadata(), Err(err) if err.kind() == ErrorKind::NotFound)
+}
+
+fn alternate_module(stem: &Path, expected: &Path) -> bool {
+    if [stem.with_extension("py"), stem.with_extension("pyc")].iter().any(|path| path != expected && exists_or_unknown(path)) {
+        return true;
+    }
+    let (Some(parent), Some(name)) = (stem.parent(), stem.file_name().and_then(|name| name.to_str())) else { return true };
+    let entries = match parent.read_dir() {
+        Ok(entries) => entries,
+        Err(err) => return err.kind() != ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|entry| {
+        entry.map_or(true, |entry| {
+            entry.file_name().to_str().is_some_and(|file| {
+                file.strip_prefix(name)
+                    .is_some_and(|suffix| suffix.starts_with('.') && (suffix.ends_with(".so") || suffix.ends_with(".pyd")))
+            })
+        })
+    })
+}
+
+pub(crate) fn unshadowed(root: &Path, caller: &str, via: &str, target: &str, name: &str) -> bool {
+    let target = root.join(target);
+    if let Some(module) = via.strip_prefix(IMPORT) {
+        let module_path = module.replace('.', "/");
+        let stem = root.join(&module_path);
+        let package = stem.join("__init__");
+        if target != stem.with_extension("py") && target != package.with_extension("py") {
+            return false;
+        }
+        let first = module.split('.').next().unwrap_or_default();
+        let mut dir = Path::new(caller).parent();
+        while let Some(relative) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
+            let local = root.join(relative).join(first);
+            if alternate_module(&local, &target) || alternate_module(&local.join("__init__"), &target) {
+                return false;
+            }
+            dir = relative.parent();
+        }
+        for (end, _) in module_path.match_indices('/') {
+            let parent = root.join(&module_path[..end]);
+            let init = parent.join("__init__");
+            if alternate_module(&parent, &target) || alternate_module(&init, &init.with_extension("py")) {
+                return false;
+            }
+        }
+        if alternate_module(&stem, &target) || alternate_module(&package, &target) {
+            return false;
+        }
+    } else if via != LOCAL || target != root.join(caller) {
+        return false;
+    }
+    if target.file_name().is_some_and(|file| file == "__init__.py")
+        && let Some(dir) = target.parent()
+    {
+        let child = dir.join(name);
+        return !exists_or_unknown(&child) && !alternate_module(&child, &target);
+    }
+    true
 }
 
 // CPython can resolve built-in, frozen and startup modules before searching the checkout.

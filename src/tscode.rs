@@ -243,6 +243,14 @@ impl<'a> CallProofFreshness<'a> {
             let current = self.compile_commands.entry(pid).or_insert_with(|| crate::ccalls::proof_current(self.db, pid, self.root));
             return if *current { amb } else { 1 };
         }
+        if lang.family == "python" {
+            let proven = via.is_some_and(|via| {
+                crate::tsindex::python_calls::is_proof(via)
+                    && by_id(self.db, dst)
+                        .is_some_and(|target| crate::tsindex::python_calls::unshadowed(self.root, path, via, &target.path, &target.name))
+            });
+            return i64::from(!proven);
+        }
         if lang.family != "js" {
             return amb;
         }
@@ -614,7 +622,8 @@ fn weak_note(weak: usize) -> String {
 /// One `may be incomplete` line when precise (SCIP) references in files `listed` leaves out go to
 /// a method `top` overrides or that overrides it: a call resolved there may still run `top`, and
 /// the completeness check counts such files as settled. Only stores with an import have them.
-fn dispatched_elsewhere(c: &Connection, pid: i64, top: &TSym, listed: &HashSet<String>) -> Result<Option<String>> {
+fn dispatched_elsewhere(c: &Connection, p: &Project, top: &TSym, listed: &HashSet<String>) -> Result<Option<String>> {
+    let pid = p.id;
     if !crate::scip::active(c, pid) {
         return Ok(None);
     }
@@ -629,7 +638,7 @@ fn dispatched_elsewhere(c: &Connection, pid: i64, top: &TSym, listed: &HashSet<S
     if rows.is_empty() {
         return Ok(None);
     }
-    let d = dispatch(c, pid, top)?;
+    let d = dispatch(c, p, top)?;
     let related: HashMap<i64, &TSym> = d.up.iter().chain(&d.down).map(|s| (s.id, s)).collect();
     let mut files: BTreeSet<&str> = BTreeSet::new();
     let mut via: BTreeSet<String> = BTreeSet::new();
@@ -986,7 +995,7 @@ pub(crate) fn run_with_graph(
             let warning = if weak > 0 {
                 Some(format!("may be incomplete: {}", weak_left_out(weak)))
             } else {
-                dispatched_elsewhere(c, p.id, top, &files)?
+                dispatched_elsewhere(c, p, top, &files)?
             };
             let incomplete = warning.is_some();
             if let Some(warning) = warning {
@@ -1080,7 +1089,7 @@ pub(crate) fn run_with_graph(
             let (d1, implementations) = impact(&mut proofs, p, top, depth, &mut lines, graph.as_deref_mut())?;
             ledger = Some((d1, implementations, account::Mode::Impact, 0));
         }
-        "overrides" if is_callable_kind(&top.kind) => method_overrides(c, p.id, top, &mut lines)?,
+        "overrides" if is_callable_kind(&top.kind) => method_overrides(c, p, top, &mut lines)?,
         "conforms" | "subtypes" | "extensions" | "overrides" => {
             // Supertype references (`reference.implementation` / `reference.class`) resolved to this type.
             lines.push(format!("{rel} of {}", top.row()));
@@ -1158,11 +1167,12 @@ const OVERRIDE_STEPS: usize = 8;
 /// `overrides` of a method: the methods it overrides (same name, in a supertype) and its
 /// overrides (same name, in a subtype at any depth). Go has no inheritance: the interface
 /// methods a method implements, or an interface method's implementations, by method set.
-fn method_overrides(c: &Connection, pid: i64, top: &TSym, lines: &mut Vec<String>) -> Result<()> {
+fn method_overrides(c: &Connection, p: &Project, top: &TSym, lines: &mut Vec<String>) -> Result<()> {
+    let pid = p.id;
     lines.push(format!("overrides of {}", top.row()));
     let (mut up, mut down, mut capped) = (vec![], vec![], None);
     if crate::lang::for_path(&top.path).is_some_and(|l| l.family == "go" || l.name == "c") {
-        let d = dispatch(c, pid, top)?;
+        let d = dispatch(c, p, top)?;
         (up, down, capped) = (d.up, d.down, d.capped);
     } else if top.parent.as_deref().is_some_and(|p| !p.is_empty()) {
         let mut owners = Owners::default();
@@ -1290,12 +1300,14 @@ fn impact(
     let top_stale = proofs.file_stale(pid, &top.path);
     let mut uses = HashMap::from([(top.id, ImpactUse { evidence: EdgeEvidence::new(0, false, top_stale), ..ImpactUse::default() })]);
     let mut top_seen: HashSet<String> = HashSet::new();
+    let mut top_proven = HashSet::new();
+    let mut top_guesses = HashMap::new();
     let mut frontier = vec![top.id];
     let mut levels: Vec<Level> = vec![];
     // Dispatch: calls to the methods `top` implements count as calls to it; implementations of
     // `top` are first-level dependents.
     let t0 = std::time::Instant::now();
-    let dsp = dispatch(c, pid, top)?;
+    let dsp = dispatch(c, p, top)?;
     crate::tsindex::trace("impact: dispatch", t0);
     let t_walk = std::time::Instant::now();
     let up: HashMap<i64, &TSym> = dsp.up.iter().map(|m| (m.id, m)).collect();
@@ -1342,6 +1354,7 @@ fn impact(
         ))?;
         let mut lvl = if d == 0 { std::mem::take(&mut first) } else { Level::default() };
         let mut found: HashMap<i64, ImpactUse> = HashMap::new();
+        let mut new = 0;
         let mut tops: BTreeMap<String, BTreeMap<i64, ImpactUse>> = BTreeMap::new();
         for (src, dst, amb, path, line, kind, recv, rvia, ref_pid) in q
             .query_map([], |r| {
@@ -1405,7 +1418,9 @@ fn impact(
                 d1_lines.insert((path.clone(), line));
             }
             if src == 0 {
-                if top_seen.contains(&path) {
+                if top_seen.contains(&path)
+                    && (site.evidence.guess.is_some() || top_proven.contains(&path) && !top_guesses.contains_key(&(path.clone(), line)))
+                {
                     continue;
                 }
                 let at = tops.entry(path).or_default().entry(line);
@@ -1417,25 +1432,45 @@ fn impact(
                 }
                 continue;
             }
-            if uses.contains_key(&src) {
+            if src == top.id || up.contains_key(&src) {
                 continue;
             }
-            if !found.contains_key(&src) && uses.len() + found.len() >= IMPACT_CAP {
+            // A shorter guess can hide a proven route through a different caller.
+            let seen = uses.get(&src);
+            if seen.is_some_and(|old| old.evidence.guess.is_none() || site.evidence.guess.is_some()) {
+                continue;
+            }
+            if seen.is_none() && !found.contains_key(&src) && uses.len() + new >= IMPACT_CAP {
                 cut = Some(format!("partial at d{}: stopped after {IMPACT_CAP} dependents", d + 1));
                 break;
             }
             match found.entry(src) {
                 std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().prefer(site),
                 std::collections::hash_map::Entry::Vacant(e) => {
+                    new += usize::from(seen.is_none());
                     lvl.syms.push(src);
                     e.insert(site);
                 }
             }
         }
         top_seen.extend(tops.keys().cloned());
+        for (path, sites) in &tops {
+            for (&line, site) in sites {
+                let key = (path.clone(), line);
+                if site.evidence.guess.is_some() {
+                    top_guesses.insert(key, d);
+                } else {
+                    top_proven.insert(path.clone());
+                    if let Some(previous) = top_guesses.remove(&key) {
+                        levels[previous].tops.get_mut(path).unwrap().remove(&line);
+                    }
+                }
+            }
+        }
         lvl.tops = tops;
         uses.extend(found);
-        frontier = lvl.syms.iter().copied().filter(|i| !leaf.get(i).copied().unwrap_or(false)).collect();
+        frontier =
+            lvl.syms.iter().copied().filter(|i| uses[i].evidence.guess.is_none() || !leaf.get(i).copied().unwrap_or(false)).collect();
         levels.push(lvl);
         if cut.is_some() {
             break;
@@ -1444,8 +1479,13 @@ fn impact(
     if cut.is_none() && depth > max && !frontier.is_empty() && has_dependents(c, &frontier, &uses, &top_seen)? {
         cut = Some(format!("partial at d{max}: dependents continue past depth {max}, the deepest walked"));
     }
-    let nsyms: usize = levels.iter().map(|l| l.syms.len()).sum();
-    let nfiles: usize = levels.iter().map(|l| l.tops.len()).sum();
+    let mut reported = HashSet::new();
+    for level in levels.iter_mut().rev() {
+        level.syms.retain(|id| reported.insert(*id));
+        level.tops.retain(|_, sites| !sites.is_empty());
+    }
+    let nsyms = reported.len();
+    let nfiles = top_seen.len();
     let guesses = levels.iter().flat_map(|l| {
         l.syms.iter().map(|id| uses[id].evidence.guess).chain(l.tops.values().flat_map(|sites| sites.values().map(|s| s.evidence.guess)))
     });
@@ -1569,7 +1609,8 @@ const DISPATCH_SAME_MAX: usize = 2000;
 
 const SYM_PID: &str = "COALESCE(json_extract(n.meta, '$.pid'), 0)";
 
-fn dispatch(c: &Connection, pid: i64, top: &TSym) -> Result<Dispatch> {
+fn dispatch(c: &Connection, p: &Project, top: &TSym) -> Result<Dispatch> {
+    let pid = p.id;
     if crate::lang::for_path(&top.path).is_some_and(|l| l.name == "c") {
         return c_dispatch(c, top);
     }
@@ -1629,7 +1670,7 @@ fn dispatch(c: &Connection, pid: i64, top: &TSym) -> Result<Dispatch> {
     let mut owners = Owners::default();
     let Some(owner) = owner_type(c, pid, top, &mut owners)? else { return Ok(d) };
     if fam(&top.path) == "go" {
-        let many = go_dispatch(c, pid, &owner, &same, &mut owners, &mut d)?;
+        let many = go_dispatch(c, p, &owner, &same, &mut owners, &mut d)?;
         // A concrete type looks only at interface members; an interface at every other method.
         if many {
             d.capped = Some(format!(
@@ -1693,12 +1734,14 @@ fn c_dispatch(c: &Connection, top: &TSym) -> Result<Dispatch> {
 
 /// Go: implicit interfaces by method set, with evidence for each link (see [`Dispatch`]).
 /// Returns whether the candidates with evidence were more than [`DISPATCH_GO_MAX`].
-fn go_dispatch(c: &Connection, pid: i64, owner: &TSym, same: &[(TSym, i64)], owners: &mut Owners, d: &mut Dispatch) -> Result<bool> {
-    let mut sets: HashMap<i64, Option<HashSet<String>>> = HashMap::new();
+fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], owners: &mut Owners, d: &mut Dispatch) -> Result<bool> {
+    let pid = p.id;
+    let mut sets = HashMap::new();
+    let mut files = HashMap::new();
     let mut evidence = Evidence::default();
     if owner.kind == "interface" {
         let Some(want) = method_set(c, pid, owner, &mut sets, 0)? else { return Ok(false) };
-        if want.is_empty() {
+        if want.methods.is_empty() {
             return Ok(false);
         }
         // Types in the interface's own directory first; only directories with evidence (cheap,
@@ -1716,7 +1759,13 @@ fn go_dispatch(c: &Connection, pid: i64, owner: &TSym, same: &[(TSym, i64)], own
                 return Ok(true);
             }
             let Some(t) = owner_type(c, pid, s, owners)? else { continue };
-            if t.kind != "interface" && method_set(c, pid, &t, &mut sets, 0)?.is_some_and(|have| want.is_subset(&have)) {
+            if t.kind != "interface"
+                && let Some(have) = method_set(c, pid, &t, &mut sets, 0)?
+                && want.methods.keys().all(|name| have.methods.contains_key(name))
+            {
+                if !go_signatures_match(c, p, &want, &have, &mut files) {
+                    d.guessed.insert(s.id);
+                }
                 d.down.push(s.clone());
             }
         }
@@ -1729,10 +1778,14 @@ fn go_dispatch(c: &Connection, pid: i64, owner: &TSym, same: &[(TSym, i64)], own
                 return Ok(true);
             }
             let Some(iface) = by_id(c, *spid).filter(|t| t.kind == "interface") else { continue };
-            if !method_set(c, pid, &iface, &mut sets, 0)?.is_some_and(|want| !want.is_empty() && want.is_subset(&have)) {
-                continue;
-            }
-            if go_evidence(c, pid, &iface, tdir, &mut evidence)? {
+            let Some(want) = method_set(c, pid, &iface, &mut sets, 0)? else { continue };
+            if !want.methods.is_empty()
+                && want.methods.keys().all(|name| have.methods.contains_key(name))
+                && go_evidence(c, pid, &iface, tdir, &mut evidence)?
+            {
+                if !go_signatures_match(c, p, &want, &have, &mut files) {
+                    d.guessed.insert(s.id);
+                }
                 d.up.push(s.clone());
             }
         }
@@ -1848,30 +1901,181 @@ fn related_types_n(c: &Connection, t: i64, up: bool, steps: usize) -> Result<Has
     Ok(seen)
 }
 
-/// Method names of Go type `t`: an interface's own methods and those of the interfaces it
+#[derive(Clone, PartialEq, Eq)]
+struct GoMethod {
+    path: String,
+    line: i64,
+}
+
+#[derive(Clone)]
+struct GoMethodSet {
+    methods: HashMap<String, Option<GoMethod>>,
+    files: HashSet<String>,
+    guessed_embeds: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct GoSignature {
+    params: Vec<(bool, String)>,
+    results: Vec<(bool, String)>,
+}
+
+struct GoSignatures {
+    package: String,
+    methods: HashMap<(i64, String), Option<GoSignature>>,
+}
+
+impl GoSignatures {
+    fn read(c: &Connection, p: &Project, path: &str) -> Option<Self> {
+        let source = crate::tsjs::indexed_source(c, &p.root, p.id, path)?;
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::lang::for_path(path)?.language()).ok()?;
+        let tree = parser.parse(&source, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let mut cursor = root.walk();
+        let mut package = None;
+        let mut methods = HashMap::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "package_clause" => package = Some(node.named_child(0)?.utf8_text(&source).ok()?.to_owned()),
+                "import_spec" if node.child_by_field_name("name").is_some_and(|n| n.kind() == "dot") => return None,
+                "method_declaration" | "method_elem" => {
+                    let name = node.child_by_field_name("name")?;
+                    let key = (name.start_position().row as i64 + 1, name.utf8_text(&source).ok()?.to_owned());
+                    methods.entry(key).and_modify(|sig| *sig = None).or_insert_with(|| go_signature(node, &source));
+                }
+                "block" => {}
+                _ => stack.extend(node.named_children(&mut cursor)),
+            }
+        }
+        Some(Self { package: package?, methods })
+    }
+}
+
+fn go_signature(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<GoSignature> {
+    fn simple_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+        // A bare type name has the same meaning in the same package when no dot import or receiver type parameter shadows it.
+        let mut pending = vec![node];
+        let mut cursor = node.walk();
+        let mut tokens = String::new();
+        while let Some(ty) = pending.pop() {
+            match ty.kind() {
+                "type_identifier" | "*" | "[" | "]" | "<-" | "chan" | "map" => {
+                    tokens.push_str(ty.utf8_text(source).ok()?);
+                    tokens.push('\0');
+                }
+                "pointer_type" | "slice_type" | "map_type" | "channel_type" => {
+                    let start = pending.len();
+                    pending.extend(ty.children(&mut cursor));
+                    pending[start..].reverse();
+                }
+                "comment" => {}
+                _ => return None,
+            }
+        }
+        Some(tokens)
+    }
+
+    fn types(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Vec<(bool, String)>> {
+        if node.kind() != "parameter_list" {
+            return Some(vec![(false, simple_type(node, source)?)]);
+        }
+        let mut cursor = node.walk();
+        let mut params = Vec::new();
+        for decl in node.named_children(&mut cursor).filter(|n| n.kind() != "comment") {
+            let ty = simple_type(decl.child_by_field_name("type")?, source)?;
+            let variadic = decl.kind() == "variadic_parameter_declaration";
+            let names = decl.children_by_field_name("name", &mut decl.walk()).count().max(1);
+            params.extend(std::iter::repeat_n((variadic, ty), names));
+        }
+        Some(params)
+    }
+
+    if let Some(receiver) = node.child_by_field_name("receiver")
+        && receiver.utf8_text(source).ok()?.contains('[')
+    {
+        return None;
+    }
+    let params = types(node.child_by_field_name("parameters")?, source)?;
+    let results = match node.child_by_field_name("result") {
+        Some(node) => types(node, source)?,
+        None => Vec::new(),
+    };
+    Some(GoSignature { params, results })
+}
+
+fn go_signatures_match(
+    c: &Connection,
+    p: &Project,
+    want: &GoMethodSet,
+    have: &GoMethodSet,
+    files: &mut HashMap<String, Option<GoSignatures>>,
+) -> bool {
+    if want.guessed_embeds
+        || !want
+            .files
+            .iter()
+            .chain(&have.files)
+            .all(|path| files.entry(path.clone()).or_insert_with(|| GoSignatures::read(c, p, path)).is_some())
+    {
+        return false;
+    }
+    want.methods.iter().all(|(name, required)| {
+        let (Some(req), Some(got)) = (required.as_ref(), have.methods[name].as_ref()) else { return false };
+        if crate::tsindex::dir_of(&req.path) != crate::tsindex::dir_of(&got.path) {
+            return false;
+        }
+        for method in [req, got] {
+            files.entry(method.path.clone()).or_insert_with(|| GoSignatures::read(c, p, &method.path));
+        }
+        let (Some(rfile), Some(gfile)) = (&files[&req.path], &files[&got.path]) else { return false };
+        let r = rfile.methods.get(&(req.line, name.clone())).and_then(Option::as_ref);
+        let g = gfile.methods.get(&(got.line, name.clone())).and_then(Option::as_ref);
+        rfile.package == gfile.package && r.is_some() && r == g
+    })
+}
+
+/// Methods of Go type `t`: an interface's own methods and those of the interfaces it
 /// embeds, or a type's methods (named with it as receiver in its directory). None when an
 /// embedded interface is not in the project: its methods are unknown.
 fn method_set(
     c: &Connection,
     pid: i64,
     t: &TSym,
-    cache: &mut HashMap<i64, Option<HashSet<String>>>,
+    cache: &mut HashMap<i64, Option<GoMethodSet>>,
     depth: usize,
-) -> Result<Option<HashSet<String>>> {
+) -> Result<Option<GoMethodSet>> {
     if let Some(s) = cache.get(&t.id) {
         return Ok(s.clone());
     }
-    let mut set: HashSet<String> = HashSet::new();
+    let mut set = GoMethodSet { methods: HashMap::new(), files: HashSet::from([t.path.clone()]), guessed_embeds: false };
+    let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, GoMethod { path: r.get(1)?, line: r.get(2)? }));
+    let mut add = |name, method| {
+        set.methods
+            .entry(name)
+            .and_modify(|old| {
+                if *old != method {
+                    *old = None;
+                }
+            })
+            .or_insert(method);
+    };
     if t.kind == "interface" {
         let mut q = c.prepare_cached(
-            "SELECT name FROM node WHERE kind = 'symbol' AND json_extract(meta, '$.pid') = ?1 AND json_extract(meta,'$.k') = 'method'",
+            "SELECT name, path, line FROM node WHERE kind = 'symbol' AND json_extract(meta, '$.pid') = ?1 AND json_extract(meta,'$.k') = 'method'",
         )?;
-        set.extend(q.query_map([t.id], |r| r.get::<_, String>(0))?.flatten());
-        let embeds: Vec<i64> = {
-            let mut q = c.prepare_cached("SELECT dst FROM ts_ref WHERE src = ?1 AND src != 0 AND kind = 'impl'")?;
-            q.query_map([t.id], |r| r.get::<_, i64>(0))?.flatten().collect()
+        for (name, method) in q.query_map([t.id], row)?.flatten() {
+            add(name, Some(method));
+        }
+        let embeds: Vec<(i64, i64)> = {
+            let mut q = c.prepare_cached("SELECT dst, amb FROM ts_ref WHERE src = ?1 AND src != 0 AND kind = 'impl'")?;
+            q.query_map([t.id], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect()
         };
-        for e in embeds {
+        for (e, amb) in embeds {
             let inner = match by_id(c, e).filter(|x| x.kind == "interface") {
                 Some(x) if depth < 5 => method_set(c, pid, &x, cache, depth + 1)?,
                 _ => None,
@@ -1880,19 +2084,23 @@ fn method_set(
                 cache.insert(t.id, None);
                 return Ok(None);
             };
-            set.extend(inner);
+            set.files.extend(inner.files);
+            set.guessed_embeds |= amb > 0 || inner.guessed_embeds;
+            for (name, method) in inner.methods {
+                add(name, method);
+            }
         }
     } else {
         let dir = t.path.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let lo = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         let hi = if dir.is_empty() { "\u{10ffff}".to_string() } else { format!("{dir}0") };
         let mut q = c.prepare_cached(
-            "SELECT name, path FROM node WHERE project_id = ?1 AND path >= ?2 AND path < ?3 AND kind = 'symbol'
+            "SELECT name, path, line FROM node WHERE project_id = ?1 AND path >= ?2 AND path < ?3 AND kind = 'symbol'
                AND json_extract(meta,'$.k') = 'method' AND json_extract(meta,'$.parent') = ?4",
         )?;
-        for (name, path) in q.query_map(params![pid, lo, hi, t.name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.flatten() {
-            if !path[lo.len()..].contains('/') {
-                set.insert(name);
+        for (name, method) in q.query_map(params![pid, lo, hi, t.name], row)?.flatten() {
+            if !method.path[lo.len()..].contains('/') {
+                add(name, Some(method));
             }
         }
     }

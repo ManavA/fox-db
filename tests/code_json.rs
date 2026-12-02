@@ -222,6 +222,66 @@ fn impact_warns_when_only_a_depth_two_file_is_stale() {
     stale_python_impact("outer");
 }
 
+#[test]
+fn ignored_python_package_can_shadow_an_indexed_module() {
+    let f = Fixture::new();
+    f.write(".gitignore", "pkg/\n");
+    f.write("pkg.py", "def leaf(): pass\n");
+    f.write("app.py", "from pkg import leaf\ndef caller():\n leaf()\n");
+    f.write("outer.py", "from app import caller\ndef outer():\n caller()\n");
+    f.fox(&["index", "."]);
+
+    let check = |certainty| {
+        for (rel, names) in [("callers", &["caller"][..]), ("impact", &["caller", "outer"][..])] {
+            let graph = f.graph("leaf", rel, &["--depth", "2"]);
+            let edges = graph["edges"].as_array().unwrap();
+            let out = f.fox(&["code", "leaf", "--rel", rel, "--depth", "2"]);
+            assert_eq!(edges.len(), names.len(), "{graph}");
+            for (i, (edge, name)) in edges.iter().zip(names).enumerate() {
+                assert_eq!(edge["name"], *name, "{graph}");
+                assert_eq!(edge["depth"], i + 1, "{graph}");
+                assert_eq!(edge["certainty"], certainty, "{graph}");
+                assert!(
+                    out.lines().any(|line| { line.contains(&format!(" {name} ")) && line.contains("guess") == (certainty == "guessed") }),
+                    "{out}"
+                );
+            }
+        }
+    };
+
+    check("certain");
+    f.write("pkg/__init__.py", "def leaf(): return 'package'\n");
+    check("guessed");
+    f.fox(&["index", "."]);
+    check("guessed");
+    std::fs::remove_dir_all(f.repo.path().join("pkg")).unwrap();
+    check("certain");
+    f.write("pkg.so", "");
+    check("guessed");
+}
+
+#[test]
+fn impact_follows_a_longer_certain_path_past_a_guessed_shortcut() {
+    let f = Fixture::new();
+    f.write("flow.py", "def leaf(): pass\ndef bridge():\n leaf()\ndef dep():\n unknown.leaf()\n bridge()\ndef outer():\n dep()\n");
+    f.write("entry.py", "from flow import dep\nunknown.leaf(); dep()\n");
+    f.fox(&["index", "."]);
+    let graph = f.graph("leaf", "impact", &["--depth", "3"]);
+    let edges = graph["edges"].as_array().unwrap();
+    for name in ["outer", "(top)"] {
+        let mut matches = edges.iter().filter(|edge| edge["name"] == name && (name != "(top)" || edge["path"] == "entry.py"));
+        let edge = matches.next().unwrap_or_else(|| panic!("{graph}"));
+        assert!(matches.next().is_none(), "{graph}");
+        assert_eq!(edge["depth"], 3, "{graph}");
+        assert_eq!(edge["certainty"], "certain", "{graph}");
+    }
+    let out = f.fox(&["code", "leaf", "--rel", "impact", "--depth", "3"]);
+    let (_, third) = out.split_once("\nd3\n").unwrap_or(("", ""));
+    for name in ["outer", "(top)"] {
+        assert!(third.lines().any(|row| row.split_whitespace().nth(1) == Some(name) && !row.contains(" guess")), "{out}");
+    }
+}
+
 fn stale_scip_edge(rel: &str) {
     let f = Fixture::new();
     let go = include_str!("fixtures/scip/shapes.go");
