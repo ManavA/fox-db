@@ -517,7 +517,8 @@ fn scip_call_into_typescript_from_go_is_a_hint() {
     drop(c);
     let _c = db::open_rw().unwrap();
     let out = callers(&p, "Bridge");
-    assert!(out.contains("1 guessed by name, likely") && out.contains("use.go"), "{out}");
+    assert!(out.contains("1 guessed from a stale index, likely") && out.contains("use.go"), "{out}");
+    assert!(out.contains("the index is stale") && out.contains("guess (stale index)"), "{out}");
 }
 
 #[test]

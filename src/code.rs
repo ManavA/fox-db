@@ -1,4 +1,4 @@
-//! `fox code`: code-graph queries over the Swift index-store import (precise, hot path: SQLite only),
+//! `fox code`: code-graph queries over the Swift index-store import,
 //! with `~`-labelled native tree-sitter results (`tscode`) for every other language, and the
 //! optional codanna fallback when `codanna = true` in config.toml.
 
@@ -139,6 +139,53 @@ fn stale_paths(c: &Connection, pid: i64) -> HashSet<String> {
     q.query_map([pid], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
+struct SwiftFreshness<'a> {
+    project: &'a Project,
+    records: HashMap<i64, bool>,
+    definitions: HashMap<String, bool>,
+    stale: bool,
+}
+
+impl<'a> SwiftFreshness<'a> {
+    fn new(project: &'a Project) -> Self {
+        Self { project, records: HashMap::new(), definitions: HashMap::new(), stale: false }
+    }
+
+    fn record(&mut self, c: &Connection, id: i64) -> Result<bool> {
+        if let Some(&stale) = self.records.get(&id) {
+            return Ok(stale);
+        }
+        let mut q = c.prepare_cached(
+            "SELECT r.path, MAX(u.mtime) FROM swift_rec r JOIN swift_file f ON f.rec = r.id
+             JOIN swift_unit u ON u.id = f.unit WHERE r.id = ?1 AND u.project_id = ?2 GROUP BY r.id",
+        )?;
+        let stale = match q.query_row([id, self.project.id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))) {
+            Ok((path, mtime)) => crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime),
+            Err(rusqlite::Error::QueryReturnedNoRows) => true,
+            Err(err) => return Err(err.into()),
+        };
+        self.stale |= stale;
+        self.records.insert(id, stale);
+        Ok(stale)
+    }
+
+    fn definition(&mut self, c: &Connection, path: Option<&str>) -> Result<bool> {
+        let Some(path) = path else { return Ok(false) };
+        if let Some(&stale) = self.definitions.get(path) {
+            return Ok(stale);
+        }
+        let mut q = c.prepare_cached(
+            "SELECT MAX(u.mtime) FROM swift_rec r JOIN swift_file f ON f.rec = r.id
+             JOIN swift_unit u ON u.id = f.unit WHERE r.path = ?1 AND u.project_id = ?2",
+        )?;
+        let mtime: Option<i64> = q.query_row(rusqlite::params![path, self.project.id], |r| r.get(0))?;
+        let stale = mtime.is_some_and(|mtime| crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime));
+        self.stale |= stale;
+        self.definitions.insert(path.to_owned(), stale);
+        Ok(stale)
+    }
+}
+
 pub struct CodeOpts<'a> {
     pub rel: &'a str,
     pub depth: usize,
@@ -161,10 +208,12 @@ struct Sites {
 #[derive(Clone)]
 struct Site {
     line: i64,
+    col: i64,
     name: String,
     handle: String,
     stale: bool,
     via: Option<String>,
+    target: i64,
 }
 
 impl Site {
@@ -177,12 +226,21 @@ impl Site {
     }
 }
 
-fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashSet<String>) -> Result<(Sites, usize)> {
+fn collect_sites(
+    c: &Connection,
+    targets: &[i64],
+    call_only: bool,
+    stale: &HashSet<String>,
+    freshness: &mut SwiftFreshness<'_>,
+    overrides: &HashMap<i64, bool>,
+) -> Result<(Sites, usize)> {
     let mut s = Sites::default();
     let role_sql = if call_only { "o.roles & 32 != 0 AND o.rel_roles & 8192 != 0" } else { "o.roles & 4 != 0" };
     let sql = format!(
-        "SELECT r.path, o.line, o.col, o.rel_sym, c.name, c.meta, o.sym FROM occ o JOIN swift_rec r ON r.id = o.rec
-         LEFT JOIN node c ON c.id = o.rel_sym WHERE o.sym IN ({}) AND {role_sql} GROUP BY r.path, o.line, o.col, o.rel_sym ORDER BY r.path, o.line",
+        "SELECT r.path, o.line, o.rel_sym, c.name, c.meta, COALESCE(c.stale, 0), o.sym, t.stale, o.col, o.rec, c.path, t.path
+         FROM occ o JOIN swift_rec r ON r.id = o.rec
+         JOIN node t ON t.id = o.sym LEFT JOIN node c ON c.id = o.rel_sym
+         WHERE o.sym IN ({}) AND {role_sql} ORDER BY r.path, o.line, o.col, o.rel_sym, o.sym",
         ids_sql(targets)
     );
     let mut q = c.prepare_cached(&sql)?;
@@ -190,14 +248,44 @@ fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashS
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
-            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, bool>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
         ))
     })?;
     let mut n = 0;
     for r in rows.flatten() {
-        let (path, line, rel, cname, cmeta) = r;
+        let (path, line, rel, cname, cmeta, caller_stale, target, target_stale, col, record, caller_path, target_path) = r;
+        let record_stale = freshness.record(c, record)?;
+        let caller_changed = freshness.definition(c, caller_path.as_deref())?;
+        let target_changed = freshness.definition(c, target_path.as_deref())?;
+        let site_stale = caller_stale
+            || target_stale
+            || stale.contains(&path)
+            || record_stale
+            || caller_changed
+            || target_changed
+            || overrides.get(&target).copied().unwrap_or(false);
+        let h = if rel != 0 { handle("symbol", rel) } else { String::new() };
+        let sites = s.by_file.entry(path).or_default();
+        if let Some(previous) = sites.last_mut()
+            && previous.line == line
+            && previous.col == col
+            && previous.handle == h
+        {
+            if previous.stale && !site_stale {
+                previous.stale = false;
+                previous.target = target;
+            }
+            continue;
+        }
         let parent =
             cmeta.and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()).and_then(|m| m["parent"].as_str().map(str::to_string));
         let who = match (rel, cname) {
@@ -207,9 +295,7 @@ fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashS
                 _ => nm,
             },
         };
-        let h = if rel != 0 { handle("symbol", rel) } else { String::new() };
-        let site = Site { line, name: who, handle: h, stale: stale.contains(&path), via: None };
-        s.by_file.entry(path).or_default().push(site);
+        sites.push(Site { line, col, name: who, handle: h, stale: site_stale, via: None, target });
         if rel != 0 {
             s.callers.insert(rel);
         }
@@ -319,32 +405,39 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
         ));
     }
     let stale = stale_paths(c, p.id);
+    let mut freshness = SwiftFreshness::new(p);
+    let top_stale = top.stale || (matches!(o.rel, "callers" | "impact") && freshness.definition(c, top.path.as_deref())?);
     if let Some(graph) = graph.as_deref_mut() {
         graph.matches.extend(cands.iter().map(Sym::location));
-        graph.stale = top.stale || !stale.is_empty();
-        graph.coverage.complete = !graph.stale;
+        graph.coverage.complete = true;
         graph.coverage.notes.push("Swift index-store coverage is limited to imported build units.".into());
-        if graph.stale {
-            graph.coverage.notes.push("Some Swift index-store data is stale.".into());
-        }
     }
     match o.rel {
         "callers" => {
-            let mut targets = ids.clone();
             let mut via: Vec<Sym> = vec![];
+            let mut overrides = HashMap::new();
             if is_callable(&top.kind) {
                 // Calls through the protocol requirement / superclass method this one overrides.
                 let mut q = c.prepare_cached(&format!(
-                    "SELECT {COLS} FROM edge e JOIN node n ON n.id = e.dst WHERE e.src = ?1 AND e.kind = 'OVERRIDES'"
+                    "SELECT {COLS}, o.rec FROM edge e JOIN node n ON n.id = e.dst
+                     LEFT JOIN occ o ON o.sym = e.src AND o.rel_sym = e.dst AND o.rel_roles & {} != 0
+                     WHERE e.src = ?1 AND e.kind = 'OVERRIDES' ORDER BY e.dst",
+                    ix::REL_OVERRIDE_OF
                 ))?;
-                for r in q.query_map([top.id], map_sym)?.flatten() {
-                    targets.push(r.id);
-                    via.push(r);
+                for (sym, record) in q.query_map([top.id], |r| Ok((map_sym(r)?, r.get::<_, Option<i64>>(8)?)))?.flatten() {
+                    let stale = match record {
+                        Some(id) => freshness.record(c, id)?,
+                        None => false,
+                    };
+                    if via.last().is_none_or(|prev| prev.id != sym.id) {
+                        via.push(sym.clone());
+                    }
+                    overrides.entry(sym.id).and_modify(|previous| *previous &= stale).or_insert(stale);
                 }
             }
-            let (direct, nd) = collect_sites(c, &ids, is_callable(&top.kind), &stale)?;
+            let (direct, nd) = collect_sites(c, &ids, is_callable(&top.kind), &stale, &mut freshness, &HashMap::new())?;
             lines.push(
-                format!("callers of {}  {}", top.row().trim_start_matches('~'), if top.stale { "~stale" } else { "" })
+                format!("callers of {}  {}", top.row().trim_start_matches('~'), if top_stale { "~stale" } else { "" })
                     .trim_end()
                     .to_string(),
             );
@@ -353,21 +446,24 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
             let mut sites = direct;
             let mut note = String::new();
             if !via.is_empty() {
-                let (vs, nv) = collect_sites(c, &targets[1..], is_callable(&top.kind), &stale)?;
-                // Count only sites not already listed.
-                let before = sites.by_file.clone();
+                let targets: Vec<i64> = via.iter().map(|s| s.id).collect();
+                let (vs, _) = collect_sites(c, &targets, true, &stale, &mut freshness, &overrides)?;
                 for (path, v) in vs.by_file {
-                    let e = sites.by_file.entry(path.clone()).or_default();
+                    let e = sites.by_file.entry(path).or_default();
                     for mut site in v {
-                        if !before.get(&path).is_some_and(|b| b.iter().any(|x| x.line == site.line)) {
-                            site.via = Some(via[0].qname());
+                        site.stale |= top_stale;
+                        site.via = via.iter().find(|s| s.id == site.target).map(Sym::qname);
+                        if let Some(direct) = e.iter_mut().find(|x| x.line == site.line && x.col == site.col && x.handle == site.handle) {
+                            if direct.stale && !site.stale {
+                                *direct = site;
+                            }
+                        } else {
                             e.push(site);
                             total += 1;
                         }
                     }
                     e.sort_by_cached_key(|site| (site.line, site.display_name(), site.handle.clone()));
                 }
-                let _ = nv;
                 files = sites.by_file.len();
                 note = format!(" incl. via {}", via.iter().map(|v| v.qname()).collect::<Vec<_>>().join(","));
             }
@@ -378,11 +474,11 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
                     for site in rows {
                         let handle = (!site.handle.is_empty()).then(|| site.handle.clone());
                         let location = Location::new(handle, site.name.clone(), Some(path.clone()), site.line);
-                        graph.edges.push(Edge::new(location, None, top.stale || site.stale, "indexstore", 1));
+                        graph.edges.push(Edge::new(location, None, site.stale, "indexstore", 1));
                     }
                 }
             }
-            if (o.fallback || top.stale) && crate::config::get().codanna {
+            if (o.fallback || top_stale) && crate::config::get().codanna {
                 let known: HashSet<(String, String)> = sites
                     .by_file
                     .iter()
@@ -394,11 +490,11 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
                         })
                     })
                     .collect();
-                crate::codanna::merge_callers_with_graph(c, p, top, &stale, &known, &mut lines, graph);
+                crate::codanna::merge_callers_with_graph(c, p, top, &stale, &known, &mut lines, graph.as_deref_mut());
             }
         }
         "refs" => {
-            let (sites, n) = collect_sites(c, &ids, false, &stale)?;
+            let (sites, n) = collect_sites(c, &ids, false, &stale, &mut freshness, &HashMap::new())?;
             lines.push(format!("refs of {}", top.row()));
             lines.push(format!("{n} references in {} files", sites.by_file.len()));
             fmt_sites(&sites, &mut lines);
@@ -431,10 +527,21 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
         "conforms" | "subtypes" | "extensions" | "overrides" => relation(c, top, o.rel, &mut lines)?,
         "outline" => outline_sym(c, p, top, &mut lines)?,
         "src" => src(p, top, o, &mut lines)?,
-        "impact" => impact(c, &cands[..1], o, &stale, &mut lines, graph)?,
+        "impact" => impact(c, &cands[..1], o, &mut lines, graph.as_deref_mut(), &mut freshness)?,
         _ => unreachable!(),
     }
-    if lines.iter().any(|l| l.starts_with('~') || l.contains(" ~") || l.starts_with("  ~")) {
+    let index_stale = top_stale || !stale.is_empty() || freshness.stale;
+    if let Some(graph) = graph {
+        graph.stale |= index_stale;
+        graph.coverage.complete &= !graph.stale;
+        if index_stale {
+            graph.coverage.notes.push("Some Swift index-store data is stale.".into());
+        }
+    }
+    if index_stale && matches!(o.rel, "callers" | "impact") {
+        lines.push("Some Swift index-store data is stale.".into());
+    }
+    if lines.iter().any(|l| l.starts_with('~') || l.contains(" ~")) {
         lines.push("~ = stale (file changed since its unit was built) or merged tree-sitter result".into());
     }
     Ok(page(&lines, o.cursor, o.budget))
@@ -688,23 +795,25 @@ fn impact(
     c: &Connection,
     roots: &[Sym],
     o: &CodeOpts,
-    stale: &HashSet<String>,
     lines: &mut Vec<String>,
     mut graph: Option<&mut Graph>,
+    freshness: &mut SwiftFreshness<'_>,
 ) -> Result<()> {
     let ids: Vec<i64> = roots.iter().map(|s| s.id).collect();
-    let (levels, capped) = bfs_callers(c, &ids, o.depth.max(1))?;
+    let (levels, capped) = bfs_callers(c, &ids, o.depth.max(1), freshness)?;
     if capped && let Some(graph) = graph.as_deref_mut() {
         graph.coverage.complete = false;
         graph.coverage.notes.push("Swift impact traversal reached its 5,000-symbol limit.".into());
     }
-    emit_impact(c, &format!("impact of {}", roots.iter().map(|s| s.qname()).collect::<Vec<_>>().join(", ")), &levels, stale, lines, graph)
+    emit_impact(c, &format!("impact of {}", roots.iter().map(|s| s.qname()).collect::<Vec<_>>().join(", ")), &levels, lines, graph)
 }
 
-/// Reverse BFS over CALLS / REFERENCES edges. Reports whether the symbol cap stopped traversal.
-fn bfs_callers(c: &Connection, roots: &[i64], depth: usize) -> Result<(Vec<Vec<i64>>, bool)> {
+type ImpactLevel = HashMap<i64, bool>;
+
+/// Reverse BFS over CALLS / REFERENCES edges, tracking whether each shortest path uses stale evidence.
+fn bfs_callers(c: &Connection, roots: &[i64], depth: usize, freshness: &mut SwiftFreshness<'_>) -> Result<(Vec<ImpactLevel>, bool)> {
     let mut seen: HashSet<i64> = roots.iter().copied().collect();
-    let mut frontier: Vec<i64> = roots.to_vec();
+    let mut frontier: ImpactLevel = roots.iter().map(|&id| (id, false)).collect();
     let mut levels = vec![];
     for _ in 0..depth {
         if frontier.is_empty() {
@@ -713,24 +822,51 @@ fn bfs_callers(c: &Connection, roots: &[i64], depth: usize) -> Result<(Vec<Vec<i
         if seen.len() > 5000 {
             return Ok((levels, true));
         }
-        let sql = format!("SELECT DISTINCT src FROM edge WHERE dst IN ({}) AND kind IN ('CALLS','REFERENCES')", ids_sql(&frontier));
+        let ids: Vec<i64> = frontier.keys().copied().collect();
+        let sql = format!(
+            "SELECT DISTINCT e.src, e.dst, caller.stale OR callee.stale, caller.path, callee.path, o.rec
+             FROM edge e JOIN node caller ON caller.id = e.src JOIN node callee ON callee.id = e.dst
+             LEFT JOIN occ o ON e.source = 'indexstore' AND o.sym = e.dst AND o.rel_sym = e.src AND (
+                 (e.kind = 'CALLS' AND o.roles & {call} != 0 AND o.rel_roles & {called_by} != 0)
+                 OR (e.kind = 'REFERENCES' AND o.roles & {reference} != 0 AND o.roles & {call} = 0 AND o.rel_roles & {contained_by} != 0)
+             )
+             WHERE e.dst IN ({}) AND e.kind IN ('CALLS','REFERENCES')",
+            ids_sql(&ids),
+            call = ix::R_CALL,
+            called_by = ix::REL_CALLED_BY,
+            reference = ix::R_REF,
+            contained_by = ix::REL_CONTAINED_BY,
+        );
         let mut q = c.prepare(&sql)?;
-        let next: Vec<i64> = q.query_map([], |r| r.get(0))?.flatten().filter(|i| seen.insert(*i)).collect();
-        levels.push(next.clone());
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut next = ImpactLevel::new();
+        for (src, dst, stale, caller, callee, record) in rows.flatten().filter(|(src, ..)| !seen.contains(src)) {
+            let record_stale = match record {
+                Some(id) => freshness.record(c, id)?,
+                None => false,
+            };
+            let caller_stale = freshness.definition(c, caller.as_deref())?;
+            let callee_stale = freshness.definition(c, callee.as_deref())?;
+            let stale = stale || frontier[&dst] || record_stale || caller_stale || callee_stale;
+            next.entry(src).and_modify(|previous| *previous &= stale).or_insert(stale);
+        }
+        seen.extend(next.keys().copied());
         frontier = next;
+        levels.push(frontier.clone());
     }
     Ok((levels, false))
 }
-
-fn emit_impact(
-    c: &Connection,
-    title: &str,
-    levels: &[Vec<i64>],
-    stale: &HashSet<String>,
-    lines: &mut Vec<String>,
-    mut graph: Option<&mut Graph>,
-) -> Result<()> {
-    let all: Vec<i64> = levels.iter().flatten().copied().collect();
+fn emit_impact(c: &Connection, title: &str, levels: &[ImpactLevel], lines: &mut Vec<String>, mut graph: Option<&mut Graph>) -> Result<()> {
+    let all: Vec<i64> = levels.iter().flat_map(|level| level.keys().copied()).collect();
     let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut tests = 0;
     let mut syms: HashMap<i64, Sym> = HashMap::new();
@@ -756,15 +892,15 @@ fn emit_impact(
         levels.iter().map(|l| l.len().to_string()).collect::<Vec<_>>().join("/")
     ));
     for (d, lvl) in levels.iter().enumerate() {
-        let mut v: Vec<&Sym> = lvl.iter().filter_map(|i| syms.get(i)).collect();
-        v.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        let mut v: Vec<&Sym> = lvl.keys().filter_map(|i| syms.get(i)).collect();
+        v.sort_by(|a, b| (&a.path, a.line, a.id).cmp(&(&b.path, b.line, b.id)));
         lines.push(format!("depth {}: {} symbols", d + 1, v.len()));
         for s in v {
-            let stale_path = s.path.as_ref().is_some_and(|p| stale.contains(p));
-            let mark = if stale_path { "~" } else { "" };
+            let stale = lvl[&s.id];
+            let mark = if stale { "~" } else { "" };
             lines.push(format!("  {mark}{} {} {}  {}:{}", s.h(), s.kind, s.qname(), s.path.clone().unwrap_or_default(), s.line));
             if let Some(graph) = graph.as_deref_mut() {
-                graph.edges.push(Edge::new(s.location(), None, stale_path, "indexstore", d + 1));
+                graph.edges.push(Edge::new(s.location(), None, stale, "indexstore", d + 1));
             }
         }
     }
@@ -786,10 +922,9 @@ fn impact_diff(c: &Connection, p: &Project, o: &CodeOpts) -> Result<String> {
         let mut q = c.prepare("SELECT id FROM node WHERE project_id = ?1 AND kind = 'symbol' AND path = ?2 AND json_extract(meta,'$.k') IN ('func','method','classmethod','staticmethod','init','property','var','classproperty','staticproperty')")?;
         roots.extend(q.query_map(rusqlite::params![p.id, f], |r| r.get::<_, i64>(0))?.flatten());
     }
-    let stale = stale_paths(c, p.id);
-    let (levels, ..) = bfs_callers(c, &roots, o.depth.max(1))?;
+    let (levels, ..) = bfs_callers(c, &roots, o.depth.max(1), &mut SwiftFreshness::new(p))?;
     let mut lines = vec![format!("{} changed swift files, {} symbols defined in them", files.len(), roots.len())];
-    emit_impact(c, "impact of working-tree diff", &levels, &stale, &mut lines, None)?;
+    emit_impact(c, "impact of working-tree diff", &levels, &mut lines, None)?;
     Ok(page(&lines, o.cursor, o.budget))
 }
 

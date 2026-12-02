@@ -290,9 +290,10 @@ write one JSON object to stdout.
   lists caller definition lines. Line numbers are one-based. Top-level uses have
   a null `handle`. A missing path or source snippet is null. An impact snippet
   can show the first use of the target inside the dependent.
-- `certainty` is `certain` or `guessed`, following the graph's resolution evidence.
-  `resolver` identifies the backend (`tree-sitter`, `indexstore`, or `codanna`).
-  `depth` is 1 for callers and counts graph steps for impact.
+- `certainty` is `certain` or `guessed` for each edge. A stale file along the
+  edge's proof path makes the edge `guessed`. `resolver` identifies the evidence
+  used (`tree-sitter`, `scip`, `indexstore`, or `codanna`). `depth` is 1 for
+  callers and counts graph steps for impact.
 - `coverage` describes the full answer within the indexed scope. `notes` give the
   accounting verdict and any known limits. `stale` indicates that indexed source
   used for the answer is out of date.

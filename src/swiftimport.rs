@@ -542,15 +542,18 @@ pub fn refresh_stale(c: &Connection, p: &Project) -> Result<usize> {
     let mut stale_files = 0;
     let mut set = c.prepare("UPDATE node SET stale = ?3 WHERE project_id = ?1 AND source = 'indexstore' AND path = ?2 AND stale != ?3")?;
     for (path, unit_mt) in rows {
-        let fm = mtime_ms(&p.root.join(&path));
-        // Unit mtime is when the compile finished; any later write to the file may have changed it.
-        let stale = fm == 0 || fm > unit_mt + 1000;
+        let stale = source_is_stale(&p.root.join(&path), unit_mt);
         if stale {
             stale_files += 1;
         }
         set.execute(params![p.id, path, stale as i64])?;
     }
     Ok(stale_files)
+}
+
+pub(crate) fn source_is_stale(path: &Path, unit_mtime: i64) -> bool {
+    let file_mtime = mtime_ms(path);
+    file_mtime == 0 || file_mtime > unit_mtime.saturating_add(1000)
 }
 
 /// Import (incrementally) every discovered store for the project.

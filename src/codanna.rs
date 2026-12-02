@@ -14,7 +14,8 @@ use anyhow::{Result, bail};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Languages codanna parses for us (Swift only where the index store does not cover a file).
@@ -36,6 +37,67 @@ pub fn mirror_dir(p: &Project) -> PathBuf {
 }
 pub fn mirror_ready(p: &Project) -> bool {
     mirror_dir(p).join(".codanna/index").exists()
+}
+const SYNC_PENDING: &str = ".foxdb-sync-pending";
+
+type Manifest = HashMap<String, (i64, i64)>;
+
+fn read_manifest(path: &Path) -> Manifest {
+    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+fn mirror_matches(source: &Path, mirror: &Path) -> bool {
+    std::fs::read(source).ok().is_some_and(|live| std::fs::read(mirror).is_ok_and(|copy| live == copy))
+}
+
+struct MirrorFreshness<'a> {
+    project: &'a Project,
+    mirror: PathBuf,
+    manifest: Manifest,
+    checked: HashSet<String>,
+    stale: bool,
+}
+
+impl<'a> MirrorFreshness<'a> {
+    fn new(project: &'a Project) -> Self {
+        let mirror = mirror_dir(project);
+        let manifest = read_manifest(&mirror.join(".foxdb-manifest.json"));
+        let stale = mirror.join(SYNC_PENDING).exists();
+        Self { project, mirror, manifest, checked: HashSet::new(), stale }
+    }
+
+    fn observe(&mut self, path: &str) {
+        if self.stale {
+            return;
+        }
+        let path = Path::new(path);
+        let rel = path.strip_prefix(&self.mirror).unwrap_or(path);
+        let key = rel.strip_prefix(".").unwrap_or(rel).to_string_lossy();
+        if self.checked.contains(key.as_ref()) {
+            return;
+        }
+        let Some(&expected) = self.manifest.get(key.as_ref()) else {
+            self.stale = true;
+            return;
+        };
+        self.checked.insert(key.into_owned());
+        let source = self.project.root.join(rel);
+        let live =
+            std::fs::metadata(&source).ok().filter(std::fs::Metadata::is_file).map(|md| (md.len() as i64, crate::inventory::mtime_ms(&md)));
+        self.stale = live != Some(expected) || !mirror_matches(&source, &self.mirror.join(rel));
+    }
+
+    fn report(&self, lines: &mut Vec<String>, graph: Option<&mut Graph>) {
+        if self.stale || self.mirror.join(SYNC_PENDING).exists() {
+            let warning = "Codanna mirror is stale for some results. Run `fox index` to refresh it.";
+            lines.push(warning.into());
+            if let Some(graph) = graph {
+                graph.stale = true;
+                graph.coverage.complete = false;
+                graph.coverage.notes.push(warning.into());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -68,11 +130,9 @@ pub fn sync(c: &Connection, p: &Project) -> Result<SyncStats> {
     let mir = mirror_dir(p);
     std::fs::create_dir_all(&mir)?;
     let manifest_p = mir.join(".foxdb-manifest.json");
-    let mut old: HashMap<String, (i64, i64)> =
-        std::fs::read_to_string(&manifest_p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let old = read_manifest(&manifest_p);
     let mut st = SyncStats::default();
-    let mut changed: Vec<String> = vec![];
-    let mut now: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut now = Manifest::new();
     {
         let mut langs = TS_LANGS.to_vec();
         langs.push("swift");
@@ -88,46 +148,57 @@ pub fn sync(c: &Connection, p: &Project) -> Result<SyncStats> {
             now.insert(path, sm);
         }
     }
-    for (path, sm) in &now {
-        if old.get(path) == Some(sm) && mir.join(path).exists() {
-            continue;
-        }
-        let dst = mir.join(path);
-        if let Some(d) = dst.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        if std::fs::copy(p.root.join(path), &dst).is_ok() {
+    let changed: Vec<&str> = now
+        .iter()
+        .filter(|(path, sm)| old.get(*path) != Some(*sm) || !mirror_matches(&p.root.join(path), &mir.join(path)))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let pending = mir.join(SYNC_PENDING);
+    let interrupted = pending.exists();
+    let mut pending_files = read_manifest(&pending);
+    let removed: HashSet<_> = old.keys().chain(pending_files.keys()).filter(|path| !now.contains_key(*path)).cloned().collect();
+    let ready = mirror_ready(p);
+    if interrupted || !ready || !changed.is_empty() || !removed.is_empty() {
+        // Keep track of copies that can outlive a failed index update.
+        pending_files.extend(now.iter().map(|(path, &metadata)| (path.clone(), metadata)));
+        let mut receipt = tempfile::NamedTempFile::new_in(&mir)?;
+        serde_json::to_writer(receipt.as_file_mut(), &pending_files)?;
+        receipt.flush()?;
+        receipt.persist(&pending)?;
+        for path in &changed {
+            let dst = mir.join(path);
+            if let Some(d) = dst.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::copy(p.root.join(path), &dst)?;
             st.copied += 1;
-            changed.push(path.clone());
         }
-    }
-    for path in old.keys() {
-        if !now.contains_key(path) {
-            let _ = std::fs::remove_file(mir.join(path));
+        for path in removed {
+            match std::fs::remove_file(mir.join(path)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
             st.removed += 1;
         }
-    }
-    old = now;
-    st.files = old.len();
-    if st.copied > 0 || st.removed > 0 || !mirror_ready(p) {
         if !mir.join(".codanna").exists() {
             run(&mir, &["init"])?;
             disable_semantic(&mir.join(".codanna/settings.toml"))?;
         }
-        // Incremental: hand codanna only the files that changed. Cold build, or removals, re-index everything.
-        let mut args: Vec<&str> = vec!["index", "--no-progress"];
-        if !mirror_ready(p) || st.removed > 0 || changed.len() > 300 {
+        let mut args = vec!["index", "--no-progress"];
+        if !ready || interrupted || st.removed > 0 || changed.len() > 300 {
             args.push(".");
-            if st.removed > 0 {
+            if interrupted || st.removed > 0 {
                 args.push("--force");
             }
         } else {
-            args.extend(changed.iter().map(String::as_str));
+            args.extend(changed);
         }
         run(&mir, &args)?;
+        std::fs::write(&manifest_p, serde_json::to_string(&now)?)?;
+        std::fs::remove_file(pending)?;
     }
-    // Written last: an interrupted codanna run is retried on the next sync.
-    std::fs::write(&manifest_p, serde_json::to_string(&old)?)?;
+    st.files = now.len();
     st.ms = t0.elapsed().as_millis();
     Ok(st)
 }
@@ -263,23 +334,29 @@ pub(crate) fn merge_callers_with_graph(
     let near = top.path.as_deref().map(|x| (x, top.line));
     let Ok(rows) = retrieve(p, "callers", &top.name, near) else { return };
     let mut add: Vec<String> = vec![];
+    let mut freshness = MirrorFreshness::new(p);
     for r in rows.iter().filter_map(CSym::from) {
         let uncovered = c.query_row("SELECT 1 FROM swift_rec WHERE path = ?1", [&r.path], |_| Ok(())).is_err();
         if !(uncovered || stale.contains(&r.path)) || known.contains(&(r.path.clone(), r.name.clone())) {
             continue;
         }
+        freshness.observe(&r.path);
         add.push(format!("~ {}:{} {}  [tree-sitter]", r.path, r.line, r.qname()));
         if let Some(graph) = graph.as_deref_mut() {
             graph.edges.push(r.edge(1));
         }
     }
     if !add.is_empty() {
-        if let Some(graph) = graph {
+        if let Some(graph) = graph.as_deref_mut() {
             graph.coverage.complete = false;
             graph.coverage.notes.push("Codanna fallback reports name-resolved caller definitions.".into());
         }
         lines.push(format!("~ tree-sitter callers in stale/uncovered files ({}; caller definition lines, not call sites)", add.len()));
         lines.extend(add);
+        if let Some(path) = &top.path {
+            freshness.observe(path);
+        }
+        freshness.report(lines, graph);
     }
 }
 
@@ -288,10 +365,11 @@ pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<S
     run_code_with_graph(p, sym, rel, depth, None)
 }
 
-pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usize, graph: Option<&mut Graph>) -> Result<Vec<String>> {
+pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usize, mut graph: Option<&mut Graph>) -> Result<Vec<String>> {
     if !mirror_ready(p) {
         bail!("no codanna index for {} yet; run `fox index` in the project", p.name);
     }
+    let mut freshness = MirrorFreshness::new(p);
     let mut lines = vec![];
     let (name, _) = sym.split_once('(').unwrap_or((sym, ""));
     let name = name.rsplit('.').next().unwrap_or(name);
@@ -325,8 +403,16 @@ pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usiz
         ));
     }
     let id_target = format!("symbol_id:{}", top.id);
-    let list =
-        |verb: &str, target: &str| -> Result<Vec<CSym>> { Ok(retrieve(p, verb, target, None)?.iter().filter_map(CSym::from).collect()) };
+    for candidate in &cands {
+        freshness.observe(&candidate.path);
+    }
+    let mut list = |verb: &str, target: &str| -> Result<Vec<CSym>> {
+        let symbols: Vec<CSym> = retrieve(p, verb, target, None)?.iter().filter_map(CSym::from).collect();
+        for symbol in &symbols {
+            freshness.observe(&symbol.path);
+        }
+        Ok(symbols)
+    };
     let mut edges = vec![];
     match rel {
         "callers" | "refs" => {
@@ -389,7 +475,7 @@ pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usiz
         }
         _ => bail!("unsupported --rel {rel}"),
     }
-    if let Some(graph) = graph {
+    if let Some(graph) = graph.as_deref_mut() {
         graph.matches.extend(cands.iter().map(|s| s.location()));
         graph.edges.extend(edges);
         graph.coverage.complete = false;
@@ -401,6 +487,7 @@ pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usiz
                 .push("Codanna impact expands up to 40 symbols per depth, walks up to three depths, and shows up to 400 rows.".into());
         }
     }
+    freshness.report(&mut lines, graph);
     Ok(lines)
 }
 

@@ -456,3 +456,219 @@ fn blocked_mcp_index_does_not_delay_a_different_checkout() {
     assert!(finished.is_ok(), "{finished:?}");
     assert!(result.as_ref().is_ok_and(|answer| answer.contains("other_leaf")), "{result:?}");
 }
+
+fn code_output(e: &Env, target: &str, rel: &str, json: bool) -> String {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fox"));
+    cmd.current_dir(e.repo.path())
+        .env("FOXDB_HOME", e._home.path())
+        .env("FOXDB_NO_DAEMON", "1")
+        .args(["code", target, "--rel", rel, "--depth", "2"]);
+    if json {
+        cmd.arg("--json");
+    }
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn swift_fixture(e: &mut Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) {
+    let mut data = StoreData { store: "/fake/DataStore".into(), syms, units: vec![], new_recs: vec![], present: HashSet::new() };
+    for (rec, mtime) in records {
+        std::fs::write(e.repo.path().join(&rec.path), "// swift fixture\n").unwrap();
+        data.present.insert(rec.name.clone());
+        data.units.push(UnitData {
+            unit: rec.name.clone(),
+            mtime,
+            module: "AppTV".into(),
+            recs: vec![(rec.name.clone(), rec.path.clone())],
+        });
+        data.new_recs.push(rec);
+    }
+    swiftimport::apply(&mut e.c, &e.p, &[data], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+}
+
+#[test]
+fn swift_impact_downgrades_callers_through_a_stale_middle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let syms = vec![sym("s:target", "target()", 12), sym("s:middle", "middle()", 12), sym("s:outer", "outer()", 12)];
+    let records = ["Target", "Middle", "Outer"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let idx = i as u32;
+            let mut occs = vec![occ(idx, DEF, 1, 0, NONE)];
+            if idx > 0 {
+                occs.push(occ(idx - 1, CALL | REL_CALLED_BY, 2, REL_CALLED_BY, idx));
+            }
+            let rec = RecData { name: format!("{file}-1"), path: format!("Sources/{file}.swift"), occs };
+            (rec, if idx == 1 { 1000 } else { far_future() })
+        })
+        .collect();
+    swift_fixture(&mut e, syms, records);
+
+    let report = code_output(&e, "target", "impact", true);
+    let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(parsed["stale"], true, "{report}");
+    let edges = parsed["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{report}");
+    for (i, name) in ["middle", "outer"].into_iter().enumerate() {
+        assert_eq!(edges[i]["name"], name, "{report}");
+        assert_eq!(edges[i]["depth"], i + 1, "{report}");
+        assert_eq!(edges[i]["certainty"], "guessed", "{report}");
+    }
+    let out = code_output(&e, "target", "impact", false);
+    assert!(out.lines().any(|line| line.trim_start().starts_with("~s:") && line.contains("func outer")), "{out}");
+    assert!(out.contains("~ = stale"), "{out}");
+}
+
+#[test]
+fn swift_callers_downgrades_dispatch_through_a_stale_requirement() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let mut implementation = rec_a();
+    let requirement =
+        RecData { name: "Requirement-1".into(), path: "Sources/Requirement.swift".into(), occs: implementation.occs.drain(..2).collect() };
+    swift_fixture(&mut e, syms(), vec![(implementation, far_future()), (requirement, 1000), (rec_b(true), far_future())]);
+
+    let report = code_output(&e, "Circle.area", "callers", true);
+    let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(parsed["stale"], true, "{report}");
+    let edges = parsed["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{report}");
+    assert_eq!(edges[0]["line"], 5, "{report}");
+    assert_eq!(edges[0]["certainty"], "certain", "{report}");
+    assert_eq!(edges[1]["line"], 6, "{report}");
+    assert_eq!(edges[1]["certainty"], "guessed", "{report}");
+    let out = code_output(&e, "Circle.area", "callers", false);
+    assert!(out.contains(":6 ~render (via Shape.area)"), "{out}");
+    assert!(out.contains("~ = stale"), "{out}");
+}
+
+#[test]
+fn swift_graph_checks_occurrence_files_without_definitions() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let mut definitions = rec_a();
+    let mut override_occ = definitions.occs.remove(8);
+    override_occ.roles = REF | REL_OVERRIDE_OF;
+    let mut callers = rec_b(true);
+    let call_occ = callers.occs.remove(2);
+    let mut same_line_call = *callers.occs.last().unwrap();
+    same_line_call.line = call_occ.line;
+    same_line_call.col = call_occ.col + 1;
+    let relations =
+        RecData { name: "Relations-1".into(), path: "Sources/Relations.swift".into(), occs: vec![override_occ, call_occ, same_line_call] };
+    swift_fixture(&mut e, syms(), vec![(definitions, far_future()), (callers, far_future()), (relations, 1000)]);
+    let stale_nodes: i64 = e.c.query_row("SELECT COUNT(*) FROM node WHERE stale != 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(stale_nodes, 0);
+
+    for (rel, count) in [("impact", 1), ("callers", 3)] {
+        let report = code_output(&e, "Circle.area", rel, true);
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(parsed["stale"], true, "{report}");
+        let edges = parsed["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), count, "{report}");
+        assert!(edges.iter().all(|edge| edge["certainty"] == "guessed"), "{report}");
+    }
+}
+
+#[test]
+fn swift_graph_detects_source_edits_without_a_watcher() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swiftimport::apply(&mut e.c, &e.p, &[store(far_future(), true, "u1")], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
+    let edited = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(far_future() as u64 + 5000);
+    let file = std::fs::File::options().write(true).open(e.repo.path().join("Sources/B.swift")).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(edited)).unwrap();
+
+    for rel in ["impact", "callers"] {
+        let report = code_output(&e, "Circle.area", rel, true);
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(parsed["stale"], true, "{report}");
+        let edges = parsed["edges"].as_array().unwrap();
+        assert!(!edges.is_empty(), "{report}");
+        assert!(edges.iter().all(|edge| edge["certainty"] == "guessed"), "{report}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codanna_reports_stale_mirror_edges() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let home = e._home.path();
+    std::fs::write(home.join("config.toml"), "codanna = true\n").unwrap();
+    std::fs::create_dir(home.join("bin")).unwrap();
+    let fake = home.join("bin/codanna");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1:$2" in
+    init:)
+        mkdir -p .codanna
+        printf '[semantic_search]\nenabled = true\n' > .codanna/settings.toml
+        ;;
+    index:*)
+    [ ! -f .codanna/fail-index ] || exit 3
+    mkdir -p .codanna/index
+    ;;
+    retrieve:symbol)
+        printf '%s\n' '{"data":[{"id":1,"name":"target","kind":"Function","file_path":"Target.kt","range":{"start_line":0}}]}'
+        ;;
+    retrieve:callers)
+        printf '%s\n' '{"data":[{"id":2,"name":"caller","kind":"Function","file_path":"Caller.kt","range":{"start_line":0}}]}'
+        ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(e.repo.path().join("Target.kt"), "fun target() {}\n").unwrap();
+    let caller = e.repo.path().join("Caller.kt");
+    std::fs::write(&caller, "fun caller() { target() }\n").unwrap();
+    foxdb::inventory::index_inventory(&mut e.c, &e.p).unwrap();
+    foxdb::codanna::sync(&e.c, &e.p).unwrap();
+
+    let fresh = code_output(&e, "target", "callers", true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&fresh).unwrap()["stale"], false, "{fresh}");
+    let mtime = std::fs::metadata(&caller).unwrap().modified().unwrap();
+    std::fs::write(&caller, "fun caller() { gone__() }\n").unwrap();
+    std::fs::File::options().write(true).open(&caller).unwrap().set_modified(mtime).unwrap();
+
+    let report = code_output(&e, "target", "callers", true);
+    let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(parsed["edges"][0]["resolver"], "codanna", "{report}");
+    assert_eq!(parsed["edges"][0]["certainty"], "guessed", "{report}");
+    assert_eq!(parsed["stale"], true, "{report}");
+    assert!(
+        parsed["coverage"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| { note.as_str().is_some_and(|note| note.contains("Codanna mirror") && note.contains("stale")) }),
+        "{report}"
+    );
+    let out = code_output(&e, "target", "callers", false);
+    assert!(out.contains("Codanna mirror") && out.contains("stale"), "{out}");
+
+    let fail = foxdb::codanna::mirror_dir(&e.p).join(".codanna/fail-index");
+    std::fs::write(&fail, "").unwrap();
+    let transient = e.repo.path().join("Transient.kt");
+    std::fs::write(&transient, "fun transient() {}\n").unwrap();
+    foxdb::inventory::index_inventory(&mut e.c, &e.p).unwrap();
+    assert!(foxdb::codanna::sync(&e.c, &e.p).is_err());
+    let interrupted = code_output(&e, "target", "callers", true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&interrupted).unwrap()["stale"], true, "{interrupted}");
+    std::fs::remove_file(fail).unwrap();
+    std::fs::remove_file(transient).unwrap();
+    foxdb::inventory::index_inventory(&mut e.c, &e.p).unwrap();
+    foxdb::codanna::sync(&e.c, &e.p).unwrap();
+    assert!(!foxdb::codanna::mirror_dir(&e.p).join("Transient.kt").exists());
+    let refreshed = code_output(&e, "target", "callers", true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&refreshed).unwrap()["stale"], false, "{refreshed}");
+}
