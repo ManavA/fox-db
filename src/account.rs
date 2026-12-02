@@ -16,7 +16,7 @@ use crate::project::Project;
 use crate::tscode::{TSym, clip_around, word_at};
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1110,9 +1110,14 @@ impl Ledger {
     /// The accounting line that leads the answer (with `guessed` resolved uses guessed by name);
     /// None when nothing names it.
     pub fn head(&self, guessed: usize) -> Option<String> {
+        self.head_with_stale(guessed, &BTreeSet::new())
+    }
+
+    pub(crate) fn head_with_stale(&self, guessed: usize, stale: &BTreeSet<String>) -> Option<String> {
+        let stale: BTreeSet<&str> = self.fresh.stale.iter().chain(stale).map(String::as_str).collect();
         let name = &self.name;
         let total = self.resolved + self.counts.values().sum::<usize>();
-        if total == 0 && self.capped.is_none() && self.fresh.stale.is_empty() && self.fresh.too_big.is_empty() {
+        if total == 0 && self.capped.is_none() && stale.is_empty() && self.fresh.too_big.is_empty() {
             return None;
         }
         let mut parts = vec![];
@@ -1161,9 +1166,9 @@ impl Ledger {
         }
         let f = &self.fresh;
         let incomplete = if self.mode == Mode::Impact { "partial at d1" } else { "may be incomplete" };
-        let status = if !f.stale.is_empty() {
-            let k = f.stale.len();
-            let some: Vec<&str> = f.stale.iter().take(3).map(String::as_str).collect();
+        let status = if !stale.is_empty() {
+            let k = stale.len();
+            let some: Vec<&str> = stale.into_iter().take(3).collect();
             format!(
                 "the index is stale for {} ({}{}): counts may be off; reindex (fox index) first",
                 plural(k, "file", "files"),

@@ -37,10 +37,6 @@ impl Edge {
         Self { location, code, certainty, resolver, depth }
     }
 
-    pub(crate) fn mark_guessed(&mut self) {
-        self.certainty = Certainty::Guessed;
-    }
-
     pub(crate) fn is_guessed(&self) -> bool {
         matches!(self.certainty, Certainty::Guessed)
     }
