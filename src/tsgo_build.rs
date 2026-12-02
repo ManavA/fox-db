@@ -1,6 +1,9 @@
 //! Build configuration evidence for Go method sets.
 
+use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::LazyLock;
 use tree_sitter::Node;
 
 const SYSTEMS: &[&str] = &[
@@ -71,19 +74,21 @@ const TARGETS: &[(&str, &[&str])] = &[
 pub(super) struct Build {
     os: Option<&'static str>,
     arch: Option<&'static str>,
-    expr: Option<Expr>,
+    expressions: Vec<Expr>,
+    release_minor: Option<u32>,
     imports_c: bool,
 }
 
 enum Expr {
     Tag(String),
+    Release(u32),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
 }
 
 impl Build {
-    pub(super) fn read(path: &str, root: Node<'_>, source: &[u8], imports_c: bool) -> Option<Self> {
+    pub(super) fn read(project: &Path, path: &str, root: Node<'_>, source: &[u8], imports_c: bool) -> Option<Self> {
         let stem = path.rsplit('/').next()?.strip_suffix(".go")?;
         if stem.starts_with(['.', '_']) {
             return None;
@@ -95,78 +100,186 @@ impl Build {
         let arch = ARCHES.iter().copied().find(|&arch| arch == last);
         let os = if arch.is_some() { suffixes.next().unwrap_or("") } else { last };
         let os = SYSTEMS.iter().copied().find(|&system| system == os);
+        let source = std::str::from_utf8(source).ok()?;
         let mut cursor = root.walk();
-        let mut expr = None;
-        let mut legacy = false;
+        let mut modern = None;
         for comment in root.named_children(&mut cursor).take_while(|node| node.kind() == "comment") {
-            let comment = comment.utf8_text(source).ok()?;
-            if let Some(rest) = comment.strip_prefix("//go:build").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) {
-                if expr.is_some() {
+            let before = source.get(..comment.start_byte())?.rsplit('\n').next()?;
+            if !before.trim_start_matches('\u{feff}').trim().is_empty() {
+                continue;
+            }
+            if let Some(text) = constraint_text(comment.utf8_text(source.as_bytes()).ok()?, "//go:build") {
+                if modern.is_some() {
                     return None;
                 }
-                let mut parser = Parser(rest);
-                expr = Some(parser.expr(0)?);
-                if !parser.0.trim().is_empty() {
+                let mut parser = Parser { rest: text, terms: 0 };
+                modern = Some(parser.expr()?);
+                if !parser.rest.is_empty() {
                     return None;
                 }
-            } else if comment.strip_prefix("//").is_some_and(|c| c.split_whitespace().next() == Some("+build")) {
-                legacy = true;
             }
         }
-        // A modern directive takes precedence. Legacy syntax is treated as unknown.
-        if expr.is_none() && legacy {
-            return None;
-        }
-        Some(Self { os, arch, expr, imports_c })
+        let expressions = match modern {
+            Some(expr) => vec![expr],
+            None => legacy_constraints(source)?,
+        };
+        let release_minor = expressions.iter().any(Expr::has_release).then(|| module_release(project, path)).flatten();
+        Some(Self { os, arch, expressions, release_minor, imports_c })
     }
 }
 
-struct Parser<'a>(&'a str);
+static TAG: LazyLock<Regex> = LazyLock::new(|| {
+    // Go uses Unicode 17. Add its new letters and digits to regex's Unicode 16 tables.
+    Regex::new(concat!(
+        r"^[\p{L}\p{Nd}_.\x{88f}\x{c5c}\x{cdc}\x{a7ce}-\x{a7cf}\x{a7d2}\x{a7d4}\x{a7f1}",
+        r"\x{10940}-\x{10959}\x{10ec5}-\x{10ec7}\x{11db0}-\x{11ddb}\x{11de0}-\x{11de9}",
+        r"\x{16ea0}-\x{16eb8}\x{16ebb}-\x{16ed3}\x{16ff2}-\x{16ff3}\x{187f8}-\x{187ff}",
+        r"\x{18d09}-\x{18d1e}\x{18d80}-\x{18df2}\x{1e6c0}-\x{1e6de}\x{1e6e0}-\x{1e6e2}",
+        r"\x{1e6e4}-\x{1e6e5}\x{1e6e7}-\x{1e6ed}\x{1e6f0}-\x{1e6f4}\x{1e6fe}-\x{1e6ff}",
+        r"\x{2b73a}-\x{2b73f}\x{2cea2}-\x{2cead}\x{323b0}-\x{33479}]+",
+    ))
+    .unwrap()
+});
+
+fn constraint_text<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = line.trim_end().strip_prefix(prefix)?;
+    let text = rest.trim_start();
+    (rest.is_empty() || rest.len() != text.len()).then_some(text)
+}
+
+fn legacy_constraints(source: &str) -> Option<Vec<Expr>> {
+    let mut eligible = 0;
+    let mut offset = 0;
+    let source = source.trim_start_matches('\u{feff}');
+    for line in source.split_inclusive('\n') {
+        offset += line.len();
+        let line = line.trim();
+        if line.is_empty() {
+            eligible = offset;
+        } else if !line.starts_with("//") {
+            break;
+        }
+    }
+    source[..eligible]
+        .lines()
+        .filter_map(|line| constraint_text(line.trim().strip_prefix("//")?.trim_start(), "+build"))
+        .map(legacy_expr)
+        .collect()
+}
+
+fn legacy_expr(text: &str) -> Option<Expr> {
+    let mut expr = None;
+    let mut terms = 0;
+    for clause in text.split_whitespace() {
+        let mut conjunction = None;
+        for lit in clause.split(',') {
+            terms += 1;
+            if terms > 101 {
+                return None;
+            }
+            let tag = lit.strip_prefix('!').unwrap_or(lit);
+            if TAG.find(tag).is_none_or(|m| m.end() != tag.len()) {
+                return None;
+            }
+            let atom = Expr::tag(tag);
+            let atom = if lit == tag { atom } else { Expr::Not(Box::new(atom)) };
+            conjunction = Some(combine(conjunction, atom, Expr::And));
+        }
+        expr = Some(combine(expr, conjunction?, Expr::Or));
+    }
+    expr
+}
+
+fn combine(left: Option<Expr>, right: Expr, op: fn(Box<Expr>, Box<Expr>) -> Expr) -> Expr {
+    match left {
+        Some(left) => op(Box::new(left), Box::new(right)),
+        None => right,
+    }
+}
+
+static GO_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^1\.(0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?(?:[a-z]+[0-9]+)?$").unwrap());
+
+fn module_release(project: &Path, path: &str) -> Option<u32> {
+    for dir in Path::new(path).parent()?.ancestors() {
+        let relative = dir.join("go.mod");
+        let manifest = project.join(&relative);
+        let metadata = match manifest.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let cap = crate::tsindex::MAX_FILE;
+        if !metadata.is_file() || metadata.len() > cap {
+            return None;
+        }
+        let text = crate::guard::read_text(&manifest, relative.to_str()?, cap as usize, false)?;
+        let mut directives = text.lines().filter_map(|line| {
+            let line = line.split_once("//").map_or(line, |(line, _)| line);
+            let mut fields = line.split_ascii_whitespace();
+            (fields.next()? == "go").then_some(fields)
+        });
+        let mut fields = directives.next()?;
+        let version = fields.next()?;
+        if fields.next().is_some() || directives.next().is_some() {
+            return None;
+        }
+        return GO_VERSION.captures(version)?.get(1)?.as_str().parse().ok();
+    }
+    None
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    terms: usize,
+}
 
 impl Parser<'_> {
     fn take(&mut self, token: &str) -> bool {
-        self.0 = self.0.trim_start();
-        if let Some(rest) = self.0.strip_prefix(token) {
-            self.0 = rest;
+        self.rest = self.rest.trim_start_matches([' ', '\t']);
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
             return true;
         }
         false
     }
 
-    fn expr(&mut self, depth: u8) -> Option<Expr> {
-        let mut expr = self.and_expr(depth)?;
+    fn expr(&mut self) -> Option<Expr> {
+        let mut expr = self.and_expr()?;
         while self.take("||") {
-            expr = Expr::Or(Box::new(expr), Box::new(self.and_expr(depth)?));
+            expr = Expr::Or(Box::new(expr), Box::new(self.and_expr()?));
         }
         Some(expr)
     }
 
-    fn and_expr(&mut self, depth: u8) -> Option<Expr> {
-        let mut expr = self.atom(depth)?;
+    fn and_expr(&mut self) -> Option<Expr> {
+        let mut expr = self.not_expr()?;
         while self.take("&&") {
-            expr = Expr::And(Box::new(expr), Box::new(self.atom(depth)?));
+            expr = Expr::And(Box::new(expr), Box::new(self.not_expr()?));
         }
         Some(expr)
     }
 
-    fn atom(&mut self, depth: u8) -> Option<Expr> {
-        if depth > 32 || self.0.len() > 512 {
+    fn not_expr(&mut self) -> Option<Expr> {
+        self.terms += 1;
+        if self.terms > 1000 {
             return None;
         }
+        if self.take("!") {
+            return Some(Expr::Not(Box::new(self.atom()?)));
+        }
+        self.atom()
+    }
+
+    fn atom(&mut self) -> Option<Expr> {
         if self.take("(") {
-            let expr = self.expr(depth + 1)?;
+            let expr = self.expr()?;
             return self.take(")").then_some(expr);
         }
-        if self.take("!") {
-            if self.0.trim_start().starts_with('!') {
-                return None;
-            }
-            return Some(Expr::Not(Box::new(self.atom(depth + 1)?)));
-        }
-        let n = self.0.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.').count();
-        let (tag, rest) = self.0.split_at(n);
-        self.0 = rest;
-        (!tag.is_empty()).then(|| Expr::Tag(tag.to_owned()))
+        let end = TAG.find(self.rest)?.end();
+        let (tag, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Some(Expr::tag(tag))
     }
 }
 
@@ -175,10 +288,30 @@ fn os_tag(os: &str, tag: &str) -> bool {
 }
 
 impl Expr {
+    fn tag(tag: &str) -> Self {
+        if let Some(minor) = tag.strip_prefix("go1.")
+            && !minor.starts_with('0')
+            && minor.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(minor) = minor.parse()
+        {
+            return Self::Release(minor);
+        }
+        Self::Tag(tag.to_owned())
+    }
+
+    fn has_release(&self) -> bool {
+        match self {
+            Self::Release(_) => true,
+            Self::Tag(_) => false,
+            Self::Not(expr) => expr.has_release(),
+            Self::And(a, b) | Self::Or(a, b) => a.has_release() || b.has_release(),
+        }
+    }
+
     fn optional_tags<'a>(&'a self, tags: &mut BTreeSet<&'a str>) {
         match self {
             Self::Tag(tag) => {
-                // Leave feature and release tags unknown. A known branch may still satisfy the expression.
+                // Keep dotted toolchain feature tags unknown.
                 if !SYSTEMS.contains(&tag.as_str())
                     && !ARCHES.contains(&tag.as_str())
                     && !tag.contains('.')
@@ -187,6 +320,7 @@ impl Expr {
                     tags.insert(tag);
                 }
             }
+            Self::Release(_) => {}
             Self::Not(expr) => expr.optional_tags(tags),
             Self::And(a, b) | Self::Or(a, b) => {
                 a.optional_tags(tags);
@@ -195,7 +329,7 @@ impl Expr {
         }
     }
 
-    fn eval(&self, os: &str, arch: &str, cgo: bool, tags: &HashMap<&str, bool>) -> Option<bool> {
+    fn eval(&self, os: &str, arch: &str, cgo: bool, release_minor: Option<u32>, tags: &HashMap<&str, bool>) -> Option<bool> {
         match self {
             Self::Tag(tag) if SYSTEMS.contains(&tag.as_str()) => Some(os_tag(os, tag)),
             Self::Tag(tag) if ARCHES.contains(&tag.as_str()) => Some(arch == tag),
@@ -204,13 +338,14 @@ impl Expr {
             Self::Tag(tag) if tag == "gccgo" => Some(false),
             Self::Tag(tag) if tag == "cgo" => Some(cgo),
             Self::Tag(tag) => tags.get(tag.as_str()).copied(),
-            Self::Not(expr) => expr.eval(os, arch, cgo, tags).map(|value| !value),
-            Self::And(a, b) => match (a.eval(os, arch, cgo, tags), b.eval(os, arch, cgo, tags)) {
+            Self::Release(minor) => release_minor.map(|supported| *minor <= supported),
+            Self::Not(expr) => expr.eval(os, arch, cgo, release_minor, tags).map(|value| !value),
+            Self::And(a, b) => match (a.eval(os, arch, cgo, release_minor, tags), b.eval(os, arch, cgo, release_minor, tags)) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
                 _ => None,
             },
-            Self::Or(a, b) => match (a.eval(os, arch, cgo, tags), b.eval(os, arch, cgo, tags)) {
+            Self::Or(a, b) => match (a.eval(os, arch, cgo, release_minor, tags), b.eval(os, arch, cgo, release_minor, tags)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
@@ -220,12 +355,12 @@ impl Expr {
 }
 
 pub(super) fn coexist(builds: &[&Build]) -> bool {
-    if builds.iter().all(|b| b.os.is_none() && b.arch.is_none() && b.expr.is_none() && !b.imports_c) {
+    if builds.iter().all(|b| b.os.is_none() && b.arch.is_none() && b.expressions.is_empty() && !b.imports_c) {
         return true;
     }
-    let expressions: Vec<_> = builds.iter().filter_map(|b| b.expr.as_ref()).collect();
+    let expressions: Vec<_> = builds.iter().flat_map(|b| b.expressions.iter().map(|expr| (expr, b.release_minor))).collect();
     let mut tags = BTreeSet::new();
-    for expr in &expressions {
+    for (expr, _) in &expressions {
         expr.optional_tags(&mut tags);
     }
     if tags.len() > 10 {
@@ -248,10 +383,17 @@ fn supports_cgo(os: &str, arch: &str) -> bool {
     !matches!(os, "js" | "plan9" | "wasip1") && !matches!((os, arch), ("freebsd", "riscv64") | ("openbsd", "ppc64"))
 }
 
-fn satisfiable<'a>(exprs: &[&Expr], os: &str, arch: &str, cgo: bool, remaining: &[&'a str], tags: &mut HashMap<&'a str, bool>) -> bool {
+fn satisfiable<'a>(
+    exprs: &[(&Expr, Option<u32>)],
+    os: &str,
+    arch: &str,
+    cgo: bool,
+    remaining: &[&'a str],
+    tags: &mut HashMap<&'a str, bool>,
+) -> bool {
     let mut complete = true;
-    for expr in exprs {
-        match expr.eval(os, arch, cgo, tags) {
+    for &(expr, release_minor) in exprs {
+        match expr.eval(os, arch, cgo, release_minor, tags) {
             Some(false) => return false,
             Some(true) => {}
             None => complete = false,

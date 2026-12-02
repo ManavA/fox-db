@@ -409,13 +409,17 @@ fn assert_go_impact(root: &Path, target: &str, expected: &[(&str, bool)]) {
     let text = report(false);
     let json = report(true);
     let graph: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut actual = Vec::new();
+    let mut want = Vec::new();
     for &(name, certain) in expected {
         let row = text.lines().find(|row| row.split_whitespace().nth(1) == Some(name)).unwrap_or_else(|| panic!("{text}"));
-        assert_eq!(!row.contains(" guess"), certain, "{text}");
         let edges = graph["edges"].as_array().unwrap();
         let edge = edges.iter().find(|edge| edge["name"] == name).unwrap_or_else(|| panic!("{json}"));
-        assert_eq!(edge["certainty"], if certain { "certain" } else { "guessed" }, "{json}");
+        let certainty = if certain { "certain" } else { "guessed" };
+        actual.push((name, !row.contains(" guess"), edge["certainty"].as_str().unwrap()));
+        want.push((name, certain, certainty));
     }
+    assert_eq!(actual, want, "{text}");
 }
 
 #[test]
@@ -518,6 +522,42 @@ fn go_impact_requires_a_shared_build_configuration() {
             ("Escaped.A", false),
         ],
     );
+}
+
+#[test]
+fn go_impact_recognizes_valid_release_and_legacy_constraints() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(r, "types_linux.go", "package certainty\ntype I interface { M() }\n");
+    let cases = [
+        ("InvalidSpace", "//go:build linux\u{a0}&& amd64", false),
+        ("Release", "//go:build go1.21", true),
+        ("Older", "//go:build go1.20", true),
+        ("Future", "//go:build go1.22", false),
+        ("BeforeFuture", "//go:build !go1.22", true),
+        ("Legacy", "// +build linux", true),
+        ("Unicode", "//go:build\u{a0}linux && 世界\u{a0}", true),
+        ("Unicode17", "//go:build linux && \u{1e6c0}", true),
+        ("ModernWins", "//go:build linux\n// +build windows", true),
+        ("LegacyDoc", "// +build windows", true),
+        ("LegacyAnd", "// +build linux darwin\n// +build !linux", false),
+    ];
+    for (name, directive, _) in cases {
+        let separator = if name == "LegacyDoc" { "\n" } else { "\n\n" };
+        write(
+            r,
+            &format!("{}.go", name.to_lowercase()),
+            &format!("{directive}{separator}package certainty\ntype {name} struct{{}}\nfunc ({name}) M() {{}}\nvar _ I = {name}{{}}\n"),
+        );
+    }
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    let expected: Vec<_> = cases.map(|(name, _, certain)| (format!("{name}.M"), certain)).into_iter().collect();
+    let expected: Vec<_> = expected.iter().map(|(name, certain)| (name.as_str(), *certain)).collect();
+    assert_go_impact(r, "I.M", &expected);
 }
 
 const SHAPE: &str = "export interface Shape {\n  area(): number;\n}\n";

@@ -2034,7 +2034,7 @@ impl GoSignatures {
             }
         }
         // Escaped or carriage-return-containing literals can hide an import of C.
-        let build = if unknown_import_path { None } else { go_build::Build::read(path, root, &source, imports_c) };
+        let build = if unknown_import_path { None } else { go_build::Build::read(&p.root, path, root, &source, imports_c) };
         Some(Self { package: package?, methods, interfaces, build })
     }
 }
