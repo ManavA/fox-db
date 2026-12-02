@@ -19,7 +19,8 @@ fn exists_or_unknown(path: &Path) -> bool {
 }
 
 fn alternate_module(stem: &Path, expected: &Path) -> bool {
-    if [stem.with_extension("py"), stem.with_extension("pyc")].iter().any(|path| path != expected && exists_or_unknown(path)) {
+    let source = stem.with_extension("py");
+    if (source != expected && exists_or_unknown(&source)) || (!source.is_file() && exists_or_unknown(&stem.with_extension("pyc"))) {
         return true;
     }
     let (Some(parent), Some(name)) = (stem.parent(), stem.file_name().and_then(|name| name.to_str())) else { return true };

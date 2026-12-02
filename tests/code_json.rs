@@ -223,6 +223,28 @@ fn impact_warns_when_only_a_depth_two_file_is_stale() {
 }
 
 #[test]
+fn python_sibling_bytecode_keeps_the_source_import_certain() {
+    let f = Fixture::new();
+    f.write("app.py", "from lib import target\ndef caller():\n    target()\n");
+    f.fox(&["index", "."]);
+    f.write("lib.pyc", "");
+
+    let check = |certainty| {
+        for rel in ["callers", "impact"] {
+            let graph = f.graph("target", rel, &[]);
+            let edge = graph["edges"].as_array().unwrap().iter().find(|edge| edge["name"] == "caller").unwrap();
+            assert_eq!(edge["certainty"], certainty, "{graph}");
+            let out = f.fox(&["code", "target", "--rel", rel]);
+            assert!(out.lines().any(|line| line.contains(" caller ") && line.contains("guess") == (certainty == "guessed")), "{out}");
+        }
+    };
+
+    check("certain");
+    f.write("lib/__init__.pyc", "");
+    check("guessed");
+}
+
+#[test]
 fn ignored_python_package_can_shadow_an_indexed_module() {
     let f = Fixture::new();
     f.write(".gitignore", "pkg/\n");
