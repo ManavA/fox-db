@@ -142,7 +142,7 @@ fn stale_paths(c: &Connection, pid: i64) -> HashSet<String> {
 struct SwiftFreshness<'a> {
     project: &'a Project,
     records: HashMap<i64, bool>,
-    definitions: HashMap<String, bool>,
+    definitions: HashMap<i64, bool>,
     stale: bool,
 }
 
@@ -169,19 +169,22 @@ impl<'a> SwiftFreshness<'a> {
         Ok(stale)
     }
 
-    fn definition(&mut self, c: &Connection, path: Option<&str>) -> Result<bool> {
+    fn definition(&mut self, c: &Connection, id: i64, path: Option<&str>) -> Result<bool> {
         let Some(path) = path else { return Ok(false) };
-        if let Some(&stale) = self.definitions.get(path) {
+        if let Some(&stale) = self.definitions.get(&id) {
             return Ok(stale);
         }
         let mut q = c.prepare_cached(
-            "SELECT MAX(u.mtime) FROM swift_rec r JOIN swift_file f ON f.rec = r.id
-             JOIN swift_unit u ON u.id = f.unit WHERE r.path = ?1 AND u.project_id = ?2",
+            "SELECT MAX(u.mtime) FROM occ o JOIN swift_rec r ON r.id = o.rec
+             JOIN swift_file f ON f.rec = r.id JOIN swift_unit u ON u.id = f.unit
+             JOIN node n ON n.id = o.sym AND n.line = o.line
+             WHERE o.sym = ?1 AND r.path = ?2 AND u.project_id = ?3 AND o.roles & ?4 != 0 AND o.roles & ?5 = 0",
         )?;
-        let mtime: Option<i64> = q.query_row(rusqlite::params![path, self.project.id], |r| r.get(0))?;
-        let stale = mtime.is_some_and(|mtime| crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime));
+        let mtime: Option<i64> =
+            q.query_row(rusqlite::params![id, path, self.project.id, ix::R_DEF as i64, ix::R_IMPLICIT as i64], |r| r.get(0))?;
+        let stale = mtime.is_none_or(|mtime| crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime));
         self.stale |= stale;
-        self.definitions.insert(path.to_owned(), stale);
+        self.definitions.insert(id, stale);
         Ok(stale)
     }
 }
@@ -264,8 +267,8 @@ fn collect_sites(
     for r in rows.flatten() {
         let (path, line, rel, cname, cmeta, caller_stale, target, target_stale, col, record, caller_path, target_path) = r;
         let record_stale = freshness.record(c, record)?;
-        let caller_changed = freshness.definition(c, caller_path.as_deref())?;
-        let target_changed = freshness.definition(c, target_path.as_deref())?;
+        let caller_changed = freshness.definition(c, rel, caller_path.as_deref())?;
+        let target_changed = freshness.definition(c, target, target_path.as_deref())?;
         let site_stale = caller_stale
             || target_stale
             || stale.contains(&path)
@@ -406,7 +409,7 @@ fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Op
     }
     let stale = stale_paths(c, p.id);
     let mut freshness = SwiftFreshness::new(p);
-    let top_stale = top.stale || (matches!(o.rel, "callers" | "impact") && freshness.definition(c, top.path.as_deref())?);
+    let top_stale = top.stale || (matches!(o.rel, "callers" | "impact") && freshness.definition(c, top.id, top.path.as_deref())?);
     if let Some(graph) = graph.as_deref_mut() {
         graph.matches.extend(cands.iter().map(Sym::location));
         graph.coverage.complete = true;
@@ -854,8 +857,8 @@ fn bfs_callers(c: &Connection, roots: &[i64], depth: usize, freshness: &mut Swif
                 Some(id) => freshness.record(c, id)?,
                 None => false,
             };
-            let caller_stale = freshness.definition(c, caller.as_deref())?;
-            let callee_stale = freshness.definition(c, callee.as_deref())?;
+            let caller_stale = freshness.definition(c, src, caller.as_deref())?;
+            let callee_stale = freshness.definition(c, dst, callee.as_deref())?;
             let stale = stale || frontier[&dst] || record_stale || caller_stale || callee_stale;
             next.entry(src).and_modify(|previous| *previous &= stale).or_insert(stale);
         }

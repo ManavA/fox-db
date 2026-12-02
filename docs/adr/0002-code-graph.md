@@ -8,7 +8,8 @@ loop but reached ~250 earlier (other agents' xcodebuild runs), which made cold-i
   Import (`src/swiftimport.rs`) is incremental by unit mtime; records are content-addressed, so unchanged records are
   never re-read. Symbols keyed by USR; `occ` holds raw occurrences; CALLS / REFERENCES / CONFORMS_TO / INHERITS /
   EXTENDS / OVERRIDES edges are derived in SQL. `extension T: P` also yields T CONFORMS_TO P. Accessors fold into their
-  property; locals and parameters are not symbols. Stale = source mtime > newest covering unit mtime + 1 s.
+  property; locals and parameters are not symbols. A source newer than its unit is stale. For callers and
+  impact, the unit must contain the symbol definition or occurrence used by the edge.
 - Kotlin/Python and stale/uncovered Swift: pinned codanna in a mirror (`src/codanna.rs`), results labelled `~`.
 - `fox watch` (notify/FSEvents): unit changes -> import; source edits -> immediate stale marking.
 - `fox code`, `fox mcp` (fox_find, fox_graph, fox_read, fox_memory brief/recall/note). Tool definitions are

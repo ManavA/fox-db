@@ -49,13 +49,12 @@ pub struct StoreData {
     pub present: HashSet<String>,
 }
 
+fn mtime(p: &Path) -> Option<std::time::Duration> {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+}
+
 fn mtime_ms(p: &Path) -> i64 {
-    std::fs::metadata(p)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    mtime(p).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Index stores to read for a project: `FOXDB_SWIFT_STORES` (colon separated) if set, else every
@@ -552,8 +551,8 @@ pub fn refresh_stale(c: &Connection, p: &Project) -> Result<usize> {
 }
 
 pub(crate) fn source_is_stale(path: &Path, unit_mtime: i64) -> bool {
-    let file_mtime = mtime_ms(path);
-    file_mtime == 0 || file_mtime > unit_mtime.saturating_add(1000)
+    let Ok(unit_mtime) = u64::try_from(unit_mtime) else { return true };
+    mtime(path).is_none_or(|time| time.is_zero() || time > std::time::Duration::from_millis(unit_mtime))
 }
 
 /// Import (incrementally) every discovered store for the project.

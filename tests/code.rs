@@ -485,13 +485,9 @@ fn swift_fixture(e: &mut Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) 
         data.new_recs.push(rec);
     }
     swiftimport::apply(&mut e.c, &e.p, &[data], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
-    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
 }
 
-#[test]
-fn swift_impact_downgrades_callers_through_a_stale_middle() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut e = setup();
+fn swift_call_chain(e: &mut Env, unit_mtimes: [i64; 3]) {
     let syms = vec![sym("s:target", "target()", 12), sym("s:middle", "middle()", 12), sym("s:outer", "outer()", 12)];
     let records = ["Target", "Middle", "Outer"]
         .into_iter()
@@ -503,10 +499,23 @@ fn swift_impact_downgrades_callers_through_a_stale_middle() {
                 occs.push(occ(idx - 1, CALL | REL_CALLED_BY, 2, REL_CALLED_BY, idx));
             }
             let rec = RecData { name: format!("{file}-1"), path: format!("Sources/{file}.swift"), occs };
-            (rec, if idx == 1 { 1000 } else { far_future() })
+            (rec, unit_mtimes[i])
         })
         .collect();
-    swift_fixture(&mut e, syms, records);
+    swift_fixture(e, syms, records);
+    for (file, source) in
+        [("Target", "func target() {}\n"), ("Middle", "func middle() {\n    target()\n}\n"), ("Outer", "func outer() {\n    middle()\n}\n")]
+    {
+        std::fs::write(e.repo.path().join(format!("Sources/{file}.swift")), source).unwrap();
+    }
+}
+
+#[test]
+fn swift_impact_downgrades_callers_through_a_stale_middle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(), 1000, far_future()]);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
 
     let report = code_output(&e, "target", "impact", true);
     let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
@@ -523,6 +532,80 @@ fn swift_impact_downgrades_callers_through_a_stale_middle() {
     assert!(out.contains("~ = stale"), "{out}");
 }
 
+fn assert_swift_call_chain(e: &Env, stale: bool) {
+    for (rel, names) in [("callers", &["middle"][..]), ("impact", &["middle", "outer"][..])] {
+        let out = code_output(e, "target", rel, false);
+        assert_eq!(out.contains("~ = stale"), stale, "{out}");
+        let report = code_output(e, "target", rel, true);
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(parsed["stale"], stale, "{report}");
+        let edges = parsed["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), names.len(), "{report}");
+        for (i, (edge, name)) in edges.iter().zip(names).enumerate() {
+            assert_eq!(edge["name"], *name, "{report}");
+            assert_eq!(edge["depth"], i + 1, "{report}");
+            assert_eq!(edge["certainty"], if stale { "guessed" } else { "certain" }, "{report}");
+            assert!(
+                out.lines().any(|line| {
+                    if rel == "callers" {
+                        line.contains(&format!(":2 {}{name}", if stale { "~" } else { "" }))
+                    } else {
+                        line.trim_start().starts_with(if stale { "~s:" } else { "s:" }) && line.contains(&format!("func {name}"))
+                    }
+                }),
+                "{out}"
+            );
+        }
+    }
+}
+
+fn update_swift_source(e: &Env, path: &str, source: &str, mtime: std::time::Duration) {
+    let path = e.repo.path().join(path);
+    std::fs::write(&path, source).unwrap();
+    let modified = std::time::SystemTime::UNIX_EPOCH + mtime;
+    std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+}
+
+#[test]
+fn swift_calls_within_one_second_of_a_build_are_stale() {
+    use std::time::Duration;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let built = far_future();
+    swift_call_chain(&mut e, [built; 3]);
+    assert_swift_call_chain(&e, false);
+    for delay in [Duration::from_millis(500), Duration::from_micros(500)] {
+        update_swift_source(&e, "Sources/Middle.swift", "func middle() {}\n", Duration::from_millis(built as u64) + delay);
+        assert_swift_call_chain(&e, true);
+    }
+}
+
+#[test]
+fn swift_newer_record_without_definition_cannot_refresh_a_symbol() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let built = far_future();
+    swift_call_chain(&mut e, [built; 3]);
+    assert_swift_call_chain(&e, false);
+    update_swift_source(&e, "Sources/Target.swift", "func different() {}\n", std::time::Duration::from_millis((built + 4000) as u64));
+    let path = "Sources/Target.swift".to_string();
+    let rec = "Target-2".to_string();
+    let newer = StoreData {
+        store: "/other/DataStore".into(),
+        syms: vec![sym("s:different", "different()", 12)],
+        units: vec![UnitData {
+            unit: rec.clone(),
+            mtime: built + 4100,
+            module: "OtherConfig".into(),
+            recs: vec![(rec.clone(), path.clone())],
+        }],
+        new_recs: vec![RecData { name: rec.clone(), path, occs: vec![occ(0, DEF, 1, 0, NONE)] }],
+        present: HashSet::from([rec]),
+    };
+    swiftimport::apply(&mut e.c, &e.p, &[newer], &HashSet::from(["/other/DataStore".to_string()])).unwrap();
+    assert_swift_call_chain(&e, true);
+}
+
 #[test]
 fn swift_callers_downgrades_dispatch_through_a_stale_requirement() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,6 +614,7 @@ fn swift_callers_downgrades_dispatch_through_a_stale_requirement() {
     let requirement =
         RecData { name: "Requirement-1".into(), path: "Sources/Requirement.swift".into(), occs: implementation.occs.drain(..2).collect() };
     swift_fixture(&mut e, syms(), vec![(implementation, far_future()), (requirement, 1000), (rec_b(true), far_future())]);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
 
     let report = code_output(&e, "Circle.area", "callers", true);
     let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
@@ -561,6 +645,7 @@ fn swift_graph_checks_occurrence_files_without_definitions() {
     let relations =
         RecData { name: "Relations-1".into(), path: "Sources/Relations.swift".into(), occs: vec![override_occ, call_occ, same_line_call] };
     swift_fixture(&mut e, syms(), vec![(definitions, far_future()), (callers, far_future()), (relations, 1000)]);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
     let stale_nodes: i64 = e.c.query_row("SELECT COUNT(*) FROM node WHERE stale != 0", [], |r| r.get(0)).unwrap();
     assert_eq!(stale_nodes, 0);
 
