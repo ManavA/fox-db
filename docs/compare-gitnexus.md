@@ -1,14 +1,14 @@
-# foxdb and GitNexus retrieval comparison
+# fox-db and GitNexus retrieval comparison
 
 ## Paired direct-call retrieval
 
-On 40 compiler-oracle tasks across Git, ripgrep and fzf, foxdb recovered
-257 of 258 expected functions and GitNexus recovered 180. foxdb had higher
+On 40 compiler-oracle tasks across Git, ripgrep and fzf, fox-db recovered
+257 of 258 expected functions and GitNexus recovered 180. fox-db had higher
 pooled recall and precision. GitNexus had higher precision on ripgrep and
 on the pooled one-hop tasks. On fzf, both tools recovered more than 97% of
 the expected functions.
 
-| Tasks | Count | foxdb recall | GitNexus recall | foxdb precision | GitNexus precision |
+| Tasks | Count | fox-db recall | GitNexus recall | fox-db precision | GitNexus precision |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Git | 14 | 100.0% (82/82) | 72.0% (59/82) | 100.0% (82/82) | 86.8% (59/68) |
 | ripgrep | 10 | 98.6% (68/69) | 24.6% (17/69) | 86.1% (68/79) | **94.4% (17/18)** |
@@ -23,20 +23,20 @@ dividing. The repository rows and the hop rows are two views of the same 40
 tasks.
 
 For ripgrep's `LineBufferReader.fill`, GitNexus returned three callers and
-all were correct. foxdb returned 20 correct callers out of 21 expected, plus
-one false positive. On `CounterWriter.count`, foxdb marked all ten of its
+all were correct. fox-db returned 20 correct callers out of 21 expected, plus
+one false positive. On `CounterWriter.count`, fox-db marked all ten of its
 false positives as guesses.
 
 ### Confidence and coverage
 
-The tools attach different meanings to confidence. foxdb marks rows as
+The tools attach different meanings to confidence. fox-db marks rows as
 certain or guessed. GitNexus assigns edge scores and documents scores below
 0.80 as fuzzy. The table describes the tradeoff within each tool. Comparing
 precision at equal recall would require a shared operating point.
 
 | Filter | Returned | Precision after filtering | Recall after filtering |
 | --- | ---: | ---: | ---: |
-| foxdb certain rows | 200 | 100.0% (200/200) | 77.5% (200/258) |
+| fox-db certain rows | 200 | 100.0% (200/200) | 77.5% (200/258) |
 | GitNexus edges at or above 0.80 | 178 | 92.1% (164/178) | 63.6% (164/258) |
 
 A function qualifies if at least one eligible path satisfies the filter on
@@ -46,14 +46,14 @@ every edge. The GitNexus slice was replayed from the saved edge scores.
 ## Tasks outside the paired scores
 
 One Git task asked where `remotes_remote_for_branch` is stored as a function
-value. foxdb found the one expected function. The GitNexus graph schema has no
+value. fox-db found the one expected function. The GitNexus graph schema has no
 function-value store edge.
 
 The large Rust probes asked for exact source positions. GitNexus's
 `CALLS` and `IMPLEMENTS` edges identify caller symbols and implementing
 types. A caller can contain several call sites, and a blanket implementation
 may not have a concrete type node. The runner saves these candidate sets
-without assigning exact-position scores to GitNexus. On its own, foxdb found
+without assigning exact-position scores to GitNexus. On its own, fox-db found
 290 of 291 implementor positions (98.3% precision) and 7 of 133 call positions
 (63.6% precision) across six probes of each kind. Eight Cargo dependency
 tasks and four edit-and-compile tasks are outside the graph retrieval workload.
@@ -73,7 +73,7 @@ same revisions. No model was invoked.
 | rust-analyzer | `2025-11-24` | `4a2b38f49f2c15f4302502027b6ac09914679a8f` |
 | Tokio | `tokio-1.48.0` | `556820ff84030b37e74e11b86b7733f5795770ea` |
 
-- **foxdb** used a release build of 0.2.6 at
+- **fox-db** used a release build of 0.2.6 at
   `281deb857dd21f1a3571f37f4bbce60bf61ac937`. Each repository got a fresh
   `FOXDB_HOME`. The runner used `fox index --quiet --no-global` and
   `FOXDB_NO_DAEMON=1`.
@@ -105,7 +105,7 @@ and a workspace check with all targets, enabling `RUSTC_BOOTSTRAP=1` for its
 unstable benchmark targets. fzf used Go 1.27.3 for package builds and test
 compilation.
 
-Both arms resolve the target by source path, line and identifier. foxdb follows
+Both arms resolve the target by source path, line and identifier. fox-db follows
 `fox code --rel callers` by handle. GitNexus uses Cypher over `CALLS` so the
 runner can apply the compiler's file scope to the result and to every
 intermediate caller. GitNexus's native `impact` mode gives a depth-ranked
@@ -121,7 +121,7 @@ query or incomplete run stops the report. The scope filter works at file
 level, so inactive branches inside compiled files can produce false positives.
 
 The [large Rust suite](evals-large-repos.md) grades compiler-confirmed
-identifier positions. For foxdb, the runner uses caller lines and impl spans
+identifier positions. For fox-db, the runner uses caller lines and impl spans
 to recover positions, counting ambiguous positions as unmatched.
 
 ### Timing protocol
@@ -139,7 +139,7 @@ task and some repository runs overlapped with other work.
 
 Clone the revisions from the table into a clean `repos/` directory in scratch
 space and make separate disposable clones for the compiler. Install the
-released GitNexus package into scratch space and build foxdb from the measured
+released GitNexus package into scratch space and build fox-db from the measured
 revision.
 
 ```sh

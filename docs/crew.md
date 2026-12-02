@@ -16,7 +16,7 @@ environment variables:
 - `FOXDB_PARENT`: the caller's `FOXDB_AGENT`, or `crew:<plan name>` when there is none.
 - `FOXDB_HOME`: the store the hooks and the MCP server should use.
 
-The foxdb hooks read these values, so each session joins the agent tree under its parent.
+The fox-db hooks read these values, so each session joins the agent tree under its parent.
 
 ## Commands
 
@@ -99,10 +99,10 @@ Both commands need `fox` on the PATH that herdr's server inherits.
 
 ## Licences
 
-herdr is Apache-2.0. foxdb is AGPL-3.0-or-later. The two talk only through separate processes:
-foxdb runs the `herdr` CLI, and herdr runs the `fox` CLI from the plugin manifest. Neither
-links, embeds or ships the other's code. The plugin manifest is part of foxdb and carries
-foxdb's licence.
+herdr is Apache-2.0. fox-db is AGPL-3.0-or-later. The two talk only through separate processes:
+fox-db runs the `herdr` CLI, and herdr runs the `fox` CLI from the plugin manifest. Neither
+links, embeds or ships the other's code. The plugin manifest is part of fox-db and carries
+fox-db's licence.
 
 ## Caching check
 

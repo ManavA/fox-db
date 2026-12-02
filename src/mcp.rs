@@ -64,7 +64,7 @@ fn warm() -> &'static std::sync::Mutex<crate::search::Warm> {
 
 /// Short server instructions, sent once in `initialize`. Frozen with the tool list (see the
 /// hash test): both sit in every request's cached prefix.
-pub const INSTRUCTIONS: &str = "foxdb answers code questions from an index of this repo. \
+pub const INSTRUCTIONS: &str = "fox-db answers code questions from an index of this repo. \
 Where is X, or what the docs say about X: fox_find q=X. Who calls X, what breaks if X changes: fox_graph target=X rel=callers or impact. \
 X's body, or a file's declarations: fox_read target=X. A past decision or handoff: fox_memory op=recall. \
 Call them first, even when a grep looks quicker: they resolve qualified names and show each call site. \

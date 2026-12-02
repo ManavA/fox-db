@@ -1,5 +1,5 @@
 {
-  "description": "foxdb: project brief at session and subagent start, subagent reports and handoff packets on the board. Never injects from tool or prompt hooks.",
+  "description": "fox-db: project brief at session and subagent start, subagent reports and handoff packets on the board. Never injects from tool or prompt hooks.",
   "hooks": {
     "SessionStart": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" session-start", "timeout": 5}]}

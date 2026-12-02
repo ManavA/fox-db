@@ -219,7 +219,7 @@ below are the only exceptions, and they are off unless the user turns them on.
 
 ### Claude Code hooks
 
-This backs up `~/.claude/settings.json` (once: a second run keeps the first, pre-foxdb backup),
+This backs up `~/.claude/settings.json` (once: a second run keeps the first, pre-fox-db backup),
 then adds the four hooks, replacing any earlier fox-db entries and keeping everything else:
 
 ```sh runnable needs=jq

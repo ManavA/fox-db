@@ -24,7 +24,7 @@ Each repeat pairs the three arms on every task. The seed controls the random tas
 | Arm | Configuration |
 | --- | --- |
 | `none` | Claude Code shell and file tools with an empty MCP configuration. |
-| `fox` | The same tools plus foxdb MCP and a prebuilt per-cell scratch index. |
+| `fox` | The same tools plus fox-db MCP and a prebuilt per-cell scratch index. |
 | `fox+fox-dev` | The fox arm plus the explicitly loaded fox-dev plugin. |
 
 The runner reuses scheduling, scratch-store setup, MCP configuration, command construction and Claude usage parsing from [bench/ab.py](../bench/ab.py). A cell has an independent checkout and scratch store. Staged tasks reuse those within the cell and start fresh Claude conversations. Every arm can pass notes through a separate handoff directory, while the two fox arms can also use their available memory tools. The paired comparison measures the workflow as a whole, including a model's choice of handoff mechanism.
@@ -35,7 +35,7 @@ Results record strict pass, precision, recall, F1, input and output tokens, cach
 
 ## Reproduce the dry run
 
-Run from the foxdb repository root on x86-64 Linux with Python 3.11+, Git and a stable Rust toolchain.
+Run from the fox-db repository root on x86-64 Linux with Python 3.11+, Git and a stable Rust toolchain.
 
 ```sh
 mkdir -p bench/private/repos
