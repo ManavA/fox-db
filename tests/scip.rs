@@ -458,6 +458,68 @@ fn go_impact_requires_fresh_proven_interface_embeddings() {
     assert_go_impact(r, "Shape.Area", &[("Square.Area", false)]);
 }
 
+#[test]
+fn go_impact_treats_type_set_constraints_as_guessed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(
+        r,
+        "types.go",
+        "package certainty\ntype Constraint interface { ~int; Calculate() string }\ntype Inherited interface { Constraint; Other() }\ntype Union interface { int | string; Calculate() string }\ntype Named int\ntype Exact interface { Named; Calculate() string }\ntype Methods interface { Calculate() string }\ntype T struct{}\nfunc (T) Calculate() string { return \"\" }\nfunc (T) Other() {}\n",
+    );
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(r, "Constraint.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Inherited.Other", &[("T.Other", false)]);
+    assert_go_impact(r, "Union.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Exact.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Methods.Calculate", &[("T.Calculate", true)]);
+}
+
+#[test]
+fn go_impact_requires_a_shared_build_configuration() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(
+        r,
+        "types.go",
+        "package certainty\ntype I interface { A(); B() }\ntype T struct{}\ntype U struct{}\ntype V struct{}\ntype W struct{}\ntype X struct{}\ntype Y struct{}\ntype Z struct{}\ntype Escaped struct{}\n",
+    );
+    write(r, "a_linux.go", "package certainty\nfunc (T) A() {}\nfunc (U) A() {}\nfunc (V) A() {}\nfunc (Z) A() {}\n");
+    write(r, "b_windows.go", "package certainty\nfunc (T) B() {}\n");
+    write(r, "tagged.go", "//go:build (linux || darwin) && !cgo\n\npackage certainty\nfunc (U) B() {}\n");
+    write(r, "excluded.go", "//go:build !linux\n\npackage certainty\nfunc (V) B() {}\n");
+    write(r, "x_linux_amd64.go", "package certainty\nfunc (W) A() {}\nfunc (X) A() {}\n");
+    write(r, "y_arm64.go", "package certainty\nfunc (W) B() {}\n");
+    write(r, "y_amd64.go", "//go:build !(!linux) && (foo || bar || goexperiment.future)\n\npackage certainty\nfunc (X) B() {}\n");
+    write(r, "a_js_wasm.go", "package certainty\nfunc (Y) A() {}\nfunc (Escaped) A() {}\n");
+    write(r, "b_invalid.go", "//go:build ! !linux\n\npackage certainty\nfunc (Z) B() {}\n");
+    write(r, "b_escaped.go", "package certainty\nimport \"\\x43\"\nfunc (Escaped) B() {}\n");
+    write(r, "b_cgo.go", "//go:build cgo\n\npackage certainty\nfunc (Y) B() {}\n");
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(
+        r,
+        "I.A",
+        &[
+            ("T.A", false),
+            ("U.A", true),
+            ("V.A", false),
+            ("W.A", false),
+            ("X.A", true),
+            ("Y.A", false),
+            ("Z.A", false),
+            ("Escaped.A", false),
+        ],
+    );
+}
+
 const SHAPE: &str = "export interface Shape {\n  area(): number;\n}\n";
 const SQ: &str = "import { Shape } from \"./i\";\nexport class Sq implements Shape {\n  area() { return 1; }\n}\n";
 const TOTAL: &str = "import { Shape } from \"./i\";\nexport function total(x: Shape) {\n  return x.area();\n}\n";

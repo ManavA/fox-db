@@ -13,6 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+#[path = "tsgo_build.rs"]
+mod go_build;
+
 #[derive(Debug, Clone)]
 pub struct TSym {
     pub id: i64,
@@ -1740,7 +1743,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
     let mut files = HashMap::new();
     let mut evidence = Evidence::default();
     if owner.kind == "interface" {
-        let Some(want) = method_set(c, pid, owner, &mut sets, 0)? else { return Ok(false) };
+        let Some(want) = method_set(c, p, owner, &mut sets, &mut files, 0)? else { return Ok(false) };
         if want.methods.is_empty() {
             return Ok(false);
         }
@@ -1760,7 +1763,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
             }
             let Some(t) = owner_type(c, pid, s, owners)? else { continue };
             if t.kind != "interface"
-                && let Some(have) = method_set(c, pid, &t, &mut sets, 0)?
+                && let Some(have) = method_set(c, p, &t, &mut sets, &mut files, 0)?
                 && want.methods.keys().all(|name| have.methods.contains_key(name))
             {
                 if !go_signatures_match(c, p, &want, &have, &mut files) {
@@ -1770,7 +1773,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
             }
         }
     } else {
-        let Some(have) = method_set(c, pid, owner, &mut sets, 0)? else { return Ok(false) };
+        let Some(have) = method_set(c, p, owner, &mut sets, &mut files, 0)? else { return Ok(false) };
         let tdir = crate::tsindex::dir_of(&owner.path);
         // Interface methods: their container is the interface.
         for (n, (s, spid)) in same.iter().filter(|(_, spid)| *spid != 0).enumerate() {
@@ -1778,7 +1781,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
                 return Ok(true);
             }
             let Some(iface) = by_id(c, *spid).filter(|t| t.kind == "interface") else { continue };
-            let Some(want) = method_set(c, pid, &iface, &mut sets, 0)? else { continue };
+            let Some(want) = method_set(c, p, &iface, &mut sets, &mut files, 0)? else { continue };
             if !want.methods.is_empty()
                 && want.methods.keys().all(|name| have.methods.contains_key(name))
                 && go_evidence(c, pid, &iface, tdir, &mut evidence)?
@@ -1923,6 +1926,66 @@ struct GoSignature {
 struct GoSignatures {
     package: String,
     methods: HashMap<(i64, String), Option<GoSignature>>,
+    interfaces: HashMap<(i64, String), GoInterface>,
+    build: Option<go_build::Build>,
+}
+
+#[derive(Default)]
+struct GoInterface {
+    embeds: HashSet<(i64, String)>,
+    has_type_terms: bool,
+}
+
+impl GoInterface {
+    fn read(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Self> {
+        let mut interface = Self::default();
+        let mut cursor = node.walk();
+        for elem in node.named_children(&mut cursor).filter(|node| node.kind() == "type_elem") {
+            let mut cursor = elem.walk();
+            let mut terms = elem.named_children(&mut cursor).filter(|node| node.kind() != "comment");
+            let term = terms.next()?;
+            let name = match term.kind() {
+                "type_identifier" => Some(term),
+                "qualified_type" => term.child_by_field_name("name"),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|_| terms.next().is_none()) {
+                interface.embeds.insert((name.start_position().row as i64 + 1, name.utf8_text(source).ok()?.to_owned()));
+            } else {
+                interface.has_type_terms = true;
+            }
+        }
+        Some(interface)
+    }
+}
+
+/// Unresolved predeclared identifiers in interface elements may denote type terms.
+fn go_predeclared_type(name: &str) -> bool {
+    matches!(
+        name,
+        "any"
+            | "bool"
+            | "byte"
+            | "comparable"
+            | "complex64"
+            | "complex128"
+            | "error"
+            | "float32"
+            | "float64"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "rune"
+            | "string"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+    )
 }
 
 impl GoSignatures {
@@ -1937,22 +2000,42 @@ impl GoSignatures {
         }
         let mut cursor = root.walk();
         let mut package = None;
+        let mut imports_c = false;
+        let mut unknown_import_path = false;
         let mut methods = HashMap::new();
+        let mut interfaces = HashMap::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             match node.kind() {
                 "package_clause" => package = Some(node.named_child(0)?.utf8_text(&source).ok()?.to_owned()),
-                "import_spec" if node.child_by_field_name("name").is_some_and(|n| n.kind() == "dot") => return None,
+                "import_spec" => {
+                    if node.child_by_field_name("name").is_some_and(|n| n.kind() == "dot") {
+                        return None;
+                    }
+                    let import = node.child_by_field_name("path")?.utf8_text(&source).ok()?;
+                    imports_c |= matches!(import, "\"C\"" | "`C`");
+                    unknown_import_path |= (import.starts_with('"') && import.contains('\\')) || import.contains('\r');
+                }
                 "method_declaration" | "method_elem" => {
                     let name = node.child_by_field_name("name")?;
                     let key = (name.start_position().row as i64 + 1, name.utf8_text(&source).ok()?.to_owned());
                     methods.entry(key).and_modify(|sig| *sig = None).or_insert_with(|| go_signature(node, &source));
                 }
+                "type_spec" => {
+                    if let Some(ty) = node.child_by_field_name("type").filter(|ty| ty.kind() == "interface_type") {
+                        let name = node.child_by_field_name("name")?;
+                        let key = (node.start_position().row as i64 + 1, name.utf8_text(&source).ok()?.to_owned());
+                        interfaces.insert(key, GoInterface::read(ty, &source)?);
+                    }
+                    stack.extend(node.named_children(&mut cursor));
+                }
                 "block" => {}
                 _ => stack.extend(node.named_children(&mut cursor)),
             }
         }
-        Some(Self { package: package?, methods })
+        // Escaped or carriage-return-containing literals can hide an import of C.
+        let build = if unknown_import_path { None } else { go_build::Build::read(path, root, &source, imports_c) };
+        Some(Self { package: package?, methods, interfaces, build })
     }
 }
 
@@ -2024,19 +2107,27 @@ fn go_signatures_match(
     {
         return false;
     }
-    want.methods.iter().all(|(name, required)| {
+    let mut paths: HashSet<&str> = want.files.iter().chain(&have.files).map(String::as_str).collect();
+    let signatures_match = want.methods.iter().all(|(name, required)| {
         let (Some(req), Some(got)) = (required.as_ref(), have.methods[name].as_ref()) else { return false };
         if crate::tsindex::dir_of(&req.path) != crate::tsindex::dir_of(&got.path) {
             return false;
         }
         for method in [req, got] {
+            paths.insert(&method.path);
             files.entry(method.path.clone()).or_insert_with(|| GoSignatures::read(c, p, &method.path));
         }
         let (Some(rfile), Some(gfile)) = (&files[&req.path], &files[&got.path]) else { return false };
         let r = rfile.methods.get(&(req.line, name.clone())).and_then(Option::as_ref);
         let g = gfile.methods.get(&(got.line, name.clone())).and_then(Option::as_ref);
         rfile.package == gfile.package && r.is_some() && r == g
-    })
+    });
+    signatures_match
+        && paths
+            .into_iter()
+            .map(|path| files[path].as_ref()?.build.as_ref())
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|builds| go_build::coexist(&builds))
 }
 
 /// Methods of Go type `t`: an interface's own methods and those of the interfaces it
@@ -2044,9 +2135,10 @@ fn go_signatures_match(
 /// embedded interface is not in the project: its methods are unknown.
 fn method_set(
     c: &Connection,
-    pid: i64,
+    p: &Project,
     t: &TSym,
     cache: &mut HashMap<i64, Option<GoMethodSet>>,
+    files: &mut HashMap<String, Option<GoSignatures>>,
     depth: usize,
 ) -> Result<Option<GoMethodSet>> {
     if let Some(s) = cache.get(&t.id) {
@@ -2071,13 +2163,30 @@ fn method_set(
         for (name, method) in q.query_map([t.id], row)?.flatten() {
             add(name, Some(method));
         }
-        let embeds: Vec<(i64, i64)> = {
-            let mut q = c.prepare_cached("SELECT dst, amb FROM ts_ref WHERE src = ?1 AND src != 0 AND kind = 'impl'")?;
-            q.query_map([t.id], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect()
+        let mut unmatched = files
+            .entry(t.path.clone())
+            .or_insert_with(|| GoSignatures::read(c, p, &t.path))
+            .as_ref()
+            .and_then(|file| file.interfaces.get(&(t.line, t.name.clone())))
+            .map(|interface| {
+                set.guessed_embeds = interface.has_type_terms;
+                interface.embeds.clone()
+            });
+        let embeds: Vec<(i64, i64, i64, String)> = {
+            let mut q = c.prepare_cached("SELECT dst, amb, line, name FROM ts_ref WHERE src = ?1 AND src != 0 AND kind = 'impl'")?;
+            q.query_map([t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.flatten().collect()
         };
-        for (e, amb) in embeds {
-            let inner = match by_id(c, e).filter(|x| x.kind == "interface") {
-                Some(x) if depth < 5 => method_set(c, pid, &x, cache, depth + 1)?,
+        for (e, amb, line, name) in embeds {
+            if unmatched.as_mut().is_some_and(|terms| !terms.remove(&(line, name.clone()))) {
+                continue;
+            }
+            let target = by_id(c, e);
+            if target.as_ref().is_some_and(|x| x.kind != "interface") || (e == 0 && go_predeclared_type(&name)) {
+                set.guessed_embeds = true;
+                continue;
+            }
+            let inner = match target {
+                Some(x) if depth < 5 => method_set(c, p, &x, cache, files, depth + 1)?,
                 _ => None,
             };
             let Some(inner) = inner else {
@@ -2090,6 +2199,7 @@ fn method_set(
                 add(name, method);
             }
         }
+        set.guessed_embeds |= unmatched.is_none_or(|terms| !terms.is_empty());
     } else {
         let dir = t.path.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let lo = if dir.is_empty() { String::new() } else { format!("{dir}/") };
@@ -2098,7 +2208,7 @@ fn method_set(
             "SELECT name, path, line FROM node WHERE project_id = ?1 AND path >= ?2 AND path < ?3 AND kind = 'symbol'
                AND json_extract(meta,'$.k') = 'method' AND json_extract(meta,'$.parent') = ?4",
         )?;
-        for (name, method) in q.query_map(params![pid, lo, hi, t.name], row)?.flatten() {
+        for (name, method) in q.query_map(params![p.id, lo, hi, t.name], row)?.flatten() {
             if !method.path[lo.len()..].contains('/') {
                 add(name, Some(method));
             }
