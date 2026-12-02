@@ -62,6 +62,26 @@ pub(crate) fn locate_checkout(cwd: &Path) -> Located {
     locate_with(cwd, true)
 }
 
+fn git_dirs_at(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dotgit = root.join(".git");
+    let git_dir = if std::fs::symlink_metadata(&dotgit).ok()?.is_dir() {
+        dotgit
+    } else {
+        let content = std::fs::read_to_string(&dotgit).ok()?;
+        let path = content.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
+        canon(&root.join(path.trim()))
+    };
+    // Ignore stray .git entries that lack a Git directory's HEAD.
+    if !git_dir.join("HEAD").exists() {
+        return None;
+    }
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|path| canon(&git_dir.join(path.trim())))
+        .unwrap_or_else(|| canon(&git_dir));
+    Some((git_dir, common_dir))
+}
+
 fn locate_with(cwd: &Path, checkout: bool) -> Located {
     let cwd = canon(cwd);
     let home = std::env::var_os("HOME").map(|h| canon(Path::new(&h)));
@@ -70,34 +90,17 @@ fn locate_with(cwd: &Path, checkout: bool) -> Located {
         if home.as_deref() == Some(d) || d.parent().is_none() {
             break; // never treat ~ or / as a repo root, even if ~ is a git repo
         }
-        let dotgit = d.join(".git");
-        if let Ok(md) = std::fs::symlink_metadata(&dotgit) {
-            let git_dir = if md.is_dir() {
-                Some(dotgit.clone())
+        if let Some((gd, common)) = git_dirs_at(d) {
+            let key_by_checkout = gd != common && (checkout || separate_index(&gd, Some(&common)));
+            let root = if key_by_checkout {
+                d.to_path_buf()
+            } else if common.file_name().is_some_and(|n| n == ".git") {
+                common.parent().map(Path::to_path_buf).unwrap_or_else(|| d.to_path_buf())
             } else {
-                std::fs::read_to_string(&dotgit).ok().and_then(|s| {
-                    s.lines().find_map(|l| l.strip_prefix("gitdir:")).map(|g| {
-                        let g = Path::new(g.trim());
-                        canon(&if g.is_absolute() { g.to_path_buf() } else { d.join(g) })
-                    })
-                })
+                d.to_path_buf()
             };
-            // Like git itself, only accept a git dir that has a HEAD: a stray empty `.git`
-            // (e.g. `/tmp/.git` left by some tool) must not swallow every directory below it.
-            if let Some(gd) = git_dir.filter(|g| g.join("HEAD").exists()) {
-                let common =
-                    std::fs::read_to_string(gd.join("commondir")).ok().map(|c| canon(&gd.join(c.trim()))).unwrap_or_else(|| canon(&gd));
-                let key_by_checkout = gd != common && (checkout || separate_index(&gd, Some(&common)));
-                let root = if key_by_checkout {
-                    d.to_path_buf()
-                } else if common.file_name().is_some_and(|n| n == ".git") {
-                    common.parent().map(Path::to_path_buf).unwrap_or_else(|| d.to_path_buf())
-                } else {
-                    d.to_path_buf()
-                };
-                let linked_root = (gd != common).then(|| d.to_path_buf());
-                return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo", key_by_checkout, linked_root };
-            }
+            let linked_root = (gd != common).then(|| d.to_path_buf());
+            return Located { root, common_dir: Some(common), git_dir: Some(gd), kind: "repo", key_by_checkout, linked_root };
         }
         dir = d.parent();
     }
@@ -158,17 +161,17 @@ pub(crate) fn indexed_ancestor(c: &Connection, workspace: &Path) -> Result<Optio
         "SELECT {COLS} FROM project WHERE root = ?1 AND kind != 'global' AND indexed_at IS NOT NULL ORDER BY indexed_at DESC, id LIMIT 1"
     ))?;
     for ancestor in workspace.ancestors() {
-        if ancestor.join(".git").is_file() {
-            let checkout = locate_checkout(ancestor);
-            if checkout.linked_root.as_deref() == Some(ancestor) {
-                return Ok(c
-                    .query_row(
-                        &format!("SELECT {COLS} FROM project WHERE root = ?1 AND git_common_dir = ?2 AND indexed_at IS NOT NULL"),
-                        params![ancestor.to_string_lossy(), checkout.key().to_string_lossy()],
-                        row,
-                    )
-                    .optional()?);
-            }
+        if ancestor.join(".git").is_file()
+            && let Some((git_dir, common_dir)) = git_dirs_at(ancestor)
+            && git_dir != common_dir
+        {
+            return Ok(c
+                .query_row(
+                    &format!("SELECT {COLS} FROM project WHERE root = ?1 AND git_common_dir = ?2 AND indexed_at IS NOT NULL"),
+                    params![ancestor.to_string_lossy(), git_dir.to_string_lossy()],
+                    row,
+                )
+                .optional()?);
         }
         if let Some(project) = query.query_row([ancestor.to_string_lossy().as_ref()], row).optional()? {
             return Ok(Some(project));

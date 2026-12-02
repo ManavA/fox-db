@@ -126,6 +126,29 @@ fn status_does_not_inherit_the_index_of_a_replaced_worktree() {
 }
 
 #[test]
+fn status_stops_at_a_linked_worktree_that_is_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("store");
+    let root = base.join("repo");
+    let linked = root.join(".worktrees/linked");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("code.rs"), "pub fn sample() {}\n").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "code.rs"]);
+    git(&root, &["commit", "-qm", "init"]);
+    success(fox(&home).args(["index", "--no-global", "--no-swift", "--no-codanna"]).arg(&root).output().unwrap());
+    assert_eq!(report(&home, &root)["indexed"], true);
+    git(&root, &["worktree", "add", "--detach", ".worktrees/linked"]);
+
+    let output =
+        fox(&home).env("HOME", &linked).args(["status", "--workspace"]).arg(&linked).args(["--read-only", "--json"]).output().unwrap();
+    let nested: Value = serde_json::from_slice(&success(output)).unwrap();
+    assert_eq!(nested["indexed"], false);
+    assert!(nested["root"].is_null());
+}
+
+#[test]
 fn status_reads_an_older_store_without_changing_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
