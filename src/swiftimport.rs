@@ -226,23 +226,21 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
         }
     }
     // 2. Units + file links.
-    let mut rec_ids: HashMap<String, i64> = HashMap::new();
-    let mut sources = HashMap::new();
-    let mut unhashed_new_records = HashSet::new();
+    let mut rec_ids = HashMap::new();
+    let mut touched_records: HashMap<i64, i64> = HashMap::new();
     {
-        let mut q = tx.prepare("SELECT name, id FROM swift_rec")?;
-        for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.flatten() {
-            rec_ids.insert(r.0, r.1);
+        let mut q = tx.prepare("SELECT name, id, source_hash IS NULL FROM swift_rec")?;
+        for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)))? {
+            let (name, id, unhashed) = r?;
+            rec_ids.insert(name, (id, unhashed));
         }
     }
     for sd in stores {
         st.units_seen += sd.present.len();
         for r in &sd.new_recs {
-            let inserted = tx.execute("INSERT OR IGNORE INTO swift_rec(name, path) VALUES (?1, ?2)", params![r.name, r.path])?;
-            let id: i64 = tx.query_row("SELECT id FROM swift_rec WHERE name = ?1", [&r.name], |r| r.get(0))?;
-            rec_ids.insert(r.name.clone(), id);
-            if inserted > 0 {
-                unhashed_new_records.insert(id);
+            if !rec_ids.contains_key(&r.name) {
+                tx.execute("INSERT INTO swift_rec(name, path) VALUES (?1, ?2)", params![r.name, r.path])?;
+                rec_ids.insert(r.name.clone(), (tx.last_insert_rowid(), true));
             }
         }
         for u in &sd.units {
@@ -255,18 +253,35 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
             let uid: i64 =
                 tx.query_row("SELECT id FROM swift_unit WHERE store = ?1 AND unit = ?2", params![sd.store, u.unit], |r| r.get(0))?;
             tx.execute("DELETE FROM swift_file WHERE unit = ?1", [uid])?;
-            for (rec, path) in &u.recs {
-                if let Some(&rid) = rec_ids.get(rec) {
+            for (rec, _) in &u.recs {
+                if let Some(&(rid, unhashed)) = rec_ids.get(rec) {
                     tx.execute("INSERT OR IGNORE INTO swift_file(unit, rec) VALUES (?1, ?2)", params![uid, rid])?;
-                    // Another unit may reuse this record without compiling the source again.
-                    if unhashed_new_records.contains(&rid)
-                        && let Some(source) = sources.entry(path).or_insert_with(|| SourceSnapshot::read(&p.root, path))
-                        && source.covered_by(u.mtime)
-                    {
-                        tx.execute("UPDATE swift_rec SET source_hash = ?2 WHERE id = ?1", params![rid, source.hash.as_slice()])?;
-                        unhashed_new_records.remove(&rid);
+                    if unhashed {
+                        touched_records.entry(rid).and_modify(|oldest| *oldest = (*oldest).min(u.mtime)).or_insert(u.mtime);
                     }
                 }
+            }
+        }
+    }
+    {
+        let mut sources = HashMap::new();
+        let mut evidence = tx.prepare(
+            "UPDATE swift_rec SET first_unit_mtime = MIN(COALESCE(first_unit_mtime, ?2), ?2)
+             WHERE id = ?1 RETURNING path, first_unit_mtime,
+               EXISTS(SELECT 1 FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE f.rec = swift_rec.id AND u.project_id = ?3)",
+        )?;
+        let mut save = tx.prepare("UPDATE swift_rec SET source_hash = ?2 WHERE id = ?1")?;
+        for (rid, mtime) in touched_records {
+            // A newer unit can reuse a record after the unit that produced it disappears.
+            let (path, oldest, linked): (String, i64, bool) =
+                evidence.query_row(params![rid, mtime, p.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            if !linked {
+                continue;
+            }
+            if let Some(source) = sources.entry(path.clone()).or_insert_with(|| SourceSnapshot::read(&p.root, &path))
+                && source.covered_by(oldest)
+            {
+                save.execute(params![rid, source.hash.as_slice()])?;
             }
         }
     }
@@ -414,7 +429,7 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
         let mut ins = tx.prepare_cached("INSERT INTO occ(rec, sym, line, col, roles, rel_roles, rel_sym) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
         for (si, sd) in stores.iter().enumerate() {
             for (ri, r) in sd.new_recs.iter().enumerate() {
-                let rid = rec_ids[&r.name];
+                let (rid, _) = rec_ids[&r.name];
                 tx.execute("DELETE FROM occ WHERE rec = ?1", [rid])?;
                 st.records_read += 1;
                 let info = &infos[&(si, ri)];

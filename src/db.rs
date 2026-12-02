@@ -607,6 +607,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
         add_column(c, "swift_rec", "source_hash", "BLOB")?;
         c.execute_batch("PRAGMA user_version = 39;")?;
     }
+    if v < 40 {
+        add_column(c, "swift_rec", "first_unit_mtime", "INTEGER")?;
+        c.execute_batch(
+            "UPDATE swift_rec SET first_unit_mtime = (
+                SELECT MIN(u.mtime) FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE f.rec = swift_rec.id
+             ) WHERE source_hash IS NULL AND first_unit_mtime IS NULL;
+             PRAGMA user_version = 40;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -908,7 +917,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 39;
+pub const LATEST: i64 = 40;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
