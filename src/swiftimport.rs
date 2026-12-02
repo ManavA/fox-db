@@ -13,6 +13,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Default, Clone)]
 pub struct ImportStats {
@@ -55,6 +56,22 @@ fn mtime(p: &Path) -> Option<std::time::Duration> {
 
 fn mtime_ms(p: &Path) -> i64 {
     mtime(p).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub(crate) struct SourceSnapshot {
+    modified: Duration,
+    pub(crate) hash: [u8; 32],
+}
+
+impl SourceSnapshot {
+    pub(crate) fn read(root: &Path, path: &str) -> Option<Self> {
+        let (modified, hash) = guard::file_sha256(root, path)?;
+        Some(Self { modified: modified.duration_since(UNIX_EPOCH).ok()?, hash })
+    }
+
+    pub(crate) fn covered_by(&self, unit_mtime: i64) -> bool {
+        u64::try_from(unit_mtime).is_ok_and(|ms| !self.modified.is_zero() && self.modified <= Duration::from_millis(ms))
+    }
 }
 
 /// Index stores to read for a project: `FOXDB_SWIFT_STORES` (colon separated) if set, else every
@@ -210,6 +227,8 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
     }
     // 2. Units + file links.
     let mut rec_ids: HashMap<String, i64> = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut unhashed_new_records = HashSet::new();
     {
         let mut q = tx.prepare("SELECT name, id FROM swift_rec")?;
         for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.flatten() {
@@ -219,9 +238,12 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
     for sd in stores {
         st.units_seen += sd.present.len();
         for r in &sd.new_recs {
-            tx.execute("INSERT OR IGNORE INTO swift_rec(name, path) VALUES (?1, ?2)", params![r.name, r.path])?;
+            let inserted = tx.execute("INSERT OR IGNORE INTO swift_rec(name, path) VALUES (?1, ?2)", params![r.name, r.path])?;
             let id: i64 = tx.query_row("SELECT id FROM swift_rec WHERE name = ?1", [&r.name], |r| r.get(0))?;
             rec_ids.insert(r.name.clone(), id);
+            if inserted > 0 {
+                unhashed_new_records.insert(id);
+            }
         }
         for u in &sd.units {
             st.units_changed += 1;
@@ -233,9 +255,17 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
             let uid: i64 =
                 tx.query_row("SELECT id FROM swift_unit WHERE store = ?1 AND unit = ?2", params![sd.store, u.unit], |r| r.get(0))?;
             tx.execute("DELETE FROM swift_file WHERE unit = ?1", [uid])?;
-            for (rec, _) in &u.recs {
+            for (rec, path) in &u.recs {
                 if let Some(&rid) = rec_ids.get(rec) {
                     tx.execute("INSERT OR IGNORE INTO swift_file(unit, rec) VALUES (?1, ?2)", params![uid, rid])?;
+                    // Another unit may reuse this record without compiling the source again.
+                    if unhashed_new_records.contains(&rid)
+                        && let Some(source) = sources.entry(path).or_insert_with(|| SourceSnapshot::read(&p.root, path))
+                        && source.covered_by(u.mtime)
+                    {
+                        tx.execute("UPDATE swift_rec SET source_hash = ?2 WHERE id = ?1", params![rid, source.hash.as_slice()])?;
+                        unhashed_new_records.remove(&rid);
+                    }
                 }
             }
         }
@@ -531,28 +561,30 @@ fn prune_and_edges(tx: &Transaction, p: &Project, st: &mut ImportStats) -> Resul
     Ok(())
 }
 
-/// Mark symbols stale when their source file changed after the newest unit that covers it was written.
+/// Mark symbols stale when no build unit covering their source matches the current file.
 pub fn refresh_stale(c: &Connection, p: &Project) -> Result<usize> {
     let mut q = c.prepare(
-        "SELECT r.path, MAX(u.mtime) FROM swift_file f JOIN swift_rec r ON r.id = f.rec JOIN swift_unit u ON u.id = f.unit
-         WHERE u.project_id = ?1 GROUP BY r.path",
+        "SELECT r.path, MAX(u.mtime), r.source_hash FROM swift_file f JOIN swift_rec r ON r.id = f.rec JOIN swift_unit u ON u.id = f.unit
+         WHERE u.project_id = ?1 GROUP BY r.path, r.source_hash",
     )?;
-    let rows: Vec<(String, i64)> = q.query_map([p.id], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+    let mut rows = q.query([p.id])?;
+    let mut files = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let (source, fresh) = files.entry(path.clone()).or_insert_with(|| (SourceSnapshot::read(&p.root, &path), false));
+        if let Some(source) = source
+            && row.get_ref(2)?.as_blob_or_null()? == Some(source.hash.as_slice())
+        {
+            *fresh |= source.covered_by(row.get(1)?);
+        }
+    }
     let mut stale_files = 0;
     let mut set = c.prepare("UPDATE node SET stale = ?3 WHERE project_id = ?1 AND source = 'indexstore' AND path = ?2 AND stale != ?3")?;
-    for (path, unit_mt) in rows {
-        let stale = source_is_stale(&p.root.join(&path), unit_mt);
-        if stale {
-            stale_files += 1;
-        }
-        set.execute(params![p.id, path, stale as i64])?;
+    for (path, (_, fresh)) in files {
+        stale_files += usize::from(!fresh);
+        set.execute(params![p.id, path, !fresh])?;
     }
     Ok(stale_files)
-}
-
-pub(crate) fn source_is_stale(path: &Path, unit_mtime: i64) -> bool {
-    let Ok(unit_mtime) = u64::try_from(unit_mtime) else { return true };
-    mtime(path).is_none_or(|time| time.is_zero() || time > std::time::Duration::from_millis(unit_mtime))
 }
 
 /// Import (incrementally) every discovered store for the project.
@@ -598,7 +630,6 @@ pub fn import_project(c: &mut Connection, p: &Project) -> Result<ImportStats> {
         "INSERT OR REPLACE INTO ingest_state(source, project_id, cursor, updated_at) VALUES ('indexstore', ?1, ?2, ?3)",
         params![p.id, st.units_seen.to_string(), db::now()],
     )?;
-    let _ = guard::opened; // guard is the only reader of project files; the importer only stats them
     if st.units_changed > 0 || st.stale_files > 0 {
         db::bump_project(c, p.id)?;
     }

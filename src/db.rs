@@ -603,6 +603,10 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 38;",
         )?;
     }
+    if v < 39 {
+        add_column(c, "swift_rec", "source_hash", "BLOB")?;
+        c.execute_batch("PRAGMA user_version = 39;")?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -904,7 +908,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 38;
+pub const LATEST: i64 = 39;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

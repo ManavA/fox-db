@@ -2,7 +2,7 @@
 //! (`~/.foxdb/projects/<name>.toml`) -> `.gitignore` (applied by the walker) -> defaults by type.
 //!
 //! The deny list is absolute: it applies to git-tracked files too and is re-checked at the
-//! single file-open choke point (`guard::read_text`).
+//! file-open guard.
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::path::Path;

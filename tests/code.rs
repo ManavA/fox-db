@@ -474,7 +474,10 @@ fn code_output(e: &Env, target: &str, rel: &str, json: bool) -> String {
 fn swift_fixture(e: &mut Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) {
     let mut data = StoreData { store: "/fake/DataStore".into(), syms, units: vec![], new_recs: vec![], present: HashSet::new() };
     for (rec, mtime) in records {
-        std::fs::write(e.repo.path().join(&rec.path), "// swift fixture\n").unwrap();
+        let path = e.repo.path().join(&rec.path);
+        if !path.exists() {
+            std::fs::write(path, "// swift fixture\n").unwrap();
+        }
         data.present.insert(rec.name.clone());
         data.units.push(UnitData {
             unit: rec.name.clone(),
@@ -502,12 +505,12 @@ fn swift_call_chain(e: &mut Env, unit_mtimes: [i64; 3]) {
             (rec, unit_mtimes[i])
         })
         .collect();
-    swift_fixture(e, syms, records);
     for (file, source) in
         [("Target", "func target() {}\n"), ("Middle", "func middle() {\n    target()\n}\n"), ("Outer", "func outer() {\n    middle()\n}\n")]
     {
         std::fs::write(e.repo.path().join(format!("Sources/{file}.swift")), source).unwrap();
     }
+    swift_fixture(e, syms, records);
 }
 
 #[test]
@@ -564,6 +567,66 @@ fn update_swift_source(e: &Env, path: &str, source: &str, mtime: std::time::Dura
     std::fs::write(&path, source).unwrap();
     let modified = std::time::SystemTime::UNIX_EPOCH + mtime;
     std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+}
+
+#[test]
+fn swift_calls_are_stale_after_a_same_size_edit_with_preserved_mtime() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    let path = "Sources/Middle.swift";
+    let original = std::fs::metadata(e.repo.path().join(path)).unwrap();
+    let mtime = original.modified().unwrap().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let changed = "func middle() {\n    // no-op\n}\n";
+    assert_eq!(changed.len() as u64, original.len());
+    update_swift_source(&e, path, changed, mtime);
+
+    assert_swift_call_chain(&e, true);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+
+    let reused = StoreData {
+        store: "/another/DataStore".into(),
+        syms: vec![],
+        units: vec![UnitData {
+            unit: "newer".into(),
+            mtime: far_future() + 1000,
+            module: "AppTV".into(),
+            recs: vec![("Middle-1".into(), path.into())],
+        }],
+        new_recs: vec![],
+        present: HashSet::from(["newer".into()]),
+    };
+    swiftimport::apply(&mut e.c, &e.p, &[reused], &HashSet::from(["/another/DataStore".into()])).unwrap();
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+    assert_swift_call_chain(&e, true);
+}
+
+#[test]
+fn swift_calls_without_imported_source_hashes_are_guessed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    e.c.execute("UPDATE swift_rec SET source_hash = NULL", []).unwrap();
+    assert_swift_call_chain(&e, true);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn swift_source_hashes_do_not_follow_symlinks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    let source = e.repo.path().join("Sources/Middle.swift");
+    std::fs::rename(&source, e.repo.path().join(".env")).unwrap();
+    std::os::unix::fs::symlink("../.env", &source).unwrap();
+    assert_swift_call_chain(&e, true);
 }
 
 #[test]

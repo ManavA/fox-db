@@ -6,6 +6,7 @@ use crate::code_json::{Edge, Graph, Location};
 use crate::indexstore as ix;
 use crate::project::Project;
 use crate::query::{clip, handle, page};
+use crate::swiftimport::SourceSnapshot;
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -141,6 +142,7 @@ fn stale_paths(c: &Connection, pid: i64) -> HashSet<String> {
 
 struct SwiftFreshness<'a> {
     project: &'a Project,
+    sources: HashMap<String, Option<SourceSnapshot>>,
     records: HashMap<i64, bool>,
     definitions: HashMap<i64, bool>,
     stale: bool,
@@ -148,7 +150,11 @@ struct SwiftFreshness<'a> {
 
 impl<'a> SwiftFreshness<'a> {
     fn new(project: &'a Project) -> Self {
-        Self { project, records: HashMap::new(), definitions: HashMap::new(), stale: false }
+        Self { project, sources: HashMap::new(), records: HashMap::new(), definitions: HashMap::new(), stale: false }
+    }
+
+    fn source(&mut self, path: &str) -> Option<&SourceSnapshot> {
+        self.sources.entry(path.to_owned()).or_insert_with(|| SourceSnapshot::read(&self.project.root, path)).as_ref()
     }
 
     fn record(&mut self, c: &Connection, id: i64) -> Result<bool> {
@@ -156,13 +162,17 @@ impl<'a> SwiftFreshness<'a> {
             return Ok(stale);
         }
         let mut q = c.prepare_cached(
-            "SELECT r.path, MAX(u.mtime) FROM swift_rec r JOIN swift_file f ON f.rec = r.id
+            "SELECT r.path, MAX(u.mtime), r.source_hash FROM swift_rec r JOIN swift_file f ON f.rec = r.id
              JOIN swift_unit u ON u.id = f.unit WHERE r.id = ?1 AND u.project_id = ?2 GROUP BY r.id",
         )?;
-        let stale = match q.query_row([id, self.project.id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))) {
-            Ok((path, mtime)) => crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime),
-            Err(rusqlite::Error::QueryReturnedNoRows) => true,
-            Err(err) => return Err(err.into()),
+        let mut rows = q.query([id, self.project.id])?;
+        let stale = if let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let mtime = row.get(1)?;
+            let hash = row.get_ref(2)?.as_blob_or_null()?;
+            !self.source(&path).is_some_and(|source| hash == Some(source.hash.as_slice()) && source.covered_by(mtime))
+        } else {
+            true
         };
         self.stale |= stale;
         self.records.insert(id, stale);
@@ -174,15 +184,22 @@ impl<'a> SwiftFreshness<'a> {
         if let Some(&stale) = self.definitions.get(&id) {
             return Ok(stale);
         }
-        let mut q = c.prepare_cached(
-            "SELECT MAX(u.mtime) FROM occ o JOIN swift_rec r ON r.id = o.rec
-             JOIN swift_file f ON f.rec = r.id JOIN swift_unit u ON u.id = f.unit
-             JOIN node n ON n.id = o.sym AND n.line = o.line
-             WHERE o.sym = ?1 AND r.path = ?2 AND u.project_id = ?3 AND o.roles & ?4 != 0 AND o.roles & ?5 = 0",
-        )?;
-        let mtime: Option<i64> =
-            q.query_row(rusqlite::params![id, path, self.project.id, ix::R_DEF as i64, ix::R_IMPLICIT as i64], |r| r.get(0))?;
-        let stale = mtime.is_none_or(|mtime| crate::swiftimport::source_is_stale(&self.project.root.join(path), mtime));
+        let pid = self.project.id;
+        let stale = if let Some(source) = self.source(path) {
+            let mut q = c.prepare_cached(
+                "SELECT MAX(u.mtime) FROM occ o JOIN swift_rec r ON r.id = o.rec
+                 JOIN swift_file f ON f.rec = r.id JOIN swift_unit u ON u.id = f.unit
+                 JOIN node n ON n.id = o.sym AND n.line = o.line
+                 WHERE o.sym = ?1 AND r.path = ?2 AND u.project_id = ?3 AND o.roles & ?4 != 0 AND o.roles & ?5 = 0 AND r.source_hash = ?6",
+            )?;
+            let mtime: Option<i64> = q
+                .query_row(rusqlite::params![id, path, pid, ix::R_DEF as i64, ix::R_IMPLICIT as i64, source.hash.as_slice()], |r| {
+                    r.get(0)
+                })?;
+            mtime.is_none_or(|mtime| !source.covered_by(mtime))
+        } else {
+            true
+        };
         self.stale |= stale;
         self.definitions.insert(id, stale);
         Ok(stale)
