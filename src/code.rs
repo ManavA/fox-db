@@ -162,15 +162,18 @@ impl<'a> SwiftFreshness<'a> {
             return Ok(stale);
         }
         let mut q = c.prepare_cached(
-            "SELECT r.path, MAX(u.mtime), r.source_hash FROM swift_rec r JOIN swift_file f ON f.rec = r.id
-             JOIN swift_unit u ON u.id = f.unit WHERE r.id = ?1 AND u.project_id = ?2 GROUP BY r.id",
+            "SELECT r.path, r.first_unit_mtime, r.source_hash FROM swift_rec r WHERE r.id = ?1 AND EXISTS (
+                 SELECT 1 FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE f.rec = r.id AND u.project_id = ?2
+             )",
         )?;
         let mut rows = q.query([id, self.project.id])?;
         let stale = if let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
-            let mtime = row.get(1)?;
+            let mtime: Option<i64> = row.get(1)?;
             let hash = row.get_ref(2)?.as_blob_or_null()?;
-            !self.source(&path).is_some_and(|source| hash == Some(source.hash.as_slice()) && source.covered_by(mtime))
+            !self
+                .source(&path)
+                .is_some_and(|source| hash == Some(source.hash.as_slice()) && mtime.is_some_and(|mtime| source.covered_by(mtime)))
         } else {
             true
         };
@@ -187,7 +190,7 @@ impl<'a> SwiftFreshness<'a> {
         let pid = self.project.id;
         let stale = if let Some(source) = self.source(path) {
             let mut q = c.prepare_cached(
-                "SELECT MAX(u.mtime) FROM occ o JOIN swift_rec r ON r.id = o.rec
+                "SELECT MAX(r.first_unit_mtime) FROM occ o JOIN swift_rec r ON r.id = o.rec
                  JOIN swift_file f ON f.rec = r.id JOIN swift_unit u ON u.id = f.unit
                  JOIN node n ON n.id = o.sym AND n.line = o.line
                  WHERE o.sym = ?1 AND r.path = ?2 AND u.project_id = ?3 AND o.roles & ?4 != 0 AND o.roles & ?5 = 0 AND r.source_hash = ?6",

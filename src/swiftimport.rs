@@ -70,7 +70,7 @@ impl SourceSnapshot {
     }
 
     pub(crate) fn covered_by(&self, unit_mtime: i64) -> bool {
-        u64::try_from(unit_mtime).is_ok_and(|ms| !self.modified.is_zero() && self.modified <= Duration::from_millis(ms))
+        u64::try_from(unit_mtime).is_ok_and(|ms| !self.modified.is_zero() && self.modified < Duration::from_millis(ms))
     }
 }
 
@@ -227,20 +227,25 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
     }
     // 2. Units + file links.
     let mut rec_ids = HashMap::new();
-    let mut touched_records: HashMap<i64, i64> = HashMap::new();
     {
-        let mut q = tx.prepare("SELECT name, id, source_hash IS NULL FROM swift_rec")?;
-        for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)))? {
-            let (name, id, unhashed) = r?;
-            rec_ids.insert(name, (id, unhashed));
+        let mut q = tx.prepare("SELECT name, id FROM swift_rec")?;
+        for r in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, id) = r?;
+            rec_ids.insert(name, id);
         }
     }
     for sd in stores {
         st.units_seen += sd.present.len();
         for r in &sd.new_recs {
             if !rec_ids.contains_key(&r.name) {
-                tx.execute("INSERT INTO swift_rec(name, path) VALUES (?1, ?2)", params![r.name, r.path])?;
-                rec_ids.insert(r.name.clone(), (tx.last_insert_rowid(), true));
+                tx.execute(
+                    "INSERT INTO swift_rec(name, path, first_unit_mtime, source_hash)
+                     SELECT ?1, ?2, h.first_unit_mtime, h.source_hash
+                     FROM (SELECT 1) LEFT JOIN swift_rec_history h ON h.name = ?1",
+                    params![r.name, r.path],
+                )?;
+                rec_ids.insert(r.name.clone(), tx.last_insert_rowid());
+                tx.execute("DELETE FROM swift_rec_history WHERE name = ?1", [&r.name])?;
             }
         }
         for u in &sd.units {
@@ -254,30 +259,36 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
                 tx.query_row("SELECT id FROM swift_unit WHERE store = ?1 AND unit = ?2", params![sd.store, u.unit], |r| r.get(0))?;
             tx.execute("DELETE FROM swift_file WHERE unit = ?1", [uid])?;
             for (rec, _) in &u.recs {
-                if let Some(&(rid, unhashed)) = rec_ids.get(rec) {
+                if let Some(&rid) = rec_ids.get(rec) {
                     tx.execute("INSERT OR IGNORE INTO swift_file(unit, rec) VALUES (?1, ?2)", params![uid, rid])?;
-                    if unhashed {
-                        touched_records.entry(rid).and_modify(|oldest| *oldest = (*oldest).min(u.mtime)).or_insert(u.mtime);
-                    }
                 }
             }
         }
     }
+    // A newer unit can reuse a record after the unit that produced it disappears.
+    tx.execute(
+        "WITH linked AS (
+             SELECT f.rec, MIN(u.mtime) AS oldest
+             FROM swift_file f JOIN swift_unit u ON u.id = f.unit
+             WHERE f.rec IN (SELECT sf.rec FROM swift_file sf JOIN swift_unit su ON su.id = sf.unit WHERE su.project_id = ?1)
+             GROUP BY f.rec
+         )
+         UPDATE swift_rec AS r SET first_unit_mtime = linked.oldest FROM linked
+         WHERE r.id = linked.rec AND (r.first_unit_mtime IS NULL OR linked.oldest < r.first_unit_mtime)",
+        [p.id],
+    )?;
     {
         let mut sources = HashMap::new();
-        let mut evidence = tx.prepare(
-            "UPDATE swift_rec SET first_unit_mtime = MIN(COALESCE(first_unit_mtime, ?2), ?2)
-             WHERE id = ?1 RETURNING path, first_unit_mtime,
-               EXISTS(SELECT 1 FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE f.rec = swift_rec.id AND u.project_id = ?3)",
+        let mut missing = tx.prepare(
+            "SELECT r.id, r.path, r.first_unit_mtime FROM swift_rec r
+             WHERE r.source_hash IS NULL AND r.first_unit_mtime > 0 AND r.id IN (
+                 SELECT f.rec FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE u.project_id = ?1
+             )",
         )?;
         let mut save = tx.prepare("UPDATE swift_rec SET source_hash = ?2 WHERE id = ?1")?;
-        for (rid, mtime) in touched_records {
-            // A newer unit can reuse a record after the unit that produced it disappears.
-            let (path, oldest, linked): (String, i64, bool) =
-                evidence.query_row(params![rid, mtime, p.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            if !linked {
-                continue;
-            }
+        let rows = missing.query_map([p.id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)))?;
+        for row in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+            let (rid, path, oldest) = row;
             if let Some(source) = sources.entry(path.clone()).or_insert_with(|| SourceSnapshot::read(&p.root, &path))
                 && source.covered_by(oldest)
             {
@@ -291,6 +302,12 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
         q.query_map([], |r| r.get(0))?.flatten().collect()
     };
     for id in &dead {
+        // Keep the proof bound if another unit later reuses this record.
+        tx.execute(
+            "INSERT INTO swift_rec_history(name, first_unit_mtime, source_hash)
+             SELECT name, COALESCE(first_unit_mtime, 0), source_hash FROM swift_rec WHERE id = ?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM occ WHERE rec = ?1", [id])?;
         tx.execute("DELETE FROM swift_rec WHERE id = ?1", [id])?;
     }
@@ -429,7 +446,7 @@ pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &Ha
         let mut ins = tx.prepare_cached("INSERT INTO occ(rec, sym, line, col, roles, rel_roles, rel_sym) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
         for (si, sd) in stores.iter().enumerate() {
             for (ri, r) in sd.new_recs.iter().enumerate() {
-                let (rid, _) = rec_ids[&r.name];
+                let rid = rec_ids[&r.name];
                 tx.execute("DELETE FROM occ WHERE rec = ?1", [rid])?;
                 st.records_read += 1;
                 let info = &infos[&(si, ri)];
@@ -579,8 +596,9 @@ fn prune_and_edges(tx: &Transaction, p: &Project, st: &mut ImportStats) -> Resul
 /// Mark symbols stale when no build unit covering their source matches the current file.
 pub fn refresh_stale(c: &Connection, p: &Project) -> Result<usize> {
     let mut q = c.prepare(
-        "SELECT r.path, MAX(u.mtime), r.source_hash FROM swift_file f JOIN swift_rec r ON r.id = f.rec JOIN swift_unit u ON u.id = f.unit
-         WHERE u.project_id = ?1 GROUP BY r.path, r.source_hash",
+        "SELECT r.path, MAX(r.first_unit_mtime), r.source_hash FROM swift_rec r
+         WHERE r.id IN (SELECT f.rec FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE u.project_id = ?1)
+         GROUP BY r.path, r.source_hash",
     )?;
     let mut rows = q.query([p.id])?;
     let mut files = HashMap::new();

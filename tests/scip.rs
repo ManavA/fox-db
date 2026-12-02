@@ -530,7 +530,7 @@ fn go_impact_recognizes_valid_release_and_legacy_constraints() {
     let _h = home();
     let repo = tempfile::tempdir().unwrap();
     let r = repo.path();
-    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n\ntoolchain go1.21.0\n");
     write(r, "types_linux.go", "package certainty\ntype I interface { M() }\n");
     let cases = [
         ("InvalidSpace", "//go:build linux\u{a0}&& amd64", false),
@@ -558,6 +558,74 @@ fn go_impact_recognizes_valid_release_and_legacy_constraints() {
     let expected: Vec<_> = cases.map(|(name, _, certain)| (format!("{name}.M"), certain)).into_iter().collect();
     let expected: Vec<_> = expected.iter().map(|(name, certain)| (name.as_str(), *certain)).collect();
     assert_go_impact(r, "I.M", &expected);
+}
+
+#[test]
+fn go_impact_resolves_release_tags_from_the_active_toolchain_directive() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let workspace = tempfile::tempdir().unwrap();
+    let r = &workspace.path().join("repo");
+    std::fs::create_dir(r).unwrap();
+    let module = "module example.com/certainty\n\ngo 1.21\n";
+    let work = "go 1.22\n\nuse ./repo\n";
+    write(r, "go.mod", module);
+    write(workspace.path(), "go.work", work);
+    write(r, "types_linux.go", "package certainty\ntype I interface { M() }\n");
+    let cases = [
+        ("Release", "//go:build go1.22".to_owned()),
+        ("BeforeRelease", "//go:build !go1.22".to_owned()),
+        ("ReleaseOrLinux", "//go:build linux || go1.22".to_owned()),
+        ("FutureMajorOrLinux", "//go:build linux || go2.0".to_owned()),
+        ("LegacyBad", "// +build linux !".to_owned()),
+        ("LegacyLong", format!("// +build {}", vec!["windows"; 102].join(","))),
+    ];
+    for (name, directive) in cases {
+        write(
+            r,
+            &format!("{}.go", name.to_lowercase()),
+            &format!("{directive}\n\npackage certainty\ntype {name} struct{{}}\nfunc ({name}) M() {{}}\n"),
+        );
+    }
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    let assert_edges = |release, before_release, release_or_linux| {
+        assert_go_impact(
+            r,
+            "I.M",
+            &[
+                ("Release.M", release),
+                ("BeforeRelease.M", before_release),
+                ("ReleaseOrLinux.M", release_or_linux),
+                ("FutureMajorOrLinux.M", release_or_linux),
+                ("LegacyBad.M", false),
+                ("LegacyLong.M", false),
+            ],
+        );
+    };
+    assert_edges(false, false, false);
+
+    write(r, "go.mod", &format!("{module}toolchain go1.21.0\n"));
+    assert_edges(false, false, false);
+
+    write(workspace.path(), "go.work", &format!("{work}toolchain go1.22.0\n"));
+    assert_edges(true, false, true);
+
+    for directive in [
+        "toolchain default",
+        "toolchain go1.22",
+        "toolchain go1.21.0",
+        "toolchain go1.22.0 extra",
+        "toolchain go1.22.0\ntoolchain go1.22.1",
+        "use (\n  toolchain go1.22.0\n)",
+        "use(\n  toolchain go1.22.0\n)",
+    ] {
+        write(workspace.path(), "go.work", &format!("{work}{directive}\n"));
+        assert_edges(false, false, false);
+    }
+
+    std::fs::remove_file(workspace.path().join("go.work")).unwrap();
+    assert_edges(false, true, true);
 }
 
 const SHAPE: &str = "export interface Shape {\n  area(): number;\n}\n";

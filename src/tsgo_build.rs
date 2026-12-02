@@ -75,13 +75,13 @@ pub(super) struct Build {
     os: Option<&'static str>,
     arch: Option<&'static str>,
     expressions: Vec<Expr>,
-    release_minor: Option<u32>,
+    toolchain: Option<(u32, u32)>,
     imports_c: bool,
 }
 
 enum Expr {
     Tag(String),
-    Release(u32),
+    Release(Option<u32>),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -123,8 +123,8 @@ impl Build {
             Some(expr) => vec![expr],
             None => legacy_constraints(source)?,
         };
-        let release_minor = expressions.iter().any(Expr::has_release).then(|| module_release(project, path)).flatten();
-        Some(Self { os, arch, expressions, release_minor, imports_c })
+        let toolchain = if expressions.iter().any(Expr::has_release) { Some(configured_toolchain(project, path)?) } else { None };
+        Some(Self { os, arch, expressions, toolchain, imports_c })
     }
 }
 
@@ -197,13 +197,23 @@ fn combine(left: Option<Expr>, right: Expr, op: fn(Box<Expr>, Box<Expr>) -> Expr
     }
 }
 
-static GO_VERSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^1\.(0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?(?:[a-z]+[0-9]+)?$").unwrap());
+static TOOLCHAIN_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^go1\.([1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$").unwrap());
+static MINIMUM_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^1\.([1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:(?:beta|rc)[1-9][0-9]*)?$").unwrap());
 
-fn module_release(project: &Path, path: &str) -> Option<u32> {
-    for dir in Path::new(path).parent()?.ancestors() {
+fn configured_toolchain(project: &Path, path: &str) -> Option<(u32, u32)> {
+    let parent = Path::new(path).parent()?;
+    let directory = project.join(parent);
+    let workspaces = directory.ancestors().map(|dir| {
+        let manifest = dir.join("go.work");
+        let relative = manifest.strip_prefix(project).unwrap_or(Path::new("go.work")).to_owned();
+        (manifest, relative)
+    });
+    let modules = parent.ancestors().map(|dir| {
         let relative = dir.join("go.mod");
-        let manifest = project.join(&relative);
+        (project.join(&relative), relative)
+    });
+    for (manifest, relative) in workspaces.chain(modules) {
         let metadata = match manifest.symlink_metadata() {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -214,19 +224,65 @@ fn module_release(project: &Path, path: &str) -> Option<u32> {
             return None;
         }
         let text = crate::guard::read_text(&manifest, relative.to_str()?, cap as usize, false)?;
-        let mut directives = text.lines().filter_map(|line| {
-            let line = line.split_once("//").map_or(line, |(line, _)| line);
-            let mut fields = line.split_ascii_whitespace();
-            (fields.next()? == "go").then_some(fields)
-        });
-        let mut fields = directives.next()?;
-        let version = fields.next()?;
-        if fields.next().is_some() || directives.next().is_some() {
-            return None;
-        }
-        return GO_VERSION.captures(version)?.get(1)?.as_str().parse().ok();
+        return toolchain_directive(&text);
     }
     None
+}
+
+fn toolchain_directive(text: &str) -> Option<(u32, u32)> {
+    if text.contains(['\u{fffd}', '\0']) {
+        return None;
+    }
+    let mut inside_block = false;
+    let mut toolchain = None;
+    let mut minimum = None;
+    for line in text.lines() {
+        let line = line.split_once("//").map_or(line, |(line, _)| line).trim();
+        if line.ends_with('(') {
+            if inside_block {
+                return None;
+            }
+            inside_block = true;
+            continue;
+        }
+        if line == ")" {
+            if !inside_block {
+                return None;
+            }
+            inside_block = false;
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        if let Some(directive @ ("toolchain" | "go")) = fields.next() {
+            let version = if directive == "toolchain" { &mut toolchain } else { &mut minimum };
+            if inside_block || version.is_some() {
+                return None;
+            }
+            *version = Some(fields.next()?);
+            if fields.next().is_some() {
+                return None;
+            }
+        }
+    }
+    if inside_block {
+        return None;
+    }
+    let version = TOOLCHAIN_VERSION.captures(toolchain?)?;
+    let minor = version.get(1)?.as_str().parse().ok()?;
+    let patch = match version.get(2) {
+        Some(patch) if minor >= 21 || patch.as_str() != "0" => patch.as_str().parse().ok()?,
+        None if minor < 21 => 0,
+        _ => return None,
+    };
+    if let Some(minimum) = minimum {
+        let minimum = MINIMUM_VERSION.captures(minimum)?;
+        let min_minor = minimum.get(1)?.as_str().parse().ok()?;
+        let min_patch = minimum.get(2).map_or("0", |patch| patch.as_str()).parse().ok()?;
+        if (minor, patch) < (min_minor, min_patch) {
+            return None;
+        }
+    }
+    Some((minor, patch))
 }
 
 struct Parser<'a> {
@@ -289,12 +345,11 @@ fn os_tag(os: &str, tag: &str) -> bool {
 
 impl Expr {
     fn tag(tag: &str) -> Self {
-        if let Some(minor) = tag.strip_prefix("go1.")
-            && !minor.starts_with('0')
-            && minor.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(minor) = minor.parse()
+        if let Some((major, minor)) = tag.strip_prefix("go").and_then(|version| version.split_once('.'))
+            && [major, minor].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
         {
-            return Self::Release(minor);
+            let supported_minor = (major == "1" && !minor.starts_with('0')).then(|| minor.parse().ok()).flatten();
+            return Self::Release(supported_minor);
         }
         Self::Tag(tag.to_owned())
     }
@@ -338,7 +393,7 @@ impl Expr {
             Self::Tag(tag) if tag == "gccgo" => Some(false),
             Self::Tag(tag) if tag == "cgo" => Some(cgo),
             Self::Tag(tag) => tags.get(tag.as_str()).copied(),
-            Self::Release(minor) => release_minor.map(|supported| *minor <= supported),
+            Self::Release(minor) => Some((*minor)? <= release_minor?),
             Self::Not(expr) => expr.eval(os, arch, cgo, release_minor, tags).map(|value| !value),
             Self::And(a, b) => match (a.eval(os, arch, cgo, release_minor, tags), b.eval(os, arch, cgo, release_minor, tags)) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
@@ -358,9 +413,15 @@ pub(super) fn coexist(builds: &[&Build]) -> bool {
     if builds.iter().all(|b| b.os.is_none() && b.arch.is_none() && b.expressions.is_empty() && !b.imports_c) {
         return true;
     }
-    let expressions: Vec<_> = builds.iter().flat_map(|b| b.expressions.iter().map(|expr| (expr, b.release_minor))).collect();
+    let mut toolchains = builds.iter().filter_map(|build| build.toolchain);
+    let toolchain = toolchains.next();
+    if toolchains.any(|version| Some(version) != toolchain) {
+        return false;
+    }
+    let release_minor = toolchain.map(|(minor, _)| minor);
+    let expressions: Vec<_> = builds.iter().flat_map(|build| &build.expressions).collect();
     let mut tags = BTreeSet::new();
-    for (expr, _) in &expressions {
+    for expr in &expressions {
         expr.optional_tags(&mut tags);
     }
     if tags.len() > 10 {
@@ -373,7 +434,7 @@ pub(super) fn coexist(builds: &[&Build]) -> bool {
                 builds.iter().all(|b| b.arch.is_none_or(|tag| arch == tag))
                     && [false, true].into_iter().any(|cgo| {
                         let eligible = if cgo { supports_cgo(os, arch) } else { builds.iter().all(|b| !b.imports_c) };
-                        eligible && satisfiable(&expressions, os, arch, cgo, &tags, &mut HashMap::new())
+                        eligible && satisfiable(&expressions, os, arch, cgo, release_minor, &tags, &mut HashMap::new())
                     })
             })
     })
@@ -384,15 +445,16 @@ fn supports_cgo(os: &str, arch: &str) -> bool {
 }
 
 fn satisfiable<'a>(
-    exprs: &[(&Expr, Option<u32>)],
+    exprs: &[&Expr],
     os: &str,
     arch: &str,
     cgo: bool,
+    release_minor: Option<u32>,
     remaining: &[&'a str],
     tags: &mut HashMap<&'a str, bool>,
 ) -> bool {
     let mut complete = true;
-    for &(expr, release_minor) in exprs {
+    for expr in exprs {
         match expr.eval(os, arch, cgo, release_minor, tags) {
             Some(false) => return false,
             Some(true) => {}
@@ -405,7 +467,7 @@ fn satisfiable<'a>(
     let Some((&tag, remaining)) = remaining.split_first() else { return false };
     let found = [false, true].into_iter().any(|value| {
         tags.insert(tag, value);
-        satisfiable(exprs, os, arch, cgo, remaining, tags)
+        satisfiable(exprs, os, arch, cgo, release_minor, remaining, tags)
     });
     tags.remove(tag);
     found

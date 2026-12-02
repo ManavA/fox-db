@@ -607,13 +607,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
         add_column(c, "swift_rec", "source_hash", "BLOB")?;
         c.execute_batch("PRAGMA user_version = 39;")?;
     }
-    if v < 40 {
+    if v < 41 {
         add_column(c, "swift_rec", "first_unit_mtime", "INTEGER")?;
+        // The producing unit may already be gone. Zero marks records without trustworthy history.
         c.execute_batch(
-            "UPDATE swift_rec SET first_unit_mtime = (
-                SELECT MIN(u.mtime) FROM swift_file f JOIN swift_unit u ON u.id = f.unit WHERE f.rec = swift_rec.id
-             ) WHERE source_hash IS NULL AND first_unit_mtime IS NULL;
-             PRAGMA user_version = 40;",
+            "CREATE TABLE IF NOT EXISTS swift_rec_history (
+                 name TEXT PRIMARY KEY, first_unit_mtime INTEGER NOT NULL, source_hash BLOB
+             ) WITHOUT ROWID;
+             UPDATE swift_rec SET first_unit_mtime = 0, source_hash = NULL;
+             PRAGMA user_version = 41;",
         )?;
     }
     // Cheap when already set: the setting lives in each table's own config.
@@ -917,7 +919,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 40;
+pub const LATEST: i64 = 41;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
