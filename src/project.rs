@@ -153,6 +153,22 @@ pub fn by_name(c: &Connection, name: &str) -> Result<Option<Project>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE name = ?1"), [name], row).optional()?)
 }
 
+pub(crate) fn indexed_ancestor(c: &Connection, workspace: &Path) -> Result<Option<Project>> {
+    let mut query = c.prepare(&format!(
+        "SELECT {COLS} FROM project WHERE root = ?1 AND kind != 'global' AND indexed_at IS NOT NULL ORDER BY indexed_at DESC, id LIMIT 1"
+    ))?;
+    for ancestor in workspace.ancestors() {
+        if let Some(project) = query.query_row([ancestor.to_string_lossy().as_ref()], row).optional()? {
+            return Ok(Some(project));
+        }
+        // A linked checkout can sit below the main checkout on disk.
+        if ancestor.join(".git").is_file() && locate_checkout(ancestor).linked_root.as_deref() == Some(ancestor) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Find or register the project for `loc`.
 pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
     if let Some(p) = find(c, loc)? {

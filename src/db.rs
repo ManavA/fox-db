@@ -958,10 +958,21 @@ fn open_ro_with_migration(migrate: bool) -> Option<Connection> {
     Some(c)
 }
 
-/// Read the checkpointed main file without opening or creating SQLite sidecars.
-/// Discard the result if a writer changed the snapshot or left pages in the WAL.
 pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
-    fn wal_empty(path: &std::path::Path) -> std::io::Result<bool> {
+    if !path.try_exists()? {
+        anyhow::bail!("no store available; run `fox index`");
+    }
+    read_stable_snapshot(path, |c| {
+        let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(version >= LATEST, "store schema needs refresh; run `fox index`");
+        read(c)
+    })
+}
+
+/// Read the main file without opening or creating SQLite sidecars.
+/// A nonempty journal or a change to the main file invalidates the snapshot.
+pub(crate) fn read_stable_snapshot<T>(path: &std::path::Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
+    fn sidecar_empty(path: &std::path::Path) -> std::io::Result<bool> {
         match std::fs::metadata(path) {
             Ok(meta) => Ok(meta.len() == 0),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -969,23 +980,26 @@ pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl FnOnce(&Co
         }
     }
 
-    if !path.try_exists()? {
-        anyhow::bail!("no store available; run `fox index`");
-    }
+    // SQLite puts the journals beside the resolved database file when the path is a symlink.
+    let path = path.canonicalize()?;
     let mut wal = path.as_os_str().to_os_string();
     wal.push("-wal");
     let wal = std::path::Path::new(&wal);
-    let snap = file_snap(path);
-    if snap.is_none() || !wal_empty(wal)? {
+    let mut journal = path.as_os_str().to_os_string();
+    journal.push("-journal");
+    let journal = std::path::Path::new(&journal);
+    let sidecars_empty = || Ok::<_, std::io::Error>(sidecar_empty(wal)? && sidecar_empty(journal)?);
+    let snap = file_snap(&path);
+    if snap.is_none() || !sidecars_empty()? {
         return Ok(None);
     }
     let result = (|| {
-        let c = open_immutable(path)?;
-        let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        anyhow::ensure!(version >= LATEST, "store schema needs refresh; run `fox index`");
+        let c = open_immutable(&path)?;
+        c.busy_timeout(std::time::Duration::ZERO)?;
+        c.pragma_update(None, "temp_store", "MEMORY")?;
         read(&c)
     })();
-    if wal_empty(wal)? && file_snap(path) == snap { result.map(Some) } else { Ok(None) }
+    if sidecars_empty()? && file_snap(&path) == snap { result.map(Some) } else { Ok(None) }
 }
 
 #[cfg(test)]
@@ -1090,7 +1104,6 @@ fn dir_writable(dir: &std::path::Path) -> bool {
 }
 
 /// `path` opened `immutable=1`: SQLite reads the main file only, with no locks, `-shm` or `-wal`.
-/// It cannot migrate, so a store from an older build is refused with a message saying so.
 fn open_immutable(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let mut uri = String::from("file:");
     #[cfg(unix)]
