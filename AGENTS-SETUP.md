@@ -329,7 +329,7 @@ project's `AGENTS.md` (show them to the user; do not edit `CLAUDE.md` or memory 
 ```md
 ## Code navigation
 To find or trace code, call `fox_find` / `fox find <q>`, `fox_graph` / `fox code <sym> --rel callers|impact` and `fox_read` / `fox code <sym> --rel src|outline` first, even when a grep looks quicker; `fox_memory op=recall` for past decisions. Rows start with handles and end in path:line; `~` rows are tree-sitter, not compiler-resolved.
-- Shared agent context lives in foxdb: `fox_memory op=read since=me` for new board posts, `op=take id=h:…` before working a handoff, `op=post` for findings; packets via `fox handoff render h:…`.
+- Shared agent context lives in fox-db: `fox_memory op=read since=me` for new board posts, `op=take id=h:…` before working a handoff, `op=post` for findings; packets via `fox handoff render h:…`.
 ```
 
 ## 8. Verify
@@ -358,7 +358,7 @@ claude mcp list | grep foxdb
 codex mcp list | grep foxdb
 ```
 
-Expected: `foxdb: … fox mcp - ✔ Connected` for Claude Code and an `enabled` fox-db row for Codex.
+Expected: `foxdb: … fox mcp - ✔ Connected` for Claude Code and an `enabled` `foxdb` row for Codex.
 Finally ask the user to start a new session and run `fox_find` on a symbol they know.
 For a Rust trait, try `fox code module::Trait --rel implementors` or MCP
 `fox_graph target=module::Trait rel=implementors`. Read the impl header and source range
