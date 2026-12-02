@@ -158,12 +158,20 @@ pub(crate) fn indexed_ancestor(c: &Connection, workspace: &Path) -> Result<Optio
         "SELECT {COLS} FROM project WHERE root = ?1 AND kind != 'global' AND indexed_at IS NOT NULL ORDER BY indexed_at DESC, id LIMIT 1"
     ))?;
     for ancestor in workspace.ancestors() {
+        if ancestor.join(".git").is_file() {
+            let checkout = locate_checkout(ancestor);
+            if checkout.linked_root.as_deref() == Some(ancestor) {
+                return Ok(c
+                    .query_row(
+                        &format!("SELECT {COLS} FROM project WHERE root = ?1 AND git_common_dir = ?2 AND indexed_at IS NOT NULL"),
+                        params![ancestor.to_string_lossy(), checkout.key().to_string_lossy()],
+                        row,
+                    )
+                    .optional()?);
+            }
+        }
         if let Some(project) = query.query_row([ancestor.to_string_lossy().as_ref()], row).optional()? {
             return Ok(Some(project));
-        }
-        // A linked checkout can sit below the main checkout on disk.
-        if ancestor.join(".git").is_file() && locate_checkout(ancestor).linked_root.as_deref() == Some(ancestor) {
-            break;
         }
     }
     Ok(None)

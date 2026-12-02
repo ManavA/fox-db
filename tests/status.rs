@@ -99,6 +99,33 @@ fn status_reports_the_indexed_checkout_for_a_workspace() {
 }
 
 #[test]
+fn status_does_not_inherit_the_index_of_a_replaced_worktree() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("store");
+    let root = base.join("repo");
+    let linked = base.join("linked");
+    let moved = base.join("moved");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("code.rs"), "pub fn sample() {}\n").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "code.rs"]);
+    git(&root, &["commit", "-qm", "init"]);
+    git(&root, &["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    fs::write(root.join(".git/worktrees/linked/foxdb-separate-index"), "").unwrap();
+    success(fox(&home).args(["index", "--no-global", "--no-swift", "--no-codanna"]).arg(&linked).output().unwrap());
+    assert_eq!(report(&home, &linked)["indexed"], true);
+
+    git(&root, &["worktree", "move", linked.to_str().unwrap(), moved.to_str().unwrap()]);
+    git(&root, &["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let replacement = report(&home, &linked);
+    assert_eq!(replacement["indexed"], false);
+    assert!(replacement["root"].is_null());
+    assert!(replacement["last_indexed"].is_null());
+    assert!(replacement["stale_files"].is_null());
+}
+
+#[test]
 fn status_reads_an_older_store_without_changing_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
