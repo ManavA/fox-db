@@ -409,13 +409,17 @@ fn assert_go_impact(root: &Path, target: &str, expected: &[(&str, bool)]) {
     let text = report(false);
     let json = report(true);
     let graph: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut actual = Vec::new();
+    let mut want = Vec::new();
     for &(name, certain) in expected {
         let row = text.lines().find(|row| row.split_whitespace().nth(1) == Some(name)).unwrap_or_else(|| panic!("{text}"));
-        assert_eq!(!row.contains(" guess"), certain, "{text}");
         let edges = graph["edges"].as_array().unwrap();
         let edge = edges.iter().find(|edge| edge["name"] == name).unwrap_or_else(|| panic!("{json}"));
-        assert_eq!(edge["certainty"], if certain { "certain" } else { "guessed" }, "{json}");
+        let certainty = if certain { "certain" } else { "guessed" };
+        actual.push((name, !row.contains(" guess"), edge["certainty"].as_str().unwrap()));
+        want.push((name, certain, certainty));
     }
+    assert_eq!(actual, want, "{text}");
 }
 
 #[test]
@@ -456,6 +460,172 @@ fn go_impact_requires_fresh_proven_interface_embeddings() {
     assert_eq!(c.execute("UPDATE ts_ref SET amb = 0 WHERE kind = 'impl' AND name = 'Base'", []).unwrap(), 1);
     write(r, "embed.go", "package shapes\ntype Base interface{}\ntype Intermediate interface { Base; Perimeter() int }\n");
     assert_go_impact(r, "Shape.Area", &[("Square.Area", false)]);
+}
+
+#[test]
+fn go_impact_treats_type_set_constraints_as_guessed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(
+        r,
+        "types.go",
+        "package certainty\ntype Constraint interface { ~int; Calculate() string }\ntype Inherited interface { Constraint; Other() }\ntype Union interface { int | string; Calculate() string }\ntype Named int\ntype Exact interface { Named; Calculate() string }\ntype Methods interface { Calculate() string }\ntype T struct{}\nfunc (T) Calculate() string { return \"\" }\nfunc (T) Other() {}\n",
+    );
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(r, "Constraint.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Inherited.Other", &[("T.Other", false)]);
+    assert_go_impact(r, "Union.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Exact.Calculate", &[("T.Calculate", false)]);
+    assert_go_impact(r, "Methods.Calculate", &[("T.Calculate", true)]);
+}
+
+#[test]
+fn go_impact_requires_a_shared_build_configuration() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n");
+    write(
+        r,
+        "types.go",
+        "package certainty\ntype I interface { A(); B() }\ntype T struct{}\ntype U struct{}\ntype V struct{}\ntype W struct{}\ntype X struct{}\ntype Y struct{}\ntype Z struct{}\ntype Escaped struct{}\n",
+    );
+    write(r, "a_linux.go", "package certainty\nfunc (T) A() {}\nfunc (U) A() {}\nfunc (V) A() {}\nfunc (Z) A() {}\n");
+    write(r, "b_windows.go", "package certainty\nfunc (T) B() {}\n");
+    write(r, "tagged.go", "//go:build (linux || darwin) && !cgo\n\npackage certainty\nfunc (U) B() {}\n");
+    write(r, "excluded.go", "//go:build !linux\n\npackage certainty\nfunc (V) B() {}\n");
+    write(r, "x_linux_amd64.go", "package certainty\nfunc (W) A() {}\nfunc (X) A() {}\n");
+    write(r, "y_arm64.go", "package certainty\nfunc (W) B() {}\n");
+    write(r, "y_amd64.go", "//go:build !(!linux) && (foo || bar || goexperiment.future)\n\npackage certainty\nfunc (X) B() {}\n");
+    write(r, "a_js_wasm.go", "package certainty\nfunc (Y) A() {}\nfunc (Escaped) A() {}\n");
+    write(r, "b_invalid.go", "//go:build ! !linux\n\npackage certainty\nfunc (Z) B() {}\n");
+    write(r, "b_escaped.go", "package certainty\nimport \"\\x43\"\nfunc (Escaped) B() {}\n");
+    write(r, "b_cgo.go", "//go:build cgo\n\npackage certainty\nfunc (Y) B() {}\n");
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    assert_go_impact(
+        r,
+        "I.A",
+        &[
+            ("T.A", false),
+            ("U.A", true),
+            ("V.A", false),
+            ("W.A", false),
+            ("X.A", true),
+            ("Y.A", false),
+            ("Z.A", false),
+            ("Escaped.A", false),
+        ],
+    );
+}
+
+#[test]
+fn go_impact_recognizes_valid_release_and_legacy_constraints() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    write(r, "go.mod", "module example.com/certainty\n\ngo 1.21\n\ntoolchain go1.21.0\n");
+    write(r, "types_linux.go", "package certainty\ntype I interface { M() }\n");
+    let cases = [
+        ("InvalidSpace", "//go:build linux\u{a0}&& amd64", false),
+        ("Release", "//go:build go1.21", true),
+        ("Older", "//go:build go1.20", true),
+        ("Future", "//go:build go1.22", false),
+        ("BeforeFuture", "//go:build !go1.22", true),
+        ("Legacy", "// +build linux", true),
+        ("Unicode", "//go:build\u{a0}linux && 世界\u{a0}", true),
+        ("Unicode17", "//go:build linux && \u{1e6c0}", true),
+        ("ModernWins", "//go:build linux\n// +build windows", true),
+        ("LegacyDoc", "// +build windows", true),
+        ("LegacyAnd", "// +build linux darwin\n// +build !linux", false),
+    ];
+    for (name, directive, _) in cases {
+        let separator = if name == "LegacyDoc" { "\n" } else { "\n\n" };
+        write(
+            r,
+            &format!("{}.go", name.to_lowercase()),
+            &format!("{directive}{separator}package certainty\ntype {name} struct{{}}\nfunc ({name}) M() {{}}\nvar _ I = {name}{{}}\n"),
+        );
+    }
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    let expected: Vec<_> = cases.map(|(name, _, certain)| (format!("{name}.M"), certain)).into_iter().collect();
+    let expected: Vec<_> = expected.iter().map(|(name, certain)| (name.as_str(), *certain)).collect();
+    assert_go_impact(r, "I.M", &expected);
+}
+
+#[test]
+fn go_impact_resolves_release_tags_from_the_active_toolchain_directive() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = home();
+    let workspace = tempfile::tempdir().unwrap();
+    let r = &workspace.path().join("repo");
+    std::fs::create_dir(r).unwrap();
+    let module = "module example.com/certainty\n\ngo 1.21\n";
+    let work = "go 1.22\n\nuse ./repo\n";
+    write(r, "go.mod", module);
+    write(workspace.path(), "go.work", work);
+    write(r, "types_linux.go", "package certainty\ntype I interface { M() }\n");
+    let cases = [
+        ("Release", "//go:build go1.22".to_owned()),
+        ("BeforeRelease", "//go:build !go1.22".to_owned()),
+        ("ReleaseOrLinux", "//go:build linux || go1.22".to_owned()),
+        ("FutureMajorOrLinux", "//go:build linux || go2.0".to_owned()),
+        ("LegacyBad", "// +build linux !".to_owned()),
+        ("LegacyLong", format!("// +build {}", vec!["windows"; 102].join(","))),
+    ];
+    for (name, directive) in cases {
+        write(
+            r,
+            &format!("{}.go", name.to_lowercase()),
+            &format!("{directive}\n\npackage certainty\ntype {name} struct{{}}\nfunc ({name}) M() {{}}\n"),
+        );
+    }
+    let mut c = db::open_rw().unwrap();
+    index(&mut c, r);
+    let assert_edges = |release, before_release, release_or_linux| {
+        assert_go_impact(
+            r,
+            "I.M",
+            &[
+                ("Release.M", release),
+                ("BeforeRelease.M", before_release),
+                ("ReleaseOrLinux.M", release_or_linux),
+                ("FutureMajorOrLinux.M", release_or_linux),
+                ("LegacyBad.M", false),
+                ("LegacyLong.M", false),
+            ],
+        );
+    };
+    assert_edges(false, false, false);
+
+    write(r, "go.mod", &format!("{module}toolchain go1.21.0\n"));
+    assert_edges(false, false, false);
+
+    write(workspace.path(), "go.work", &format!("{work}toolchain go1.22.0\n"));
+    assert_edges(true, false, true);
+
+    for directive in [
+        "toolchain default",
+        "toolchain go1.22",
+        "toolchain go1.21.0",
+        "toolchain go1.22.0 extra",
+        "toolchain go1.22.0\ntoolchain go1.22.1",
+        "use (\n  toolchain go1.22.0\n)",
+        "use(\n  toolchain go1.22.0\n)",
+    ] {
+        write(workspace.path(), "go.work", &format!("{work}{directive}\n"));
+        assert_edges(false, false, false);
+    }
+
+    std::fs::remove_file(workspace.path().join("go.work")).unwrap();
+    assert_edges(false, true, true);
 }
 
 const SHAPE: &str = "export interface Shape {\n  area(): number;\n}\n";

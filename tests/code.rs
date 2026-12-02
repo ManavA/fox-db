@@ -472,9 +472,17 @@ fn code_output(e: &Env, target: &str, rel: &str, json: bool) -> String {
 }
 
 fn swift_fixture(e: &mut Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) {
+    let data = swift_store(e, syms, records);
+    swiftimport::apply(&mut e.c, &e.p, &[data], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
+}
+
+fn swift_store(e: &Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) -> StoreData {
     let mut data = StoreData { store: "/fake/DataStore".into(), syms, units: vec![], new_recs: vec![], present: HashSet::new() };
     for (rec, mtime) in records {
-        std::fs::write(e.repo.path().join(&rec.path), "// swift fixture\n").unwrap();
+        let path = e.repo.path().join(&rec.path);
+        if !path.exists() {
+            std::fs::write(path, "// swift fixture\n").unwrap();
+        }
         data.present.insert(rec.name.clone());
         data.units.push(UnitData {
             unit: rec.name.clone(),
@@ -484,10 +492,15 @@ fn swift_fixture(e: &mut Env, syms: Vec<SymInfo>, records: Vec<(RecData, i64)>) 
         });
         data.new_recs.push(rec);
     }
-    swiftimport::apply(&mut e.c, &e.p, &[data], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
+    data
 }
 
 fn swift_call_chain(e: &mut Env, unit_mtimes: [i64; 3]) {
+    let data = swift_call_chain_store(e, unit_mtimes);
+    swiftimport::apply(&mut e.c, &e.p, &[data], &HashSet::from(["/fake/DataStore".to_string()])).unwrap();
+}
+
+fn swift_call_chain_store(e: &Env, unit_mtimes: [i64; 3]) -> StoreData {
     let syms = vec![sym("s:target", "target()", 12), sym("s:middle", "middle()", 12), sym("s:outer", "outer()", 12)];
     let records = ["Target", "Middle", "Outer"]
         .into_iter()
@@ -502,12 +515,12 @@ fn swift_call_chain(e: &mut Env, unit_mtimes: [i64; 3]) {
             (rec, unit_mtimes[i])
         })
         .collect();
-    swift_fixture(e, syms, records);
     for (file, source) in
         [("Target", "func target() {}\n"), ("Middle", "func middle() {\n    target()\n}\n"), ("Outer", "func outer() {\n    middle()\n}\n")]
     {
         std::fs::write(e.repo.path().join(format!("Sources/{file}.swift")), source).unwrap();
     }
+    swift_store(e, syms, records)
 }
 
 #[test]
@@ -564,6 +577,225 @@ fn update_swift_source(e: &Env, path: &str, source: &str, mtime: std::time::Dura
     std::fs::write(&path, source).unwrap();
     let modified = std::time::SystemTime::UNIX_EPOCH + mtime;
     std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+}
+
+#[test]
+fn swift_calls_are_stale_after_a_same_size_edit_with_preserved_mtime() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    let path = "Sources/Middle.swift";
+    let original = std::fs::metadata(e.repo.path().join(path)).unwrap();
+    let mtime = original.modified().unwrap().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let changed = "func middle() {\n    // no-op\n}\n";
+    assert_eq!(changed.len() as u64, original.len());
+    update_swift_source(&e, path, changed, mtime);
+
+    assert_swift_call_chain(&e, true);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+
+    let reused = StoreData {
+        store: "/another/DataStore".into(),
+        syms: vec![],
+        units: vec![UnitData {
+            unit: "newer".into(),
+            mtime: far_future() + 1000,
+            module: "AppTV".into(),
+            recs: vec![("Middle-1".into(), path.into())],
+        }],
+        new_recs: vec![],
+        present: HashSet::from(["newer".into()]),
+    };
+    swiftimport::apply(&mut e.c, &e.p, &[reused], &HashSet::from(["/another/DataStore".into()])).unwrap();
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+    assert_swift_call_chain(&e, true);
+}
+
+#[test]
+fn swift_calls_without_imported_source_hashes_are_guessed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    e.c.execute("UPDATE swift_rec SET source_hash = NULL", []).unwrap();
+    assert_swift_call_chain(&e, true);
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 3);
+}
+
+#[test]
+fn swift_reused_record_cannot_certify_an_edit_after_its_old_unit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for together in [true, false] {
+        let mut e = setup();
+        let built = far_future();
+        let mut data = swift_call_chain_store(&e, [built; 3]);
+        let path = "Sources/Middle.swift";
+        update_swift_source(&e, path, "func middle() {}\n", std::time::Duration::from_millis((built + 1000) as u64));
+        let reused =
+            UnitData { unit: "newer".into(), mtime: built + 2000, module: "AppTV".into(), recs: vec![("Middle-1".into(), path.into())] };
+        if !together {
+            let pending = StoreData {
+                store: data.store.clone(),
+                syms: vec![],
+                units: vec![reused],
+                new_recs: vec![],
+                present: data.present.iter().cloned().chain(["newer".into()]).collect(),
+            };
+            let stores = HashSet::from([data.store.clone()]);
+            swiftimport::apply(&mut e.c, &e.p, &[data], &stores).unwrap();
+            swiftimport::apply(&mut e.c, &e.p, &[pending], &stores).unwrap();
+        } else {
+            data.present.insert(reused.unit.clone());
+            data.units.push(reused);
+            let stores = HashSet::from([data.store.clone()]);
+            swiftimport::apply(&mut e.c, &e.p, &[data], &stores).unwrap();
+        }
+        assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 1);
+        assert_swift_call_chain(&e, true);
+    }
+}
+
+#[test]
+fn swift_reused_record_stays_guessed_after_its_old_unit_is_removed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let built = far_future();
+    let path = "Sources/Middle.swift";
+    let data = swift_call_chain_store(&e, [built; 3]);
+    update_swift_source(&e, path, "func middle() {}\n", std::time::Duration::from_millis((built + 1000) as u64));
+    let stores = HashSet::from([data.store.clone()]);
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+    for (name, mtime) in [("first-reuser", built + 2000), ("second-reuser", built + 3000)] {
+        let mut present = data.present.clone();
+        present.remove("Middle-1");
+        present.insert(name.into());
+        let pending = StoreData {
+            store: data.store.clone(),
+            syms: vec![],
+            units: vec![UnitData { unit: name.into(), mtime, module: "AppTV".into(), recs: vec![("Middle-1".into(), path.into())] }],
+            new_recs: vec![],
+            present,
+        };
+        swiftimport::apply(&mut e.c, &e.p, &[pending], &stores).unwrap();
+        assert_swift_call_chain(&e, true);
+    }
+}
+
+#[test]
+fn swift_late_discovery_of_older_unit_downgrades_caller() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let built = far_future();
+    let mut data = swift_call_chain_store(&e, [built; 3]);
+    let path = "Sources/Middle.swift";
+    update_swift_source(&e, path, "func middle() {}\n", std::time::Duration::from_millis((built - 1000) as u64));
+    let stores = HashSet::from([data.store.clone()]);
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, false);
+    data.new_recs.clear();
+    data.syms.clear();
+    data.units =
+        vec![UnitData { unit: "older".into(), mtime: built - 1000, module: "AppTV".into(), recs: vec![("Middle-1".into(), path.into())] }];
+    data.present.insert("older".into());
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+    data.units[0].mtime -= 1000;
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+    data.units.clear();
+    data.present.remove("older");
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+
+    data.present.remove("Middle-1");
+    swiftimport::apply(&mut e.c, &e.p, &[data], &stores).unwrap();
+    let reused = swift_call_chain_store(&e, [built; 3]);
+    update_swift_source(&e, path, "func middle() {}\n", std::time::Duration::from_millis((built - 1000) as u64));
+    swiftimport::apply(&mut e.c, &e.p, &[reused], &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+}
+
+#[test]
+fn swift_v39_removed_producer_does_not_certify_reused_record() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let built = far_future();
+    let path = "Sources/Middle.swift";
+    let mut data = swift_call_chain_store(&e, [built; 3]);
+    update_swift_source(&e, path, "func middle() {}\n", std::time::Duration::from_millis((built + 1000) as u64));
+    let stores = HashSet::from([data.store.clone()]);
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+
+    data.new_recs.clear();
+    data.syms.clear();
+    data.present.remove("Middle-1");
+    data.present.insert("surviving-reuser".into());
+    data.units = vec![UnitData {
+        unit: "surviving-reuser".into(),
+        mtime: built + 2000,
+        module: "AppTV".into(),
+        recs: vec![("Middle-1".into(), path.into())],
+    }];
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+
+    e.c.execute_batch("ALTER TABLE swift_rec DROP COLUMN first_unit_mtime; PRAGMA user_version = 39;").unwrap();
+    e.c = db::open_rw().unwrap();
+    assert_swift_call_chain(&e, true);
+    data.units[0].mtime += 1000;
+    swiftimport::apply(&mut e.c, &e.p, &[data], &stores).unwrap();
+    assert_swift_call_chain(&e, true);
+}
+#[test]
+fn swift_hashless_migrated_records_require_replacement() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    let mut data = swift_call_chain_store(&e, [far_future(); 3]);
+    let stores = HashSet::from([data.store.clone()]);
+    swiftimport::apply(&mut e.c, &e.p, std::slice::from_ref(&data), &stores).unwrap();
+    e.c.execute_batch(
+        "UPDATE swift_rec SET source_hash = NULL;
+         ALTER TABLE swift_rec DROP COLUMN first_unit_mtime;
+         PRAGMA user_version = 39;",
+    )
+    .unwrap();
+    e.c = db::open_rw().unwrap();
+    assert_swift_call_chain(&e, true);
+    data.new_recs.clear();
+    data.syms.clear();
+    for unit in &mut data.units {
+        unit.mtime += 1000;
+    }
+    swiftimport::apply(&mut e.c, &e.p, &[data], &stores).unwrap();
+    assert_eq!(swiftimport::refresh_stale(&e.c, &e.p).unwrap(), 3);
+    assert_swift_call_chain(&e, true);
+
+    let mut rebuilt = swift_call_chain_store(&e, [far_future(); 3]);
+    for (record, unit) in rebuilt.new_recs.iter_mut().zip(&mut rebuilt.units) {
+        record.name.push_str("-rebuilt");
+        unit.recs[0].0.clone_from(&record.name);
+    }
+    swiftimport::apply(&mut e.c, &e.p, &[rebuilt], &stores).unwrap();
+    assert_swift_call_chain(&e, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn swift_source_hashes_do_not_follow_symlinks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup();
+    swift_call_chain(&mut e, [far_future(); 3]);
+    assert_swift_call_chain(&e, false);
+
+    let source = e.repo.path().join("Sources/Middle.swift");
+    std::fs::rename(&source, e.repo.path().join(".env")).unwrap();
+    std::os::unix::fs::symlink("../.env", &source).unwrap();
+    assert_swift_call_chain(&e, true);
 }
 
 #[test]
