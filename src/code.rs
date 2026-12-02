@@ -2,6 +2,7 @@
 //! with `~`-labelled native tree-sitter results (`tscode`) for every other language, and the
 //! optional codanna fallback when `codanna = true` in config.toml.
 
+use crate::code_json::{Edge, Graph, Location};
 use crate::indexstore as ix;
 use crate::project::Project;
 use crate::query::{clip, handle, page};
@@ -34,6 +35,10 @@ impl Sym {
     pub fn h(&self) -> String {
         handle("symbol", self.id)
     }
+    fn location(&self) -> Location {
+        Location::new(Some(self.h()), self.qname(), self.path.clone(), self.line)
+    }
+
     /// `s:1f3a method Type.name(label:)  path:line`
     pub fn row(&self) -> String {
         let mark = if self.stale { "~" } else { "" };
@@ -149,9 +154,27 @@ pub const RELS: &[&str] =
 /// Callers' call sites grouped by file.
 #[derive(Default)]
 struct Sites {
-    // path -> (line, caller display, caller handle, stale)
-    by_file: BTreeMap<String, Vec<(i64, String, String)>>,
+    by_file: BTreeMap<String, Vec<Site>>,
     callers: HashSet<i64>,
+}
+
+#[derive(Clone)]
+struct Site {
+    line: i64,
+    name: String,
+    handle: String,
+    stale: bool,
+    via: Option<String>,
+}
+
+impl Site {
+    fn display_name(&self) -> String {
+        let mark = if self.stale { "~" } else { "" };
+        match &self.via {
+            Some(via) => format!("{mark}{} (via {via})", self.name),
+            None => format!("{mark}{}", self.name),
+        }
+    }
 }
 
 fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashSet<String>) -> Result<(Sites, usize)> {
@@ -185,8 +208,8 @@ fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashS
             },
         };
         let h = if rel != 0 { handle("symbol", rel) } else { String::new() };
-        let mark = if stale.contains(&path) { "~" } else { "" };
-        s.by_file.entry(path).or_default().push((line, format!("{mark}{who}"), h));
+        let site = Site { line, name: who, handle: h, stale: stale.contains(&path), via: None };
+        s.by_file.entry(path).or_default().push(site);
         if rel != 0 {
             s.callers.insert(rel);
         }
@@ -198,14 +221,14 @@ fn collect_sites(c: &Connection, targets: &[i64], call_only: bool, stale: &HashS
 fn fmt_sites(s: &Sites, lines: &mut Vec<String>) {
     for (path, v) in &s.by_file {
         lines.push(format!("{path} ({})", v.len()));
-        for (line, who, h) in v {
-            lines.push(format!("  :{line} {who} {h}").trim_end().to_string());
+        for site in v {
+            lines.push(format!("  :{} {} {}", site.line, site.display_name(), site.handle).trim_end().to_string());
         }
     }
 }
 
 /// Optional codanna fallback (`codanna = true` in config.toml).
-fn codanna_code(p: &Project, sym: &str, o: &CodeOpts) -> Option<String> {
+fn codanna_code(p: &Project, sym: &str, o: &CodeOpts, graph: Option<&mut Graph>) -> Option<String> {
     if o.rel == "outline" && (sym.contains('/') || sym.contains('.')) && p.root.join(sym.trim()).is_file() {
         let abs = crate::codanna::mirror_dir(p).join(sym.trim());
         let mut lines = vec![format!("~ outline {} (tree-sitter-style scan)", sym.trim())];
@@ -213,7 +236,7 @@ fn codanna_code(p: &Project, sym: &str, o: &CodeOpts) -> Option<String> {
         return Some(page(&lines, o.cursor, o.budget));
     }
     if (o.rel != "outline" || !(sym.contains('/') || sym.ends_with(".swift")))
-        && let Ok(mut lines) = crate::codanna::run_code(p, sym, o.rel, o.depth)
+        && let Ok(mut lines) = crate::codanna::run_code_with_graph(p, sym, o.rel, o.depth, graph)
     {
         lines.push("~ = tree-sitter result (codanna), not compiler-resolved".into());
         return Some(page(&lines, o.cursor, o.budget));
@@ -223,6 +246,14 @@ fn codanna_code(p: &Project, sym: &str, o: &CodeOpts) -> Option<String> {
 
 /// Entry point used by the CLI and the MCP server.
 pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<String> {
+    run_inner(c, p, sym, o, None)
+}
+
+pub(crate) fn run_graph(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, graph: &mut Graph) -> Result<String> {
+    run_inner(c, p, sym, o, Some(graph))
+}
+
+fn run_inner(c: &Connection, p: &Project, sym: &str, o: &CodeOpts, mut graph: Option<&mut Graph>) -> Result<String> {
     if !RELS.contains(&o.rel) {
         bail!("unknown --rel {:?}; one of {}", o.rel, RELS.join("|"));
     }
@@ -241,11 +272,11 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
             && crate::codanna::mirror_ready(p)
             && !(o.rel == "impact" && crate::tscode::rust_trait_impact(c, p.id, sym)?)
         {
-            if let Some(out) = codanna_code(p, sym, o) {
+            if let Some(out) = codanna_code(p, sym, o, graph.as_deref_mut()) {
                 return Ok(out);
             }
         } else if crate::tsindex::has_symbols(c, p.id)
-            && let Some(out) = crate::tscode::run(c, p, sym, o.rel, o.depth, o.cursor, o.budget)?
+            && let Some(out) = crate::tscode::run_with_graph(c, p, sym, o, graph.as_deref_mut())?
         {
             return Ok(out);
         }
@@ -264,6 +295,10 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
         return outline_file(c, p, rel, o);
     }
     if cands.is_empty() {
+        if let Some(graph) = graph.as_deref_mut() {
+            graph.coverage.complete = false;
+            graph.coverage.notes.push("No indexed symbol matches the target.".into());
+        }
         return Ok(format!("no symbol matches {sym:?} (try fox_find q={sym} kind=symbol)\n"));
     }
     if std::env::var_os("FOXDB_TRACE").is_some() {
@@ -284,6 +319,15 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
         ));
     }
     let stale = stale_paths(c, p.id);
+    if let Some(graph) = graph.as_deref_mut() {
+        graph.matches.extend(cands.iter().map(Sym::location));
+        graph.stale = top.stale || !stale.is_empty();
+        graph.coverage.complete = !graph.stale;
+        graph.coverage.notes.push("Swift index-store coverage is limited to imported build units.".into());
+        if graph.stale {
+            graph.coverage.notes.push("Some Swift index-store data is stale.".into());
+        }
+    }
     match o.rel {
         "callers" => {
             let mut targets = ids.clone();
@@ -314,13 +358,14 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
                 let before = sites.by_file.clone();
                 for (path, v) in vs.by_file {
                     let e = sites.by_file.entry(path.clone()).or_default();
-                    for item in v {
-                        if !before.get(&path).is_some_and(|b| b.iter().any(|x| x.0 == item.0)) {
-                            e.push((item.0, format!("{} (via {})", item.1, via[0].qname()), item.2));
+                    for mut site in v {
+                        if !before.get(&path).is_some_and(|b| b.iter().any(|x| x.line == site.line)) {
+                            site.via = Some(via[0].qname());
+                            e.push(site);
                             total += 1;
                         }
                     }
-                    e.sort();
+                    e.sort_by_cached_key(|site| (site.line, site.display_name(), site.handle.clone()));
                 }
                 let _ = nv;
                 files = sites.by_file.len();
@@ -328,15 +373,28 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
             }
             lines.push(format!("{total} call sites in {files} files{note}"));
             fmt_sites(&sites, &mut lines);
+            if let Some(graph) = graph.as_deref_mut() {
+                for (path, rows) in &sites.by_file {
+                    for site in rows {
+                        let handle = (!site.handle.is_empty()).then(|| site.handle.clone());
+                        let location = Location::new(handle, site.name.clone(), Some(path.clone()), site.line);
+                        graph.edges.push(Edge::new(location, None, top.stale || site.stale, "indexstore", 1));
+                    }
+                }
+            }
             if (o.fallback || top.stale) && crate::config::get().codanna {
                 let known: HashSet<(String, String)> = sites
                     .by_file
                     .iter()
                     .flat_map(|(f, v)| {
-                        v.iter().map(move |x| (f.clone(), x.1.trim_start_matches('~').rsplit('.').next().unwrap_or("").to_string()))
+                        v.iter().map(move |site| {
+                            let display = site.display_name();
+                            let name = display.trim_start_matches('~').rsplit('.').next().unwrap_or("");
+                            (f.clone(), name.to_string())
+                        })
                     })
                     .collect();
-                crate::codanna::merge_callers(c, p, top, &stale, &known, &mut lines);
+                crate::codanna::merge_callers_with_graph(c, p, top, &stale, &known, &mut lines, graph);
             }
         }
         "refs" => {
@@ -373,7 +431,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, o: &CodeOpts) -> Result<Strin
         "conforms" | "subtypes" | "extensions" | "overrides" => relation(c, top, o.rel, &mut lines)?,
         "outline" => outline_sym(c, p, top, &mut lines)?,
         "src" => src(p, top, o, &mut lines)?,
-        "impact" => impact(c, p, &cands[..1], o, &stale, &mut lines)?,
+        "impact" => impact(c, &cands[..1], o, &stale, &mut lines, graph)?,
         _ => unreachable!(),
     }
     if lines.iter().any(|l| l.starts_with('~') || l.contains(" ~") || l.starts_with("  ~")) {
@@ -626,20 +684,34 @@ fn src(p: &Project, top: &Sym, o: &CodeOpts, lines: &mut Vec<String>) -> Result<
     Ok(())
 }
 
-fn impact(c: &Connection, _p: &Project, roots: &[Sym], o: &CodeOpts, stale: &HashSet<String>, lines: &mut Vec<String>) -> Result<()> {
+fn impact(
+    c: &Connection,
+    roots: &[Sym],
+    o: &CodeOpts,
+    stale: &HashSet<String>,
+    lines: &mut Vec<String>,
+    mut graph: Option<&mut Graph>,
+) -> Result<()> {
     let ids: Vec<i64> = roots.iter().map(|s| s.id).collect();
-    let (levels, ..) = bfs_callers(c, &ids, o.depth.max(1))?;
-    emit_impact(c, &format!("impact of {}", roots.iter().map(|s| s.qname()).collect::<Vec<_>>().join(", ")), &levels, stale, lines)
+    let (levels, capped) = bfs_callers(c, &ids, o.depth.max(1))?;
+    if capped && let Some(graph) = graph.as_deref_mut() {
+        graph.coverage.complete = false;
+        graph.coverage.notes.push("Swift impact traversal reached its 5,000-symbol limit.".into());
+    }
+    emit_impact(c, &format!("impact of {}", roots.iter().map(|s| s.qname()).collect::<Vec<_>>().join(", ")), &levels, stale, lines, graph)
 }
 
-/// Reverse BFS over CALLS / REFERENCES / OVERRIDES edges. Returns (levels, visited count).
-fn bfs_callers(c: &Connection, roots: &[i64], depth: usize) -> Result<(Vec<Vec<i64>>, usize)> {
+/// Reverse BFS over CALLS / REFERENCES edges. Reports whether the symbol cap stopped traversal.
+fn bfs_callers(c: &Connection, roots: &[i64], depth: usize) -> Result<(Vec<Vec<i64>>, bool)> {
     let mut seen: HashSet<i64> = roots.iter().copied().collect();
     let mut frontier: Vec<i64> = roots.to_vec();
     let mut levels = vec![];
     for _ in 0..depth {
-        if frontier.is_empty() || seen.len() > 5000 {
+        if frontier.is_empty() {
             break;
+        }
+        if seen.len() > 5000 {
+            return Ok((levels, true));
         }
         let sql = format!("SELECT DISTINCT src FROM edge WHERE dst IN ({}) AND kind IN ('CALLS','REFERENCES')", ids_sql(&frontier));
         let mut q = c.prepare(&sql)?;
@@ -647,10 +719,17 @@ fn bfs_callers(c: &Connection, roots: &[i64], depth: usize) -> Result<(Vec<Vec<i
         levels.push(next.clone());
         frontier = next;
     }
-    Ok((levels, seen.len()))
+    Ok((levels, false))
 }
 
-fn emit_impact(c: &Connection, title: &str, levels: &[Vec<i64>], stale: &HashSet<String>, lines: &mut Vec<String>) -> Result<()> {
+fn emit_impact(
+    c: &Connection,
+    title: &str,
+    levels: &[Vec<i64>],
+    stale: &HashSet<String>,
+    lines: &mut Vec<String>,
+    mut graph: Option<&mut Graph>,
+) -> Result<()> {
     let all: Vec<i64> = levels.iter().flatten().copied().collect();
     let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut tests = 0;
@@ -681,8 +760,12 @@ fn emit_impact(c: &Connection, title: &str, levels: &[Vec<i64>], stale: &HashSet
         v.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
         lines.push(format!("depth {}: {} symbols", d + 1, v.len()));
         for s in v {
-            let mark = if s.path.as_ref().is_some_and(|p| stale.contains(p)) { "~" } else { "" };
+            let stale_path = s.path.as_ref().is_some_and(|p| stale.contains(p));
+            let mark = if stale_path { "~" } else { "" };
             lines.push(format!("  {mark}{} {} {}  {}:{}", s.h(), s.kind, s.qname(), s.path.clone().unwrap_or_default(), s.line));
+            if let Some(graph) = graph.as_deref_mut() {
+                graph.edges.push(Edge::new(s.location(), None, stale_path, "indexstore", d + 1));
+            }
         }
     }
     let mut files: Vec<(&String, &usize)> = by_file.iter().collect();
@@ -706,7 +789,7 @@ fn impact_diff(c: &Connection, p: &Project, o: &CodeOpts) -> Result<String> {
     let stale = stale_paths(c, p.id);
     let (levels, ..) = bfs_callers(c, &roots, o.depth.max(1))?;
     let mut lines = vec![format!("{} changed swift files, {} symbols defined in them", files.len(), roots.len())];
-    emit_impact(c, "impact of working-tree diff", &levels, &stale, &mut lines)?;
+    emit_impact(c, "impact of working-tree diff", &levels, &stale, &mut lines, None)?;
     Ok(page(&lines, o.cursor, o.budget))
 }
 

@@ -7,6 +7,7 @@
 //! copied from the project's tier-3 inventory (secrets and artifact dirs are never in it).
 
 use crate::code::Sym;
+use crate::code_json::{Edge, Graph, Location};
 use crate::db;
 use crate::project::Project;
 use anyhow::{Result, bail};
@@ -196,6 +197,14 @@ impl CSym {
     pub fn handle(&self) -> String {
         format!("c:{:x}", self.id)
     }
+    fn location(&self) -> Location {
+        Location::new(Some(self.handle()), self.qname(), Some(self.path.clone()), self.line)
+    }
+
+    fn edge(&self, depth: usize) -> Edge {
+        Edge::new(self.location(), None, true, "codanna", depth)
+    }
+
     pub fn row(&self) -> String {
         format!("~{} {} {}  {}:{}", self.handle(), self.kind, self.qname(), self.path, self.line)
     }
@@ -236,6 +245,18 @@ pub fn merge_callers(
     known: &HashSet<(String, String)>,
     lines: &mut Vec<String>,
 ) {
+    merge_callers_with_graph(c, p, top, stale, known, lines, None);
+}
+
+pub(crate) fn merge_callers_with_graph(
+    c: &Connection,
+    p: &Project,
+    top: &Sym,
+    stale: &HashSet<String>,
+    known: &HashSet<(String, String)>,
+    lines: &mut Vec<String>,
+    mut graph: Option<&mut Graph>,
+) {
     if !mirror_ready(p) {
         return;
     }
@@ -248,8 +269,15 @@ pub fn merge_callers(
             continue;
         }
         add.push(format!("~ {}:{} {}  [tree-sitter]", r.path, r.line, r.qname()));
+        if let Some(graph) = graph.as_deref_mut() {
+            graph.edges.push(r.edge(1));
+        }
     }
     if !add.is_empty() {
+        if let Some(graph) = graph {
+            graph.coverage.complete = false;
+            graph.coverage.notes.push("Codanna fallback reports name-resolved caller definitions.".into());
+        }
         lines.push(format!("~ tree-sitter callers in stale/uncovered files ({}; caller definition lines, not call sites)", add.len()));
         lines.extend(add);
     }
@@ -257,6 +285,10 @@ pub fn merge_callers(
 
 /// `fox code` for projects without index-store symbols (Kotlin, Python, unbuilt Swift).
 pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<String>> {
+    run_code_with_graph(p, sym, rel, depth, None)
+}
+
+pub(crate) fn run_code_with_graph(p: &Project, sym: &str, rel: &str, depth: usize, graph: Option<&mut Graph>) -> Result<Vec<String>> {
     if !mirror_ready(p) {
         bail!("no codanna index for {} yet; run `fox index` in the project", p.name);
     }
@@ -276,6 +308,10 @@ pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<S
         (!matches!(s.kind.as_str(), "method" | "function" | "class" | "interface" | "struct"), s.path.contains("/test/") as u8)
     });
     let Some(top) = cands.first().copied() else {
+        if let Some(graph) = graph {
+            graph.coverage.complete = false;
+            graph.coverage.notes.push("No Codanna symbol matches the target.".into());
+        }
         return Ok(vec![format!("no symbol matches {sym:?} in the {} tree-sitter index", p.name)]);
     };
     if cands.len() > 1 {
@@ -291,12 +327,16 @@ pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<S
     let id_target = format!("symbol_id:{}", top.id);
     let list =
         |verb: &str, target: &str| -> Result<Vec<CSym>> { Ok(retrieve(p, verb, target, None)?.iter().filter_map(CSym::from).collect()) };
+    let mut edges = vec![];
     match rel {
         "callers" | "refs" => {
             let v = list("callers", &id_target)?;
             lines.push(format!("~ callers of {}  (tree-sitter: caller definitions, name-resolved)", top.row().trim_start_matches('~')));
             lines.push(format!("{} callers", v.len()));
             lines.extend(v.iter().map(CSym::row));
+            if graph.is_some() {
+                edges.extend(v.iter().map(|s| s.edge(1)));
+            }
         }
         "callees" => {
             let v = list("calls", &id_target)?;
@@ -335,6 +375,9 @@ pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<S
                             next.push(s.id);
                             if lines.len() < 400 {
                                 lines.push(format!("  d{} {}", d + 1, s.row()));
+                                if graph.is_some() {
+                                    edges.push(s.edge(d + 1));
+                                }
                             }
                             total += 1;
                         }
@@ -345,6 +388,18 @@ pub fn run_code(p: &Project, sym: &str, rel: &str, depth: usize) -> Result<Vec<S
             lines.insert(0, format!("~ impact of {}: {total} transitive callers (name-resolved)", top.qname()));
         }
         _ => bail!("unsupported --rel {rel}"),
+    }
+    if let Some(graph) = graph {
+        graph.matches.extend(cands.iter().map(|s| s.location()));
+        graph.edges.extend(edges);
+        graph.coverage.complete = false;
+        graph.coverage.notes.push("Codanna reports name-resolved caller definitions.".into());
+        if rel == "impact" {
+            graph
+                .coverage
+                .notes
+                .push("Codanna impact expands up to 40 symbols per depth, walks up to three depths, and shows up to 400 rows.".into());
+        }
     }
     Ok(lines)
 }

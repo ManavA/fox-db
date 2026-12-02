@@ -1211,6 +1211,10 @@ impl Ledger {
         Some(format!("{total} `{name}`: {}; {status}{docs}", parts.join(", ")))
     }
 
+    pub(crate) fn is_stale(&self) -> bool {
+        !self.fresh.stale.is_empty()
+    }
+
     pub(crate) fn complete(&self) -> bool {
         let f = &self.fresh;
         (self.resolved > 0 || !self.counts.is_empty())

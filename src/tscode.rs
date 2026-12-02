@@ -3,6 +3,8 @@
 //! never repeated, and call sites are line numbers, not code.
 
 use crate::account;
+use crate::code::CodeOpts;
+use crate::code_json::{Edge, Graph, Location};
 use crate::project::Project;
 use crate::query::{clip, page};
 use crate::tsindex::{is_callable_kind, is_type_kind};
@@ -29,6 +31,10 @@ impl TSym {
             _ => self.name.clone(),
         }
     }
+    fn location(&self) -> Location {
+        Location::new(Some(self.h()), self.qname(), Some(self.path.clone()), self.line)
+    }
+
     pub fn h(&self) -> String {
         format!("c:{:x}", self.id)
     }
@@ -242,14 +248,15 @@ impl<'a> CallProofFreshness<'a> {
 fn sites(
     c: &Connection,
     project: &Project,
-    name: &str,
-    targets: &[i64],
+    top: &TSym,
     macros: &HashMap<i64, String>,
     calls_only: bool,
     lines: &mut Vec<String>,
+    mut graph: Option<&mut Graph>,
 ) -> Result<Sites> {
     let root = &project.root;
-    let ids = targets.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let name = &top.name;
+    let ids = std::iter::once(&top.id).chain(macros.keys()).map(i64::to_string).collect::<Vec<_>>().join(",");
     let kind = if calls_only { "AND r.kind = 'call'" } else { "" };
     let sql = format!(
         "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.recv, r.via, json_extract(d.meta,'$.parent'),
@@ -260,7 +267,7 @@ fn sites(
     let mut q = c.prepare(&sql)?;
     // path -> [(caller display, [lines], most same-name candidates, the name the lines hold)],
     // callers in first-seen order.
-    type Who = (String, Vec<i64>, i64, String);
+    type Who = (String, Vec<i64>, i64, String, Option<(String, String)>);
     let mut by: BTreeMap<String, Vec<Who>> = BTreeMap::new();
     let mut seen = HashSet::new();
     let (mut n, mut guessed, mut weak) = (0, 0, 0);
@@ -311,11 +318,14 @@ fn sites(
             continue;
         }
         at.insert((path.clone(), line));
-        let mut who = match (sname, sparent) {
-            (Some(nm), Some(p)) if !p.is_empty() => format!("{p}.{nm} c:{src:x}"),
-            (Some(nm), _) => format!("{nm} c:{src:x}"),
-            _ => "(top)".into(),
-        };
+        let caller = sname.map(|nm| {
+            let name = match sparent {
+                Some(p) if !p.is_empty() => format!("{p}.{nm}"),
+                _ => nm,
+            };
+            (format!("c:{src:x}"), name)
+        });
+        let mut who = caller.as_ref().map_or_else(|| "(top)".into(), |(handle, name)| format!("{name} {handle}"));
         let named = match macros.get(&dst) {
             Some(m) => {
                 who = format!("{who} via macro {m}");
@@ -326,12 +336,12 @@ fn sites(
         };
         let split_confidence = js || crate::ccalls::applies(&path);
         let e = by.entry(path).or_default();
-        match e.iter_mut().find(|(w, _, a, n)| *w == who && (!split_confidence || (*a > 0) == (amb > 0) && *n == named)) {
-            Some((_, ls, a, _)) => {
+        match e.iter_mut().find(|(w, _, a, n, _)| *w == who && (!split_confidence || (*a > 0) == (amb > 0) && *n == named)) {
+            Some((_, ls, a, _, _)) => {
                 ls.push(line);
                 *a = (*a).max(amb);
             }
-            None => e.push((who, vec![line], amb, named)),
+            None => e.push((who, vec![line], amb, named, caller)),
         }
         n += 1;
         if amb > 0 {
@@ -344,13 +354,25 @@ fn sites(
         by.into_iter().map(|(path, v)| {
             let count: usize = v.iter().map(|x| x.1.len()).sum();
             let mut rows = vec![];
-            for (who, ls, amb, named) in v {
+            for (who, ls, amb, named, caller) in v {
                 let head = format!("  :{} {who}{}", ls.iter().map(i64::to_string).collect::<Vec<_>>().join(","), guess_note(amb));
-                match ls.as_slice() {
-                    [one] => rows.push(src.with_code(head, &path, *one, &named)),
-                    _ => {
-                        rows.push(head);
-                        rows.extend(ls.iter().filter_map(|l| src.line(&path, *l, &named).map(|code| format!("   :{l} | {code}"))));
+                let single = ls.len() == 1;
+                if !single {
+                    rows.push(head.clone());
+                }
+                for line in ls {
+                    let code = src.line(&path, line, &named);
+                    if single {
+                        rows.push(with_code(&head, code.as_deref()));
+                    } else if let Some(code) = &code {
+                        rows.push(format!("   :{line} | {code}"));
+                    }
+                    if let Some(graph) = graph.as_deref_mut() {
+                        let (handle, name) = caller
+                            .as_ref()
+                            .map_or_else(|| (None, "(top)".to_string()), |(handle, name)| (Some(handle.clone()), name.clone()));
+                        let location = Location::new(handle, name, Some(path.clone()), line);
+                        graph.edges.push(Edge::new(location, code, amb > 0, "tree-sitter", 1));
                     }
                 }
             }
@@ -401,13 +423,12 @@ impl<'a> SrcLines<'a> {
             })
             .as_ref()
     }
+}
 
-    /// `row | code` when line `n` of `path` names `name`, else `row`.
-    fn with_code(&mut self, row: String, path: &str, n: i64, name: &str) -> String {
-        match self.line(path, n, name) {
-            Some(code) => format!("{row} | {code}"),
-            None => row,
-        }
+fn with_code(row: &str, code: Option<&str>) -> String {
+    match code {
+        Some(code) => format!("{row} | {code}"),
+        None => row.to_string(),
     }
 }
 
@@ -827,6 +848,18 @@ pub(crate) fn rust_trait_impact(c: &Connection, pid: i64, sym: &str) -> Result<b
 
 /// Entry point: `fox code` when the symbol lives in the tree-sitter index.
 pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, cursor: usize, budget: usize) -> Result<Option<String>> {
+    let opts = CodeOpts { rel, depth, cursor, budget, fallback: false };
+    run_with_graph(c, p, sym, &opts, None)
+}
+
+pub(crate) fn run_with_graph(
+    c: &Connection,
+    p: &Project,
+    sym: &str,
+    opts: &CodeOpts<'_>,
+    mut graph: Option<&mut Graph>,
+) -> Result<Option<String>> {
+    let CodeOpts { rel, depth, cursor, budget, .. } = *opts;
     let sym = sym.trim();
     if rel == "outline" && (sym.contains('/') || crate::lang::for_path(sym).is_some()) && !sym.starts_with("c:") {
         return outline_file(c, p, sym.trim_start_matches("./"), cursor, budget);
@@ -837,8 +870,11 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
         if sym.starts_with("c:") || bare.contains(['.', ':', '/']) {
             return Ok(None);
         }
-        return name_only(c, p, bare, rel, cursor, budget);
+        return name_only(c, p, bare, opts, graph);
     };
+    if let Some(graph) = graph.as_deref_mut() {
+        graph.matches.extend(cands.iter().map(TSym::location));
+    }
     let mut lines: Vec<String> = vec![];
     // A qualified target matched equally well by several definitions (vendored copies): say so.
     if let Some((qual, _)) = sym.split('(').next().unwrap_or(sym).rsplit_once('.')
@@ -884,6 +920,9 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
             let files = unlisted_files(c, p.id, top, &HashSet::new(), false)?;
             let lead = "field uses are not tracked (reads and writes are not resolved)";
             let (head, rows) = mentions(p, &top.name, &files, lead, "by name");
+            if let Some(graph) = graph.as_deref_mut() {
+                graph.coverage.notes.push(head.as_deref().unwrap_or(lead).into());
+            }
             match head {
                 Some(h) => lines.push(h),
                 None if !own.is_empty() => lines.push(format!("{lead}; lines in its own file that name it at the end")),
@@ -904,16 +943,20 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
             let at = lines.len();
             // C: calls through a macro whose body is one call of the target count as its calls.
             let macros = if calls { alias_macros(c, top)? } else { HashMap::new() };
-            let targets: Vec<i64> = std::iter::once(top.id).chain(macros.keys().copied()).collect();
-            let (n, files, at_lines, guessed, weak) = sites(c, p, &top.name, &targets, &macros, calls, &mut lines)?;
+            let (n, files, at_lines, guessed, weak) = sites(c, p, top, &macros, calls, &mut lines, graph.as_deref_mut())?;
             let g = if guessed > 0 { format!(", {guessed} guessed by name") } else { String::new() } + &weak_note(weak);
             lines.insert(at, format!("{n} {} in {} files{g}", if calls { "call sites" } else { "refs" }, files.len()));
-            let mut incomplete = weak > 0;
-            if weak > 0 {
-                lines.insert(at + 1, format!("may be incomplete: {}", weak_left_out(weak)));
-            } else if let Some(l) = dispatched_elsewhere(c, p.id, top, &files)? {
-                lines.insert(at + 1, l);
-                incomplete = true;
+            let warning = if weak > 0 {
+                Some(format!("may be incomplete: {}", weak_left_out(weak)))
+            } else {
+                dispatched_elsewhere(c, p.id, top, &files)?
+            };
+            let incomplete = warning.is_some();
+            if let Some(warning) = warning {
+                if let Some(graph) = graph.as_deref_mut() {
+                    graph.coverage.notes.push(warning.clone());
+                }
+                lines.insert(at + 1, warning);
             }
             if calls && crate::lang::for_path(&top.path).is_some_and(|l| matches!(l.family, "js" | "python")) {
                 dynamic_callers = Some((at, n > 0 && guessed == 0 && !incomplete));
@@ -997,7 +1040,7 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
             }
         }
         "impact" => {
-            let (d1, implementations) = impact(c, p, top, depth, &mut lines)?;
+            let (d1, implementations) = impact(c, p, top, depth, &mut lines, graph.as_deref_mut())?;
             ledger = Some((d1, implementations, account::Mode::Impact, 0));
         }
         "overrides" if is_callable_kind(&top.kind) => method_overrides(c, p.id, top, &mut lines)?,
@@ -1023,13 +1066,25 @@ pub fn run(c: &Connection, p: &Project, sym: &str, rel: &str, depth: usize, curs
     if let Some((l, _)) = &accounting
         && let Some((at, proved)) = dynamic_callers
     {
-        lines[at].push_str(if proved && l.complete() { ", certain" } else { ", likely" });
+        let certain = proved && l.complete();
+        lines[at].push_str(if certain { ", certain" } else { ", likely" });
+        if !certain && let Some(graph) = graph.as_deref_mut() {
+            for edge in &mut graph.edges {
+                edge.mark_guessed();
+            }
+        }
     }
     if budget != usize::MAX && matches!(rel, "callers" | "refs" | "impact") {
         fit_code(&mut lines, budget);
     }
     if let Some((l, guessed)) = accounting {
-        lines.insert(0, l.head(guessed).unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name)));
+        let head = l.head(guessed).unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name));
+        if let Some(graph) = graph {
+            graph.stale = l.is_stale();
+            graph.coverage.complete = l.complete() && graph.coverage.notes.is_empty() && !graph.edges.iter().any(Edge::is_guessed);
+            graph.coverage.notes.insert(0, head.clone());
+        }
+        lines.insert(0, head);
         ledger_rows(&mut lines, &l);
     }
     if budget == usize::MAX {
@@ -1047,12 +1102,18 @@ fn ledger_rows(lines: &mut Vec<String>, l: &account::Ledger) {
 }
 
 /// No definition of `name` is indexed: when grep would find it, the lines naming it, by group.
-fn name_only(c: &Connection, p: &Project, name: &str, rel: &str, cursor: usize, budget: usize) -> Result<Option<String>> {
+fn name_only(c: &Connection, p: &Project, name: &str, opts: &CodeOpts<'_>, graph: Option<&mut Graph>) -> Result<Option<String>> {
+    let CodeOpts { rel, cursor, budget, .. } = *opts;
     if !matches!(rel, "callers" | "refs" | "impact") {
         return Ok(None);
     }
     let l = account::account(c, p, name, None, &HashSet::new(), &[], account::Mode::Name)?;
     let Some(head) = l.head(0) else { return Ok(None) };
+    if let Some(graph) = graph {
+        graph.stale = l.is_stale();
+        graph.coverage.notes.push(format!("{rel} of `{name}`: no indexed definition"));
+        graph.coverage.notes.push(head.clone());
+    }
     let mut lines = vec![head, format!("{rel} of `{name}`: no indexed definition"), "~ tree-sitter, by name".to_string()];
     ledger_rows(&mut lines, &l);
     Ok(Some(page(&lines, cursor, budget)))
@@ -1154,7 +1215,14 @@ fn merge_disp(a: &mut Disp, b: Disp) {
 /// where the answer may be missing something: names used in files it does not list, dependents
 /// found only through name guesses, or a walk that stopped early.
 /// Returns the lines its d1 rows stand for and the implementations it lists at d1.
-fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec<String>) -> Result<(HashSet<account::Line>, Vec<i64>)> {
+fn impact(
+    c: &Connection,
+    p: &Project,
+    top: &TSym,
+    depth: usize,
+    lines: &mut Vec<String>,
+    mut graph: Option<&mut Graph>,
+) -> Result<(HashSet<account::Line>, Vec<i64>)> {
     let (pid, root) = (p.id, p.root.as_path());
     let mut guess: HashMap<i64, Guess> = HashMap::from([(top.id, None)]);
     let mut top_seen: HashSet<String> = HashSet::new();
@@ -1346,6 +1414,7 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
         listed.extend(v.iter().map(|s| s.path.clone()));
     }
     let t0 = std::time::Instant::now();
+    let notes_start = lines.len();
     lines.extend(guessed_elsewhere(c, pid, &syms, &guess, &listed)?);
     crate::tsindex::trace("impact: guessed elsewhere", t0);
     lines.extend(cut);
@@ -1353,38 +1422,61 @@ fn impact(c: &Connection, p: &Project, top: &TSym, depth: usize, lines: &mut Vec
     if let Some(d) = weak.iter().min() {
         lines.push(format!("partial at d{}: {}", d + 1, weak_left_out(weak_n)));
     }
+    if let Some(graph) = graph.as_deref_mut() {
+        graph.coverage.notes.extend_from_slice(&lines[notes_start..]);
+    }
     let mut src = SrcLines::new(root, nsyms <= CODE_SITES_MAX);
     for (d, (lvl, v)) in levels.iter().zip(syms).enumerate() {
-        lines.push(format!("d{}", d + 1));
-        let mut by: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+        let depth = d + 1;
+        lines.push(format!("d{depth}"));
+        type ImpactRow = (i64, String, Vec<Edge>);
+        let mut by: BTreeMap<String, Vec<ImpactRow>> = BTreeMap::new();
         for s in v {
-            let mark = guess_mark(guess.get(&s.id).copied().flatten()) + disp.get(&s.id).cloned().flatten().as_deref().unwrap_or("");
+            let certainty = guess.get(&s.id).copied().flatten();
+            let mark = guess_mark(certainty) + disp.get(&s.id).cloned().flatten().as_deref().unwrap_or("");
             let head = format!("  :{} {} {}{mark}", s.line, s.qname(), s.h());
-            let row = match use_at.get(&s.id).filter(|_| d == 0) {
-                Some(&u) if u != s.line => match src.line(&s.path, u, &top.name) {
-                    Some(code) => format!("{head} | :{u} {code}"),
-                    None => src.with_code(head, &s.path, s.line, &s.name),
-                },
-                Some(&u) => src.with_code(head, &s.path, u, &top.name),
-                None => src.with_code(head, &s.path, s.line, &s.name),
+            let use_line = use_at.get(&s.id).filter(|_| d == 0).copied();
+            let (code, use_line) = match use_line.and_then(|u| src.line(&s.path, u, &top.name).map(|code| (code, u))) {
+                Some((code, u)) => (Some(code), (u != s.line).then_some(u)),
+                None if use_line == Some(s.line) => (None, None),
+                None => (src.line(&s.path, s.line, &s.name), None),
             };
-            by.entry(s.path.clone()).or_default().push((s.line, row));
+            let row = match (&code, use_line) {
+                (Some(code), Some(u)) => format!("{head} | :{u} {code}"),
+                _ => with_code(&head, code.as_deref()),
+            };
+            let edge = graph.as_ref().map(|_| Edge::new(s.location(), code, certainty.is_some(), "tree-sitter", depth));
+            by.entry(s.path.clone()).or_default().push((s.line, row, edge.into_iter().collect()));
         }
         for (path, (ls, g)) in &lvl.tops {
             let at = ls.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
             let dm = if d == 0 { disp_top.get(path).cloned().flatten().unwrap_or_default() } else { String::new() };
             let head = format!("  :{at} (top){}{dm}", guess_mark(*g));
-            // The first top-level use's line, for a use of `top` itself.
-            let row = match ls.first() {
-                Some(&l) if d == 0 => src.with_code(head, path, l, &top.name),
-                _ => head,
+            let code = ls.first().filter(|_| d == 0).and_then(|&l| src.line(path, l, &top.name));
+            let row = with_code(&head, code.as_deref());
+            let edges = if graph.is_some() {
+                ls.iter()
+                    .enumerate()
+                    .map(|(i, &line)| {
+                        let location = Location::new(None, "(top)".into(), Some(path.clone()), line);
+                        let code = if i == 0 { code.clone() } else { None };
+                        Edge::new(location, code, g.is_some(), "tree-sitter", depth)
+                    })
+                    .collect()
+            } else {
+                vec![]
             };
-            by.entry(path.clone()).or_default().push((i64::MAX, row));
+            by.entry(path.clone()).or_default().push((i64::MAX, row, edges));
         }
         for (path, mut rows) in by {
             rows.sort_by_key(|r| r.0);
             lines.push(format!(" {path}"));
-            lines.extend(rows.into_iter().map(|r| r.1));
+            for (_, row, edges) in rows {
+                lines.push(row);
+                if let Some(graph) = graph.as_deref_mut() {
+                    graph.edges.extend(edges);
+                }
+            }
         }
     }
     Ok((d1_lines, dsp.down.iter().map(|m| m.id).collect()))

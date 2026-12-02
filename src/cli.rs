@@ -616,6 +616,12 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let Some(p) = project::find(c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
+    if a.flags.contains("json") && !sym.trim().is_empty() && matches!(a.rel.as_str(), "callers" | "impact") {
+        let mut graph = crate::code_json::Graph::default();
+        code::run_graph(c, &p, &sym, &o, &mut graph)?;
+        let out = graph.render(&sym, o.rel, o.cursor, o.budget)?;
+        return Ok(account(&served, Some(p.id), &format!("code {}", a.rel), out));
+    }
     let cacheable = served.is_some()
         && !matches!(a.rel.as_str(), "src" | "impact" | "implementors")
         && !a.fallback

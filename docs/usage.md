@@ -97,7 +97,7 @@ can search the checked-out files. A separately registered worktree has its own
 ```
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
-fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
+fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
 fox check [--project P] [--no-fresh]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
@@ -261,6 +261,45 @@ Example exchange:
 - `fox_read` with no `mode`: a path returns its declarations (`line kind name handle ..last line`, a header saying how to read one; fields are counted, and `mode=outline` on a type lists them), a symbol name or handle returns its body.
 - A footer `+N more · cursor=K` or `+N more (answer cut) · cursor=K` means the answer is incomplete as shown: call again with `cursor=K` for the next page. Narrow the query before raising the budget.
 - `~` on a row means not compiler-resolved: a tree-sitter result, or a Swift symbol whose file changed since the last build (lines may have drifted; `src` relocates by name).
+
+### Code graph JSON
+
+`fox code <symbol> --rel callers --json` and `fox code <symbol> --rel impact --json`
+write one JSON object to stdout.
+
+```json
+{
+  "version": 1,
+  "target": "load_config",
+  "rel": "callers",
+  "matches": [{"handle":"c:1","name":"load_config","path":"app.py","line":4}],
+  "ambiguous": false,
+  "edges": [
+    {"handle":"c:2","name":"main","path":"app.py","line":9,"code":"load_config()","certainty":"certain","resolver":"tree-sitter","depth":1}
+  ],
+  "coverage": {"complete":true,"notes":["2 lines name `load_config`: 1 call, 1 definition; all accounted for in indexed Python code"]},
+  "stale": false,
+  "next_cursor": null
+}
+```
+
+- `matches` lists the resolved definitions in preference order. If `ambiguous` is true,
+  the edges describe the first match. A missing target has empty `matches` and `edges`.
+- `edges` list call sites for `callers` (reference sites for symbols that cannot
+  be called) and dependent definitions or top-level uses for `impact`. Codanna
+  lists caller definition lines. Line numbers are one-based. Top-level uses have
+  a null `handle`. A missing path or source snippet is null. An impact snippet
+  can show the first use of the target inside the dependent.
+- `certainty` is `certain` or `guessed`, following the graph's resolution evidence.
+  `resolver` identifies the backend (`tree-sitter`, `indexstore`, or `codanna`).
+  `depth` is 1 for callers and counts graph steps for impact.
+- `coverage` describes the full answer within the indexed scope. `notes` give the
+  accounting verdict and any known limits. `stale` indicates that indexed source
+  used for the answer is out of date.
+- The budget bounds the serialized edges, with at least one edge on a nonempty
+  page. Each page repeats the matches and coverage. Pass a non-null `next_cursor`
+  as `--cursor` with the same query to resume. Use a fresh query after indexing
+  changes the graph.
 
 ## Claude Code setup
 

@@ -7,6 +7,7 @@ pub mod check;
 pub mod cli;
 pub mod codanna;
 pub mod code;
+mod code_json;
 pub mod config;
 pub mod crew;
 pub mod daemon;
