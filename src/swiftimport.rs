@@ -49,13 +49,12 @@ pub struct StoreData {
     pub present: HashSet<String>,
 }
 
+fn mtime(p: &Path) -> Option<std::time::Duration> {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+}
+
 fn mtime_ms(p: &Path) -> i64 {
-    std::fs::metadata(p)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    mtime(p).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Index stores to read for a project: `FOXDB_SWIFT_STORES` (colon separated) if set, else every
@@ -542,15 +541,18 @@ pub fn refresh_stale(c: &Connection, p: &Project) -> Result<usize> {
     let mut stale_files = 0;
     let mut set = c.prepare("UPDATE node SET stale = ?3 WHERE project_id = ?1 AND source = 'indexstore' AND path = ?2 AND stale != ?3")?;
     for (path, unit_mt) in rows {
-        let fm = mtime_ms(&p.root.join(&path));
-        // Unit mtime is when the compile finished; any later write to the file may have changed it.
-        let stale = fm == 0 || fm > unit_mt + 1000;
+        let stale = source_is_stale(&p.root.join(&path), unit_mt);
         if stale {
             stale_files += 1;
         }
         set.execute(params![p.id, path, stale as i64])?;
     }
     Ok(stale_files)
+}
+
+pub(crate) fn source_is_stale(path: &Path, unit_mtime: i64) -> bool {
+    let Ok(unit_mtime) = u64::try_from(unit_mtime) else { return true };
+    mtime(path).is_none_or(|time| time.is_zero() || time > std::time::Duration::from_millis(unit_mtime))
 }
 
 /// Import (incrementally) every discovered store for the project.

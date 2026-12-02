@@ -128,10 +128,9 @@ fn daemon_dedups_by_the_client_session_not_its_own() {
     server.join().unwrap();
 }
 
-/// Graph answers (`fox code --rel callers` and friends) are cached in the warm state like `find`,
-/// keyed by the index generation, so a changed index is never answered from the cache.
+/// Generation-keyed caching is safe for callees, while callers check live source.
 #[test]
-fn warm_code_answers_are_cached_by_generation() {
+fn warm_code_checks_live_callers_and_caches_callees_by_generation() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
@@ -146,18 +145,25 @@ fn warm_code_answers_are_cached_by_generation() {
     tsindex::index_project(&mut c, &p).unwrap();
     let ro = db::open_ro().unwrap();
     let mut warm = foxdb::search::Warm::default();
-    let a = cli::parse(argv(&["code", "make_widget", "--rel", "callers"])).unwrap();
-    let ask =
-        |warm: &mut foxdb::search::Warm| strip_notes(&cli::code(&a, repo.path(), Some(cli::Served { ro: &ro, rw: None, warm })).unwrap());
-    let first = ask(&mut warm);
+    let ask = |warm: &mut foxdb::search::Warm, target: &str, rel: &str| {
+        let a = cli::parse(argv(&["code", target, "--rel", rel])).unwrap();
+        strip_notes(&cli::code(&a, repo.path(), Some(cli::Served { ro: &ro, rw: None, warm })).unwrap())
+    };
+
+    let fresh = ask(&mut warm, "make_widget", "callers");
+    assert!(fresh.contains("use_it") && !fresh.contains("the index is stale"), "{fresh}");
+    let first = ask(&mut warm, "use_it", "callees");
     let hits = warm.cache_hits();
-    assert_eq!(ask(&mut warm), first);
-    assert_eq!(warm.cache_hits(), hits + 1, "repeat graph answer not served from the cache");
-    write(repo.path(), "src/more.rs", "pub fn another_caller() {\n    make_widget();\n}\n");
+    assert_eq!(ask(&mut warm, "use_it", "callees"), first);
+    assert_eq!(warm.cache_hits(), hits + 1, "repeat callees not served from the cache");
+
+    write(repo.path(), "src/widget.rs", "pub fn make_widget() {}\nfn other_widget() {}\n\npub fn use_it() {\n    other_widget();\n}\n");
+    let stale = ask(&mut warm, "make_widget", "callers");
+    assert!(stale.contains("the index is stale") && stale.contains("guess (stale index)"), "{stale}");
     inventory::index_project(&mut c, &p).unwrap();
     tsindex::index_project(&mut c, &p).unwrap();
-    let after = ask(&mut warm);
-    assert!(after.contains("src/more.rs") || after.contains("another_caller"), "stale cached answer: {after}");
+    let after = ask(&mut warm, "use_it", "callees");
+    assert!(after.contains("other_widget") && !after.contains("make_widget"), "{after}");
     assert_eq!(warm.cache_hits(), hits + 1);
 }
 
