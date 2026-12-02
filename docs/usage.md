@@ -103,6 +103,7 @@ fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
 fox mcp
 fox status
+fox status --workspace /absolute/path --read-only --json
 fox stats
 fox index [PATH] [--quiet] [--no-global]
 fox index optimize
@@ -124,6 +125,19 @@ fox daemon status|stop
 foxd [--version]
 fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 ```
+
+`fox status --workspace /absolute/path --read-only --json` inspects the nearest
+indexed ancestor of the resolved workspace path. A linked worktree needs an index
+covering its own checkout. The version 1 JSON report includes the fox version, store
+path and schema version, whether the schema needs migration, the workspace and its
+index root, the last index time in Unix seconds, the count of distinct paths
+marked stale in the index, and whether foxd answers its status probe.
+
+A missing store has a null schema and requires no migration. An unindexed workspace
+has null values for `root`, `last_indexed`, and `stale_files`. The command leaves
+the store and SQLite sidecars untouched. A nonempty WAL or rollback journal, or
+a store that changes during inspection, causes a `busy` error on stderr and exit
+status 1.
 
 For a Rust trait, run `fox code module::Trait --rel implementors` or call
 `fox_graph` with `rel=implementors`. Each row shows the impl header and source

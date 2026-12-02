@@ -16,6 +16,7 @@ pub const USAGE: &str = "usage:
   fox mcp
   fox daemon status|stop        (run `foxd` to start the daemon)
   fox status
+  fox status --workspace PATH --read-only --json
   fox stats
   fox index [PATH] [--quiet] [--no-global]      fox index optimize   (merge the full-text tables now)
   fox index rebuild [PATH] [--backend tantivy|fts5]   build (or drop) a big project's tantivy index
@@ -111,13 +112,13 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
             "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--no-wait"
-            | "--trust-mtime" | "--yes" | "--no-fresh" => {
+            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role" | "--pid"
-            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" => {
+            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
@@ -136,6 +137,44 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// Inspect a workspace without opening the store for migration or touching its journals.
+pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
+    let usage = "usage: fox status --workspace ABSOLUTE_PATH --read-only --json";
+    let workspace = a.opt.get("workspace").map(Path::new).ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+    anyhow::ensure!(a.pos.len() == 1 && a.flags.len() == 2 && a.flags.contains("read-only") && a.flags.contains("json"), "{usage}");
+    anyhow::ensure!(workspace.is_absolute(), "--workspace requires an absolute path");
+    let workspace = workspace.canonicalize()?;
+    let path = db::db_path();
+    let (schema, project, stale_files) = if path.try_exists()? {
+        db::read_stable_snapshot(&path, |c| {
+            let schema: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let project = if schema > 0 { project::indexed_ancestor(c, &workspace)? } else { None };
+            let stale_files = project
+                .as_ref()
+                .map(|p| {
+                    c.query_row("SELECT COUNT(DISTINCT path) FROM node WHERE project_id = ?1 AND stale = 1", [p.id], |r| r.get::<_, i64>(0))
+                })
+                .transpose()?;
+            Ok((Some(schema), project, stale_files))
+        })?
+        .ok_or_else(|| anyhow::anyhow!("store is busy; retry when the SQLite journals are clear"))?
+    } else {
+        (None, None, None)
+    };
+    Ok(serde_json::json!({
+        "version": 1,
+        "fox_version": env!("CARGO_PKG_VERSION"),
+        "store": {"path": path.to_string_lossy(), "schema": schema, "migration_needed": schema.is_some_and(|v| v < db::LATEST)},
+        "workspace": workspace.to_string_lossy(),
+        "indexed": project.is_some(),
+        "root": project.as_ref().map(|p| &p.root),
+        "last_indexed": project.as_ref().and_then(|p| p.indexed_at),
+        "stale_files": stale_files,
+        "daemon": {"running": crate::daemon::ping()},
+    })
+    .to_string())
 }
 
 /// Long-lived state a daemon passes in: a read connection and the warm search state.

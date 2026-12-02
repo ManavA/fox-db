@@ -337,6 +337,7 @@ fn main() -> ExitCode {
     let run = || -> Option<anyhow::Result<String>> {
         Some(match verb.first().copied() {
             Some("find") => cmd_find(&a),
+            Some("status") if a.opt.contains_key("workspace") || a.flags.contains("read-only") => cli::workspace_status(&a),
             Some("status") if a.flags.contains("agents") => db::open_rw().and_then(|w| {
                 foxdb::agents::refresh(&w)?;
                 foxdb::agents::live(&w)
