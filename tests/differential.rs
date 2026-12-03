@@ -664,3 +664,31 @@ fn seeded_repository_edits_match_a_full_index() {
         set_home(inc_home.path());
     }
 }
+
+/// Go: two packages define `ParseRow`, equally referenced. After a comment-only edit of the first,
+/// the incremental index prefers the same definition as a fresh full index.
+#[test]
+fn ambiguous_name_preference_matches_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let m1 = "package m1\n\nfunc ApplyBatch() {\n\tParseRow()\n}\n\nfunc ParseRow() {}\n";
+    let m2 = "package m2\n\nfunc ApplyNode() {\n\tParseRow()\n}\n\nfunc ParseRow() {}\n";
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join("m1")).unwrap();
+    std::fs::create_dir_all(repo.path().join("m2")).unwrap();
+    std::fs::write(repo.path().join("go.mod"), "module mr\n\ngo 1.22\n").unwrap();
+    std::fs::write(repo.path().join("m1/m1.go"), m1).unwrap();
+    std::fs::write(repo.path().join("m2/m2.go"), m2).unwrap();
+    let preferred = |home: &Path| {
+        set_home(home);
+        let p = index(repo.path());
+        let c = db::open_ro().unwrap();
+        foxdb::tscode::resolve(&c, p.id, "ParseRow").unwrap().into_iter().map(|s| s.path).collect::<Vec<_>>()
+    };
+    let inc_home = tempfile::tempdir().unwrap();
+    preferred(inc_home.path());
+    std::fs::write(repo.path().join("m1/m1.go"), format!("{m1}// edited\n")).unwrap();
+    let inc = preferred(inc_home.path());
+    let full_home = tempfile::tempdir().unwrap();
+    let full = preferred(full_home.path());
+    assert_eq!(inc, full);
+}
