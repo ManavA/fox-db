@@ -18,8 +18,9 @@ you installed, and the store under `$FOXDB_HOME`.
 - **Session text.** Past Claude and Codex sessions, notes and board posts. They can quote web
   pages or repo files that carry injected instructions.
 - **Other local users** on a shared machine.
-- **Your agent, once prompt-injected.** It calls `fox_*` tools, which are read-only and usually
-  pre-approved. So a `fox_*` call must not read more than the index promises.
+- **Your agent, once prompt-injected.** An injected agent can call pre-approved
+  `fox_*` tools. Lookup tools constrain what they read. `fox_memory` also has operations
+  that write notes or start workers.
 
 **Out of scope:** an attacker who already runs as your user (they own the store), a malicious
 harness, and network attackers.
@@ -50,10 +51,10 @@ harness, and network attackers.
 - **Parsing is bounded.** A JavaScript or TypeScript file nested deeper than
   `tsindex::MAX_DEPTH` syntax levels is indexed as a file with no symbols, the same as a file
   over the size cap. Ordinary code stays far below the cap: a union of a few thousand members or
-  a long `else if` chain keeps its symbols. Other languages index deep nesting in linear time.
-  The decision depends only on the file's content, and the upgrade that added the cap re-parses
-  every JavaScript and TypeScript file, so an incremental index still equals a full rebuild, and
-  nothing can resolve to such a file with certainty. A Clang replay of `compile_commands.json` gives no
+  a long `else if` chain keeps its symbols. Other languages are unaffected by this depth cap.
+  The decision depends only on the file's content. After the schema upgrade and next index,
+  an incremental index applies the same depth cap as a full rebuild and drops the old symbols
+  and call proofs of skipped files. Run `fox index` with a writable store to apply the upgrade. A Clang replay of `compile_commands.json` gives no
   proofs for a database of more than 5,000 entries or a translation unit that takes longer than
   20 seconds; calls then stay guesses.
 - **Hooks fail open.** A hook that hits hostile input exits 0 and prints nothing, so a bad repo
@@ -63,7 +64,7 @@ harness, and network attackers.
   `foxd-<uid>` directory in the temp directory only if it is a real directory owned by you with
   mode 0700; otherwise the daemon is off and the CLI opens the store itself. Both ends check
   that the peer runs as the same user (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The daemon
-  reads at most 1 MiB per request, gives each request 5 seconds in total and serves at most 64
+  reads at most 1 MiB per request, gives clients 5 seconds to send a request and serves at most 64
   connections at once.
 - **Git runs without repo-configured helpers.** Every `git` call fox makes on its own (indexing,
   queries, `fox check` and the hooks' snapshots) sets `core.fsmonitor=false` and

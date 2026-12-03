@@ -40,7 +40,7 @@ pub fn read_text(root: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<
         f.read_exact(&mut head).ok()?;
         f.seek(SeekFrom::End(-(half as i64))).ok()?;
         let mut tail = Vec::with_capacity(half);
-        f.read_to_end(&mut tail).ok()?;
+        f.take(half as u64).read_to_end(&mut tail).ok()?;
         buf.extend_from_slice(&head);
         buf.extend_from_slice(b"\n...\n");
         buf.extend_from_slice(&tail);

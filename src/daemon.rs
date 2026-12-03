@@ -117,13 +117,14 @@ fn read_request(conn: &UnixStream) -> Option<Vec<u8>> {
         if n == 0 {
             return Some(buf);
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
-            buf.truncate(i);
-            return Some(buf);
-        }
-        if buf.len() > MAX_REQUEST {
+        let newline = chunk[..n].iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(n);
+        if buf.len() + len > MAX_REQUEST {
             return None;
+        }
+        buf.extend_from_slice(&chunk[..len]);
+        if newline.is_some() {
+            return Some(buf);
         }
     }
 }
@@ -340,6 +341,25 @@ mod tests {
     use super::{euid, socket_path_for};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn request_limit_applies_to_newline_terminated_requests() {
+        use super::{MAX_REQUEST, read_request};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        for (size, accepted) in [(MAX_REQUEST, true), (MAX_REQUEST + 1, false)] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let sender = std::thread::spawn(move || {
+                let mut request = vec![b'x'; size];
+                request.push(b'\n');
+                let _ = writer.write_all(&request);
+            });
+            assert_eq!(read_request(&reader).map(|line| line.len()), accepted.then_some(size));
+            drop(reader);
+            sender.join().unwrap();
+        }
+    }
 
     #[test]
     fn socket_path_fits_a_sockaddr_even_for_deep_homes() {
