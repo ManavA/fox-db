@@ -10,7 +10,7 @@ pub const USAGE: &str = "usage:
   fox --version
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
   fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
-  fox check [--project P] [--no-fresh]   certain callers of changed signatures the diff missed (exit 3)
+  fox check [--project P] [--no-fresh] [--json]   certain callers of changed signatures the diff missed (exit 3)
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
   fox watch [PATH]
   fox mcp
