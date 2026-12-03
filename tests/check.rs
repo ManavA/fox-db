@@ -564,8 +564,8 @@ fn head_index_is_reused_until_the_commit_or_indexed_sources_change() {
     fs::write(repo.path().join(".git/info/attributes"), "api.py filter=check-head\n").unwrap();
     git(repo.path(), &["config", "filter.check-head.smudge", "sed 's/def leaf/def twig/'"]);
     let after_filter = run(repo.path());
-    assert_ne!(fs::metadata(cache).unwrap().ino(), second_inode);
-    assert!(after_filter.missed.is_empty(), "{}", check::render(&after_filter));
+    assert_eq!(fs::metadata(cache).unwrap().ino(), second_inode);
+    assert_eq!(sites(&after_filter.missed), ["caller.py:4"]);
     fs::remove_file(cache).unwrap();
     assert_eq!(format!("{:?}", run(repo.path())), format!("{after_filter:?}"));
 
