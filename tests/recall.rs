@@ -159,11 +159,23 @@ fn incremental_ingest_equals_a_full_rebuild() {
         (meta, norm(recall(c, p, "cache key generation", 500)), norm(recall(c, p, "retry loop", 500)))
     };
 
+    let id = |c: &rusqlite::Connection| c.query_row("SELECT id FROM node WHERE kind = 'session'", [], |r| r.get::<_, i64>(0)).unwrap();
     let (_h1, mut c1, p1) = store(repo.path());
     write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER)]));
     sessions::ingest(&mut c1, Some(tx.path()), None).unwrap();
+    let first = id(&c1);
+    // A node added after the session: a deleted and re-inserted row would get a new rowid.
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "-proj/s-2.jsonl", &transcript(&cwd, &[("user", "Another question about the index")]));
+    sessions::ingest(&mut c1, Some(other.path()), None).unwrap();
     write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER), ("assistant", LATER)]));
     assert_eq!(sessions::ingest(&mut c1, Some(tx.path()), None).unwrap().sessions, 1);
+    assert_eq!(id(&c1), first, "a re-digested session keeps its x: handle");
+    let s2: i64 = c1.query_row("SELECT id FROM node WHERE path LIKE '%s-2.jsonl'", [], |r| r.get(0)).unwrap();
+    for t in ["fts_node", "fts_trigram"] {
+        c1.execute(&format!("DELETE FROM {t} WHERE rowid = ?1"), [s2]).unwrap();
+    }
+    c1.execute("DELETE FROM node WHERE id = ?1", [s2]).unwrap();
     let incremental = snapshot(&c1, &p1);
 
     let (_h2, mut c2, p2) = store(repo.path());
@@ -171,8 +183,10 @@ fn incremental_ingest_equals_a_full_rebuild() {
     assert_eq!(snapshot(&c2, &p2), incremental);
     assert!(incremental.1.contains("failure: Root cause") && incremental.2.contains("Decided to drop"), "{incremental:?}");
 
+    let before = id(&c2);
     c2.execute("UPDATE node SET meta = json_remove(meta, '$.v', '$.decisions') WHERE kind = 'session'", []).unwrap();
     assert_eq!(sessions::ingest(&mut c2, Some(tx.path()), None).unwrap().sessions, 1, "an old digest is digested again");
+    assert_eq!(id(&c2), before, "and keeps its x: handle");
     assert_eq!(snapshot(&c2, &p2), incremental);
     assert_eq!(sessions::ingest(&mut c2, Some(tx.path()), None).unwrap().sessions, 0);
 }
@@ -261,4 +275,130 @@ fn memory_note_rows_show_the_matching_line() {
     let ev = cited(&out);
     assert!(ev.contains(&(query::handle("file", file), "src/lib.rs:3".into())), "{out}");
     assert!(ev.iter().any(|(_, n)| n == "cache_key") && !ev.iter().any(|(_, n)| n.contains("gone")), "{out}");
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// A session whose cwd is a subdirectory of the repo maps to the repo's project; its paths are
+/// relative to that subdirectory, so they resolve below it, never to the root's file of the
+/// same relative path.
+#[test]
+fn subdirectory_session_paths_resolve_below_the_subdirectory() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = tempfile::tempdir().unwrap();
+    write(repo.path(), "src/index.ts", "export const root = 1;\n");
+    write(repo.path(), "web/src/index.ts", "export const web = 1;\nexport const header = 2;\n");
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "init"]);
+    let (_h, mut c, p) = store(repo.path());
+    let top = repo.path().canonicalize().unwrap().to_string_lossy().to_string();
+    let web = format!("Root cause: {top}/web/src/index.ts:2 dropped the header. The fix in src/index.ts:1 failed too.");
+    let root = format!("Root cause: the root {top}/src/index.ts:1 failed with the header too.");
+    let tx = tempfile::tempdir().unwrap();
+    write(tx.path(), "-proj/s-1.jsonl", &transcript(&format!("{top}/web"), &[("user", ASK), ("assistant", &web)]));
+    write(tx.path(), "-proj/s-2.jsonl", &transcript(&format!("{top}/web"), &[("user", ASK), ("assistant", &root)]));
+    sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
+    let out = recall(&c, &p, "header index failed", 2000);
+    let file = |path: &str| -> String {
+        let id: i64 = c.query_row("SELECT id FROM node WHERE kind = 'file' AND path = ?1", [path], |r| r.get(0)).unwrap();
+        query::handle("file", id)
+    };
+    let ev = cited(&out);
+    assert!(ev.contains(&(file("web/src/index.ts"), "web/src/index.ts:2".into())), "{out}");
+    assert!(ev.contains(&(file("web/src/index.ts"), "web/src/index.ts:1".into())), "a relative path is below the cwd: {out}");
+    assert!(ev.contains(&(file("src/index.ts"), "src/index.ts:1".into())), "{out}");
+    let root_cites = ev.iter().filter(|(h, _)| *h == file("src/index.ts")).count();
+    assert_eq!(root_cites, 1, "only the absolute root path names the root file: {out}");
+}
+
+/// A Codex rollout that logs a turn both as a legacy message and as an `item_completed` item
+/// counts it once.
+#[test]
+fn codex_turns_logged_twice_count_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, _p) = store(repo.path());
+    let cwd = repo.path().to_string_lossy().to_string();
+    let ev = |t: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp": "2026-11-02T09:00:01Z", "type": t, "payload": payload}).to_string()
+    };
+    let item = |t: &str, text: &str| {
+        ev("event_msg", serde_json::json!({"type": "item_completed", "item": {"type": t, "content": [{"type": "text", "text": text}]}}))
+    };
+    let ask = "Make the cache key stable";
+    let say = "We decided to hash the generation into `cache_key` instead of the mtime.";
+    let rollout = [
+        ev("session_meta", serde_json::json!({"id": "x-9", "cwd": cwd})),
+        ev("event_msg", serde_json::json!({"type": "user_message", "message": ask})),
+        item("UserMessage", ask),
+        item("AgentMessage", say),
+        ev("event_msg", serde_json::json!({"type": "agent_message", "message": say})),
+    ]
+    .join("\n");
+    let codex = tempfile::tempdir().unwrap();
+    write(codex.path(), "2026/11/02/rollout-2026-11-02T09-00-00-x-9.jsonl", &rollout);
+    sessions::ingest(&mut c, None, Some(codex.path())).unwrap();
+    let d = sessions::digest_by_key(&c, "codex", "x-9").unwrap();
+    assert!(d.contains("turns:1 "), "{d}");
+    assert_eq!(d.matches("We decided to hash").count(), 2, "one row and the last answer: {d}");
+}
+
+/// Backup and editor files (`src/lib.rs.bak`, `src/lib.rs~`) are not the file they extend, and
+/// proposals or rejected options are not decisions.
+#[test]
+fn near_miss_paths_and_hypotheticals_give_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let cwd = repo.path().to_string_lossy().to_string();
+    let text = "The stale copy src/lib.rs.bak failed to build. The editor left src/lib.rs~ and it failed too. \
+        The range `src/lib.rs:3–5` in the editor copy failed as well. \
+        If we switched to tantivy instead of FTS5 the index would shrink. We could use a trigram arm instead of the body arm. \
+        I suggest we never cache the brief. Decided to keep FTS5 as the default index.";
+    let tx = tempfile::tempdir().unwrap();
+    write(tx.path(), "-proj/s-1.jsonl", &transcript(&cwd, &[("user", ASK), ("assistant", text)]));
+    sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
+    let out = recall(&c, &p, "stale copy editor failed build", 2000);
+    assert!(out.contains("src/lib.rs.bak failed"), "{out}");
+    let file: i64 = c.query_row("SELECT id FROM node WHERE kind = 'file' AND path = 'src/lib.rs'", [], |r| r.get(0)).unwrap();
+    assert_eq!(cited(&out), vec![(query::handle("file", file), "src/lib.rs:3".to_string())], "only the line range names the file: {out}");
+    let d = sessions::digest_by_key(&c, "claude", "s-1").unwrap();
+    assert!(d.contains("decision: Decided to keep FTS5"), "{d}");
+    let rows: String = d.lines().filter(|l| !l.starts_with("last answer:")).collect();
+    assert!(!rows.contains("If we switched") && !rows.contains("We could use") && !rows.contains("I suggest"), "{d}");
+}
+
+/// Home paths in decision text are stored and shown as `~/...`.
+#[test]
+fn home_paths_are_shown_from_the_home_directory() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let cwd = repo.path().to_string_lossy().to_string();
+    let home = std::env::var("HOME").unwrap();
+    // Another user's home, spelled out at run time (tests/hygiene.rs scans the tracked tree).
+    let other = ["", "Users", "alex", ""].join("/");
+    let text = format!(
+        "Decided to keep the run log at {home}/logs/run.txt because it survives. \
+         Decided to read the notes at {other}notes/plan.md because they list the gates."
+    );
+    let tx = tempfile::tempdir().unwrap();
+    write(tx.path(), "-proj/s-1.jsonl", &transcript(&cwd, &[("user", ASK), ("assistant", &text)]));
+    sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
+    let out = recall(&c, &p, "run log notes gates survives", 2000);
+    let meta: String = c.query_row("SELECT json_extract(meta, '$.decisions') FROM node WHERE kind = 'session'", [], |r| r.get(0)).unwrap();
+    for s in [&out, &meta] {
+        assert!(s.contains("~/logs/run.txt") && s.contains("~/notes/plan.md"), "{s}");
+        assert!(!s.contains(&format!("{home}/")) && !s.contains(&other), "{s}");
+    }
 }

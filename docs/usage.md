@@ -639,8 +639,11 @@ x:2a session 2026-11-20 codex Fix the cache key  ~/.codex/sessions/2026/11/20/ro
 
 A cited path or backticked name gets a handle only when it resolves in the session's own project
 in the current index: a path to its file, a bare file name or a name to the one file or symbol
-that has it. Anything else stays plain text in the row. Line numbers are as the session wrote
-them. `fox_read x:<id>` lists all of a session's rows.
+that has it. A relative path is read from the session's working directory, and a path outside the
+session's checkout gets no handle. A name that is also a file's stem (a test target) gets none
+either. Anything else stays plain text in the row. Line numbers are as the session wrote them.
+Paths under a home directory are shown from `~/`. `fox_read x:<id>` lists all of a session's rows,
+and a session keeps its `x:` handle when its transcript is digested again.
 
 ## With headroom
 

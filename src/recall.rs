@@ -63,10 +63,14 @@ fn resolve(c: &Connection, pid: i64, cite: &str) -> Option<String> {
     if path.contains('/') || line.is_some() {
         return None;
     }
-    // A name that is also a file's stem (a test target, a module) may mean the file.
-    let stem = cite.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_") + ".%";
-    let mut q = c.prepare_cached("SELECT 1 FROM node WHERE project_id = ?1 AND kind = 'file' AND name LIKE ?2 ESCAPE '\\'").ok()?;
-    if q.exists(rusqlite::params![pid, stem]).ok()? {
+    // A name that is also a file's stem (a test target, a module) may mean the file: any file
+    // name from `<cite>.` up to `<cite>/` (the next byte), case-insensitively, on `node_name`.
+    let mut q = c
+        .prepare_cached(
+            "SELECT 1 FROM node WHERE name COLLATE NOCASE >= ?2 AND name COLLATE NOCASE < ?3 AND project_id = ?1 AND kind = 'file'",
+        )
+        .ok()?;
+    if q.exists(rusqlite::params![pid, format!("{cite}."), format!("{cite}/")]).ok()? {
         return None;
     }
     let (parent, name) = match cite.rsplit_once("::").or_else(|| cite.rsplit_once('.')) {
@@ -128,12 +132,13 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String], show_project: bool) -> Row
     let found = matching(rows_of(h), terms);
     let Some(best) = found.first() else { return Row { full: head, skeleton: render_skeleton(h, show_project), id: render_id(h) } };
     let pid = own_project(c, h.id);
+    let ev: Vec<String> = found.iter().take(FULL_ROWS).map(|d| evidence(c, pid, d)).collect();
     let mut full = head;
-    for d in found.iter().take(FULL_ROWS) {
-        full += &format!("\n  {}: {}{}", d.kind, clip(&d.text, FULL_TEXT), evidence(c, pid, d));
+    for (d, e) in found.iter().zip(&ev) {
+        full += &format!("\n  {}: {}{e}", d.kind, clip(&d.text, FULL_TEXT));
     }
-    let hd = render_id(h);
-    let hd = hd.split_once(' ').map(|x| x.0).unwrap_or(&hd);
-    let skeleton = format!("{hd} {}: {}{}", best.kind, clip(&best.text, SKELETON_TEXT), evidence(c, pid, best));
-    Row { full, skeleton, id: render_id(h) }
+    let id = render_id(h);
+    let hd = id.split_once(' ').map(|x| x.0).unwrap_or(&id);
+    let skeleton = format!("{hd} {}: {}{}", best.kind, clip(&best.text, SKELETON_TEXT), ev[0]);
+    Row { full, skeleton, id }
 }

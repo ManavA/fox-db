@@ -16,7 +16,7 @@ pub struct Located {
     /// "repo" | "dir" | "huge" (home or filesystem root: name-only, never parsed).
     pub kind: &'static str,
     key_by_checkout: bool,
-    linked_root: Option<PathBuf>,
+    pub(crate) linked_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
