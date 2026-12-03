@@ -98,7 +98,7 @@ can search the checked-out files. A separately registered worktree has its own
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh]
+fox check [--project P] [--no-fresh] [--strict]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
 fox mcp
@@ -426,7 +426,7 @@ To find or trace code, run `~/.foxdb/bin/fox` first, even when a grep looks quic
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh]` compares parsed signatures against HEAD, including
+`fox check [--project P] [--no-fresh] [--strict]` compares parsed signatures against HEAD, including
 signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
@@ -445,8 +445,11 @@ Callers resolved with certainty are the ones that block; callers resolved by a g
 same-name definitions get their own list and the existing `guess 1 of N` / `guess by name`
 wording. The exit code is 3 when a certain caller is missed, 0 when every one is in the diff
 (`fox check: ok; all 3 certain callers of the changed definitions are in the diff`), and 1 on an
-error. It reads the tree-sitter index only (no Swift index-store edges yet), runs in the
-checkout the project indexes. For a renamed or deleted definition, it checks HEAD for calls
+error. With `--strict`, an untouched guessed caller blocks too: the check exits 3, the list
+header reads `guessed callers not in the diff (blocking with --strict):`, and when no certain
+caller is missed the head line reads `fox check: strict; N guessed callers of the changed
+definitions are not in the diff`. The Stop gate never runs in strict mode. It reads the
+tree-sitter index only (no Swift index-store edges yet), runs in the checkout the project indexes. For a renamed or deleted definition, it checks HEAD for calls
 that still exist and lack a certain target in the working tree. That historical index is
 cached using the HEAD commit, eligible source contents and index version. Later checks can
 reuse the index when those inputs match. Python caller evidence from HEAD is checked against

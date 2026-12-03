@@ -688,3 +688,73 @@ fn historical_check_rejects_an_unindexed_typescript_resolution_candidate() {
     let report = run(repo.path());
     assert!(report.missed.is_empty(), "{}", check::render(&report));
 }
+
+fn fox_check(home: &Path, repo: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_fox"))
+        .arg("check")
+        .args(args)
+        .current_dir(repo)
+        .env("HOME", home)
+        .env("FOXDB_HOME", home)
+        .env("FOXDB_NO_DAEMON", "1")
+        .output()
+        .unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+const SQUARE_SIG: (&str, &str) =
+    ("pub fn area(&self, k: i32) -> i32 {\n        k\n", "pub fn area(&self, k: i64) -> i32 {\n        k as i32\n");
+
+#[test]
+fn strict_exits_3_when_only_a_guessed_caller_is_untouched() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let (code, text) = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = fox_check(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.starts_with("fox check: strict; 1 guessed callers of the changed definitions are not in the diff\n"), "{text}");
+    assert!(text.contains("guessed callers not in the diff (blocking with --strict):\n  src/shapes.rs:17 "), "{text}");
+}
+
+#[test]
+fn strict_passes_once_the_guessed_caller_is_in_the_diff() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    edit(repo.path(), "src/shapes.rs", "s.area(1)", "s.area(1) + 0");
+    let (code, text) = fox_check(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("guessed callers"), "{text}");
+}
+
+#[test]
+fn default_output_is_the_same_with_strict_support() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let out = check::render(&run(repo.path()));
+    assert!(out.starts_with("fox check: ok; the changed definitions have no certain callers\nchanged: "), "{out}");
+    assert!(out.contains("\nguessed callers not in the diff (not blocking; confirm the ones that matter):\n  src/shapes.rs:17 "), "{out}");
+    let (_home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i32, b: i32)");
+    assert!(
+        check::render(&run(repo.path())).starts_with("fox check: 3 of 3 certain callers of the changed definitions are not in the diff\n")
+    );
+    for call in ["compute(1)", "compute(2)", "compute(3)"] {
+        edit(repo.path(), "src/lib.rs", call, &call.replace(')', ", 0)"));
+    }
+    assert!(
+        check::render(&run(repo.path())).starts_with("fox check: ok; all 3 certain callers of the changed definitions are in the diff\n")
+    );
+}
+
+#[test]
+fn stop_hook_does_not_block_on_guessed_callers() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let on = config::parse("[hooks]\nstop_check = true\n");
+    assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
+}

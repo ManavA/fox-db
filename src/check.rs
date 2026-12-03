@@ -46,11 +46,13 @@ pub struct Report {
     pub certain: usize,
     pub missed: Vec<Site>,
     pub guesses: Vec<Site>,
+    /// `--strict`: an untouched guessed caller blocks too.
+    pub strict: bool,
 }
 
 impl Report {
     pub fn blocks(&self) -> bool {
-        !self.missed.is_empty()
+        !self.missed.is_empty() || self.strict && !self.guesses.is_empty()
     }
 }
 
@@ -714,6 +716,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         certain: sites.certain.len(),
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
+        strict: false,
     })
 }
 
@@ -735,6 +738,8 @@ fn rows(out: &mut String, v: &[Site], cap: usize) {
 pub fn render(r: &Report) -> String {
     let mut out = if r.changed.is_empty() {
         "fox check: ok; the diff changes no function signature\n".to_string()
+    } else if r.strict && r.missed.is_empty() && !r.guesses.is_empty() {
+        format!("fox check: strict; {} guessed callers of the changed definitions are not in the diff\n", r.guesses.len())
     } else if r.certain == 0 {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
@@ -746,14 +751,17 @@ pub fn render(r: &Report) -> String {
         out.push_str(&format!("changed: {}\n", r.changed.join(", ")));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
-    if !r.guesses.is_empty() {
+    if r.strict && !r.guesses.is_empty() {
+        out.push_str("guessed callers not in the diff (blocking with --strict):\n");
+        rows(&mut out, &r.guesses, MISSED_ROWS);
+    } else if !r.guesses.is_empty() {
         out.push_str("guessed callers not in the diff (not blocking; confirm the ones that matter):\n");
         rows(&mut out, &r.guesses, GUESS_ROWS);
     }
     out
 }
 
-/// `fox check [--project P] [--no-fresh]` (`--fresh`, the default, is accepted too).
+/// `fox check [--project P] [--no-fresh] [--strict]` (`--fresh`, the default, is accepted too).
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let mut c = crate::db::open_rw()?;
     let p = match a.opt.get("project") {
@@ -762,5 +770,7 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
             .ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
     };
     let at = if a.opt.contains_key("project") { p.root.clone() } else { cwd.to_path_buf() };
-    run(&mut c, &p, &at, !a.flags.contains("no-fresh"))
+    let mut r = run(&mut c, &p, &at, !a.flags.contains("no-fresh"))?;
+    r.strict = a.flags.contains("strict");
+    Ok(r)
 }

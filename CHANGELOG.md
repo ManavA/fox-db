@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `fox check --strict` exits 3 when a guessed caller of a changed definition is not in the diff and lists those callers as blocking. Default output and exit codes are unchanged.
+
 ## 0.3.0 (2026-11-30)
 
 ### Commands and integrations
