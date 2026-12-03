@@ -4222,3 +4222,61 @@ fn c_weak_import_is_not_a_certain_call() {
     let out = fox_code(&p, "target", "callers", 4000);
     assert_eq!(certain_calls(&out), 0, "{out}");
 }
+
+#[test]
+fn python_calls_from_function_bodies_to_later_definitions_are_certain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let forward = "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\nif __name__ == \"__main__\":\n    caller()\n";
+    let (_h, _r, p) = inline_project(&[("app.py", forward)]);
+    sure(&fox_code(&p, "target", "callers", 4000), "caller");
+
+    let unproven = [
+        "target()\n\n\ndef target():\n    return 1\n",
+        "class Box:\n    value = target()\n\n\ndef target():\n    return 1\n",
+        "def caller(value=target()):\n    return value\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ntarget = len\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ndef target():\n    return 2\n",
+        "def caller():\n    return target()\n\n\nglobals()['target'] = len\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return open()\n\n\ndef open():\n    return 1\n",
+        "def caller():\n    return _()\n\n\ndef _():\n    return 1\n",
+    ];
+    for source in unproven {
+        let (_h, _r, p) = inline_project(&[("app.py", source)]);
+        let name = if source.contains("def open") {
+            "open"
+        } else if source.contains("def _") {
+            "_"
+        } else {
+            "target"
+        };
+        let out = fox_code(&p, &c_sym_kind(&p, "app.py", name, "function"), "callers", 4000);
+        assert_eq!(certain_calls(&out), 0, "{source}\n{out}");
+    }
+}
+
+#[test]
+fn python_forward_calls_are_guesses_when_a_runner_can_seed_module_globals() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let app =
+        "def caller():\n    return target()\n\n\nprint(caller())\n\n\ndef target():\n    return 1\n\n\ndef later():\n    return target()\n";
+    let runner = "import runpy\n\nrunpy.run_path(\"app.py\", init_globals={\"target\": lambda: 2})\n";
+    let (_h, repo, p) = inline_project(&[("app.py", app), ("main.py", runner)]);
+    let callers = |p: &project::Project| fox_code(p, "target", "callers", 4000);
+    let seeded = callers(&p);
+    assert_eq!(certain_calls(&seeded), 1, "{seeded}");
+    assert!(seeded.lines().any(|l| l.contains(":13 later") && !l.contains("guess")), "{seeded}");
+
+    let mut c = db::open_rw().unwrap();
+    std::fs::remove_file(repo.path().join("main.py")).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(certain_calls(&callers(&p)), 2);
+
+    for runner in [runner, "from runpy import run_module as run\n\nrun(\"app\", {\"target\": len})\n"] {
+        std::fs::write(repo.path().join("main.py"), runner).unwrap();
+        inventory::index_project(&mut c, &p).unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        let out = callers(&p);
+        assert_eq!(certain_calls(&out), 1, "{runner}\n{out}");
+    }
+}

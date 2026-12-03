@@ -7,11 +7,15 @@ use std::path::Path;
 use tree_sitter::Node;
 
 pub(super) const LOCAL: &str = "py:local-def";
+/// A call that precedes its module-level def in the source.
+pub(super) const LOCAL_LATER: &str = "py:local-def:later";
 pub(super) const IMPORT: &str = "py:from:";
 pub(super) const UNKNOWN_WRITE: &str = "*";
+/// A runner can start a module with names already in its globals, which a call can reach before the def runs.
+pub(super) const SEEDED_GLOBALS: &str = "+";
 
 pub(crate) fn is_proof(via: &str) -> bool {
-    via == LOCAL || via.starts_with(IMPORT)
+    via == LOCAL || via == LOCAL_LATER || via.starts_with(IMPORT)
 }
 
 fn exists_or_unknown(path: &Path) -> bool {
@@ -66,7 +70,7 @@ pub(crate) fn unshadowed(root: &Path, caller: &str, via: &str, target: &str, nam
         if alternate_module(&stem, &target) || alternate_module(&package, &target) {
             return false;
         }
-    } else if via != LOCAL || target != root.join(caller) {
+    } else if !matches!(via, LOCAL | LOCAL_LATER) || target != root.join(caller) {
         return false;
     }
     if target.file_name().is_some_and(|file| file == "__init__.py")
@@ -89,6 +93,19 @@ pub(super) fn runtime_module(name: &str) -> bool {
     MODULES.split_whitespace().any(|module| module == name)
 }
 
+// Before a module-level def runs, a lookup of its name falls through to builtins. Capitalized
+// and underscore names cover the exception classes, constants and names gettext installs.
+fn builtin_fallback(name: &str) -> bool {
+    const BUILTINS: &str = "abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr
+        classmethod compile complex copyright credits delattr dict dir divmod display enumerate eval exec
+        exit filter float format frozenset get_ipython getattr gettext globals hasattr hash help hex id
+        input int isinstance issubclass iter len license list locals map max memoryview min next ngettext
+        npgettext object oct open ord pgettext pow print property quit range repr reversed round set
+        setattr slice sorted staticmethod str sum super tuple type vars zip";
+    name.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()) || BUILTINS.split_whitespace().any(|builtin| builtin == name)
+}
+
+#[derive(Clone, Copy)]
 enum Binding<'a> {
     Def,
     Import(&'a str),
@@ -252,6 +269,9 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 | "monkeypatch" | "patch" | "reload" => {
                     writes.insert(UNKNOWN_WRITE.to_string());
                 }
+                "runpy" | "run_path" | "run_module" | "_run_code" | "_run_module_code" => {
+                    writes.insert(SEEDED_GLOBALS.to_string());
+                }
                 "modules" | "path" | "meta_path" | "path_hooks" | "path_importer_cache"
                     if ancestors.iter().rev().any(|n| {
                         n.kind() == "import_from_statement"
@@ -281,7 +301,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                     let written = if name == "__class__" { UNKNOWN_WRITE } else { name };
                     writes.insert(written.to_string());
                 }
-            } else if let Some(&(binding, end, _)) = bindings.get(name)
+            } else if let Some(&(binding, end, kind)) = bindings.get(name)
                 && node.start_byte() != binding
                 && !(parent.kind() == "dotted_name"
                     && ancestors
@@ -293,6 +313,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 if bare_call(node, parent) {
                     let mut class_namespace = false;
                     let mut recursive = false;
+                    let mut deferred = false;
                     for scope in ancestors.windows(2).rev() {
                         let [owner, inside] = scope else { continue };
                         if owner.kind() == "class_definition" {
@@ -302,11 +323,14 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                         if owner.kind() == "function_definition" && field(*owner, "body", *inside) {
                             recursive =
                                 owner.end_byte() == end && owner.child_by_field_name("name").is_some_and(|n| n.start_byte() == binding);
+                            deferred = true;
                             break;
                         }
                     }
-                    if !class_namespace && (node.start_byte() >= end || recursive) {
-                        calls.insert(node.start_byte(), scope);
+                    // A body that runs before a later def either raises NameError or reaches a builtin.
+                    let forward = deferred && matches!(kind, Binding::Def) && !builtin_fallback(name);
+                    if !class_namespace && (node.start_byte() >= end || recursive || forward) {
+                        calls.insert(node.start_byte(), (scope, node.start_byte() < binding));
                     }
                 } else {
                     let owner = if opens_scope(parent.kind()) && field(parent, "name", node) {
@@ -353,13 +377,14 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
         }
     }
     for call in refs {
-        let Some(mut scope) = calls.get(&call.pos).copied().filter(|_| call.kind == "call" && !call.recv) else { continue };
+        let Some((mut scope, later)) = calls.get(&call.pos).copied().filter(|_| call.kind == "call" && !call.recv) else { continue };
         let name = call.name.as_str();
         while scope != 0 && !scopes[scope].blocked.contains(name) {
             scope = scopes[scope].parent;
         }
         if scope == 0 && !scopes[0].blocked.contains(name) {
             call.via = Some(match bindings[name].2 {
+                Binding::Def if later => LOCAL_LATER.to_string(),
                 Binding::Def => LOCAL.to_string(),
                 Binding::Import(module) => format!("{IMPORT}{module}"),
             });
