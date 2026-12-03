@@ -24,17 +24,30 @@ use crate::{cli, db};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Longest request line the daemon reads.
+pub const MAX_REQUEST: usize = 1 << 20;
+/// Connections served at once; more are closed unanswered and their clients go direct.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Time a client has to send its whole request line.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 /// `$FOXDB_HOME/foxd.sock`, or, when that path is too long for a unix socket address (108
-/// bytes), a per-home name in `$XDG_RUNTIME_DIR` (else `/tmp`).
+/// bytes), a per-home name in `$XDG_RUNTIME_DIR` or a `foxd-<uid>` directory in the temp dir,
+/// used only while it is ours with mode 0700. With neither, an empty path: no daemon, the CLI
+/// opens the store itself.
 pub fn socket_path() -> PathBuf {
-    let home = db::home();
+    socket_path_for(&db::home(), std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from), &std::env::temp_dir())
+}
+
+fn socket_path_for(home: &Path, runtime: Option<PathBuf>, temp: &Path) -> PathBuf {
     let p = home.join("foxd.sock");
     if p.as_os_str().len() < 100 {
         return p;
@@ -44,12 +57,82 @@ pub fn socket_path() -> PathBuf {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join(format!("foxd-{h:016x}.sock"))
+    let name = format!("foxd-{h:016x}.sock");
+    if let Some(d) = runtime.filter(|d| private_dir(d)) {
+        return d.join(name);
+    }
+    let dir = temp.join(format!("foxd-{}", euid()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    }
+    if private_dir(&dir) { dir.join(name) } else { PathBuf::new() }
+}
+
+fn euid() -> u32 {
+    // geteuid cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// A real directory (not a link) owned by this user that no one else can enter.
+fn private_dir(d: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    d.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == euid() && m.mode() & 0o077 == 0)
+}
+
+/// The user id of the process at the other end of `s`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // The buffer and its length describe `cred`, which outlives the call.
+    let r =
+        unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    (r == 0).then_some(cred.uid)
+}
+
+/// The user id of the process at the other end of `s`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // Both out-pointers are valid locals.
+    let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
+    (r == 0).then_some(uid)
+}
+
+/// True when the other end of `s` runs as this user.
+pub fn same_user(s: &UnixStream) -> bool {
+    peer_uid(s) == Some(euid())
+}
+
+/// One request line, read within [`REQUEST_DEADLINE`] in total and at most [`MAX_REQUEST`] bytes.
+fn read_request(conn: &UnixStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        conn.set_read_timeout(Some(left)).ok()?;
+        let n = (&*conn).read(&mut chunk).ok()?;
+        if n == 0 {
+            return Some(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            buf.truncate(i);
+            return Some(buf);
+        }
+        if buf.len() > MAX_REQUEST {
+            return None;
+        }
+    }
 }
 
 fn roundtrip(req: &Value, timeout: Duration) -> Option<Value> {
     let mut s = UnixStream::connect(socket_path()).ok()?;
+    if !same_user(&s) {
+        return None;
+    }
     s.set_read_timeout(Some(timeout)).ok()?;
     s.set_write_timeout(Some(timeout)).ok()?;
     writeln!(s, "{req}").ok()?;
@@ -192,7 +275,11 @@ pub fn serve() -> Result<()> {
         let _ = std::fs::remove_file(&path);
     }
     std::fs::create_dir_all(db::home())?;
-    let listener = UnixListener::bind(&path)?;
+    // The socket is private from the moment it exists, not only after the chmod below.
+    let old = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(&path);
+    unsafe { libc::umask(old) };
+    let listener = bound?;
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -200,6 +287,7 @@ pub fn serve() -> Result<()> {
     let state = Mutex::new(State { ro: None, rw: None, warm: Warm::default() });
     let stop = AtomicBool::new(false);
     let last = AtomicI64::new(db::now());
+    let live = AtomicUsize::new(0);
     std::thread::scope(|s| {
         {
             let (stop, last) = (&stop, &last);
@@ -210,14 +298,24 @@ pub fn serve() -> Result<()> {
                 break;
             }
             let Ok(mut conn) = conn else { continue };
-            let (state, stop, path, last) = (&state, &stop, &path, &last);
+            if !same_user(&conn) {
+                continue;
+            }
+            if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                live.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            let (state, stop, path, last, live) = (&state, &stop, &path, &last, &live);
             s.spawn(move || {
-                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut line = String::new();
-                if BufReader::new(&conn).read_line(&mut line).is_err() {
-                    return;
+                struct Slot<'a>(&'a AtomicUsize);
+                impl Drop for Slot<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
-                let Ok(req) = serde_json::from_str::<Value>(&line) else { return };
+                let _slot = Slot(live);
+                let Some(line) = read_request(&conn) else { return };
+                let Ok(req) = serde_json::from_slice::<Value>(&line) else { return };
                 last.store(db::now(), Ordering::SeqCst);
                 let reply = if req["ping"] == true {
                     json!({"pong": true, "pid": std::process::id()})
@@ -239,14 +337,59 @@ pub fn serve() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{euid, socket_path_for};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
     #[test]
     fn socket_path_fits_a_sockaddr_even_for_deep_homes() {
-        let deep = format!("/tmp/{}", "d".repeat(150));
-        // SAFETY: single-threaded unit test; restores nothing because nothing else reads it here.
-        unsafe { std::env::set_var("FOXDB_HOME", &deep) };
-        let p = super::socket_path();
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = PathBuf::from(format!("/tmp/{}", "d".repeat(150)));
+        let p = socket_path_for(&deep, None, tmp.path());
         assert!(p.as_os_str().len() < 108, "{}", p.display());
-        unsafe { std::env::set_var("FOXDB_HOME", "/tmp/fx") };
-        assert_eq!(super::socket_path(), std::path::PathBuf::from("/tmp/fx/foxd.sock"));
+        assert_eq!(socket_path_for(Path::new("/tmp/fx"), None, tmp.path()), PathBuf::from("/tmp/fx/foxd.sock"));
+    }
+
+    #[test]
+    fn fallback_socket_dir_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = PathBuf::from(format!("/tmp/{}", "d".repeat(150)));
+        let p = socket_path_for(&deep, None, tmp.path());
+        let dir = p.parent().unwrap();
+        assert_eq!(dir, tmp.path().join(format!("foxd-{}", euid())));
+        let m = dir.symlink_metadata().unwrap();
+        assert!(m.is_dir() && m.uid() == euid() && m.mode() & 0o777 == 0o700, "{:o}", m.mode());
+        let runtime = tmp.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(socket_path_for(&deep, Some(runtime.clone()), tmp.path()).parent(), Some(runtime.as_path()));
+    }
+
+    #[test]
+    fn fallback_refuses_foreign_or_open_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = PathBuf::from(format!("/tmp/{}", "d".repeat(150)));
+        let dir = tmp.path().join(format!("foxd-{}", euid()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(socket_path_for(&deep, None, tmp.path()), PathBuf::new());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        assert_eq!(socket_path_for(&deep, None, tmp.path()), PathBuf::new());
+        let open_runtime = tmp.path().join("run");
+        std::fs::create_dir(&open_runtime).unwrap();
+        std::fs::set_permissions(&open_runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(socket_path_for(&deep, Some(open_runtime.clone()), tmp.path()).parent(), Some(open_runtime.as_path()));
+    }
+
+    #[test]
+    fn this_process_is_its_own_peer() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(super::peer_uid(&a), Some(euid()));
+        assert!(super::same_user(&b));
     }
 }
