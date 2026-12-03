@@ -43,17 +43,28 @@ def env_for(home):
     return e
 
 
-def parse_time_v(text):
-    """Wall seconds and peak RSS in KiB from `/usr/bin/time -v` output."""
-    wall = rss = None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("Elapsed (wall clock) time"):
-            parts = [float(x) for x in line.rsplit(" ", 1)[1].split(":")]
-            wall = sum(v * 60 ** (len(parts) - 1 - i) for i, v in enumerate(parts))
-        elif line.startswith("Maximum resident set size (kbytes):"):
-            rss = int(line.rsplit(" ", 1)[1])
-    return wall, rss
+def run_measured(cmd, env, cwd=None):
+    """Run `cmd`; return (exit code, stdout, stderr, wall seconds, peak RSS KiB) from wait4's rusage."""
+    t0 = time.monotonic()
+    p = _Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = p.communicate()
+    wall = time.monotonic() - t0
+    return p.returncode, out, err, wall, p.rusage_maxrss
+
+
+class _Popen(subprocess.Popen):
+    """Popen that keeps the child's peak RSS (KiB) from wait4."""
+
+    rusage_maxrss = None
+
+    def _try_wait(self, wait_flags):
+        try:
+            pid, sts, ru = os.wait4(self.pid, wait_flags)
+        except ChildProcessError:
+            return (self.pid, 0)
+        if pid:
+            self.rusage_maxrss = ru.ru_maxrss
+        return (pid, sts)
 
 
 DURATION = re.compile(r"^(.*?) ([0-9.]+)(ns|µs|us|ms|s)$")
@@ -140,25 +151,22 @@ def cmd_index(a):
     env = env_for(a.home)
     if a.trace:
         env["FOXDB_TRACE"] = "1"
-    cmd = ["/usr/bin/time", "-v", str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"]
+    cmd = [str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"]
     load0 = Path("/proc/loadavg").read_text().split()[0]
-    t0 = time.monotonic()
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    elapsed = time.monotonic() - t0
-    wall, rss = parse_time_v(r.stderr)
+    code, out, err, wall, rss = run_measured(cmd, env)
     fh = Path(env["FOXDB_HOME"])
     store = sum(p.stat().st_size for p in fh.glob("fox.db*") if p.is_file())
     du = sum(p.stat().st_size for p in fh.rglob("*") if p.is_file())
     rec = {
-        "wall_s": wall or elapsed, "peak_rss_kib": rss, "store_bytes": store, "home_bytes": du,
+        "wall_s": round(wall, 3), "peak_rss_kib": rss, "store_bytes": store, "home_bytes": du,
         "load_before": float(load0), "load_after": float(Path("/proc/loadavg").read_text().split()[0]),
-        "summary": r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "", "exit": r.returncode,
-        "stages": parse_trace(r.stderr) if a.trace else [],
+        "summary": out.strip().splitlines()[-1] if out.strip() else "", "exit": code,
+        "stages": parse_trace(err) if a.trace else [],
     }
     if a.trace:
-        Path(a.trace).write_text(r.stderr)
+        Path(a.trace).write_text(err)
     print(json.dumps(rec))
-    return 0 if r.returncode == 0 else 1
+    return 0 if code == 0 else 1
 
 
 def cmd_queries(a):

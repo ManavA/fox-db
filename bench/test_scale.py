@@ -1,21 +1,18 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from scale import diff_dirs, edit_plan, parse_time_v, parse_trace, percentiles, probe
-
-TIME_V = """\tCommand being timed: "fox index linux"
-\tElapsed (wall clock) time (h:mm:ss or m:ss): {wall}
-\tMaximum resident set size (kbytes): 4194304
-"""
+from scale import diff_dirs, edit_plan, parse_trace, percentiles, probe, run_measured
 
 
 class ScaleTests(unittest.TestCase):
-    def test_time_v_parse_reads_wall_and_peak_rss(self):
-        self.assertEqual(parse_time_v(TIME_V.format(wall="1:02:03")), (3723.0, 4194304))
-        wall, rss = parse_time_v(TIME_V.format(wall="4:05.50"))
-        self.assertAlmostEqual(wall, 245.5)
-        self.assertEqual(rss, 4194304)
+    def test_run_measured_reads_wall_and_peak_rss_of_the_child(self):
+        grow = "b = bytearray(64 << 20); b[::4096] = b'x' * len(b[::4096]); print('ok')"
+        code, out, _, wall, rss = run_measured([sys.executable, "-c", grow], None)
+        self.assertEqual((code, out), (0, "ok\n"))
+        self.assertGreater(rss, 64 << 10)
+        self.assertGreater(wall, 0)
 
     def test_percentiles_use_per_query_medians(self):
         runs = [[i, i, 1000] for i in range(1, 21)]
