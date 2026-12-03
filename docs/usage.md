@@ -101,7 +101,7 @@ can search the checked-out files. A separately registered worktree has its own
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh]
+fox check [--project P] [--no-fresh] [--json]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
 fox mcp
@@ -430,7 +430,7 @@ To find or trace code, run `~/.foxdb/bin/fox` first, even when a grep looks quic
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh]` compares parsed signatures against HEAD, including
+`fox check [--project P] [--no-fresh] [--json]` compares parsed signatures against HEAD, including
 signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
@@ -439,10 +439,10 @@ enclosing function, or its own line at file top level.
 ```
 $ fox check
 fox check: 1 of 3 certain callers of the changed definitions are not in the diff
-changed: compute src/lib.rs:1
-  src/lib.rs:14 third c:10 calls compute
+changed: compute src/lib.rs:1, Square.area src/shapes.rs:5
+  src/lib.rs:14 third c:18 calls compute
 guessed callers not in the diff (not blocking; confirm the ones that matter):
-  src/shapes.rs:17 total c:13 calls area guess 1 of 2
+  src/shapes.rs:17 total c:1d calls area guess 1 of 2
 ```
 
 Callers resolved with certainty are the ones that block; callers resolved by a guess between
@@ -456,6 +456,60 @@ cached using the HEAD commit, eligible source contents and index version. Later 
 reuse the index when those inputs match. Python caller evidence from HEAD is checked against
 the working tree before it can block. With `--no-fresh`, stale
 caller rows are used only when their indexed source can be checked against the working tree or HEAD.
+
+### Check JSON
+
+`fox check --json` writes one JSON object and a newline to stdout, with the same exit codes.
+On an error it prints the message to stderr and no JSON. For the edit above:
+
+```json
+{
+  "version": 1,
+  "changed": [
+    {"name": "compute", "path": "src/lib.rs", "line": 1},
+    {"name": "Square.area", "path": "src/shapes.rs", "line": 5}
+  ],
+  "certain_callers": 3,
+  "untouched": [
+    {"path": "src/lib.rs", "line": 14, "caller": "third", "handle": "c:18", "targets": ["compute"], "certainty": "certain"}
+  ],
+  "guessed": [
+    {"path": "src/shapes.rs", "line": 17, "caller": "total", "handle": "c:1d", "targets": ["area"], "certainty": "guessed", "candidates": 2}
+  ],
+  "coverage": {
+    "complete": false,
+    "notes": [
+      "1 guessed caller is neither a proven caller nor a proven non-caller.",
+      "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+      "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it"
+    ]
+  },
+  "stale": false
+}
+```
+
+- `changed` lists the definitions whose signature changed, then those the diff removed or
+  renamed (a rename lists the new name and the old one). Lines are one-based.
+- `certain_callers` counts the certain call sites of the changed definitions, touched or not.
+- `untouched` lists every certain call site the diff leaves alone; it is non-empty exactly when
+  the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
+  has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
+  name. Certain rows omit the `candidates` key.
+- `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
+  definition that only the HEAD index holds, `caller` is set and `handle` is null. `targets`
+  names the changed definitions the site uses. Paths are stored strings, so any filename
+  survives.
+- `coverage.complete` is true only when no known limit applies and, for each changed
+  definition, the `fox code --rel callers` accounting proves every line naming it is accounted
+  for and the check read each of its call sites. `notes` give that accounting and each limit
+  that applies: guessed callers, renamed or deleted definitions (checked against HEAD, so new
+  calls to the old name are not listed), changed files that were not compared, definitions
+  without a parsed signature, changed files with more than one callable of the same name
+  (overloads are matched by name, so a changed or removed overload can go unlisted), changed
+  definitions with no indexed symbol, and Swift definitions (Swift index-store edges are not
+  used).
+- `stale` is true when indexed source used for the answer is out of date, for example
+  `--no-fresh` with changed files the index has not seen. A stale answer is never complete.
 
 The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.md step 6) runs
 the same check from `fox hook stop` and `fox hook subagent-stop`, and blocks the stop once with

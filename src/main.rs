@@ -301,7 +301,17 @@ fn main() -> ExitCode {
     if verb.first() == Some(&"check") {
         return match foxdb::check::cli(&a, &cwd()) {
             Ok(r) => {
-                print!("{}", foxdb::check::render(&r));
+                if a.flags.contains("json") {
+                    match foxdb::check::render_json(&r) {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("fox: {e:#}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    print!("{}", foxdb::check::render(&r));
+                }
                 if r.blocks() { ExitCode::from(3) } else { ExitCode::SUCCESS }
             }
             Err(e) => {
