@@ -1,9 +1,11 @@
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from scale import diff_dirs, edit_plan, masked, parse_trace, percentiles, probe, run_measured
+import scale
+from scale import build_queries, diff_dirs, edit_plan, masked, mem_available_kib, parse_trace, percentiles, probe, run_measured
 
 
 class ScaleTests(unittest.TestCase):
@@ -48,6 +50,32 @@ class ScaleTests(unittest.TestCase):
             parse_trace(text),
             [("ts parse", 2.5), ("resolve: refs loaded", 0.5), ("ts parse+store", 7.5), ("resolve: scored", 1.0), ("total: node insert", 3.0)],
         )
+
+    def test_every_usage_line_in_the_docstring_parses(self):
+        lines = [l.strip() for l in scale.__doc__.splitlines() if l.strip().startswith("scale.py ")]
+        self.assertEqual({l.split()[1] for l in lines}, {"index", "queries", "latency", "edits", "dump", "diff"})
+        for line in lines:
+            argv = re.sub(r"\[[^]]*\]", "", line).split()[1:]
+            scale.parser().parse_args(argv)
+            for opt in re.findall(r"\[([^]]*)\]", line):
+                scale.parser().parse_args(argv + opt.replace("...", "").split())
+
+    def test_mem_available_reads_meminfo(self):
+        text = "MemTotal:       131072000 kB\nMemFree:         2000000 kB\nMemAvailable:   48000000 kB\n"
+        self.assertEqual(mem_available_kib(text), 48000000)
+        self.assertIsNone(mem_available_kib("MemTotal: 1 kB\n"))
+
+    def test_query_set_has_per_kind_queries_of_each_kind(self):
+        names = [f"symbol_name_{i:04}" for i in range(400)]
+        deg = [(f"hub_{i:04}", 1000 - i) for i in range(300)]
+        paths = [f"src/d{i % 7}/file_{i:03}.rs" for i in range(120)]
+        for per_kind in (50, 70):
+            qs = build_queries(names, deg, paths, 7, per_kind)
+            self.assertEqual(qs, build_queries(names, deg, paths, 7, per_kind))
+            for cat in ("find", "callers", "impact"):
+                self.assertEqual(sum(q["cat"] == cat for q in qs), per_kind)
+            for cat in ("callers", "impact"):
+                self.assertEqual(sum(q["cat"] == cat and q["q"] < "hub_0100" for q in qs), per_kind // 5)
 
 
 if __name__ == "__main__":

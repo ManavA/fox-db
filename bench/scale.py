@@ -5,11 +5,11 @@ incremental saves, and byte-level output dumps to prove a change leaves every an
 Every fox run gets an isolated HOME and FOXDB_HOME and `--no-global`. Stdlib only.
 
   scale.py index    --bin B --repo R --home H [--trace OUT]
-  scale.py queries  --db H/fox.db --root R --out bench/queries/scale-NAME.toml [--seed 7]
+  scale.py queries  --db H/fh/fox.db --name NAME --out bench/queries/scale-NAME.toml [--seed 7] [--per-kind 50]
   scale.py latency  --bin B --repo R --home H --queries Q [--warm] [--runs 5]
   scale.py edits    --bin B --repo R --home H --ext .c --n 1 [--rounds 5]
   scale.py dump     --bin B --repo R --home H --queries Q --out DIR
-  scale.py diff     A B [--mask NAME ...]
+  scale.py diff     A B [--mask time-capped-scan ...]
 """
 
 import argparse
@@ -81,7 +81,9 @@ UNIT = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
 def parse_trace(text):
     """Stage seconds from FOXDB_TRACE lines. Stamps in one group are cumulative from the group's
-    start, so a stage is its stamp minus the previous one; `total:` lines are already totals."""
+    start, so a stage is its stamp minus the previous one; `total:` lines are already totals.
+    So `ts parse+store` comes out as the time after `ts parse`: the store loop, the words write and
+    the bulk index build, without parsing."""
     out, last = [], {}
     for line in text.splitlines():
         m = DURATION.match(line.strip())
@@ -95,6 +97,11 @@ def parse_trace(text):
         out.append((name, secs - last.get(group, 0.0)))
         last[group] = secs
     return out
+
+
+def mem_available_kib(meminfo):
+    m = re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M)
+    return int(m.group(1)) if m else None
 
 
 def percentiles(per_query_runs):
@@ -162,13 +169,14 @@ def cmd_index(a):
         env["FOXDB_TRACE"] = "1"
     cmd = [str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"]
     load0 = Path("/proc/loadavg").read_text().split()[0]
+    avail0 = mem_available_kib(Path("/proc/meminfo").read_text())
     code, out, err, wall, rss = run_measured(cmd, env, err_path=a.trace)
     fh = Path(env["FOXDB_HOME"])
     store = sum(p.stat().st_size for p in fh.glob("fox.db*") if p.is_file())
     du = sum(p.stat().st_size for p in fh.rglob("*") if p.is_file())
     rec = {
         "wall_s": round(wall, 3), "peak_rss_kib": rss, "store_bytes": store, "home_bytes": du,
-        "load_before": float(load0), "load_after": float(Path("/proc/loadavg").read_text().split()[0]),
+        "load_before": float(load0), "mem_available_kib_before": avail0, "load_after": float(Path("/proc/loadavg").read_text().split()[0]),
         "summary": out.strip().splitlines()[-1] if out.strip() else "", "exit": code,
         "stages": parse_trace(err) if a.trace else [],
     }
@@ -176,35 +184,46 @@ def cmd_index(a):
     return 0 if code == 0 else 1
 
 
+def build_queries(names, deg, paths, seed, per_kind=50):
+    """`per_kind` find, callers and impact queries. At 50 per kind: 20 names, 10 word pairs, 10
+    prefixes and 10 file names; callers and impact take a fifth from the top-100 hubs and spread the
+    rest over the in-degree ranks."""
+    rng = random.Random(seed)
+    n_hub = per_kind // 5
+    n_word = n_pre = n_file = per_kind // 5
+    n_name = per_kind - n_word - n_pre - n_file
+
+    def graph_set(seed_off):
+        r = random.Random(seed + seed_off)
+        hubs = r.sample(deg[:100], n_hub)
+        rest = deg[100:]
+        n_spread = per_kind - n_hub
+        step = max(1, len(rest) // n_spread)
+        spread = [rest[min(len(rest) - 1, i * step + r.randrange(step))] for i in range(n_spread)]
+        return [n for n, _ in hubs + spread]
+
+    qs = [{"cat": "find", "q": n} for n in rng.sample(names, n_name)]
+    for n in rng.sample(names, n_word):
+        words = re.findall(r"[a-z]{3,}", re.sub(r"([a-z])([A-Z])", r"\1 \2", n).lower())
+        qs.append({"cat": "find", "q": " ".join(words[:2]) or n})
+    for n in rng.sample(names, n_pre):
+        qs.append({"cat": "find", "q": n[: max(4, len(n) // 2)]})
+    for p in rng.sample(paths, n_file):
+        qs.append({"cat": "find", "q": p.rsplit("/", 1)[-1]})
+    qs += [{"cat": "callers", "q": n} for n in graph_set(1)]
+    qs += [{"cat": "impact", "q": n} for n in graph_set(2)]
+    return qs
+
+
 def cmd_queries(a):
     c = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
-    rng = random.Random(a.seed)
     names = [r[0] for r in c.execute(
         "SELECT name FROM node WHERE kind='symbol' AND source='treesitter' AND length(name) >= 4 ORDER BY id")]
     deg = c.execute(
         "SELECT n.name, COUNT(*) FROM edge e JOIN node n ON n.id = e.dst WHERE e.source='treesitter' "
         "AND n.kind='symbol' GROUP BY n.name ORDER BY 2 DESC, 1").fetchall()
     paths = [r[0] for r in c.execute("SELECT path FROM ts_file ORDER BY path")]
-    # Callers and impact: a fifth from the top-100 hubs, the rest spread over the in-degree ranks.
-    def graph_set(seed_off):
-        r = random.Random(a.seed + seed_off)
-        hubs = r.sample(deg[:100], 10)
-        rest = deg[100:]
-        step = max(1, len(rest) // 40)
-        spread = [rest[min(len(rest) - 1, i * step + r.randrange(step))] for i in range(40)]
-        return [n for n, _ in hubs + spread]
-    qs = []
-    for n in rng.sample(names, 20):
-        qs.append({"cat": "find", "q": n})
-    for n in rng.sample(names, 10):
-        words = re.findall(r"[a-z]{3,}", re.sub(r"([a-z])([A-Z])", r"\1 \2", n).lower())
-        qs.append({"cat": "find", "q": " ".join(words[:2]) or n})
-    for n in rng.sample(names, 10):
-        qs.append({"cat": "find", "q": n[: max(4, len(n) // 2)]})
-    for p in rng.sample(paths, 10):
-        qs.append({"cat": "find", "q": p.rsplit("/", 1)[-1]})
-    qs += [{"cat": "callers", "q": n} for n in graph_set(1)]
-    qs += [{"cat": "impact", "q": n} for n in graph_set(2)]
+    qs = build_queries(names, deg, paths, a.seed, a.per_kind)
     lines = [f"# Scale pass query set: built by bench/scale.py queries --seed {a.seed}.", f"name = {json.dumps(a.name)}", ""]
     for q in qs:
         lines += ["[[q]]", f"cat = {json.dumps(q['cat'])}", f"q = {json.dumps(q['q'])}"]
@@ -344,7 +363,7 @@ def cmd_diff(a):
     return 0
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("index")
@@ -353,6 +372,7 @@ def main():
     s = sub.add_parser("queries")
     s.add_argument("--db", required=True); s.add_argument("--name", required=True); s.add_argument("--out", required=True)
     s.add_argument("--seed", type=int, default=7)
+    s.add_argument("--per-kind", type=int, default=50, help="queries of each kind; 70 gives the 210 an equality check needs")
     s = sub.add_parser("latency")
     s.add_argument("--bin", required=True); s.add_argument("--repo", required=True); s.add_argument("--home", required=True)
     s.add_argument("--queries", required=True); s.add_argument("--warm", action="store_true"); s.add_argument("--runs", type=int, default=5)
@@ -365,7 +385,11 @@ def main():
     s.add_argument("--queries", required=True); s.add_argument("--out", required=True); s.add_argument("--queries-only", action="store_true")
     s = sub.add_parser("diff")
     s.add_argument("a"); s.add_argument("b"); s.add_argument("--mask", action="append", default=[], choices=sorted(MASKS))
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = parser().parse_args()
     return {"index": cmd_index, "queries": cmd_queries, "latency": cmd_latency, "edits": cmd_edits,
             "dump": cmd_dump, "diff": cmd_diff}[a.cmd](a) or 0
 
