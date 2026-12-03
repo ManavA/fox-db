@@ -285,7 +285,7 @@ fn removing_a_documented_helper_reports_its_remaining_caller() {
     edit(repo.path(), "src/lib.rs", "double(2)", "2 * 2");
     let report = run(repo.path());
     assert_eq!(sites(&report.missed), ["src/lib.rs:2"], "{}", check::render(&report));
-    assert_eq!(report.missed[0].target, "double");
+    assert_eq!(report.missed[0].targets, ["double"]);
 }
 
 #[test]
@@ -687,4 +687,408 @@ fn historical_check_rejects_an_unindexed_typescript_resolution_candidate() {
     fs::remove_file(repo.path().join("impl.js")).unwrap();
     let report = run(repo.path());
     assert!(report.missed.is_empty(), "{}", check::render(&report));
+}
+
+fn fox_check(home: &Path, dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fox"))
+        .arg("check")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("FOXDB_HOME", home)
+        .env("FOXDB_NO_DAEMON", "1")
+        .output()
+        .unwrap()
+}
+
+/// `fox check --json` with `args`: the exit code and the one JSON line it printed.
+fn check_json(home: &Path, repo: &Path, args: &[&str]) -> (Option<i32>, Value) {
+    let out = fox_check(home, repo, &[&["--json"], args].concat());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.ends_with('\n') && text.matches('\n').count() == 1, "{text:?} {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"));
+    (out.status.code(), v)
+}
+
+fn handle_of(name: &str) -> String {
+    let id: i64 = db::open_ro()
+        .unwrap()
+        .query_row("SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND name = ?1", [name], |r| r.get(0))
+        .unwrap();
+    format!("c:{id:x}")
+}
+
+fn fix_two_of_three(repo: &Path) {
+    edit(repo, "src/lib.rs", "compute(a: i32)", "compute(a: i32, b: i32)");
+    edit(repo, "src/lib.rs", "compute(1)", "compute(1, 0)");
+    edit(repo, "src/lib.rs", "compute(2)", "compute(2, 0)");
+}
+
+#[test]
+fn text_output_is_unchanged() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB), ("src/shapes.rs", SHAPES)]);
+    fix_two_of_three(repo.path());
+    edit(
+        repo.path(),
+        "src/shapes.rs",
+        "pub fn area(&self, k: i32) -> i32 {\n        k\n",
+        "pub fn area(&self, k: i64) -> i32 {\n        k as i32\n",
+    );
+    let out = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(out.status.code(), Some(3));
+    let expected = format!(
+        "fox check: 1 of 3 certain callers of the changed definitions are not in the diff\n\
+         changed: compute src/lib.rs:1, Square.area src/shapes.rs:5\n  \
+         src/lib.rs:14 third {} calls compute\n\
+         guessed callers not in the diff (not blocking; confirm the ones that matter):\n  \
+         src/shapes.rs:17 total {} calls area guess 1 of 2\n",
+        handle_of("third"),
+        handle_of("total"),
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    // The docs example in docs/usage.md "Check JSON" is this answer.
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(
+        notes(&v),
+        [
+            "1 guessed caller is neither a proven caller nor a proven non-caller.",
+            "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+            "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it",
+        ]
+    );
+}
+
+#[test]
+fn json_lists_the_missed_caller_and_exits_3() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    fix_two_of_three(repo.path());
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{v}");
+    assert_eq!(
+        v,
+        json!({
+            "version": 1,
+            "changed": [{"name": "compute", "path": "src/lib.rs", "line": 1}],
+            "certain_callers": 3,
+            "untouched": [{"path": "src/lib.rs", "line": 14, "caller": "third", "handle": handle_of("third"),
+                           "targets": ["compute"], "certainty": "certain"}],
+            "guessed": [],
+            "coverage": {"complete": true, "notes": v["coverage"]["notes"].clone()},
+            "stale": false,
+        })
+    );
+}
+
+#[test]
+fn json_for_a_complete_edit_exits_0() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    fix_two_of_three(repo.path());
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3, 0)");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["certain_callers"], 3);
+    assert_eq!(v["untouched"], json!([]));
+    assert_eq!((&v["coverage"]["complete"], &v["stale"]), (&json!(true), &json!(false)), "{v}");
+}
+
+#[test]
+fn json_without_a_signature_change_is_empty_and_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "a * 2", "a * 4");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        v,
+        json!({"version": 1, "changed": [], "certain_callers": 0, "untouched": [], "guessed": [],
+               "coverage": {"complete": true, "notes": []}, "stale": false})
+    );
+}
+
+#[test]
+fn json_guess_between_candidates_counts_them_and_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(
+        repo.path(),
+        "src/shapes.rs",
+        "pub fn area(&self, k: i32) -> i32 {\n        k\n",
+        "pub fn area(&self, k: i64) -> i32 {\n        k as i32\n",
+    );
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["changed"], json!([{"name": "Square.area", "path": "src/shapes.rs", "line": 5}]));
+    assert_eq!(
+        v["guessed"],
+        json!([{"path": "src/shapes.rs", "line": 17, "caller": "total", "handle": handle_of("total"), "targets": ["area"],
+                "certainty": "guessed", "candidates": 2}])
+    );
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(!v["coverage"]["notes"].as_array().unwrap().is_empty(), "{v}");
+}
+
+#[test]
+fn json_guess_by_name_has_null_candidates() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[
+        ("origin.py", "def target(a):\n    return a\n"),
+        ("caller.py", "import bootstrap\nfrom origin import target\n\ndef caller():\n    return target(1)\n"),
+    ]);
+    edit(repo.path(), "origin.py", "def target(a):", "def target(a, b=0):");
+    assert_eq!(fox_check(home.path(), repo.path(), &[]).status.code(), Some(3));
+    fs::write(repo.path().join("bootstrap.py"), "import origin\norigin.target = lambda a: 0\n").unwrap();
+    let (code, v) = check_json(home.path(), repo.path(), &["--no-fresh"]);
+    assert_eq!(code, Some(0), "{v}");
+    let row = &v["guessed"][0];
+    assert_eq!((&row["path"], &row["line"], &row["certainty"]), (&json!("caller.py"), &json!(5), &json!("guessed")), "{v}");
+    assert_eq!(row.get("candidates"), Some(&Value::Null), "{v}");
+    assert_eq!((&v["coverage"]["complete"], &v["stale"]), (&json!(false), &json!(true)), "{v}");
+}
+
+#[test]
+fn json_top_level_use_has_null_caller_and_handle() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def compute(arg):\n    return arg\n\ncompute(1)\n")]);
+    edit(repo.path(), "api.py", "compute(arg)", "compute(arg, extra)");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{v}");
+    assert_eq!(
+        v["untouched"],
+        json!([{"path": "api.py", "line": 4, "caller": null, "handle": null, "targets": ["compute"], "certainty": "certain"}])
+    );
+}
+
+#[test]
+fn json_site_calling_two_changed_definitions_names_both() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[(
+        "src/lib.rs",
+        "pub fn compute(a: i32) -> i32 { a }\npub fn double(a: i32) -> i32 { a }\npub fn both() -> i32 {\n    compute(1) + double(2)\n}\n",
+    )]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i64)");
+    edit(repo.path(), "src/lib.rs", "double(a: i32)", "double(a: i64)");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{v}");
+    let rows = v["untouched"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    let mut targets: Vec<&str> = rows[0]["targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    targets.sort_unstable();
+    assert_eq!(targets, ["compute", "double"]);
+    assert_eq!(v["certain_callers"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn json_keeps_paths_with_newlines_colons_and_calls() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let odd = "src/odd\nname.rs";
+    let calls = "src/x calls y:2.rs";
+    let (home, repo) = setup(&[(odd, LIB), (calls, &LIB.replace("compute", "calc"))]);
+    edit(repo.path(), odd, "compute(a: i32)", "compute(a: i64)");
+    edit(repo.path(), calls, "calc(a: i32)", "calc(a: i64)");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{v}");
+    let mut changed: Vec<&str> = v["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    changed.sort_unstable();
+    assert_eq!(changed, [odd, calls].iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+    let rows: Vec<(&str, i64)> =
+        v["untouched"].as_array().unwrap().iter().map(|r| (r["path"].as_str().unwrap(), r["line"].as_i64().unwrap())).collect();
+    for path in [odd, calls] {
+        assert_eq!(rows.iter().filter(|r| r.0 == path).map(|r| r.1).collect::<Vec<_>>(), [6, 10, 14], "{v}");
+    }
+}
+
+#[test]
+fn json_lists_every_untouched_caller() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lib = String::from("pub fn compute(a: i32) -> i32 {\n    a * 2\n}\n");
+    for n in 0..35 {
+        lib.push_str(&format!("\npub fn caller{n}() -> i32 {{\n    compute({n})\n}}\n"));
+    }
+    let (home, repo) = setup(&[("src/lib.rs", &lib)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i64)");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3));
+    assert_eq!(v["untouched"].as_array().unwrap().len(), 35, "{v}");
+    let text = String::from_utf8(fox_check(home.path(), repo.path(), &[]).stdout).unwrap();
+    assert!(text.contains("  +5 more\n"), "{text}");
+}
+
+#[test]
+fn json_on_a_stale_index_says_so() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i64)");
+    fs::write(repo.path().join("src/more.rs"), "pub fn fourth() -> i32 {\n    crate::compute(4)\n}\n").unwrap();
+    let (code, v) = check_json(home.path(), repo.path(), &["--no-fresh"]);
+    assert_eq!(code, Some(3), "{v}");
+    assert_eq!((&v["coverage"]["complete"], &v["stale"]), (&json!(false), &json!(true)), "{v}");
+    assert!(!v["coverage"]["notes"].as_array().unwrap().is_empty(), "{v}");
+    let (_, fresh) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(fresh["stale"], false, "{fresh}");
+}
+
+#[test]
+fn json_for_a_renamed_definition_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "fn compute", "fn renamed");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{v}");
+    assert_eq!(
+        v["changed"],
+        json!([{"name": "renamed", "path": "src/lib.rs", "line": 1}, {"name": "compute", "path": "src/lib.rs", "line": 1}])
+    );
+    assert_eq!(v["untouched"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+}
+
+#[test]
+fn json_with_an_unparsed_changed_file_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    fix_two_of_three(repo.path());
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3, 0)");
+    let big = format!("pub fn big(a: i32) -> i32 {{ a }}\n//{}\n", "x".repeat(tsindex::MAX_FILE as usize));
+    fs::write(repo.path().join("src/big.rs"), big).unwrap();
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+}
+
+#[test]
+fn json_error_prints_no_json_and_exits_1() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, _repo) = setup(&[("src/lib.rs", LIB)]);
+    let other = tempfile::tempdir().unwrap();
+    git(other.path(), &["init", "-q"]);
+    let out = fox_check(home.path(), other.path(), &["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!out.stderr.is_empty());
+}
+
+fn notes(v: &Value) -> Vec<String> {
+    v["coverage"]["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()
+}
+
+fn has_note(v: &Value, part: &str) -> bool {
+    notes(v).iter().any(|n| n.contains(part))
+}
+
+const OVERLOADS: &str = "class A {
+    void f(int a) {}
+    void f(String s) {}
+    void g() {
+        f(1);
+        f(\"x\");
+    }
+}
+";
+
+#[test]
+fn json_deleting_one_overload_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("A.java", OVERLOADS)]);
+    edit(repo.path(), "A.java", "    void f(int a) {}\n", "");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "same name"), "{v}");
+}
+
+#[test]
+fn json_changing_one_overload_to_match_another_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("A.java", OVERLOADS)]);
+    edit(repo.path(), "A.java", "void f(int a) {}", "void f(String s) {}");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "same name"), "{v}");
+}
+
+#[test]
+fn json_for_a_swift_definition_names_the_index_store_limit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) =
+        setup(&[("App.swift", "func compute(a: Int) -> Int {\n    return a\n}\n\nfunc caller() -> Int {\n    return compute(a: 1)\n}\n")]);
+    edit(repo.path(), "App.swift", "compute(a: Int)", "compute(a: Int, b: Int)");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["changed"][0]["name"], "compute", "{v}");
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "Swift index-store edges are not used"), "{v}");
+}
+
+#[test]
+fn json_dropped_index_rows_make_the_answer_stale() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i64)");
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3 + 0)");
+    let (_, v) = check_json(home.path(), repo.path(), &["--no-fresh"]);
+    assert_eq!((&v["coverage"]["complete"], &v["stale"]), (&json!(false), &json!(true)), "{v}");
+    assert!(has_note(&v, "1 indexed call was left out because its file changed"), "{v}");
+}
+
+#[test]
+fn json_counts_a_secret_like_changed_file_as_skipped() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB), ("authkey_helper.py", "def helper(a):\n    return a\n")]);
+    edit(repo.path(), "authkey_helper.py", "helper(a)", "helper(a, b)");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 changed source file was not compared"), "{v}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_counts_a_non_utf8_source_path_as_skipped_and_ignores_other_files() {
+    use std::os::unix::ffi::OsStrExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "a * 2", "a * 4");
+    fs::write(repo.path().join(std::ffi::OsStr::from_bytes(b"notes-\xff.bin")), "x").unwrap();
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"], json!({"complete": true, "notes": []}), "{v}");
+    fs::write(repo.path().join(std::ffi::OsStr::from_bytes(b"src/\xff.rs")), "pub fn odd(a: i32) {}\n").unwrap();
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 changed source file was not compared"), "{v}");
+}
+
+#[test]
+fn json_names_definitions_without_a_parsed_signature() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "    a * 2\n", "    a * 2 +\n");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 definition in changed files has no parsed signature"), "{v}");
+}
+
+#[test]
+fn text_rows_for_top_level_and_head_only_callers_are_unchanged() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def compute(arg):\n    return arg\n\ncompute(1)\n")]);
+    edit(repo.path(), "api.py", "compute(arg)", "compute(arg, extra)");
+    let out = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "fox check: 1 of 1 certain callers of the changed definitions are not in the diff\n\
+         changed: compute api.py:1\n  \
+         api.py:4 (top) calls compute\n"
+    );
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "fn compute", "fn renamed");
+    let out = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "fox check: 3 of 3 certain callers of the changed definitions are not in the diff\n\
+         changed: renamed src/lib.rs:1, compute src/lib.rs:1\n  \
+         src/lib.rs:6 first calls compute\n  \
+         src/lib.rs:10 second calls compute\n  \
+         src/lib.rs:14 third calls compute\n"
+    );
 }

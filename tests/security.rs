@@ -549,7 +549,7 @@ fn upgrade_reparses_javascript_indexed_before_the_depth_cap() {
         // An older fox indexed the deep file in full: its stored hash is the deep content's.
         let c = rusqlite::Connection::open(a.home.join("store/fox.db")).unwrap();
         c.execute("UPDATE ts_file SET hash = ?1 WHERE path = 'src/deep.js'", [foxdb::tsindex::content_hash(deep.as_bytes())]).unwrap();
-        c.execute_batch("PRAGMA user_version = 41;").unwrap();
+        c.execute_batch("PRAGMA user_version = 43;").unwrap();
     }
     a.index();
     let (_, out) = a.call("fox_find", json!({"q": "target_fn", "kind": "symbol"}));

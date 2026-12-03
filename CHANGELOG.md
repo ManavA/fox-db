@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.
+
 ### Security
 
 - `fox_read` and the other reads of repo text refuse absolute paths and `..` and follow a symlink below a project root only when it resolves inside that root to a name that is not denied, so a read cannot leave the indexed roots or reach a denied file through a link.

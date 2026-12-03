@@ -619,13 +619,38 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
         )?;
     }
     if v < 42 {
+        // Go: a local or parameter receiver names a type by its declared type, kept with the
+        // reference, never by its own name. Go files parse again once, and their projects re-score.
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'go';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT 'rescore:' || p.id, 1 FROM project p WHERE EXISTS (SELECT 1 FROM ts_file f WHERE f.project_id = p.id AND f.lang = 'go');
+             PRAGMA user_version = 42;",
+        )?;
+    }
+    if v < 43 {
+        // Python write rules changed, so stored write sets and the proofs built on them are stale.
+        c.execute_batch(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND ((project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang = 'python')
+                   OR dst IN (SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND lang = 'python'));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'python';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang = 'python';
+             PRAGMA user_version = 43;",
+        )?;
+    }
+    if v < 44 {
         // JavaScript and TypeScript files nested past `tsindex::MAX_DEPTH` now get no symbols: an
         // earlier index kept them, and an unchanged file would keep them until it changed.
         c.execute_batch(
-            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('javascript', 'typescript', 'tsx');
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND ((project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang IN ('javascript', 'typescript', 'tsx'))
+                   OR dst IN (SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND lang IN ('javascript', 'typescript', 'tsx')));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('javascript', 'typescript', 'tsx');
              INSERT OR REPLACE INTO meta(k, v)
                SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('javascript', 'typescript', 'tsx');
-             PRAGMA user_version = 42;",
+             PRAGMA user_version = 44;",
         )?;
     }
     // Cheap when already set: the setting lives in each table's own config.
@@ -929,7 +954,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 42;
+pub const LATEST: i64 = 44;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
