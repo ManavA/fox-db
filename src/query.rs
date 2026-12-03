@@ -95,10 +95,11 @@ pub fn page_n(lines: &[String], offset: usize, budget_tokens: usize, max_rows: u
     let mut out = String::new();
     let mut shown = offset;
     for l in lines.iter().skip(offset) {
+        let l = strip_controls(l);
         if (out.len() + l.len() + 1 > max && shown > offset) || shown - offset >= max_rows {
             break;
         }
-        out.push_str(&strip_controls(l));
+        out.push_str(&l);
         out.push('\n');
         shown += 1;
     }
@@ -342,7 +343,14 @@ pub fn brief(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -
     let (files, docs) = (count(BRIEF_NODE_SQL[0])?, count(BRIEF_NODE_SQL[1])?);
     // No clocks or relative ages: the brief must be byte-identical while nothing changes.
     let idx = if p.indexed_at.is_none() { " · indexing in background" } else { "" };
-    out.line(&one_line(&format!("foxdb · {} ({}) · {} files, {} doc sections{}", p.name, branch.unwrap_or("no git"), files, docs, idx)));
+    out.line(&one_line(&format!(
+        "foxdb · {} ({}) · {} files, {} doc sections{}",
+        p.name,
+        clip(branch.unwrap_or("no git"), 80),
+        files,
+        docs,
+        idx
+    )));
     if p.kind == "huge" {
         out.line("home/root directory: name-only inventory, nothing parsed.");
     }
