@@ -823,7 +823,7 @@ impl GoMods {
         let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
         let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
         let dpath =
-            self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0).ok())).clone();
+            self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0)).ok()).clone();
         let Some(target) = dpath else { return false };
         let Some(target_package) = self.package(db, root, pid, &target) else { return false };
         let Some(caller_package) = self.package(db, root, pid, path) else { return false };
