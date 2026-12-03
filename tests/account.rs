@@ -504,8 +504,8 @@ fn big_ledgers_cap_rows_and_lead_with_plausible_receivers() {
     }
 }
 
-/// Go: a call through a local or parameter of another type never resolves with certainty to a
-/// same-file method; the method's own receiver does.
+/// Go: a call through a local or parameter of another type never resolves to a same-file
+/// method; the method's own receiver does. Both declared types are proven, so the list is complete.
 #[test]
 fn go_locals_of_another_type_are_not_certain() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,9 +521,33 @@ fn go_locals_of_another_type_are_not_certain() {
     let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
     assert!(row("Server.run c:").starts_with("  :8 ") && !row("Server.run c:").contains("guess"), "{out}");
     for other in ["h2 c:", "h3 c:"] {
+        assert!(row(other).is_empty(), "{other}: {out}");
+    }
+    assert!(ends_complete(&out), "{out}");
+}
+
+/// Go: a local or parameter named like a type is no proof of its type; its declared type is.
+/// `var widget interface{ Run() } = other{}` may run `other.Run`.
+#[test]
+fn go_locals_named_like_a_type_follow_their_declared_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("go.mod", "module ex\ngo 1.21\n"),
+        (
+            "w.go",
+            "package ex\n\ntype Widget struct{}\n\nfunc (Widget) Run() int { return 1 }\n\ntype other struct{}\n\nfunc (other) Run() int { return 2 }\n\n\
+             func useIface() int {\n\tvar widget interface{ Run() int } = other{}\n\treturn widget.Run()\n}\n\n\
+             func useOther(widget other) int {\n\treturn widget.Run()\n}\n\n\
+             func (w Widget) twice() int {\n\tx := other{}\n\treturn x.Run()\n}\n\n\
+             func useTyped() int {\n\tw := &Widget{}\n\treturn w.Run()\n}\n",
+        ),
+    ]);
+    let out = fox_code(&p, "Widget.Run", "callers", 2000);
+    let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
+    for other in ["useIface c:", "useOther c:", "Widget.twice c:"] {
         assert!(row(other).is_empty() || row(other).contains("guess"), "{other}: {out}");
     }
-    assert!(!ends_complete(&out), "{out}");
+    assert!(!row("useTyped c:").is_empty() && !row("useTyped c:").contains("guess"), "{out}");
 }
 
 /// Swift calls reach Objective-C methods: one family for accounting and resolution.

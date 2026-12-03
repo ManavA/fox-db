@@ -618,6 +618,16 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 41;",
         )?;
     }
+    if v < 42 {
+        // Go: a local or parameter receiver names a type by its declared type, kept with the
+        // reference, never by its own name. Go files parse again once, and their projects re-score.
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'go';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT 'rescore:' || p.id, 1 FROM project p WHERE EXISTS (SELECT 1 FROM ts_file f WHERE f.project_id = p.id AND f.lang = 'go');
+             PRAGMA user_version = 42;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -919,7 +929,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 41;
+pub const LATEST: i64 = 42;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

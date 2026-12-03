@@ -1016,7 +1016,7 @@ impl Walk<'_> {
 /// One top-down pass over the tree (see [`Walk`]). Linear in the tree size: ancestors are kept
 /// on a stack, never looked up with `parent()`, which walks down from the root on every call
 /// and made deeply nested functions (a long `else if` chain) quadratic.
-fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool) -> Walk<'t> {
+fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool, go: bool) -> Walk<'t> {
     let cfam = c_lang || cpp;
     let mut parents: HashMap<usize, tree_sitter::Node<'t>> = HashMap::new();
     // Scope 0 is the file. (parent scope, declared names)
@@ -1026,6 +1026,13 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     // Rust: per scope, where a name only `let` declares becomes visible (the end of its first
     // `let`): `let builder = builder(&root);` still calls the function.
     let mut let_from: Vec<HashMap<String, usize>> = vec![HashMap::new()];
+    // Go: per scope, the named type of each name declared there once, and the bytes where that
+    // declaration is in force (from its end to the end of its block); `C_TYPE_CONFLICT` for any
+    // other name. Go blocks open no scope here, hence the range.
+    let mut go_types: Vec<HashMap<String, (String, usize, usize)>> = vec![HashMap::new()];
+    // Go: type parameters and types declared inside functions: a type name that may be either
+    // proves nothing.
+    let mut go_hidden: HashSet<String> = HashSet::new();
     // Open scopes: (depth of the scope node, scope index).
     let mut open: Vec<(usize, usize)> = vec![];
     // C++: open classes and out-of-line methods: (depth of the node, class name).
@@ -1131,9 +1138,16 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
             scopes.push((parent, HashSet::new()));
             types.push(HashMap::new());
             let_from.push(HashMap::new());
+            go_types.push(HashMap::new());
             open.push((anc.len(), scopes.len() - 1));
         }
         let scope = open.last().map_or(0, |o| o.1);
+        if go && (n.kind() == "type_parameter_declaration" || matches!(n.kind(), "type_spec" | "type_alias") && scope != 0) {
+            let mut c = n.walk();
+            for t in n.children_by_field_name("name", &mut c) {
+                go_hidden.insert(t.utf8_text(src).unwrap_or("").to_string());
+            }
+        }
         if is_ident(n.kind())
             && let Ok(name) = n.utf8_text(src)
         {
@@ -1168,6 +1182,18 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     if *e != t {
                         *e = C_TYPE_CONFLICT.to_string();
                     }
+                }
+                if go && scope != 0 {
+                    let t = go_declared_type(n, &anc, src)
+                        .filter(|t| !go_hidden.contains(t.rsplit('.').next().unwrap_or(t)) && fresh)
+                        .unwrap_or_else(|| C_TYPE_CONFLICT.to_string());
+                    let from = anc.iter().rev().find(|a| GO_DECLS.contains(&a.kind())).map_or(n.end_byte(), |a| a.end_byte());
+                    let to = anc
+                        .iter()
+                        .rev()
+                        .find(|a| GO_BLOCKS.contains(&a.kind()) || FN_KINDS.contains(&a.kind()))
+                        .map_or(0, |a| a.end_byte());
+                    go_types[scope].insert(name.to_string(), (t, from, to));
                 }
             }
             if let Some(p) = anc.last()
@@ -1222,6 +1248,12 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                 if let Some(t) = types[sc].get(&name).filter(|t| *t != C_TYPE_CONFLICT) {
                     recv_types.insert(pos, t.clone());
                 }
+                if let Some((t, from, to)) = go_types[sc].get(&name)
+                    && t != C_TYPE_CONFLICT
+                    && (*from..*to).contains(&pos)
+                {
+                    recv_types.insert(pos, t.clone());
+                }
                 if sc == 0 {
                     file_locals.insert(pos, name);
                 } else {
@@ -1251,6 +1283,69 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
         rust_fns,
         rust_methods,
         rust_block_fns,
+    }
+}
+
+/// Go: statements that declare a local; it is in force after the statement.
+const GO_DECLS: &[&str] =
+    &["short_var_declaration", "var_spec", "parameter_declaration", "range_clause", "receive_statement", "type_switch_statement"];
+
+/// Go: nodes whose end ends a local declared inside them.
+const GO_BLOCKS: &[&str] = &[
+    "block",
+    "if_statement",
+    "for_statement",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
+    "expression_case",
+    "type_case",
+    "default_case",
+    "communication_case",
+];
+
+/// Go: the named type (`T`, `pkg.T`) of `*T`, `T[K]` and the like; None for any other type.
+fn go_named_type(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    match t.kind() {
+        "type_identifier" => t.utf8_text(src).ok().map(str::to_string),
+        "qualified_type" => t.utf8_text(src).ok().map(|x| x.split_whitespace().collect()),
+        "pointer_type" | "parenthesized_type" => go_named_type(t.named_child(0)?, src),
+        "generic_type" => go_named_type(t.child_by_field_name("type")?, src),
+        _ => None,
+    }
+}
+
+/// Go: the named type a local or parameter `x` is declared with: its written type
+/// (`var x T`, `x *T`), or that of a composite literal it is initialized with (`x := &T{}`).
+/// `anc` holds its ancestors, the parent last.
+fn go_declared_type(x: tree_sitter::Node, anc: &[tree_sitter::Node], src: &[u8]) -> Option<String> {
+    let p = *anc.last()?;
+    let nth = |list: tree_sitter::Node, field: Option<&str>| {
+        let mut c = list.walk();
+        let items: Vec<_> = match field {
+            Some(f) => list.children_by_field_name(f, &mut c).collect(),
+            None => list.named_children(&mut c).collect(),
+        };
+        items.iter().position(|y| y.id() == x.id())
+    };
+    let literal = |list: Option<tree_sitter::Node>, i: usize| {
+        let mut v = list?.named_child(u32::try_from(i).ok()?)?;
+        if v.kind() == "unary_expression" && v.child_by_field_name("operator").is_some_and(|o| o.kind() == "&") {
+            v = v.child_by_field_name("operand")?;
+        }
+        (v.kind() == "composite_literal").then(|| go_named_type(v.child_by_field_name("type")?, src)).flatten()
+    };
+    match p.kind() {
+        "parameter_declaration" => go_named_type(p.child_by_field_name("type")?, src),
+        "var_spec" => match p.child_by_field_name("type") {
+            Some(t) => go_named_type(t, src),
+            None => literal(p.child_by_field_name("value"), nth(p, Some("name"))?),
+        },
+        "expression_list" => {
+            let g = *anc.get(anc.len().checked_sub(2)?)?;
+            (g.kind() == "short_var_declaration").then(|| literal(g.child_by_field_name("right"), nth(p, None)?)).flatten()
+        }
+        _ => None,
     }
 }
 
@@ -1403,7 +1498,8 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let c_lang = l.name == "c";
     let cpp = l.name == "cpp";
     let rust = l.name == "rust";
-    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust);
+    let go = l.name == "go";
+    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust, go);
     let rust_scopes = if rust { rust_scopes(&walk, src) } else { RustScopes::default() };
     let c_family = l.family == "c";
     // Python `@overload` stubs and property setters/deleters, by start byte: (name, scope node).
@@ -1570,6 +1666,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             let recv = kind != "import" && has_receiver(nn, parent);
             let rv = if recv { receiver_name(nn, parent, src) } else { None };
             let recv_local = rv.as_ref().is_some_and(|(_, at)| walk.locals.contains(at));
+            let go_ty = if go && recv_local { rv.as_ref().and_then(|(_, at)| walk.recv_types.get(at)) } else { None };
             let mut via = if kind == "import" { import_source(nn, &walk.parents, src) } else { rv.map(|x| x.0) };
             // Rust: a call through a path (`db::open_ro()`) keeps the path, read from where it is.
             let qual = rust && kind == "call" && recv && parent.is_some_and(|p| p.kind() == "scoped_identifier");
@@ -1592,7 +1689,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 (false, "call", Some(p)) if cpp && recv && p.kind() == "field_expression" => {
                     cpp_chain(p, &walk, src, 0).map(|t| cpp_with_ns(t, p, src))
                 }
-                _ => None,
+                _ => go_ty.map(|t| format!("{GO_TYPE}{t}")),
             };
             out.refs.push(Ref {
                 kind,
@@ -3111,7 +3208,7 @@ struct RefRow {
     amb: i64,
     /// Container of the calling definition (-1 when unknown).
     caller_parent: i64,
-    /// Last segment of the calling definition's container name (Go: its receiver's type).
+    /// Last segment of the calling definition's container name (Rust: its impl's type).
     caller_type: String,
     /// The calling definition and the definitions enclosing it, innermost first.
     enclosing: Vec<i64>,
@@ -3988,7 +4085,21 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     // A receiver named exactly like a candidate's type (`pl.Evaluator.Preempt()`) rules out a
     // same-file member of another type (a local interface with the same method).
     let via = if r.recv { r.via.as_deref() } else { None };
-    let via_hit = via.is_some_and(|v| cands.iter().any(|s| s.family == fam && via_match(v, &s.parent) == 20));
+    // Go: a local or parameter receiver names a type by its declared type (`x := &pkg.T{}`,
+    // `x *T`), never by its own name: `var widget Runner = other{}` is no `Widget`.
+    let go_local = fam == "go" && r.recv_local;
+    let go_ty = r.rtype.as_deref().and_then(|t| t.strip_prefix(GO_TYPE)).filter(|_| go_local);
+    let named = |v: &str, s: &Cand| {
+        if !go_local {
+            return via_match(v, &s.parent);
+        }
+        let typed = go_ty.is_some_and(|t| match t.rsplit_once('.') {
+            Some((q, n)) => n == s.parent && imp.is_some_and(|i| i.qualifier_names_dir(q, dir_of(&s.path))),
+            None => t == s.parent && dir_of(&s.path) == dir_of(&r.path),
+        });
+        if typed { 20 } else { 0 }
+    };
+    let via_hit = via.is_some_and(|v| cands.iter().any(|s| s.family == fam && named(v, s) == 20));
     // Go: `pkg.Name` through an imported package's name reaches only a package of that name
     // (`io.Reader` is not this package's `Reader`).
     let pkg_qualified = fam == "go" && !r.recv_local && via.is_some_and(|v| imp.is_some_and(|i| i.lasts.contains(v)));
@@ -4005,7 +4116,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         if !lang::interop(fam, s.family) || s.id == r.src && call && is_type_kind(&s.kind) {
             continue;
         }
-        if via_hit && s.path == r.path && via.is_some_and(|v| via_match(v, &s.parent) < 20) {
+        if via_hit && s.path == r.path && via.is_some_and(|v| named(v, s) < 20) {
             continue;
         }
         if pkg_qualified && via.is_some_and(|v| !imp.is_some_and(|i| i.qualifier_names_dir(v, dir_of(&s.path)))) {
@@ -4043,11 +4154,8 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         // language is no more certain than one elsewhere.
         // A value (not a call) through any receiver inside the candidate's own type
         // (`connect(o.spider_opened)` in a method of that type) counts as its own too.
-        let own_receiver = via.is_some_and(|v| SELF_NAMES.contains(&v) || via_match(v, &s.parent) == 20)
-            || !call && s.pid != 0 && s.pid == r.caller_parent
-            // Go: a method's receiver parameter or a local inside a method of the candidate's
-            // type (`func (s *Server) a() { s.b() }`); a local of another type is no evidence.
-            || fam == "go" && r.recv_local && !s.parent.is_empty() && s.parent == r.caller_type;
+        let own_receiver = via.is_some_and(|v| !go_local && SELF_NAMES.contains(&v) || named(v, s) == 20)
+            || !call && s.pid != 0 && s.pid == r.caller_parent;
         // Through a receiver or qualifier, a same-file definition is certain only through its
         // own: a member through `self`/`this`/its type or its method's receiver, a free function
         // through nothing that names another module (`core.plan()`, `inner::plan()` are not this
@@ -4094,7 +4202,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         // The receiver is named like the candidate's type (`inputs.render()` -> `Inputs`,
         // `pl.Evaluator.Preempt()` -> `Evaluator`, an embedded field), or like its last word
         // (`inputs` -> `SessionInputs`).
-        let via_bonus = if !same_file && !s.parent.is_empty() { via.map_or(0, |v| via_match(v, &s.parent)) } else { 0 };
+        let via_bonus = if !same_file && !s.parent.is_empty() { via.map_or(0, |v| named(v, s)) } else { 0 };
         score += via_bonus;
         if call && !(is_callable_kind(&s.kind) || is_type_kind(&s.kind)) {
             score -= 5;
@@ -4142,6 +4250,9 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     let guess = guess || dst != 0 && (field_fn_guess || go_value_guess);
     (dst, if guess { eligible.max(1) } else { 0 })
 }
+
+/// Go: the prefix of a reference's `rtype` that holds its local receiver's declared named type.
+const GO_TYPE: &str = "go:";
 
 /// A candidate row: name, candidate, its C type (`meta.t`) and whether its container is a struct
 /// tag (`meta.ps`).
@@ -5022,13 +5133,13 @@ fn resolve_with_proofs(
     //    the container of every definition involved.
     let mut cands: HashMap<String, Vec<Cand>> = HashMap::new();
     let mut parent_of: HashMap<i64, (i64, bool)> = HashMap::new(); // id -> (container id, callable)
-    // Go and Rust calling definitions: id -> its receiver's or impl's type (methods are not
-    // nested in their type).
+    // Rust calling definitions through `self`: id -> its impl's type (methods are not nested in
+    // their type).
     let go_srcs: HashSet<i64> = refs
         .iter()
         .filter(|r| {
             let fam = lang::for_path(&r.path).map_or("", |l| l.family);
-            r.recv_local && fam == "go" || fam == "rust" && r.via.as_deref() == Some("self") && !r.qual
+            fam == "rust" && r.via.as_deref() == Some("self") && !r.qual
         })
         .map(|r| r.src)
         .collect();
