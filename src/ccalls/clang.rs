@@ -76,11 +76,11 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
             Some((clang, arguments, directory, file))
         })
         .collect::<Option<Vec<_>>>()?;
-    // An omitted translation unit can bind a call in a shared header differently.
+    let mut unlisted = Vec::new();
     for path in indexed {
         let extension = Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
         if !matches!(extension.as_str(), "h" | "hh" | "hpp" | "hxx") && !seen.contains(&root.join(path).canonicalize().ok()?) {
-            return None;
+            unlisted.push(inert_source(fs::read(root.join(path)).ok()?)?);
         }
     }
     let mut sources = Sources { root: &root, files: HashMap::new() };
@@ -91,7 +91,28 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
         unit.walk(&ast, &directory, &mut file, false, false, &mut sources);
         units.push(unit);
     }
-    Some(combine(units))
+    // A unit outside the database can still define a function under a callee's
+    // source or linker name. Keep only calls whose names no such unit spells.
+    Some(combine(units, |name| {
+        let mut words = name.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).filter(|word| !word.is_empty());
+        words.any(|word| unlisted.iter().any(|source| spells_identifier(source, word)))
+    }))
+}
+
+fn spells_identifier(source: &[u8], word: &str) -> bool {
+    let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    source.windows(word.len()).enumerate().any(|(at, bytes)| {
+        bytes == word.as_bytes()
+            && !at.checked_sub(1).and_then(|before| source.get(before)).is_some_and(identifier)
+            && !source.get(at + word.len()).is_some_and(identifier)
+    })
+}
+
+/// The bytes of a unit whose preprocessing cannot form or rename identifiers.
+fn inert_source(source: Vec<u8>) -> Option<Vec<u8>> {
+    let spelled = |text: &[u8]| source.windows(text.len()).any(|bytes| bytes == text);
+    let unsafe_text: [&[u8]; 9] = [b"#", b"??", b"%:", b"\\u", b"\\U", b"\\\n", b"\\\r", b"asm", b"_Pragma"];
+    (std::str::from_utf8(&source).is_ok() && !unsafe_text.iter().any(|text| spelled(text))).then_some(source)
 }
 
 fn clang_driver(name: &str) -> bool {
@@ -397,7 +418,7 @@ fn token_matches(sources: &mut Sources<'_>, file: &Path, loc: &Value, name: &str
     .unwrap_or(false)
 }
 
-fn combine(units: Vec<Unit>) -> Proofs {
+fn combine(units: Vec<Unit>, unlisted_spells: impl Fn(&str) -> bool) -> Proofs {
     let mut external = HashMap::<(&str, &str), HashSet<(&Location, &str)>>::new();
     let mut uncertain = HashSet::new();
     for unit in &units {
@@ -425,7 +446,7 @@ fn combine(units: Vec<Unit>) -> Proofs {
             let definition = reference.as_deref().and_then(|id| {
                 let decl = unit.declarations.get(id)?;
                 let (original, _) = unit.family(id).last()?;
-                if uncertain.contains(decl.mangled.as_str()) {
+                if uncertain.contains(decl.mangled.as_str()) || unlisted_spells(&decl.name) || unlisted_spells(&decl.mangled) {
                     return None;
                 }
                 if let Some(definitions) = local.get(original) {
