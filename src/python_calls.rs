@@ -7,11 +7,15 @@ use std::path::Path;
 use tree_sitter::Node;
 
 pub(super) const LOCAL: &str = "py:local-def";
+/// A call that precedes its module-level def in the source.
+pub(super) const LOCAL_LATER: &str = "py:local-def:later";
 pub(super) const IMPORT: &str = "py:from:";
 pub(super) const UNKNOWN_WRITE: &str = "*";
+/// A runner can start a module with names already in its globals, which a call can reach before the def runs.
+pub(super) const SEEDED_GLOBALS: &str = "+";
 
 pub(crate) fn is_proof(via: &str) -> bool {
-    via == LOCAL || via.starts_with(IMPORT)
+    via == LOCAL || via == LOCAL_LATER || via.starts_with(IMPORT)
 }
 
 fn exists_or_unknown(path: &Path) -> bool {
@@ -66,7 +70,7 @@ pub(crate) fn unshadowed(root: &Path, caller: &str, via: &str, target: &str, nam
         if alternate_module(&stem, &target) || alternate_module(&package, &target) {
             return false;
         }
-    } else if via != LOCAL || target != root.join(caller) {
+    } else if !matches!(via, LOCAL | LOCAL_LATER) || target != root.join(caller) {
         return false;
     }
     if target.file_name().is_some_and(|file| file == "__init__.py")
@@ -265,6 +269,9 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 | "monkeypatch" | "patch" | "reload" => {
                     writes.insert(UNKNOWN_WRITE.to_string());
                 }
+                "runpy" | "run_path" | "run_module" | "_run_code" | "_run_module_code" => {
+                    writes.insert(SEEDED_GLOBALS.to_string());
+                }
                 "modules" | "path" | "meta_path" | "path_hooks" | "path_importer_cache"
                     if ancestors.iter().rev().any(|n| {
                         n.kind() == "import_from_statement"
@@ -323,7 +330,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                     // A body that runs before a later def either raises NameError or reaches a builtin.
                     let forward = deferred && matches!(kind, Binding::Def) && !builtin_fallback(name);
                     if !class_namespace && (node.start_byte() >= end || recursive || forward) {
-                        calls.insert(node.start_byte(), scope);
+                        calls.insert(node.start_byte(), (scope, node.start_byte() < binding));
                     }
                 } else {
                     let owner = if opens_scope(parent.kind()) && field(parent, "name", node) {
@@ -370,13 +377,14 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
         }
     }
     for call in refs {
-        let Some(mut scope) = calls.get(&call.pos).copied().filter(|_| call.kind == "call" && !call.recv) else { continue };
+        let Some((mut scope, later)) = calls.get(&call.pos).copied().filter(|_| call.kind == "call" && !call.recv) else { continue };
         let name = call.name.as_str();
         while scope != 0 && !scopes[scope].blocked.contains(name) {
             scope = scopes[scope].parent;
         }
         if scope == 0 && !scopes[0].blocked.contains(name) {
             call.via = Some(match bindings[name].2 {
+                Binding::Def if later => LOCAL_LATER.to_string(),
                 Binding::Def => LOCAL.to_string(),
                 Binding::Import(module) => format!("{IMPORT}{module}"),
             });

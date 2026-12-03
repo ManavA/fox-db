@@ -3748,6 +3748,7 @@ impl PythonCalls {
         let package_path;
         let path = match r.via.as_deref()? {
             python_calls::LOCAL => r.path.as_str(),
+            python_calls::LOCAL_LATER if !self.writes.contains(python_calls::SEEDED_GLOBALS) => r.path.as_str(),
             via => {
                 let module = via.strip_prefix(python_calls::IMPORT)?;
                 let first = module.split('.').next()?;
