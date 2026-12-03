@@ -126,6 +126,20 @@ impl<'t> Scopes<'t> {
                     self.hidden_types.extend(text(c));
                 }
             }
+            (Fam::Go, "method_declaration") => {
+                let recv = n.child_by_field_name("receiver").and_then(|r| r.named_child(0)).and_then(|d| d.child_by_field_name("type"));
+                let recv = recv.map(|t| if t.kind() == "pointer_type" { t.named_child(0).unwrap_or(t) } else { t });
+                if let Some(args) = recv.filter(|t| t.kind() == "generic_type").and_then(|t| t.child_by_field_name("type_arguments")) {
+                    let mut stack = vec![args];
+                    while let Some(x) = stack.pop() {
+                        if x.kind() == "type_identifier" {
+                            self.hidden_types.extend(text(x));
+                        }
+                        let mut w = x.walk();
+                        stack.extend(x.named_children(&mut w));
+                    }
+                }
+            }
             (Fam::Go, "type_spec" | "type_alias") if in_fn(GO_FNS) => {
                 self.hidden_types.extend(n.child_by_field_name("name").and_then(text));
             }
@@ -179,6 +193,9 @@ impl<'t> Scopes<'t> {
     pub(super) fn declare(&mut self, scope: usize, name: &str, n: Node<'t>, anc: &[Node<'t>], src: &[u8]) {
         if scope > 0 {
             self.local_names.insert(name.to_string());
+        }
+        if foreign_parameter(self.fam, anc) {
+            return;
         }
         let d = match self.fam {
             Fam::Go => go_decl(n, anc, src),
@@ -298,6 +315,18 @@ fn go_value(v: Node, i: usize, n: usize, src: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(format!("gr:{callee}#{i}/{n}"))
+}
+
+/// A parameter of a function type, signature or literal type nested in a function: it names
+/// nothing in the function's body.
+fn foreign_parameter(fam: Fam, anc: &[Node]) -> bool {
+    let (param, fns) = match fam {
+        Fam::Go => ("parameter_declaration", GO_FNS),
+        Fam::Js => ("required_parameter", JS_FNS),
+    };
+    let [.., owner, list, p] = anc else { return false };
+    let param_kind = p.kind() == param || fam == Fam::Js && p.kind() == "optional_parameter";
+    param_kind && !(matches!(list.kind(), "parameter_list" | "formal_parameters") && fns.contains(&owner.kind()))
 }
 
 /// Go: the declared type of identifier `n` at its declaration.

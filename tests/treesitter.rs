@@ -4579,3 +4579,64 @@ fn go_typed_row_needs_the_module_path_to_prove_its_import() {
     tsindex::index_project(&mut c, &p).unwrap();
     assert_eq!(callers_of(&p, "store/store.go", "Put"), ["svc/x.go:6"]);
 }
+
+/// The `rtype` of each call in `path`, as `line name rtype`.
+fn call_rtypes(path: &str) -> Vec<String> {
+    let c = db::open_ro().unwrap();
+    let mut q = c.prepare("SELECT line, name, IFNULL(rtype, '-') FROM ts_ref WHERE path = ?1 AND kind = 'call' ORDER BY line").unwrap();
+    q.query_map([path], |r| Ok(format!("{} {} {}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn certain_callers_at(path: &str, line: i64, p: &project::Project) -> Vec<String> {
+    let c = db::open_ro().unwrap();
+    let id: i64 = c.query_row("SELECT id FROM node WHERE path = ?1 AND line = ?2", rusqlite::params![path, line], |r| r.get(0)).unwrap();
+    call_sites(&fox_code(p, &format!("c:{id:x}"), "callers", 4000)).into_iter().filter(|s| !s.ends_with(" guess")).collect()
+}
+
+const GO_FOO_BAR: (&str, &str) = (
+    "a/a.go",
+    "package a\n\ntype Foo struct{}\n\nfunc (f Foo) Run() int { return 1 }\n\nfunc (f Foo) Parse(s string) int { return 2 }\n\ntype Bar struct{}\n\nfunc (b Bar) Run() int { return 3 }\n\nvar g = Bar{}\n",
+);
+
+#[test]
+fn go_parameter_of_a_function_type_does_not_type_the_body() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let use_go = "package a\n\nimport \"example.com/fx/util\"\n\nfunc V1(cb func(util Foo) int) int { return util.Parse(\"x\") }\n\nfunc V2() int { var visit func(g Foo); _ = visit; return g.Run() }\n\nfunc V3() int { type H interface{ Do(g Foo) }; return g.Run() }\n\nfunc V4() int { var h struct{ cb func(g Foo) }; _ = h; return g.Run() }\n\nfunc T1(cb func(g Foo)) int { return g.Run() }\n";
+    let (_h, _r, p) = inline_project(&[GO_MOD, GO_UTIL, GO_FOO_BAR, ("a/use.go", use_go)]);
+    let rows = call_rtypes("a/use.go");
+    assert!(!rows.iter().any(|r| r.ends_with("gt:Foo")), "{rows:?}");
+    assert!(certain_callers_at("a/a.go", 5, &p).is_empty(), "Foo.Run");
+    assert!(certain_callers_at("a/a.go", 7, &p).is_empty(), "Foo.Parse");
+}
+
+#[test]
+fn go_own_parameter_next_to_a_function_typed_one_keeps_its_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let use_go = "package a\n\nfunc U(f Foo, cb func(f Bar)) int { return f.Run() }\n";
+    let (_h, _r, _p) = inline_project(&[GO_MOD, GO_FOO_BAR, ("a/use.go", use_go)]);
+    assert_eq!(call_rtypes("a/use.go"), ["3 Run gt:Foo"]);
+}
+
+#[test]
+fn go_receiver_type_argument_is_a_type_parameter() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a_go = "package a\n\ntype Runner interface{ Run() int }\n\ntype Foo struct{}\n\nfunc (f Foo) Run() int { return 1 }\n\ntype List[T Runner] struct{ items []T }\n\ntype Pair[K any, V Runner] struct{ v V }\n";
+    let list_go = "package a\n\nfunc (l List[Foo]) First(x Foo) int { return x.Run() }\n\nfunc (l *Pair[string, Foo]) Second(x Foo) int { return x.Run() }\n";
+    let (_h, _r, p) = inline_project(&[GO_MOD, ("a/a.go", a_go), ("a/list.go", list_go)]);
+    let rows = call_rtypes("a/list.go");
+    assert!(!rows.iter().any(|r| r.ends_with("gt:Foo")), "{rows:?}");
+    assert!(certain_callers_at("a/a.go", 7, &p).is_empty());
+}
+
+#[test]
+fn ts_parameter_of_a_function_type_does_not_type_the_body() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = "export class Foo {\n  run(): number { return 1; }\n}\nexport class Bar {\n  run(): number { return 2; }\n}\n";
+    let b = "import { Foo, Bar } from \"./a\";\nconst g = new Bar();\nexport function t1(cb: (g: Foo) => void): number { return g.run(); }\nexport function t2(o: { m(g: Foo): void }): number { return g.run(); }\n";
+    let (_h, _r, _p) = inline_project(&[("src/a.ts", a), ("src/b.ts", b)]);
+    let rows = call_rtypes("src/b.ts");
+    assert!(!rows.iter().any(|r| r.ends_with("jt:Foo")), "{rows:?}");
+}
