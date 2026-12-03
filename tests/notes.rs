@@ -469,3 +469,54 @@ fn check_report_is_pinned() {
     let want = "notes/: 14 anchors (4 fresh, 5 stale, 5 unknown)\n  stale   notes/auth-flow.md:10 `legacy_token` gone: defined in src/auth.rs at <sha>, neither defined nor used now\n  stale   notes/auth-flow.md:10 `src/auth.rs:13` line 13 changed since <sha>\n  unknown notes/auth-flow.md:11 `HashMap` no project definition now or at <sha>\n  unknown notes/auth-flow.md:11 `only_in_tests` only test code defines it (tests/storage.rs:2)\n  unknown notes/auth-flow.md:11 `s:1a` a handle is a node id that changes on reindex; anchor by name or path:line\n  unknown notes/auth-flow.md:11 `src/gone.rs` no such file, nor in git at <sha>\n  stale   notes/auth-flow.md:11 `src/old.rs` deleted since <sha>\n  unknown notes/auth-flow.md:11 `src/util.rs:99` line 99 is past the end (4 lines), and was not in range at the note line's commit\n  stale   notes/auth-flow.md:11 `src/auth.rs:15` line 15 is past the end (13 lines; it was in range at <sha>)\n  stale   notes/storage.md:7 `src/auth.rs:9` moved to src/auth.rs:10 since <sha>\n";
     assert_eq!(masked, want);
 }
+
+#[test]
+fn a_defining_file_gone_from_disk_since_the_index_is_unknown() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for moved in [false, true] {
+        let (_h, repo) = mini(&[("src/a.rs", ALPHA), ("notes/n.md", "# N\n\nSee `alpha()`.\n")], &[]);
+        let r = repo.path();
+        let (c, p) = index(r);
+        assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "fresh")]);
+        if moved {
+            fs::rename(r.join("src/a.rs"), r.join("src/b.rs")).unwrap();
+        } else {
+            fs::remove_file(r.join("src/a.rs")).unwrap();
+        }
+        assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "unknown")], "moved: {moved}");
+    }
+}
+
+#[test]
+fn a_defining_file_git_reports_deleted_is_unknown() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(&[("src/a.rs", ALPHA), ("notes/n.md", "# N\n\nSee `alpha()`.\n")], &[]);
+    let r = repo.path();
+    git(r, &["rm", "-q", "--cached", "src/a.rs"]);
+    let (c, p) = index(r);
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "unknown")]);
+}
+
+#[test]
+fn a_bare_member_name_is_unknown_until_qualified() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let code = "pub struct Stats {\n    pub stale_count: usize,\n}\n\nimpl Stats {\n    pub fn bump_count(&mut self) {}\n}\n\npub fn alpha_top() {}\n";
+    let note = "# N\n\n`stale_count`, `Stats.stale_count`, `bump_count()`, `Stats.bump_count`, `alpha_top()`, `Stats`\n";
+    let (_h, repo) = mini(&[("src/a.rs", code), ("notes/n.md", note)], &[]);
+    let (c, p) = index(repo.path());
+    let got = states(&c, &p, "notes/n.md");
+    let want: Vec<(String, &str)> = [
+        ("stale_count", "unknown"),
+        ("Stats.stale_count", "fresh"),
+        ("bump_count()", "unknown"),
+        ("Stats.bump_count", "fresh"),
+        ("alpha_top()", "fresh"),
+        ("Stats", "fresh"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), *b))
+    .collect();
+    assert_eq!(got, want);
+    let a = notes::anchors(&c, &p, "notes/n.md").unwrap();
+    assert!(a[0].detail.contains("Stats.stale_count"), "{}", a[0].detail);
+}

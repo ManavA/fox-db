@@ -393,9 +393,8 @@ struct Git<'a> {
     parsed: HashMap<(String, &'static str), Vec<NameIn>>,
     /// The files that mention a name at a commit, filled for many names at once by `prefetch`.
     mentions: HashMap<(String, String), Option<Vec<String>>>,
-    /// Blob id of a file at a commit, and the contents of blobs not parsed yet.
+    /// Blob id of a file at a commit.
     shas: HashMap<(String, String), String>,
-    blobs: HashMap<String, Vec<u8>>,
     blames: HashMap<String, HashMap<usize, String>>,
 }
 
@@ -411,7 +410,6 @@ impl<'a> Git<'a> {
             parsed: HashMap::new(),
             mentions: HashMap::new(),
             shas: HashMap::new(),
-            blobs: HashMap::new(),
             blames: HashMap::new(),
         }
     }
@@ -429,7 +427,7 @@ impl<'a> Git<'a> {
     }
 
     fn blame_now(&self, rel: &str) -> HashMap<usize, String> {
-        let shallow = docref::git(self.root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|o| o.trim() == "true");
+        let may_be_shallow = docref::git(self.root, &["rev-parse", "--is-shallow-repository"]).is_none_or(|o| o.trim() != "false");
         let mut lines: Vec<(usize, String)> = vec![];
         let mut boundary = std::collections::HashSet::new();
         let mut cur = String::new();
@@ -450,7 +448,7 @@ impl<'a> Git<'a> {
                 }
             }
         }
-        lines.into_iter().filter(|(_, sha)| !(shallow && boundary.contains(sha))).collect()
+        lines.into_iter().filter(|(_, sha)| !(may_be_shallow && boundary.contains(sha))).collect()
     }
 
     fn exists(&mut self, base: &str, rel: &str) -> bool {
@@ -573,13 +571,13 @@ impl<'a> Git<'a> {
         // Parse, in parallel, the files the lookups will read: those of names few enough files mention.
         let needed: std::collections::HashSet<&String> = hit.values().filter(|v| v.len() <= 64).flatten().collect();
         let mut jobs = vec![];
+        let mut queued = std::collections::HashSet::new();
         for (f, (sha, bytes)) in files.iter().zip(blobs) {
             let Some(lang) = crate::lang::for_path(f) else { continue };
             self.shas.insert((base.to_string(), f.clone()), sha.clone());
-            if !needed.contains(f) {
-                self.blobs.insert(sha, bytes);
-            } else if !self.parsed.contains_key(&(sha.clone(), lang.name)) {
-                jobs.push((sha, lang, bytes));
+            let key = (sha, lang.name);
+            if needed.contains(f) && !self.parsed.contains_key(&key) && queued.insert(key.clone()) {
+                jobs.push((key.0, lang, bytes));
             }
         }
         use rayon::prelude::*;
@@ -597,19 +595,23 @@ impl<'a> Git<'a> {
     fn defs_at(&mut self, base: &str, f: &str) -> Option<&[NameIn]> {
         let lang = crate::lang::for_path(f)?;
         let key = (base.to_string(), f.to_string());
+        let mut bytes = None;
         let sha = match self.shas.get(&key) {
             Some(sha) => sha.clone(),
             None => {
-                let (sha, bytes) = cat_batch(self.root, base, &[f.to_string()])?.pop()?;
+                let (sha, data) = cat_batch(self.root, base, &[f.to_string()])?.pop()?;
                 self.shas.insert(key, sha.clone());
-                self.blobs.insert(sha.clone(), bytes);
+                bytes = Some(data);
                 sha
             }
         };
         let pk = (sha, lang.name);
         if !self.parsed.contains_key(&pk) {
-            let defs = blob_defs(&pk.0, lang, &self.blobs.remove(&pk.0)?);
-            self.parsed.insert(pk.clone(), defs);
+            let bytes = match bytes {
+                Some(data) => data,
+                None => cat_batch(self.root, base, &[f.to_string()])?.pop()?.1,
+            };
+            self.parsed.insert(pk.clone(), blob_defs(&pk.0, lang, &bytes));
         }
         self.parsed.get(&pk).map(Vec::as_slice)
     }
@@ -650,21 +652,36 @@ impl<'a> Git<'a> {
     }
 }
 
-// Bump when a change can alter what `parse_defs` returns for the same blob.
-const BLOB_DEFS_VERSION: &str = concat!("1-", env!("CARGO_PKG_VERSION"));
+fn blob_defs_version() -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static VERSION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let mut hash = DefaultHasher::new();
+        include_str!("notes.rs").hash(&mut hash);
+        include_str!("tsindex.rs").hash(&mut hash);
+        include_str!("lang.rs").hash(&mut hash);
+        include_str!("../Cargo.lock").hash(&mut hash);
+        for lang in crate::lang::LANGS {
+            lang.query_sources().hash(&mut hash);
+        }
+        hash.finish()
+    })
+}
 
 /// `parse_defs` of a blob, kept on disk by blob id: a blob never changes, so a later check reads
 /// the result instead of parsing again.
 fn blob_defs(sha: &str, lang: &crate::lang::Lang, bytes: &[u8]) -> Vec<NameIn> {
-    let dir = crate::db::home().join("cache").join(format!("blob-defs-{BLOB_DEFS_VERSION}-{}", crate::db::LATEST)).join(lang.name);
+    let dir = crate::db::home().join("cache").join(format!("blob-defs-{:016x}-{}", blob_defs_version(), crate::db::LATEST)).join(lang.name);
     let path = dir.join(format!("{sha}.json"));
     if let Some(d) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
         return d;
     }
     let d = parse_defs(lang, bytes);
-    let tmp = dir.join(format!("{sha}.{}.tmp", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_ok() && serde_json::to_vec(&d).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
-        let _ = std::fs::rename(&tmp, &path);
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir)
+        && serde_json::to_writer(&mut tmp, &d).is_ok()
+    {
+        let _ = tmp.persist(&path);
     }
     d
 }
@@ -719,23 +736,36 @@ struct Def {
     path: String,
     line: usize,
     end: usize,
+    /// A member of a type: a field, property or method. A symbol whose owner's kind is unknown
+    /// (a Go or Rust method named by its receiver, a Swift index-store symbol) counts as one.
+    member: bool,
+    owner: Option<String>,
 }
 
 fn defs(c: &Connection, pid: i64, name: &str, parent: Option<&str>) -> Result<Vec<Def>> {
     let mut q = c.prepare_cached(
-        "SELECT path, COALESCE(line, 1), COALESCE(end_line, line, 1), json_extract(meta, '$.parent') FROM node
-         WHERE project_id = ?1 AND kind = 'symbol' AND stale = 0 AND name = ?2 COLLATE NOCASE AND name = ?2 COLLATE BINARY
-         AND path IS NOT NULL ORDER BY path, line",
+        "SELECT n.path, COALESCE(n.line, 1), COALESCE(n.end_line, n.line, 1), json_extract(n.meta, '$.parent'),
+                json_extract(o.meta, '$.k')
+         FROM node n LEFT JOIN node o ON o.id = json_extract(n.meta, '$.pid')
+         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.stale = 0 AND n.name = ?2 COLLATE NOCASE AND n.name = ?2 COLLATE BINARY
+         AND n.path IS NOT NULL ORDER BY n.path, n.line",
     )?;
     let rows = q.query_map(params![pid, name], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
     })?;
     let mut out = vec![];
     for r in rows {
-        let (path, line, end, par) = r?;
+        let (path, line, end, par, owner_kind) = r?;
         let last = par.as_deref().map(|x| x.rsplit(['.', ':']).next().unwrap_or(x));
         if parent.is_none_or(|want| last == Some(want)) {
-            out.push(Def { path, line: line as usize, end: end.max(line) as usize });
+            let member = par.is_some() && owner_kind.as_deref().is_none_or(|k| crate::tsindex::is_type_kind(k) && k != "module");
+            out.push(Def { path, line: line as usize, end: end.max(line) as usize, member, owner: last.map(str::to_string) });
         }
     }
     Ok(out)
@@ -810,6 +840,11 @@ fn judge_symbol(c: &Connection, p: &Project, g: &mut Git, text: &str, base: Opti
         return Ok(Some((State::Unknown, format!("only test code defines it ({}:{})", all[0].path, all[0].line))));
     }
     let unknown = |why: String| -> Result<Option<(State, String)>> { Ok(Some((State::Unknown, why))) };
+    let code: Vec<&Def> = all.iter().filter(|d| !crate::search::is_test_path(&d.path)).collect();
+    if parent.is_none() && !code.is_empty() && code.iter().all(|d| d.member) {
+        let owner = code[0].owner.as_deref().unwrap_or("Type");
+        return unknown(format!("only members define it ({}:{}); anchor it as `{owner}.{name}`", code[0].path, code[0].line));
+    }
     let Some(b) = base else {
         return unknown(match all.first() {
             Some(d) => format!("{}:{}; the note line has no commit to compare with", d.path, d.line),
@@ -821,10 +856,9 @@ fn judge_symbol(c: &Connection, p: &Project, g: &mut Git, text: &str, base: Opti
     }
     let then = g.defined_at(b, name, parent);
     let now: BTreeSet<String> = all.iter().map(|d| d.path.clone()).collect();
-    if let Some(f) =
-        now.iter().chain(then.iter().flatten()).find(|f| p.root.join(f).exists() && !crate::toolhook::fresh(c, p.id, f, &p.root.join(f)))
-    {
-        return unknown(format!("{f} changed since it was indexed"));
+    let stale = |f: &String| !crate::toolhook::fresh(c, p.id, f, &p.root.join(f));
+    if let Some(f) = now.iter().find(|f| stale(f)).or_else(|| then.iter().flatten().find(|f| p.root.join(f).exists() && stale(f))) {
+        return unknown(format!("{f} changed or moved since it was indexed"));
     }
     let Some(then) = then else { return unknown(format!("cannot list its definitions at {}", short(b))) };
     if all.is_empty() {
@@ -842,7 +876,10 @@ fn judge_symbol(c: &Connection, p: &Project, g: &mut Git, text: &str, base: Opti
             |s: &BTreeSet<String>| if s.is_empty() { "no file".to_string() } else { s.iter().cloned().collect::<Vec<_>>().join(", ") };
         return unknown(format!("defined in {} now but in {} at {}", list(&now), list(&then), short(b)));
     }
-    let found: Vec<&Def> = all.iter().filter(|d| !crate::search::is_test_path(&d.path)).collect();
+    let found = code;
+    if let Some(d) = found.iter().find(|d| g.hunks(b, &d.path).iter().any(|&(_, _, ns, nc)| ns == 0 && nc == 0)) {
+        return unknown(format!("git shows {} deleted since {}", d.path, short(b)));
+    }
     let at = format!("{}:{}", found[0].path, found[0].line);
     let touched = found
         .iter()

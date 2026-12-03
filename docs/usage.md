@@ -519,6 +519,10 @@ write and edit them; fox indexes and reads them but never writes them.
   - A name is fresh when the files that define it now are the files that defined it at the
     baseline (fox parses that commit with the indexer's parser), those files are as indexed, and
     its definitions outside test code are unchanged since the baseline.
+  - A bare name that only members of a type define (fields, properties, methods) is unknown,
+    with a hint to anchor it as `Type.name`; qualified names and top-level functions, types and
+    constants follow the rules above. Go and Rust methods named by their receiver, and Swift
+    index-store symbols, carry no owner kind, so any of them with an owner counts as a member.
   - A name is stale when its single definition was edited since the baseline. It is also stale
     when a project file defined it at the baseline and nothing defines or uses it now.
   - A path is fresh when it exists. It is stale when git shows it deleted or moved since the
@@ -528,13 +532,15 @@ write and edit them; fox indexes and reads them but never writes them.
     range at the baseline and is now past the end of the file.
   - Everything else is unknown: handles (node ids change on reindex), names no project file
     defined at the baseline (an outside API), names now defined in other files than at the
-    baseline, names only test code defines, code files changed since the last index run, missing
-    paths git never had, note lines not yet committed, lines blamed on the graft commit of a
-    shallow clone, and projects without git.
+    baseline, names only test code defines, code files changed, moved or deleted since the last
+    index run, defining files git shows deleted, missing paths git never had, note lines not yet
+    committed, lines blamed on the graft commit of a shallow clone, and projects without git.
   - To learn what a commit defined, fox parses each file version once and keeps the result by
-    blob id under `$FOXDB_HOME/cache/blob-defs-*`, so a repeated check reads it back.
+    blob id under `$FOXDB_HOME/cache/blob-defs-*`, so a repeated check reads it back. Deleting
+    that folder is safe; it fills again. Nothing evicts old entries.
   - Known limits: the baseline moves when a note line is rewritten (reflowing a paragraph
-    re-dates its anchors), and nested brackets such as `[[a [[b]] c]]` are not parsed as links.
+    re-dates its anchors), nested brackets such as `[[a [[b]] c]]` are not parsed as links, and
+    on Git versions that cannot detect shallow clones, boundary lines are unknown.
 - **Reads.** Use `fox_read` with a note path, `path.md#Heading` or `[[link]]`. With no mode it
   returns the note or section text. `mode=context` returns the outgoing links, backlinks and
   anchor states, and `mode=outline` returns the headings. Every read pages within `budget`. A note
