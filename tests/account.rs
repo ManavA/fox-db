@@ -550,6 +550,52 @@ fn go_locals_named_like_a_type_follow_their_declared_type() {
     assert!(!row("useTyped c:").is_empty() && !row("useTyped c:").contains("guess"), "{out}");
 }
 
+/// Go: a method's receiver may name its type parameters like a package type
+/// (`func (b Box[Widget]) call(w Widget)`), and a function type's or interface method's
+/// parameter (`var f func(w Widget) int`) declares nothing in the body. Neither types a `w`.
+#[test]
+fn go_receiver_type_parameters_and_signature_parameters_prove_no_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("go.mod", "module ex\ngo 1.21\n"),
+        (
+            "w.go",
+            "package ex\n\ntype Widget struct{}\n\nfunc (Widget) Run() int { return 1 }\n\ntype other struct{}\n\nfunc (other) Run() int { return 2 }\n\n\
+             var w = other{}\n\ntype Box[T interface{ Run() int }] struct{}\n\n\
+             func (b Box[Widget]) call(w Widget) int {\n\treturn w.Run()\n}\n\n\
+             func viaFuncType() int {\n\tvar f func(w Widget) int\n\t_ = f\n\treturn w.Run()\n}\n\n\
+             func viaIface() int {\n\tvar r interface{ Do(w Widget) }\n\t_ = r\n\treturn w.Run()\n}\n",
+        ),
+    ]);
+    let out = fox_code(&p, "Widget.Run", "callers", 2000);
+    let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
+    for other in ["Box.call c:", "viaFuncType c:", "viaIface c:"] {
+        assert!(row(other).is_empty() || row(other).contains("guess"), "{other}: {out}");
+    }
+    assert!(!ends_complete(&out), "{out}");
+}
+
+/// Go: a local initialized by a call to a function declared in the same file
+/// (`server := NewServer()`) has that function's single named result type.
+#[test]
+fn go_locals_from_a_same_file_constructor_take_its_result_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("go.mod", "module ex\ngo 1.21\n"),
+        (
+            "a.go",
+            "package ex\n\ntype Server struct{}\n\nfunc (s *Server) handle() int { return 7 }\n\ntype Client struct{}\n\nfunc (c *Client) handle() int { return 9 }\n\n\
+             func viaCtor() int {\n\tserver := NewServer()\n\treturn server.handle()\n}\n\n\
+             func viaShadow() int {\n\tNewServer := func() *Client { return &Client{} }\n\tserver := NewServer()\n\treturn server.handle()\n}\n\n\
+             func NewServer() *Server { return &Server{} }\n",
+        ),
+    ]);
+    let out = fox_code(&p, "Server.handle", "callers", 2000);
+    let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
+    assert!(!row("viaCtor c:").is_empty() && !row("viaCtor c:").contains("guess"), "{out}");
+    assert!(row("viaShadow c:").is_empty() || row("viaShadow c:").contains("guess"), "{out}");
+}
+
 /// Swift calls reach Objective-C methods: one family for accounting and resolution.
 #[test]
 fn swift_reaches_objective_c() {

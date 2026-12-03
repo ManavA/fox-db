@@ -1033,6 +1033,18 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     // Go: type parameters and types declared inside functions: a type name that may be either
     // proves nothing.
     let mut go_hidden: HashSet<String> = HashSet::new();
+    // Go: this file's package functions by name, with their single named result type (None for
+    // any other result, or a name declared twice).
+    let mut go_ctors: HashMap<String, Option<String>> = HashMap::new();
+    if go {
+        let mut c = root.walk();
+        for f in root.named_children(&mut c).filter(|f| f.kind() == "function_declaration") {
+            if let Some(name) = f.child_by_field_name("name").and_then(|x| x.utf8_text(src).ok()) {
+                let t = f.child_by_field_name("result").and_then(|r| go_named_type(r, src));
+                go_ctors.entry(name.to_string()).and_modify(|e| *e = None).or_insert(t);
+            }
+        }
+    }
     // Open scopes: (depth of the scope node, scope index).
     let mut open: Vec<(usize, usize)> = vec![];
     // C++: open classes and out-of-line methods: (depth of the node, class name).
@@ -1148,6 +1160,12 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                 go_hidden.insert(t.utf8_text(src).unwrap_or("").to_string());
             }
         }
+        if go
+            && n.kind() == "method_declaration"
+            && let Some(r) = n.child_by_field_name("receiver")
+        {
+            go_type_args(r, false, src, &mut go_hidden);
+        }
         if is_ident(n.kind())
             && let Ok(name) = n.utf8_text(src)
         {
@@ -1184,8 +1202,13 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     }
                 }
                 if go && scope != 0 {
+                    // A function type's or interface method's parameter declares nothing in the body.
+                    let signature_only = anc
+                        .iter()
+                        .rposition(|a| matches!(a.kind(), "parameter_list" | "block"))
+                        .is_some_and(|i| anc[i].kind() == "parameter_list" && i > 0 && !FN_KINDS.contains(&anc[i - 1].kind()));
                     let t = go_declared_type(n, &anc, src)
-                        .filter(|t| !go_hidden.contains(t.rsplit('.').next().unwrap_or(t)) && fresh)
+                        .filter(|t| !go_hidden.contains(t.rsplit('.').next().unwrap_or(t)) && fresh && !signature_only)
                         .unwrap_or_else(|| C_TYPE_CONFLICT.to_string());
                     let from = anc.iter().rev().find(|a| GO_DECLS.contains(&a.kind())).map_or(n.end_byte(), |a| a.end_byte());
                     let to = anc
@@ -1252,7 +1275,23 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     && t != C_TYPE_CONFLICT
                     && (*from..*to).contains(&pos)
                 {
-                    recv_types.insert(pos, t.clone());
+                    match t.strip_suffix("()") {
+                        // A call of this file's package function, declared by no enclosing
+                        // function (the call sits in the local's own scope).
+                        Some(f) => {
+                            let shadowed = std::iter::successors(Some(sc), |&i| (i != 0).then(|| scopes[i].0))
+                                .any(|i| i != 0 && scopes[i].1.contains(f));
+                            if let Some(Some(r)) = go_ctors.get(f)
+                                && !go_hidden.contains(r.rsplit('.').next().unwrap_or(r))
+                                && !shadowed
+                            {
+                                recv_types.insert(pos, r.clone());
+                            }
+                        }
+                        None => {
+                            recv_types.insert(pos, t.clone());
+                        }
+                    }
                 }
                 if sc == 0 {
                     file_locals.insert(pos, name);
@@ -1304,6 +1343,19 @@ const GO_BLOCKS: &[&str] = &[
     "communication_case",
 ];
 
+/// Go: collect the type identifiers inside `n`'s type arguments (a receiver's `Box[K, V]`
+/// names its type parameters K and V).
+fn go_type_args(n: tree_sitter::Node, inside: bool, src: &[u8], out: &mut HashSet<String>) {
+    if inside && n.kind() == "type_identifier" {
+        out.insert(n.utf8_text(src).unwrap_or("").to_string());
+    }
+    let inside = inside || n.kind() == "type_arguments";
+    let mut c = n.walk();
+    for k in n.named_children(&mut c) {
+        go_type_args(k, inside, src, out);
+    }
+}
+
 /// Go: the named type (`T`, `pkg.T`) of `*T`, `T[K]` and the like; None for any other type.
 fn go_named_type(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
     match t.kind() {
@@ -1317,6 +1369,7 @@ fn go_named_type(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
 
 /// Go: the named type a local or parameter `x` is declared with: its written type
 /// (`var x T`, `x *T`), or that of a composite literal it is initialized with (`x := &T{}`).
+/// A local initialized by a plain call (`x := NewT()`) gets `NewT()`, for the walk to resolve.
 /// `anc` holds its ancestors, the parent last.
 fn go_declared_type(x: tree_sitter::Node, anc: &[tree_sitter::Node], src: &[u8]) -> Option<String> {
     let p = *anc.last()?;
@@ -1333,7 +1386,15 @@ fn go_declared_type(x: tree_sitter::Node, anc: &[tree_sitter::Node], src: &[u8])
         if v.kind() == "unary_expression" && v.child_by_field_name("operator").is_some_and(|o| o.kind() == "&") {
             v = v.child_by_field_name("operand")?;
         }
-        (v.kind() == "composite_literal").then(|| go_named_type(v.child_by_field_name("type")?, src)).flatten()
+        match v.kind() {
+            "composite_literal" => go_named_type(v.child_by_field_name("type")?, src),
+            // `NewT()`: resolved against this file's package functions once the walk is done.
+            "call_expression" => {
+                let f = v.child_by_field_name("function").filter(|f| f.kind() == "identifier")?;
+                f.utf8_text(src).ok().map(|f| format!("{f}()"))
+            }
+            _ => None,
+        }
     };
     match p.kind() {
         "parameter_declaration" => go_named_type(p.child_by_field_name("type")?, src),
