@@ -43,12 +43,17 @@ def env_for(home):
     return e
 
 
-def run_measured(cmd, env, cwd=None):
-    """Run `cmd`; return (exit code, stdout, stderr, wall seconds, peak RSS KiB) from wait4's rusage."""
+def run_measured(cmd, env, cwd=None, err_path=None):
+    """Run `cmd`; return (exit code, stdout, stderr, wall seconds, peak RSS KiB) from wait4's rusage.
+    With `err_path`, stderr streams to that file as it is written (progress of a long run)."""
     t0 = time.monotonic()
-    p = _Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    err_f = open(err_path, "w") if err_path else subprocess.PIPE
+    p = _Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=err_f, text=True)
     out, err = p.communicate()
     wall = time.monotonic() - t0
+    if err_path:
+        err_f.close()
+        err = Path(err_path).read_text()
     return p.returncode, out, err, wall, p.rusage_maxrss
 
 
@@ -153,7 +158,7 @@ def cmd_index(a):
         env["FOXDB_TRACE"] = "1"
     cmd = [str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"]
     load0 = Path("/proc/loadavg").read_text().split()[0]
-    code, out, err, wall, rss = run_measured(cmd, env)
+    code, out, err, wall, rss = run_measured(cmd, env, err_path=a.trace)
     fh = Path(env["FOXDB_HOME"])
     store = sum(p.stat().st_size for p in fh.glob("fox.db*") if p.is_file())
     du = sum(p.stat().st_size for p in fh.rglob("*") if p.is_file())
@@ -163,8 +168,6 @@ def cmd_index(a):
         "summary": out.strip().splitlines()[-1] if out.strip() else "", "exit": code,
         "stages": parse_trace(err) if a.trace else [],
     }
-    if a.trace:
-        Path(a.trace).write_text(err)
     print(json.dumps(rec))
     return 0 if code == 0 else 1
 
