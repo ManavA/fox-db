@@ -218,6 +218,29 @@ fn codex_item_completed_turns_give_decision_rows() {
     assert!(cited(&out).iter().any(|(_, name)| name == "cache_key"), "{out}");
 }
 
+#[test]
+fn codex_task_completion_can_supply_the_final_decision() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let cwd = repo.path().to_string_lossy();
+    let rollout = [
+        serde_json::json!({"type": "session_meta", "payload": {"id": "task", "cwd": cwd}}),
+        serde_json::json!({"type": "event_msg", "payload": {"type": "agent_message", "message": "The initial retry policy is present."}}),
+        serde_json::json!({"type": "event_msg", "payload": {
+            "type": "task_complete", "last_agent_message": "We decided to drop the retry loop because it hid the failure."
+        }}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    let codex = tempfile::tempdir().unwrap();
+    write(codex.path(), "2026/11/02/rollout-task.jsonl", &rollout);
+    sessions::ingest(&mut c, None, Some(codex.path())).unwrap();
+    let out = recall(&c, &p, "retry loop", 500);
+    assert!(out.contains("decision: We decided to drop the retry loop"), "{out}");
+    assert!(!out.contains("initial retry policy"), "{out}");
+}
+
 /// A Claude subagent hands its final report back through a tool call, not a text block.
 #[test]
 fn subagent_handback_report_is_the_last_answer() {
@@ -264,7 +287,8 @@ fn memory_note_rows_show_the_matching_line() {
     let repo = repo();
     let (_h, c, p) = store(repo.path());
     std::env::set_current_dir(repo.path()).unwrap();
-    let text = "Cache notes\nThe generation goes into `cache_key`, see src/lib.rs:3 and src/gone.rs:1.";
+    let text = "Cache notes\nThe generation goes into `cache_key`, see src/lib.rs:3 and src/gone.rs:1. \
+        The generation archive is `/srv/private notes/archive.txt` with password='tiny phrase'.";
     let r = foxdb::mcp::handle(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "fox_memory", "arguments": {"op": "note", "text": text}}}))
     .unwrap();
@@ -272,6 +296,7 @@ fn memory_note_rows_show_the_matching_line() {
     let out = recall(&c, &p, "generation cache key", 500);
     let file: i64 = c.query_row("SELECT id FROM node WHERE kind = 'file' AND path = 'src/lib.rs'", [], |r| r.get(0)).unwrap();
     assert!(out.starts_with("g:") && out.contains("\n  note: The generation goes into `cache_key`"), "{out}");
+    assert!(!out.contains("archive.txt") && !out.contains("tiny phrase"), "{out}");
     let ev = cited(&out);
     assert!(ev.contains(&(query::handle("file", file), "src/lib.rs:3".into())), "{out}");
     assert!(ev.iter().any(|(_, n)| n == "cache_key") && !ev.iter().any(|(_, n)| n.contains("gone")), "{out}");
@@ -372,7 +397,7 @@ fn codex_turns_logged_twice_count_once() {
 }
 
 /// A session first stored under the global notes moves to its project once the project is
-/// indexed and the transcript changes: the store then matches a full rebuild, and the session's
+/// indexed, even for an unchanged transcript. The store matches a full rebuild, and the session's
 /// id lies in its project's id ranges.
 #[test]
 fn a_session_moving_to_its_project_matches_a_full_rebuild() {
@@ -389,7 +414,7 @@ fn a_session_moving_to_its_project_matches_a_full_rebuild() {
         std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
     }
     let mut c1 = db::open_rw().unwrap();
-    write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER)]));
+    write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER), ("assistant", LATER)]));
     sessions::ingest(&mut c1, Some(tx.path()), None).unwrap();
     let global: String =
         c1.query_row("SELECT p.name FROM node n JOIN project p ON p.id = n.project_id WHERE n.kind = 'session'", [], |r| r.get(0)).unwrap();
@@ -398,7 +423,6 @@ fn a_session_moving_to_its_project_matches_a_full_rebuild() {
     inventory::index_project(&mut c1, &p1).unwrap();
     tsindex::index_project(&mut c1, &p1).unwrap();
     let p1 = project::find(&c1, &project::locate(repo.path())).unwrap().unwrap();
-    write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER), ("assistant", LATER)]));
     assert_eq!(sessions::ingest(&mut c1, Some(tx.path()), None).unwrap().sessions, 1);
     let (id, pid): (i64, i64) =
         c1.query_row("SELECT id, project_id FROM node WHERE kind = 'session'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -441,9 +465,9 @@ fn near_miss_paths_and_hypotheticals_give_nothing() {
     assert!(!rows.contains("If we switched") && !rows.contains("We could use") && !rows.contains("I suggest"), "{d}");
 }
 
-/// Home paths in decision text are stored and shown as `~/...`.
+/// Home paths outside the checkout are masked before storage and display.
 #[test]
-fn home_paths_are_shown_from_the_home_directory() {
+fn home_paths_outside_the_checkout_are_masked() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let repo = repo();
     let (_h, mut c, p) = store(repo.path());
@@ -461,7 +485,49 @@ fn home_paths_are_shown_from_the_home_directory() {
     let out = recall(&c, &p, "run log notes gates survives", 2000);
     let meta: String = c.query_row("SELECT json_extract(meta, '$.decisions') FROM node WHERE kind = 'session'", [], |r| r.get(0)).unwrap();
     for s in [&out, &meta] {
-        assert!(s.contains("~/logs/run.txt") && s.contains("~/notes/plan.md"), "{s}");
+        assert!(s.contains("[path]") && !s.contains("logs/run.txt") && !s.contains("notes/plan.md"), "{s}");
         assert!(!s.contains(&format!("{home}/")) && !s.contains(&other), "{s}");
     }
+}
+
+#[test]
+fn recall_omits_private_source_paths_and_short_credentials() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let cwd = repo.path().to_string_lossy();
+    let tx = tempfile::tempdir().unwrap();
+    let turns = [
+        ("user", "Explain the retry loop with /srv/private/prompt.toml."),
+        (
+            "assistant",
+            "Decided to drop the retry loop after /srv/private/result.toml exposed password='tiny phrase' and `token`=`short-code`.",
+        ),
+    ];
+    write(tx.path(), "-private-project/private-transcript.jsonl", &transcript(&cwd, &turns));
+    sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
+
+    for budget in [32, 100, 500] {
+        let out = recall(&c, &p, "retry loop", budget);
+        assert!(out.starts_with("x:"), "{out}");
+        for private in ["private-project", "private-transcript", "prompt.toml", "result.toml", "tiny phrase", "short-code"] {
+            assert!(!out.contains(private), "{private} leaked: {out}");
+        }
+    }
+
+    let empty = recall(&c, &p, "/zzunindexed/zznothere/zzonlyquery.zzx", 500);
+    assert!(empty.contains("no matches") && !empty.contains("zzonlyquery"), "{empty}");
+}
+
+#[test]
+fn a_single_term_finds_a_decision_in_the_session_body() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let tx = tempfile::tempdir().unwrap();
+    write(tx.path(), "-proj/s-1.jsonl", &transcript(&repo.path().to_string_lossy(), &[("user", ASK), ("assistant", ANSWER)]));
+    sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
+
+    let out = recall(&c, &p, "tantivy", 500);
+    assert!(out.contains("decision: We decided to keep SQLite"), "{out}");
 }

@@ -23,7 +23,7 @@ const DECISIONS_MAX: usize = 10;
 const DECISION_MAX: usize = 220;
 const CITES_MAX: usize = 4;
 /// Digest format; a stored digest of an older one is digested again even when its file is unchanged.
-const DIGEST_VERSION: i64 = 4;
+const DIGEST_VERSION: i64 = 5;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -193,17 +193,6 @@ fn checkout_of(cwd: &str) -> Option<(String, String)> {
     Some((top.to_str()?.to_string(), sub))
 }
 
-/// Paths under `$HOME` and under any user home directory (Linux or macOS layout) as `~/...`.
-fn tilde(s: &str) -> String {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(^|[\s`(\["'=])/(?:home|Users)/[^/\s]+/"#).unwrap());
-    let s = match std::env::var("HOME").ok().filter(|h| h.len() > 1) {
-        Some(h) => s.replace(&format!("{}/", h.trim_end_matches('/')), "~/"),
-        None => s.to_string(),
-    };
-    re.replace_all(&s, "${1}~/").into_owned()
-}
-
 fn cue(lower: &str) -> Option<(&'static str, i32)> {
     static RE: std::sync::OnceLock<[(regex::Regex, &str, i32); 3]> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -316,13 +305,13 @@ impl Decisions {
         }
     }
 
-    /// `s` as shown: paths below the cwd relative to it, home paths from `~`.
+    /// Keep paths below the working directory relative and mask external paths.
     fn shown(&self, s: &str) -> String {
         let s = match self.cwd.as_deref().filter(|c| c.len() > 1) {
             Some(c) => s.replace(&format!("{}/", c.trim_end_matches('/')), ""),
             None => s.to_string(),
         };
-        tilde(&s)
+        crate::recall::hide_private_paths(&s)
     }
 
     fn scan(&mut self, text: &str, user: bool) {
@@ -535,7 +524,10 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
                 }
             }
             ("event_msg", "task_complete") => {
-                if let Some(t) = p["last_agent_message"].as_str().filter(|t| !t.trim().is_empty()) {
+                if let Some(t) = p["last_agent_message"].as_str().filter(|t| !t.trim().is_empty() && t.trim() != d.last.trim()) {
+                    anchors.scan(t);
+                    dec.scan(t, false);
+                    last_msg = dec.msg;
                     d.last = t.to_string();
                 }
             }
@@ -644,6 +636,12 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     let mut project_of: HashMap<String, i64> = HashMap::new();
     let tx = c.transaction()?;
     let sink = crate::outbox::Sink::open(&tx);
+    let mut project_id = |cwd: Option<&str>| match cwd {
+        Some(cwd) => *project_of
+            .entry(cwd.to_owned())
+            .or_insert_with(|| project::find(&tx, &project::locate(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)),
+        None => global,
+    };
     for (harness, path) in files {
         st.files += 1;
         let Ok(md) = std::fs::metadata(&path) else { continue };
@@ -653,36 +651,32 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
             continue;
         }
         let shown = display(&path);
-        let prev: Option<(i64, i64, i64, Option<i64>, i64)> = tx
+        let prev = tx
             .query_row(
-                "SELECT id, size, mtime, json_extract(meta, '$.v'), project_id FROM node WHERE key = ?1",
+                "SELECT id, size, mtime, json_extract(meta, '$.v'), project_id, json_extract(meta, '$.cwd') FROM node WHERE key = ?1",
                 [format!("sess:{shown}")],
                 |r| {
                     Ok((
-                        r.get(0)?,
+                        r.get::<_, i64>(0)?,
                         r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
                         r.get::<_, Option<i64>>(2)?.unwrap_or(-1),
-                        r.get(3)?,
-                        r.get(4)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if prev.is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION)) {
+        if prev.as_ref().is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION) && project_id(p.5.as_deref()) == p.4) {
             st.skipped += 1;
             continue;
         }
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
-        let pid = d.as_ref().map(|d| match &d.cwd {
-            Some(cwd) => *project_of
-                .entry(cwd.clone())
-                .or_insert_with(|| project::find(&tx, &project::locate(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)),
-            None => global,
-        });
+        let pid = d.as_ref().map(|d| project_id(d.cwd.as_deref()));
         // A re-digested session keeps its node id, so its `x:` handle stays valid, unless it moves
         // to another project: ids stay inside their project's id ranges (see `db::ranges`).
-        let keep = prev.and_then(|p| (Some(p.4) == pid).then_some(p.0));
-        if let Some((id, _, _, _, old_pid)) = prev {
+        let keep = prev.as_ref().and_then(|p| (Some(p.4) == pid).then_some(p.0));
+        if let Some((id, _, _, _, old_pid, _)) = prev {
             sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
             sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
             tx.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;

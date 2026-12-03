@@ -1,6 +1,6 @@
 //! Recall rows: matching decision rows of a session or note, with the handles they cite.
 
-use crate::query::{Hit, clip, handle, render, render_id, render_skeleton};
+use crate::query::{Hit, clip, handle};
 use crate::sessions::{Decision, decisions};
 use crate::spare::Row;
 use rusqlite::{Connection, OptionalExtension};
@@ -9,6 +9,23 @@ use rusqlite::{Connection, OptionalExtension};
 const FULL_ROWS: usize = 2;
 const FULL_TEXT: usize = 200;
 const SKELETON_TEXT: usize = 110;
+
+/// Local paths in free text, including quoted paths containing spaces. Checkout-relative
+/// citations can be displayed without exposing the checkout or transcript location.
+pub(crate) fn hide_private_paths(text: &str) -> String {
+    static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        regex::Regex::new(
+            r#"(^|[\s`"'(<\[={:@])(?:[`"'](?:~?|[A-Za-z]:)[/\\][^`"'\r\n]+[`"']|(?:~?|[A-Za-z]:)[/\\][^\s`"'<>\[\](){},;]+|(?:\.\.[/\\])+[^\s`"'<>\[\](){},;]+)"#,
+        )
+        .unwrap()
+    });
+    path.replace_all(text, "${1}[path]").into_owned()
+}
+
+fn safe_text(text: &str) -> String {
+    hide_private_paths(&crate::redact::redact(text))
+}
 
 /// Lowercase words of `s`, each also without underscores (`cache_key` matches `cachekey`).
 fn words(s: &str) -> Vec<String> {
@@ -81,7 +98,7 @@ fn resolve(c: &Connection, pid: i64, cite: &str) -> Option<String> {
         return None;
     }
     let (parent, name) = match cite.rsplit_once("::").or_else(|| cite.rsplit_once('.')) {
-        Some((p, n)) => (Some(p.rsplit(['.', ':']).next().unwrap_or(p)), n),
+        Some((p, n)) => (Some(p), n),
         None => (None, cite),
     };
     let mut q = c
@@ -137,26 +154,28 @@ fn rows_of(h: &Hit) -> Vec<Decision> {
             body.lines()
                 .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
                 .filter(|l| l.chars().count() >= 20)
-                .map(|l| Decision { kind: "note".into(), text: clip(l, 300), cites: crate::sessions::cites_of(l) })
+                .map(|l| Decision { kind: "note".into(), text: l.into(), cites: crate::sessions::cites_of(l) })
                 .collect()
         }
         _ => vec![],
     }
 }
 
-/// One recall row for `h`: the usual row, then up to [`FULL_ROWS`] decision rows that match `q`.
-pub fn row(c: &Connection, h: &Hit, terms: &[String], show_project: bool) -> Row {
-    let head = render(h, show_project);
+/// Render session and note hits without exposing their storage paths.
+pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
+    let id = handle(&h.kind, h.id);
+    let title = safe_text(&h.name);
+    let head = format!("{id} {} {}", h.kind, clip(&title, 70));
     let found = matching(rows_of(h), terms);
-    let Some(best) = found.first() else { return Row { full: head, skeleton: render_skeleton(h, show_project), id: render_id(h) } };
+    let Some(best) = found.first() else {
+        return Row { full: head.clone(), skeleton: head, id };
+    };
     let pid = own_project(c, h.id);
     let ev: Vec<String> = found.iter().take(FULL_ROWS).map(|d| evidence(c, pid, d)).collect();
     let mut full = head;
     for (d, e) in found.iter().zip(&ev) {
-        full += &format!("\n  {}: {}{e}", d.kind, clip(&d.text, FULL_TEXT));
+        full += &format!("\n  {}: {}{}", safe_text(&d.kind), clip(&safe_text(&d.text), FULL_TEXT), safe_text(e));
     }
-    let id = render_id(h);
-    let hd = id.split_once(' ').map(|x| x.0).unwrap_or(&id);
-    let skeleton = format!("{hd} {}: {}{}", best.kind, clip(&best.text, SKELETON_TEXT), ev[0]);
+    let skeleton = format!("{id} {}: {}{}", safe_text(&best.kind), clip(&safe_text(&best.text), SKELETON_TEXT), safe_text(&ev[0]));
     Row { full, skeleton, id }
 }

@@ -691,7 +691,7 @@ questions and narration ("Let me ...") are skipped, and the text is redacted fir
 words with the question, with the handles they cite:
 
 ```text
-x:2a session 2026-11-20 codex Fix the cache key  ~/.codex/sessions/2026/11/20/rollout-….jsonl:1
+x:2a session Fix the cache key
   failure: Root cause: the cache key in src/lib.rs:3 ignored the generation.  [f:12 src/lib.rs:3, c:3f cache_key]
 ```
 
@@ -701,7 +701,8 @@ that has it. A path outside the session's checkout gets no handle. In a session 
 checkout root, a relative path gets one only when exactly one of its two readings (from the
 working directory or from the root) is a file. A name that is also a file's stem (a test target) gets none
 either. Anything else stays plain text in the row. Line numbers are as the session wrote them.
-Paths under a home directory are shown from `~/`. `fox_read x:<id>` lists all of a session's rows,
+Recall hides transcript and note storage paths and masks local paths outside the checkout in the excerpts.
+`fox_read x:<id>` lists all of a session's rows,
 and a session keeps its `x:` handle when its transcript is digested again, unless it moves to
 another project.
 
