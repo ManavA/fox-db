@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Scale pass on very large repositories: index time, peak memory, store size, query latency,
+incremental saves, and byte-level output dumps to prove a change leaves every answer the same.
+
+Every fox run gets an isolated HOME and FOXDB_HOME and `--no-global`. Stdlib only.
+
+  scale.py index    --bin B --repo R --home H [--trace OUT]
+  scale.py queries  --db H/fox.db --root R --out bench/queries/scale-NAME.toml [--seed 7]
+  scale.py latency  --bin B --repo R --home H --queries Q [--warm] [--runs 5]
+  scale.py edits    --bin B --repo R --home H --ext .c --n 1 [--rounds 5]
+  scale.py dump     --bin B --repo R --home H --queries Q --out DIR
+  scale.py diff     A B [--mask NAME ...]
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import signal
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+# Lines a run may legitimately vary in. Each rule must be shown necessary by an A/A run.
+MASKS = {
+    "elapsed": re.compile(r".*\b\d+(\.\d+)? ?(ms|s)\b.*"),
+    "age": re.compile(r".*\b(indexed|updated) .* ago\b.*"),
+}
+
+
+def env_for(home):
+    home = Path(home)
+    e = dict(os.environ)
+    e.pop("FOXDB_TRACE", None)
+    e.pop("FOXDB_NO_DAEMON", None)
+    e.update(HOME=str(home / "home"), FOXDB_HOME=str(home / "fh"), FOXDB_CLAUDE_PROJECTS=str(home / "no-claude"))
+    (home / "home").mkdir(parents=True, exist_ok=True)
+    return e
+
+
+def parse_time_v(text):
+    """Wall seconds and peak RSS in KiB from `/usr/bin/time -v` output."""
+    wall = rss = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("Elapsed (wall clock) time"):
+            parts = [float(x) for x in line.rsplit(" ", 1)[1].split(":")]
+            wall = sum(v * 60 ** (len(parts) - 1 - i) for i, v in enumerate(parts))
+        elif line.startswith("Maximum resident set size (kbytes):"):
+            rss = int(line.rsplit(" ", 1)[1])
+    return wall, rss
+
+
+DURATION = re.compile(r"^(.*?) ([0-9.]+)(ns|µs|us|ms|s)$")
+UNIT = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
+
+
+def parse_trace(text):
+    """Stage seconds from FOXDB_TRACE lines. Stamps in one group are cumulative from the group's
+    start, so a stage is its stamp minus the previous one; `total:` lines are already totals."""
+    out, last = [], {}
+    for line in text.splitlines():
+        m = DURATION.match(line.strip())
+        if not m:
+            continue
+        name, secs = m.group(1), float(m.group(2)) * UNIT[m.group(3)]
+        if name.startswith("total:"):
+            out.append((name, secs))
+            continue
+        group = name.split(":", 1)[0] if ":" in name else name.split(" ", 1)[0]
+        out.append((name, secs - last.get(group, 0.0)))
+        last[group] = secs
+    return out
+
+
+def percentiles(per_query_runs):
+    """p50 and p95 over the per-query medians (nearest rank)."""
+    meds = sorted(statistics.median(r) for r in per_query_runs)
+    rank = lambda p: meds[max(0, min(len(meds) - 1, -(-p * len(meds) // 100) - 1))]
+    return rank(50), rank(95)
+
+
+def edit_plan(files, n):
+    """Every k-th file of the sorted list: the same picks every time, spread over the tree."""
+    files = sorted(files)
+    k = max(1, len(files) // n)
+    return files[::k][:n]
+
+
+def probe(ext, rnd, i):
+    if ext == ".rs":
+        return f"\npub fn fox_scale_probe_{rnd}_{i}() {{}}\n"
+    return f"\nint fox_scale_probe_{rnd}_{i}(void) {{ return 0; }}\n"
+
+
+def mask_line(line, names):
+    for n in names:
+        if MASKS[n].fullmatch(line):
+            return f"<masked:{n}>"
+    return line
+
+
+def diff_dirs(a, b, names=()):
+    """First differing file and line between two dump directories, after the named masks, or None."""
+    a, b = Path(a), Path(b)
+    fa = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
+    fb = sorted(p.relative_to(b) for p in b.rglob("*") if p.is_file())
+    if fa != fb:
+        return ("file list", sorted(set(fa) ^ set(fb))[:5])
+    for rel in fa:
+        la = [mask_line(x, names) for x in (a / rel).read_text(errors="replace").splitlines()]
+        lb = [mask_line(x, names) for x in (b / rel).read_text(errors="replace").splitlines()]
+        if la != lb:
+            i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
+            return (str(rel), i + 1, la[i] if i < len(la) else None, lb[i] if i < len(lb) else None)
+    return None
+
+
+def load_queries(path):
+    return tomllib.loads(Path(path).read_text())["q"]
+
+
+def argv_for(q):
+    if q["cat"] == "find":
+        return ["find", q["q"], "--budget", "500"]
+    return ["code", q["q"], "--rel", q["cat"], "--budget", "500"]
+
+
+def fox_out(bin_dir, repo, env, q):
+    r = subprocess.run([str(Path(bin_dir) / "fox"), *argv_for(q)], cwd=repo, env=env, capture_output=True, text=True)
+    return r.stdout + (f"\n[exit {r.returncode}] {r.stderr}" if r.returncode else "")
+
+
+def cmd_index(a):
+    env = env_for(a.home)
+    if a.trace:
+        env["FOXDB_TRACE"] = "1"
+    cmd = ["/usr/bin/time", "-v", str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"]
+    load0 = Path("/proc/loadavg").read_text().split()[0]
+    t0 = time.monotonic()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    elapsed = time.monotonic() - t0
+    wall, rss = parse_time_v(r.stderr)
+    fh = Path(env["FOXDB_HOME"])
+    store = sum(p.stat().st_size for p in fh.glob("fox.db*") if p.is_file())
+    du = sum(p.stat().st_size for p in fh.rglob("*") if p.is_file())
+    rec = {
+        "wall_s": wall or elapsed, "peak_rss_kib": rss, "store_bytes": store, "home_bytes": du,
+        "load_before": float(load0), "load_after": float(Path("/proc/loadavg").read_text().split()[0]),
+        "summary": r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "", "exit": r.returncode,
+        "stages": parse_trace(r.stderr) if a.trace else [],
+    }
+    if a.trace:
+        Path(a.trace).write_text(r.stderr)
+    print(json.dumps(rec))
+    return 0 if r.returncode == 0 else 1
+
+
+def cmd_queries(a):
+    c = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
+    rng = random.Random(a.seed)
+    names = [r[0] for r in c.execute(
+        "SELECT name FROM node WHERE kind='symbol' AND source='treesitter' AND length(name) >= 4 ORDER BY id")]
+    deg = c.execute(
+        "SELECT n.name, COUNT(*) FROM edge e JOIN node n ON n.id = e.dst WHERE e.source='treesitter' "
+        "AND n.kind='symbol' GROUP BY n.name ORDER BY 2 DESC, 1").fetchall()
+    paths = [r[0] for r in c.execute("SELECT path FROM ts_file ORDER BY path")]
+    # Callers and impact: a fifth from the top-100 hubs, the rest spread over the in-degree ranks.
+    def graph_set(seed_off):
+        r = random.Random(a.seed + seed_off)
+        hubs = r.sample(deg[:100], 10)
+        rest = deg[100:]
+        step = max(1, len(rest) // 40)
+        spread = [rest[min(len(rest) - 1, i * step + r.randrange(step))] for i in range(40)]
+        return [n for n, _ in hubs + spread]
+    qs = []
+    for n in rng.sample(names, 20):
+        qs.append({"cat": "find", "q": n})
+    for n in rng.sample(names, 10):
+        words = re.findall(r"[a-z]{3,}", re.sub(r"([a-z])([A-Z])", r"\1 \2", n).lower())
+        qs.append({"cat": "find", "q": " ".join(words[:2]) or n})
+    for n in rng.sample(names, 10):
+        qs.append({"cat": "find", "q": n[: max(4, len(n) // 2)]})
+    for p in rng.sample(paths, 10):
+        qs.append({"cat": "find", "q": p.rsplit("/", 1)[-1]})
+    qs += [{"cat": "callers", "q": n} for n in graph_set(1)]
+    qs += [{"cat": "impact", "q": n} for n in graph_set(2)]
+    lines = [f"# Scale pass query set: built by bench/scale.py queries --seed {a.seed}.", f"name = {json.dumps(a.name)}", ""]
+    for q in qs:
+        lines += ["[[q]]", f"cat = {json.dumps(q['cat'])}", f"q = {json.dumps(q['q'])}"]
+    Path(a.out).write_text("\n".join(lines) + "\n")
+    print(f"{len(qs)} queries -> {a.out}")
+
+
+def start_foxd(bin_dir, env):
+    p = subprocess.Popen([str(Path(bin_dir) / "foxd")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sock = Path(env["FOXDB_HOME"]) / "foxd.sock"
+    for _ in range(100):
+        if sock.exists():
+            break
+        time.sleep(0.1)
+    return p
+
+
+def vm_hwm(pid):
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1])
+    return None
+
+
+def cmd_latency(a):
+    env = env_for(a.home)
+    qs = load_queries(a.queries)
+    d = None
+    if a.warm:
+        d = start_foxd(a.bin, env)
+        fox_out(a.bin, a.repo, env, qs[0])
+    else:
+        env["FOXDB_NO_DAEMON"] = "1"
+    res = {}
+    try:
+        for cat in ("find", "callers", "impact"):
+            runs = []
+            for q in (q for q in qs if q["cat"] == cat):
+                fox_out(a.bin, a.repo, env, q)
+                t = []
+                for _ in range(a.runs):
+                    t0 = time.perf_counter()
+                    fox_out(a.bin, a.repo, env, q)
+                    t.append((time.perf_counter() - t0) * 1000)
+                runs.append(t)
+            p50, p95 = percentiles(runs)
+            res[cat] = {"p50_ms": round(p50, 1), "p95_ms": round(p95, 1), "queries": len(runs), "runs": a.runs}
+        if d:
+            res["foxd_vmhwm_kib"] = vm_hwm(d.pid)
+    finally:
+        if d:
+            d.send_signal(signal.SIGTERM)
+            d.wait(timeout=30)
+    print(json.dumps(res))
+
+
+def tree_files(repo, ext):
+    r = subprocess.run(["git", "-C", str(repo), "ls-files", f"*{ext}"], capture_output=True, text=True, check=True)
+    return r.stdout.split()
+
+
+def timed_index(a, env):
+    t0 = time.perf_counter()
+    r = subprocess.run([str(Path(a.bin) / "fox"), "index", str(a.repo), "--no-global"], env=env, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(r.stderr)
+    return time.perf_counter() - t0
+
+
+def cmd_edits(a):
+    env = env_for(a.home)
+    picks = edit_plan(tree_files(a.repo, a.ext), a.n)
+    out = {"n": a.n, "edit_s": [], "nochange_s": []}
+    for rnd in range(a.rounds):
+        time.sleep(3)
+        for i, f in enumerate(picks):
+            with open(Path(a.repo) / f, "a") as fh:
+                fh.write(probe(a.ext, rnd, i))
+        time.sleep(3)
+        out["edit_s"].append(round(timed_index(a, env), 3))
+        out["nochange_s"].append(round(timed_index(a, env), 3))
+    if not a.keep:
+        subprocess.run(["git", "-C", str(a.repo), "checkout", "--", "."], check=True)
+        time.sleep(3)
+        timed_index(a, env)
+    out["edit_median_s"] = statistics.median(out["edit_s"])
+    out["nochange_median_s"] = statistics.median(out["nochange_s"])
+    print(json.dumps(out))
+
+
+def store_dump(db, out):
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    loc = {i: f"{p}:{l}:{n}" for i, p, l, n in c.execute(
+        "SELECT id, COALESCE(path,''), COALESCE(line,0), name FROM node WHERE kind='symbol'")}
+    L = lambda i: loc.get(i, "") if i else ""
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "ids.txt", "w") as f:
+        for i, k in c.execute("SELECT id, key FROM node WHERE kind='symbol' ORDER BY id"):
+            f.write(f"{i}\t{k}\n")
+
+    def strip_pid(meta):
+        m = json.loads(meta) if meta else {}
+        if m.get("pid"):
+            m["pid"] = L(m["pid"])
+        return json.dumps(m, sort_keys=True)
+
+    rows = sorted(f"{p}\t{l}\t{n}\t{k}\t{strip_pid(m)}" for p, l, n, k, m in c.execute(
+        "SELECT COALESCE(path,''), COALESCE(line,0), name, kind, meta FROM node WHERE kind='symbol'"))
+    (out / "node.txt").write_text("\n".join(rows) + "\n")
+    rows = sorted(f"{p}\t{l}\t{n}\t{k}\t{L(d)}\t{amb}\t{L(s)}\t{recv}\t{via}\t{rt}" for p, l, n, k, d, amb, s, recv, via, rt in c.execute(
+        "SELECT path, line, name, kind, dst, amb, slot, recv, via, rtype FROM ts_ref"))
+    (out / "ts_ref.txt").write_text("\n".join(rows) + "\n")
+    rows = sorted(f"{L(s)}\t{L(d)}\t{k}\t{src}\t{conf}" for s, d, k, src, conf in c.execute(
+        "SELECT src, dst, kind, source, confidence FROM edge"))
+    (out / "edge.txt").write_text("\n".join(rows) + "\n")
+
+
+def cmd_dump(a):
+    env = env_for(a.home)
+    env["FOXDB_NO_DAEMON"] = "1"
+    out = Path(a.out)
+    (out / "q").mkdir(parents=True, exist_ok=True)
+    for n, q in enumerate(load_queries(a.queries)):
+        (out / "q" / f"{n:03}.txt").write_text(f"{q['cat']} {q['q']}\n" + fox_out(a.bin, a.repo, env, q))
+    if not a.queries_only:
+        store_dump(Path(env["FOXDB_HOME"]) / "fox.db", out / "store")
+
+
+def cmd_diff(a):
+    d = diff_dirs(a.a, a.b, a.mask)
+    if d:
+        print("DIFF", d)
+        return 1
+    n = sum(1 for p in Path(a.a).rglob("*") if p.is_file())
+    print(f"identical: {n} files")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("index")
+    s.add_argument("--bin", required=True); s.add_argument("--repo", required=True); s.add_argument("--home", required=True)
+    s.add_argument("--trace")
+    s = sub.add_parser("queries")
+    s.add_argument("--db", required=True); s.add_argument("--name", required=True); s.add_argument("--out", required=True)
+    s.add_argument("--seed", type=int, default=7)
+    s = sub.add_parser("latency")
+    s.add_argument("--bin", required=True); s.add_argument("--repo", required=True); s.add_argument("--home", required=True)
+    s.add_argument("--queries", required=True); s.add_argument("--warm", action="store_true"); s.add_argument("--runs", type=int, default=5)
+    s = sub.add_parser("edits")
+    s.add_argument("--bin", required=True); s.add_argument("--repo", required=True); s.add_argument("--home", required=True)
+    s.add_argument("--ext", required=True); s.add_argument("--n", type=int, required=True); s.add_argument("--rounds", type=int, default=5)
+    s.add_argument("--keep", action="store_true", help="leave the edits in place (for an equality dump)")
+    s = sub.add_parser("dump")
+    s.add_argument("--bin", required=True); s.add_argument("--repo", required=True); s.add_argument("--home", required=True)
+    s.add_argument("--queries", required=True); s.add_argument("--out", required=True); s.add_argument("--queries-only", action="store_true")
+    s = sub.add_parser("diff")
+    s.add_argument("a"); s.add_argument("b"); s.add_argument("--mask", action="append", default=[], choices=sorted(MASKS))
+    a = ap.parse_args()
+    return {"index": cmd_index, "queries": cmd_queries, "latency": cmd_latency, "edits": cmd_edits,
+            "dump": cmd_dump, "diff": cmd_diff}[a.cmd](a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
