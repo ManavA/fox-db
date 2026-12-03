@@ -4092,6 +4092,216 @@ fn python_caller_proofs_exclude_exports_that_a_submodule_can_replace() {
     }
 }
 
+const PY_LIB: &str = "def target():\n    pass\n\n\ndef other():\n    pass\n";
+const PY_APP: &str = "from lib import target, other\n\n\ndef run():\n    target()\n\n\ndef go():\n    other()\n";
+
+/// Callers of `target` and `other` in a library whose test file is `test`.
+fn python_with_test(test: &str) -> (String, String) {
+    let (_h, _r, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP), ("tests/test_x.py", test)]);
+    (fox_code(&p, "target", "callers", 4000), fox_code(&p, "other", "callers", 4000))
+}
+
+#[test]
+fn python_caller_proofs_survive_constructs_that_write_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        "class Client:\n    def patch(self, url):\n        pass\n",
+        "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n    monkeypatch.delenv(\"Y\", raising=False)\n",
+        "import sys\nimport lib\n\n\ndef test():\n    assert \"lib\" in sys.modules and \"x\" not in sys.modules\n    assert \"target\" in vars(lib) and len(lib.__dict__) > 1\n    assert len(sys.path) and \"x\" not in sys.path\n    for k in vars(lib).keys():\n        assert k\n",
+        "import lib\n\n\ndef test():\n    assert getattr(lib, \"target\") and getattr(lib, \"x\", None) is None\n",
+        "import sys\n\n\ndef test():\n    assert hasattr(sys, \"argv\")\n",
+        "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\n",
+        "from unittest.mock import patch\n\n\ndef test(patch=None, *setattr, **getattr):\n    exec = 1\n    del exec\n",
+    ];
+    for test in cases {
+        let (target, other) = python_with_test(test);
+        sure(&target, "run");
+        sure(&other, "go");
+    }
+}
+
+#[test]
+fn python_literal_patches_disable_every_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(lib, \"other\", lambda: None)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", lambda: None, raising=True)\n",
+        "def test(monkeypatch):\n    monkeypatch.delattr(\"lib.other\")\n",
+        "import lib\n\n\ndef test():\n    setattr(lib, \"other\", None)\n    delattr(lib, \"other\")\n",
+        "from unittest.mock import patch\n\n\n@patch(\"lib.other\")\ndef test(m):\n    pass\n",
+        "from unittest import mock\n\n\ndef test():\n    with mock.patch(target=\"lib.other\", new=None):\n        pass\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test():\n    with patch.object(lib, \"other\", None):\n        pass\n",
+        "from unittest import mock\nimport lib\n\n\n@mock.patch.multiple(lib, other=None)\ndef test():\n    pass\n",
+        "import sys\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(\"sys.argv\", [])\n    monkeypatch.setattr(\"lib.other\", None)\n",
+    ];
+    for test in cases {
+        let (target, other) = python_with_test(test);
+        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+        assert_eq!(certain_calls(&other), 0, "{test}\n{other}");
+    }
+}
+
+#[test]
+fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        // Writes into objects the import system calls: a named write cannot bound them.
+        "import builtins\n\n\ndef test(monkeypatch, fake):\n    monkeypatch.setattr(builtins, \"compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"builtins.compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"_io.open_code\", fake)\n",
+        "from importlib.machinery import SourceFileLoader\n\n\ndef test(fake):\n    setattr(SourceFileLoader, \"get_data\", fake)\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(importlib.machinery.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "import importlib._bootstrap_external as ext\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(ext.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.chdir(d)\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
+        "def test(monkeypatch):\n    getattr(monkeypatch, \"setattr\")(\"lib.other\", None)\n",
+        "import lib\n\n\ndef test(o):\n    getattr(o, \"exec\")(\"target = None\")\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"elsewhere.target\", None)\n",
+        "import lib\n\n\ndef test(name):\n    setattr(lib, name, None)\n",
+        "import lib\n\n\ndef test():\n    getattr(lib, \"__dict__\")[\"other\"] = None\n",
+        "import unittest.mock as mock\n\n\ndef test():\n    getattr(mock, \"patch\")(\"lib.other\")\n",
+        "import builtins\n\nfns = {}\nfor k, v in vars(builtins).items():\n    fns[k] = v\n",
+        "from unittest.mock import patch as p\n\n\n@p(\"lib.other\")\ndef test(m):\n    pass\n",
+        "import builtins\n\nbuiltins.setattr = lambda *a: None\n",
+        "def test(code):\n    exec(code)\n",
+        "def test(x):\n    exec(f\"target = {x}\")\n",
+        "exec(\"x = 1\")\n",
+        "import sys\n\nsys.modules[\"lib\"] = object()\n",
+        "import sys\n\ndel sys.modules[\"lib\"]\n",
+        "def test(frame):\n    return frame.f_locals\n",
+        "def test(frame):\n    frame.f_globals.update({})\n",
+        "import pytest\n\n\ndef test(d):\n    mp = pytest.MonkeyPatch()\n    mp.syspath_prepend(d)\n",
+        "import lib\n\nns = lib.__dict__\nns[\"target\"] = None\n",
+        "import lib\n\nkeys = lib.__dict__.keys()\n",
+        // Splats, computed names and keyword forms.
+        "import lib\n\n\ndef test(args):\n    setattr(*args)\n",
+        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
+        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.multiple(lib, **kw)\n",
+        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
+        "import lib\n\n\ndef test(x):\n    setattr(lib, f\"other{x}\", None)\n",
+        "import lib\n\nsetattr(lib, \"oth\" \"er\", None)\n",
+        "import lib\n\nsetattr(lib, b\"other\", None)\n",
+        "import lib\n\nsetattr(lib, \"\\x74arget\", None)\n",
+        "import lib\n\nsetattr(lib, name=\"other\")\n",
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
+        // Loads that are not calls of a recognised shape.
+        "from unittest.mock import patch\n\np = patch\n",
+        "def test(f):\n    f(setattr)\n",
+        "def test():\n    return getattr\n",
+        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
+        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
+        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
+        "import lib\n\nf = getattr(lib, \"setattr\")\n",
+        "import lib\n\n\ndef test(p, q):\n    setattr(lib, \"other\", getattr(p, q))\n",
+        "from unittest.mock import patch\n\n\n@patch(\"builtins.setattr\")\ndef test(m):\n    pass\n",
+        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
+        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"sys.path\", [])\n",
+        "from unittest.mock import patch\n\npatch += 1\n",
+        "__builtins__ = {}\n",
+        // A shared instance dict lets code outside the index write the module's globals.
+        "import lib\n\n\nclass A:\n    pass\n\n\na = A()\na.__dict__ = lib.__dict__\n",
+        // Literal names that hand back a namespace or reach the import machinery.
+        "import builtins\n\ngetattr(builtins, \"globals\")()[\"target\"] = None\n",
+        "import builtins\n\ngetattr(builtins, \"locals\")()\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test():\n    patch.object(importlib.machinery.PathFinder, \"find_spec\", None)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"importlib._bootstrap._find_spec\", None)\n",
+        "def test(monkeypatch, d):\n    monkeypatch.chdir(d)\n",
+        // A namespace read leans on builtin `len` and `hasattr`; rebinding them leaks the value.
+        "import lib\n\n\ndef len(ns):\n    ns[\"target\"] = None\n\n\nlen(lib.__dict__)\n",
+        "import builtins\n\nbuiltins.len = print\n",
+        "import sys\n\nhasattr = print\nhasattr(sys, \"argv\")\n",
+        "import lib\n\nglobals()[\"len\"] = print\nlen(lib.__dict__)\n",
+    ];
+    for test in cases {
+        let (target, _) = python_with_test(test);
+        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+    }
+}
+
+#[test]
+fn python_literal_patch_edits_match_a_full_rebuild() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP)]);
+    let edges = |c: &rusqlite::Connection| {
+        let mut q = c
+            .prepare(
+                "SELECT r.path, r.name, r.line, n.path, n.line, r.amb
+             FROM ts_ref r JOIN node n ON n.id = r.dst WHERE r.kind = 'call' ORDER BY 1, 2, 3, 4, 5, 6",
+            )
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let home = std::env::var_os("FOXDB_HOME").unwrap();
+    let check = |certain: bool| {
+        let mut c = db::open_rw().unwrap();
+        inventory::index_project(&mut c, &p).unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        let incremental = edges(&c);
+        let out = fox_code(&p, "target", "callers", 4000);
+        if certain {
+            sure(&out, "run");
+        } else {
+            assert_eq!(certain_calls(&out), 0, "{out}");
+        }
+        let clean = tempfile::tempdir().unwrap();
+        // SAFETY: the test holds SERIAL.
+        unsafe { std::env::set_var("FOXDB_HOME", clean.path()) };
+        let mut c = db::open_rw().unwrap();
+        let rebuilt = project::ensure(&c, &project::locate(repo.path())).unwrap();
+        inventory::index_project(&mut c, &rebuilt).unwrap();
+        tsindex::index_project(&mut c, &rebuilt).unwrap();
+        assert_eq!(edges(&c), incremental);
+        // SAFETY: the test holds SERIAL.
+        unsafe { std::env::set_var("FOXDB_HOME", &home) };
+    };
+    std::fs::create_dir(repo.path().join("tests")).unwrap();
+    let test = repo.path().join("tests/test_x.py");
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    check(false);
+    std::fs::remove_file(&test).unwrap();
+    check(true);
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n").unwrap();
+    check(true);
+}
+
+#[test]
+fn python_stores_from_older_write_rules_are_rescanned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let test = "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n";
+    let (_h, _r, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP), ("tests/test_x.py", test)]);
+    sure(&fox_code(&p, "target", "callers", 4000), "run");
+
+    // An old store: the test file recorded an unknown write, and a stale certain label remains.
+    let c = db::open_rw().unwrap();
+    c.execute_batch("UPDATE ts_file SET py_writes = '*' WHERE path = 'tests/test_x.py'; PRAGMA user_version = 41;").unwrap();
+    drop(c);
+    let mut c = db::open_rw().unwrap();
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+    let writes: Option<String> = c.query_row("SELECT py_writes FROM ts_file WHERE path = 'tests/test_x.py'", [], |r| r.get(0)).unwrap();
+    assert_eq!(writes.as_deref(), Some("*"));
+
+    tsindex::index_project(&mut c, &p).unwrap();
+    let writes: Option<String> = c.query_row("SELECT py_writes FROM ts_file WHERE path = 'tests/test_x.py'", [], |r| r.get(0)).unwrap();
+    assert_eq!(writes, None);
+    sure(&fox_code(&p, "target", "callers", 4000), "run");
+}
+
 #[test]
 fn c_caller_certainty_matches_compiler_oracle() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

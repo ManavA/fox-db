@@ -628,6 +628,18 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 42;",
         )?;
     }
+    if v < 43 {
+        // Python write rules changed, so stored write sets and the proofs built on them are stale.
+        c.execute_batch(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND ((project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang = 'python')
+                   OR dst IN (SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND lang = 'python'));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang = 'python';
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang = 'python';
+             PRAGMA user_version = 43;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -929,7 +941,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 42;
+pub const LATEST: i64 = 43;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
