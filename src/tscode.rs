@@ -72,12 +72,14 @@ fn is_test(p: &str) -> bool {
 /// Resolve a name, `Type.name`, `name(...)` or `c:` handle, best first.
 /// Tree-sitter symbols of project ?1 named ?2 (any case), with their inbound reference counts.
 /// Without statistics SQLite prefers the (project, source, kind) probe index and walks every
-/// symbol of the project; the name index is a direct seek.
+/// symbol of the project; the name index is a direct seek. The cap keeps the first 300 by path and
+/// line, never by id: an incremental reindex renumbers the files it touches.
 fn resolve_sql() -> String {
     format!(
         "SELECT {COLS}, (SELECT COUNT(*) FROM ts_ref r WHERE r.dst = n.id AND r.dst != 0), json_extract(n.meta,'$.d')
          FROM node n INDEXED BY node_sym_name
-         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE LIMIT 300"
+         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE
+         ORDER BY n.path, n.line LIMIT 300"
     )
 }
 
@@ -109,11 +111,23 @@ pub fn resolve(c: &Connection, pid: i64, q: &str) -> Result<Vec<TSym>> {
     // The name as typed (and its type as typed) beats a same-name symbol in another case
     // (`render` the method, not `Render` the class); a definition beats its C prototype. A shell
     // function (a test or build script's helper) yields to a same-name definition in the
-    // project's code, however often the scripts call their own.
-    v.sort_by_key(|(t, n, decl, exact, score)| {
+    // project's code, however often the scripts call their own. Ties go to the first by path and
+    // line, never by id: an incremental reindex renumbers the files it touches.
+    v.sort_by_cached_key(|(t, n, decl, exact, score)| {
         let rank = if is_callable_kind(&t.kind) || is_type_kind(&t.kind) { 0 } else { 1 };
         let script = crate::lang::for_path(&t.path).is_some_and(|l| l.family == "bash");
-        (t.name != name || !exact, std::cmp::Reverse(*score), rank, script, *decl, is_test(&t.path) as u8, std::cmp::Reverse(*n), t.id)
+        (
+            t.name != name || !exact,
+            std::cmp::Reverse(*score),
+            rank,
+            script,
+            *decl,
+            is_test(&t.path) as u8,
+            std::cmp::Reverse(*n),
+            t.path.clone(),
+            t.line,
+            t.id,
+        )
     });
     Ok(v.into_iter().map(|x| x.0).collect())
 }
@@ -927,7 +941,7 @@ pub(crate) fn run_with_graph(
         let tied = cands.iter().filter(|s| s.name == top.name && qual_matches(s, qual) == q0).count();
         if tied > 1 {
             lines.push(format!(
-                "{tied} equally good matches for {sym:?}; using {} at {}, the lowest id (name a longer path to pick another)",
+                "{tied} equally good matches for {sym:?}; using {} at {}, the first by path (name a longer path to pick another)",
                 top.h(),
                 top.path
             ));

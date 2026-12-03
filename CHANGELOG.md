@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.
+
 ## 0.3.0 (2026-11-30)
 
 ### Commands and integrations
