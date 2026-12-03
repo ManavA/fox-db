@@ -37,6 +37,11 @@ impl Edge {
         Self { location, code, certainty, resolver, depth }
     }
 
+    /// The edge's (path, line).
+    pub(crate) fn site(&self) -> (Option<&str>, i64) {
+        (self.location.path.as_deref(), self.location.line)
+    }
+
     pub(crate) fn is_guessed(&self) -> bool {
         matches!(self.certainty, Certainty::Guessed)
     }

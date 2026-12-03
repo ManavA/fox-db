@@ -3640,6 +3640,73 @@ fn rust_block_names_shadow_uses() {
     sure(&out, "e");
 }
 
+/// Rust: a bare call that a glob import from outside the project (`use std::mem::*`) or the
+/// prelude (`drop`) could supply is no certain call of the project's only function of that name.
+/// An explicit `use` or the module's own function beats such a glob, and a glob in a block beats
+/// the module's `use`.
+#[test]
+fn rust_outside_globs_and_the_prelude_keep_bare_calls_guesses() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("src/main.rs", "mod a;\nmod b;\nmod c;\nmod d;\nfn main() {}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\npub fn drop(_x: u32) {}\n"),
+        ("src/a.rs", "use std::mem::*;\npub fn glob() {\n    forget(1u32);\n}\npub fn prelude() {\n    drop(1u32);\n}\n"),
+        (
+            "src/c.rs",
+            "use crate::b::forget;\nuse std::mem::*;\npub fn named() {\n    forget(1);\n}\npub fn inner() {\n    use std::mem::*;\n    forget(2);\n}\n",
+        ),
+        ("src/d.rs", "use std::mem::*;\nfn swap() {}\npub fn own() {\n    swap();\n}\n"),
+    ]);
+    let guess = |out: &str, f: &str| assert!(row_of(out, f).is_some_and(|r| r.contains("guess")), "{f} must be a guess: {out}");
+    let out = fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000);
+    guess(&out, "glob");
+    guess(&out, "inner");
+    sure(&out, "named");
+    guess(&fox_code(&p, &c_sym(&p, "src/b.rs", "drop"), "callers", 6000), "prelude");
+    sure(&fox_code(&p, &c_sym(&p, "src/d.rs", "swap"), "callers", 6000), "own");
+}
+
+/// Rust: a glob that reaches another module (`use super::*` in a file or a block,
+/// `use super::super::*`, `use crate::prelude::*`) may bring in that module's outside globs, so
+/// a bare call through it stays a guess unless the module it names holds the function. A glob of
+/// an enum's variants (`use Color::*`) brings in no function.
+#[test]
+fn rust_globs_through_other_modules_keep_outside_names_guesses() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("src/main.rs", "use std::mem::*;\nmod a;\nmod b;\nfn main() {\n    a::g();\n}\n"),
+        ("src/a.rs", "use super::*;\npub fn g() {\n    forget(1u32);\n}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\n"),
+    ]);
+    not_certain(&fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000), "g");
+    let (_h, _r, p) = inline_project(&[
+        ("src/prelude.rs", "pub use std::mem::*;\n"),
+        ("src/main.rs", "mod prelude;\nmod b;\nuse crate::prelude::*;\nfn main() {\n    forget(1u32);\n}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\n"),
+    ]);
+    not_certain(&fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000), "main");
+    let (_h, _r, p) = inline_project(&[(
+        "src/main.rs",
+        "use std::mem::*;\nmod b {\n    pub fn forget(_x: u32) {}\n}\nmod a {\n    pub fn g() {\n        use super::*;\n        forget(1u32);\n    }\n    pub mod c {\n        use super::super::*;\n        pub fn h() {\n            forget(1u32);\n        }\n    }\n}\nfn main() {\n    a::g();\n    a::c::h();\n}\n",
+    )]);
+    let out = fox_code(&p, "b.forget", "callers", 6000);
+    not_certain(&out, "g");
+    not_certain(&out, "h");
+    let (_h, _r, p) = inline_project(&[
+        (
+            "src/main.rs",
+            "mod util;\nmod kid;\nmod tools;\nfn helper() {}\nmod child {\n    use super::*;\n    pub enum Color {\n        Red,\n    }\n    use Color::*;\n    pub fn run() {\n        helper();\n    }\n}\nfn main() {\n    child::run();\n}\n",
+        ),
+        ("src/util.rs", "pub fn tool() {}\n"),
+        ("src/kid.rs", "use super::*;\npub fn go() {\n    helper();\n}\n"),
+        ("src/tools.rs", "use crate::util::*;\npub fn work() {\n    tool();\n}\n"),
+    ]);
+    let out = fox_code(&p, &c_sym(&p, "src/main.rs", "helper"), "callers", 6000);
+    sure(&out, "child.run");
+    sure(&out, "go");
+    sure(&fox_code(&p, &c_sym(&p, "src/util.rs", "tool"), "callers", 6000), "work");
+}
+
 #[test]
 fn ecmascript_caller_certainty_matches_compiler_oracle() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4025,6 +4092,216 @@ fn python_caller_proofs_exclude_exports_that_a_submodule_can_replace() {
     }
 }
 
+const PY_LIB: &str = "def target():\n    pass\n\n\ndef other():\n    pass\n";
+const PY_APP: &str = "from lib import target, other\n\n\ndef run():\n    target()\n\n\ndef go():\n    other()\n";
+
+/// Callers of `target` and `other` in a library whose test file is `test`.
+fn python_with_test(test: &str) -> (String, String) {
+    let (_h, _r, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP), ("tests/test_x.py", test)]);
+    (fox_code(&p, "target", "callers", 4000), fox_code(&p, "other", "callers", 4000))
+}
+
+#[test]
+fn python_caller_proofs_survive_constructs_that_write_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        "class Client:\n    def patch(self, url):\n        pass\n",
+        "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n    monkeypatch.delenv(\"Y\", raising=False)\n",
+        "import sys\nimport lib\n\n\ndef test():\n    assert \"lib\" in sys.modules and \"x\" not in sys.modules\n    assert \"target\" in vars(lib) and len(lib.__dict__) > 1\n    assert len(sys.path) and \"x\" not in sys.path\n    for k in vars(lib).keys():\n        assert k\n",
+        "import lib\n\n\ndef test():\n    assert getattr(lib, \"target\") and getattr(lib, \"x\", None) is None\n",
+        "import sys\n\n\ndef test():\n    assert hasattr(sys, \"argv\")\n",
+        "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\n",
+        "from unittest.mock import patch\n\n\ndef test(patch=None, *setattr, **getattr):\n    exec = 1\n    del exec\n",
+    ];
+    for test in cases {
+        let (target, other) = python_with_test(test);
+        sure(&target, "run");
+        sure(&other, "go");
+    }
+}
+
+#[test]
+fn python_literal_patches_disable_every_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(lib, \"other\", lambda: None)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", lambda: None, raising=True)\n",
+        "def test(monkeypatch):\n    monkeypatch.delattr(\"lib.other\")\n",
+        "import lib\n\n\ndef test():\n    setattr(lib, \"other\", None)\n    delattr(lib, \"other\")\n",
+        "from unittest.mock import patch\n\n\n@patch(\"lib.other\")\ndef test(m):\n    pass\n",
+        "from unittest import mock\n\n\ndef test():\n    with mock.patch(target=\"lib.other\", new=None):\n        pass\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test():\n    with patch.object(lib, \"other\", None):\n        pass\n",
+        "from unittest import mock\nimport lib\n\n\n@mock.patch.multiple(lib, other=None)\ndef test():\n    pass\n",
+        "import sys\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(\"sys.argv\", [])\n    monkeypatch.setattr(\"lib.other\", None)\n",
+    ];
+    for test in cases {
+        let (target, other) = python_with_test(test);
+        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+        assert_eq!(certain_calls(&other), 0, "{test}\n{other}");
+    }
+}
+
+#[test]
+fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        // Writes into objects the import system calls: a named write cannot bound them.
+        "import builtins\n\n\ndef test(monkeypatch, fake):\n    monkeypatch.setattr(builtins, \"compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"builtins.compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"_io.open_code\", fake)\n",
+        "from importlib.machinery import SourceFileLoader\n\n\ndef test(fake):\n    setattr(SourceFileLoader, \"get_data\", fake)\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(importlib.machinery.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "import importlib._bootstrap_external as ext\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(ext.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.chdir(d)\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
+        "def test(monkeypatch):\n    getattr(monkeypatch, \"setattr\")(\"lib.other\", None)\n",
+        "import lib\n\n\ndef test(o):\n    getattr(o, \"exec\")(\"target = None\")\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"elsewhere.target\", None)\n",
+        "import lib\n\n\ndef test(name):\n    setattr(lib, name, None)\n",
+        "import lib\n\n\ndef test():\n    getattr(lib, \"__dict__\")[\"other\"] = None\n",
+        "import unittest.mock as mock\n\n\ndef test():\n    getattr(mock, \"patch\")(\"lib.other\")\n",
+        "import builtins\n\nfns = {}\nfor k, v in vars(builtins).items():\n    fns[k] = v\n",
+        "from unittest.mock import patch as p\n\n\n@p(\"lib.other\")\ndef test(m):\n    pass\n",
+        "import builtins\n\nbuiltins.setattr = lambda *a: None\n",
+        "def test(code):\n    exec(code)\n",
+        "def test(x):\n    exec(f\"target = {x}\")\n",
+        "exec(\"x = 1\")\n",
+        "import sys\n\nsys.modules[\"lib\"] = object()\n",
+        "import sys\n\ndel sys.modules[\"lib\"]\n",
+        "def test(frame):\n    return frame.f_locals\n",
+        "def test(frame):\n    frame.f_globals.update({})\n",
+        "import pytest\n\n\ndef test(d):\n    mp = pytest.MonkeyPatch()\n    mp.syspath_prepend(d)\n",
+        "import lib\n\nns = lib.__dict__\nns[\"target\"] = None\n",
+        "import lib\n\nkeys = lib.__dict__.keys()\n",
+        // Splats, computed names and keyword forms.
+        "import lib\n\n\ndef test(args):\n    setattr(*args)\n",
+        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
+        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.multiple(lib, **kw)\n",
+        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
+        "import lib\n\n\ndef test(x):\n    setattr(lib, f\"other{x}\", None)\n",
+        "import lib\n\nsetattr(lib, \"oth\" \"er\", None)\n",
+        "import lib\n\nsetattr(lib, b\"other\", None)\n",
+        "import lib\n\nsetattr(lib, \"\\x74arget\", None)\n",
+        "import lib\n\nsetattr(lib, name=\"other\")\n",
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
+        // Loads that are not calls of a recognised shape.
+        "from unittest.mock import patch\n\np = patch\n",
+        "def test(f):\n    f(setattr)\n",
+        "def test():\n    return getattr\n",
+        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
+        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
+        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
+        "import lib\n\nf = getattr(lib, \"setattr\")\n",
+        "import lib\n\n\ndef test(p, q):\n    setattr(lib, \"other\", getattr(p, q))\n",
+        "from unittest.mock import patch\n\n\n@patch(\"builtins.setattr\")\ndef test(m):\n    pass\n",
+        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
+        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"sys.path\", [])\n",
+        "from unittest.mock import patch\n\npatch += 1\n",
+        "__builtins__ = {}\n",
+        // A shared instance dict lets code outside the index write the module's globals.
+        "import lib\n\n\nclass A:\n    pass\n\n\na = A()\na.__dict__ = lib.__dict__\n",
+        // Literal names that hand back a namespace or reach the import machinery.
+        "import builtins\n\ngetattr(builtins, \"globals\")()[\"target\"] = None\n",
+        "import builtins\n\ngetattr(builtins, \"locals\")()\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test():\n    patch.object(importlib.machinery.PathFinder, \"find_spec\", None)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"importlib._bootstrap._find_spec\", None)\n",
+        "def test(monkeypatch, d):\n    monkeypatch.chdir(d)\n",
+        // A namespace read leans on builtin `len` and `hasattr`; rebinding them leaks the value.
+        "import lib\n\n\ndef len(ns):\n    ns[\"target\"] = None\n\n\nlen(lib.__dict__)\n",
+        "import builtins\n\nbuiltins.len = print\n",
+        "import sys\n\nhasattr = print\nhasattr(sys, \"argv\")\n",
+        "import lib\n\nglobals()[\"len\"] = print\nlen(lib.__dict__)\n",
+    ];
+    for test in cases {
+        let (target, _) = python_with_test(test);
+        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+    }
+}
+
+#[test]
+fn python_literal_patch_edits_match_a_full_rebuild() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP)]);
+    let edges = |c: &rusqlite::Connection| {
+        let mut q = c
+            .prepare(
+                "SELECT r.path, r.name, r.line, n.path, n.line, r.amb
+             FROM ts_ref r JOIN node n ON n.id = r.dst WHERE r.kind = 'call' ORDER BY 1, 2, 3, 4, 5, 6",
+            )
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let home = std::env::var_os("FOXDB_HOME").unwrap();
+    let check = |certain: bool| {
+        let mut c = db::open_rw().unwrap();
+        inventory::index_project(&mut c, &p).unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        let incremental = edges(&c);
+        let out = fox_code(&p, "target", "callers", 4000);
+        if certain {
+            sure(&out, "run");
+        } else {
+            assert_eq!(certain_calls(&out), 0, "{out}");
+        }
+        let clean = tempfile::tempdir().unwrap();
+        // SAFETY: the test holds SERIAL.
+        unsafe { std::env::set_var("FOXDB_HOME", clean.path()) };
+        let mut c = db::open_rw().unwrap();
+        let rebuilt = project::ensure(&c, &project::locate(repo.path())).unwrap();
+        inventory::index_project(&mut c, &rebuilt).unwrap();
+        tsindex::index_project(&mut c, &rebuilt).unwrap();
+        assert_eq!(edges(&c), incremental);
+        // SAFETY: the test holds SERIAL.
+        unsafe { std::env::set_var("FOXDB_HOME", &home) };
+    };
+    std::fs::create_dir(repo.path().join("tests")).unwrap();
+    let test = repo.path().join("tests/test_x.py");
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    check(false);
+    std::fs::remove_file(&test).unwrap();
+    check(true);
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n").unwrap();
+    check(true);
+}
+
+#[test]
+fn python_stores_from_older_write_rules_are_rescanned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let test = "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n";
+    let (_h, _r, p) = inline_project(&[("lib.py", PY_LIB), ("app.py", PY_APP), ("tests/test_x.py", test)]);
+    sure(&fox_code(&p, "target", "callers", 4000), "run");
+
+    // An old store: the test file recorded an unknown write, and a stale certain label remains.
+    let c = db::open_rw().unwrap();
+    c.execute_batch("UPDATE ts_file SET py_writes = '*' WHERE path = 'tests/test_x.py'; PRAGMA user_version = 41;").unwrap();
+    drop(c);
+    let mut c = db::open_rw().unwrap();
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+    let writes: Option<String> = c.query_row("SELECT py_writes FROM ts_file WHERE path = 'tests/test_x.py'", [], |r| r.get(0)).unwrap();
+    assert_eq!(writes.as_deref(), Some("*"));
+
+    tsindex::index_project(&mut c, &p).unwrap();
+    let writes: Option<String> = c.query_row("SELECT py_writes FROM ts_file WHERE path = 'tests/test_x.py'", [], |r| r.get(0)).unwrap();
+    assert_eq!(writes, None);
+    sure(&fox_code(&p, "target", "callers", 4000), "run");
+}
+
 #[test]
 fn c_caller_certainty_matches_compiler_oracle() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4135,6 +4412,70 @@ fn c_header_call_certainty_requires_all_indexed_translation_units() {
 }
 
 #[test]
+fn c_unlisted_file_keeps_proofs_unless_it_could_bind_the_call() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let (_home, _repo, p) = inline_project(&[
+        ("lib.c", "int target(void) { return 0; }\n"),
+        ("main.c", "int target(void);\nint main(void) { return target(); }\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let commands: Vec<_> = ["main.c", "lib.c"]
+        .iter()
+        .map(|file| serde_json::json!({"directory": p.root, "file": file, "arguments": ["clang", "-c", file]}))
+        .collect();
+    std::fs::write(p.root.join("compile_commands.json"), serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    sure(&fox_code(&p, "target", "callers", 4000), "main");
+
+    let extra = p.root.join("extra.c");
+    for (source, kept) in [
+        ("int unrelated_helper(void) { return 1; }\n", true),
+        ("int count_targets(void) { return 1; }\n", true),
+        ("int target(void) { return 2; }\n", false),
+        ("int helper(void) __asm__(\"tar\" \"get\");\nint helper(void) { return 2; }\n", false),
+        ("#include \"lib.h\"\nint unrelated_helper(void) { return 1; }\n", false),
+        ("#define NAME(a, b) a##b\nint NAME(tar, get)(void) { return 2; }\n", false),
+        ("int tar\\\nget(void) { return 2; }\n", false),
+        ("int unrelated_helper(void) { return 1; }\n", true),
+    ] {
+        std::fs::write(&extra, source).unwrap();
+        inventory::index_inventory(&mut c, &p).unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        let out = fox_code(&p, "target", "callers", 4000);
+        assert_eq!(certain_calls(&out), usize::from(kept), "{source}: {out}");
+    }
+}
+
+#[test]
+fn c_unlisted_file_defining_an_asm_label_target_downgrades_the_call() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let (_home, _repo, p) = inline_project(&[
+        ("lib.c", "int target(void) __asm__(\"impl\");\nint target(void) { return 0; }\n"),
+        ("main.c", "int target(void) __asm__(\"impl\");\nint main(void) { return target(); }\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let commands: Vec<_> = ["main.c", "lib.c"]
+        .iter()
+        .map(|file| serde_json::json!({"directory": p.root, "file": file, "arguments": ["clang", "-c", file]}))
+        .collect();
+    std::fs::write(p.root.join("compile_commands.json"), serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    sure(&fox_code(&p, "target", "callers", 4000), "main");
+
+    std::fs::write(p.root.join("extra.c"), "int impl(void) { return 2; }\n").unwrap();
+    inventory::index_inventory(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
 fn c_weak_import_is_not_a_certain_call() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
@@ -4154,4 +4495,62 @@ fn c_weak_import_is_not_a_certain_call() {
 
     let out = fox_code(&p, "target", "callers", 4000);
     assert_eq!(certain_calls(&out), 0, "{out}");
+}
+
+#[test]
+fn python_calls_from_function_bodies_to_later_definitions_are_certain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let forward = "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\nif __name__ == \"__main__\":\n    caller()\n";
+    let (_h, _r, p) = inline_project(&[("app.py", forward)]);
+    sure(&fox_code(&p, "target", "callers", 4000), "caller");
+
+    let unproven = [
+        "target()\n\n\ndef target():\n    return 1\n",
+        "class Box:\n    value = target()\n\n\ndef target():\n    return 1\n",
+        "def caller(value=target()):\n    return value\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ntarget = len\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ndef target():\n    return 2\n",
+        "def caller():\n    return target()\n\n\nglobals()['target'] = len\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return open()\n\n\ndef open():\n    return 1\n",
+        "def caller():\n    return _()\n\n\ndef _():\n    return 1\n",
+    ];
+    for source in unproven {
+        let (_h, _r, p) = inline_project(&[("app.py", source)]);
+        let name = if source.contains("def open") {
+            "open"
+        } else if source.contains("def _") {
+            "_"
+        } else {
+            "target"
+        };
+        let out = fox_code(&p, &c_sym_kind(&p, "app.py", name, "function"), "callers", 4000);
+        assert_eq!(certain_calls(&out), 0, "{source}\n{out}");
+    }
+}
+
+#[test]
+fn python_forward_calls_are_guesses_when_a_runner_can_seed_module_globals() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let app =
+        "def caller():\n    return target()\n\n\nprint(caller())\n\n\ndef target():\n    return 1\n\n\ndef later():\n    return target()\n";
+    let runner = "import runpy\n\nrunpy.run_path(\"app.py\", init_globals={\"target\": lambda: 2})\n";
+    let (_h, repo, p) = inline_project(&[("app.py", app), ("main.py", runner)]);
+    let callers = |p: &project::Project| fox_code(p, "target", "callers", 4000);
+    let seeded = callers(&p);
+    assert_eq!(certain_calls(&seeded), 1, "{seeded}");
+    assert!(seeded.lines().any(|l| l.contains(":13 later") && !l.contains("guess")), "{seeded}");
+
+    let mut c = db::open_rw().unwrap();
+    std::fs::remove_file(repo.path().join("main.py")).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(certain_calls(&callers(&p)), 2);
+
+    for runner in [runner, "from runpy import run_module as run\n\nrun(\"app\", {\"target\": len})\n"] {
+        std::fs::write(repo.path().join("main.py"), runner).unwrap();
+        inventory::index_project(&mut c, &p).unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        let out = callers(&p);
+        assert_eq!(certain_calls(&out), 1, "{runner}\n{out}");
+    }
 }

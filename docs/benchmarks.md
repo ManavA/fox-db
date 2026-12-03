@@ -106,8 +106,8 @@ repeats pass, estimated as in τ-bench [1]) and p90 cost [3], one block per run.
 Compiler-oracle tasks (`bench/oracle/`) record a hop `depth` (1 for direct callers, 2 for callers
 of callers) and fox's own label for each expected item (certain, guess or missing). On those tasks
 the report adds F1 and pass differences per depth and a wrong-certain count: answers naming an item
-fox labelled certain that the compiler says is wrong. Each extra hop halves the odds of
-localization [9], so depth is the axis to stratify on; RepoReason [10] and CGRizz [11] are related
+fox labelled certain that the compiler says is wrong. Each hop is another resolution a tool can
+miss, so depth is the axis to stratify on; RepoReason [10] and CGRizz [11] are related
 work. Details in `bench/oracle/README.md`.
 
 `--harness local` measures how fox-db affects a model's caller-task results.
@@ -399,6 +399,6 @@ the SWE-bench guest lecture (real-repository tasks).
 6. mini-swe-agent. https://github.com/SWE-agent/mini-swe-agent
 7. Efron, B. (1979). Bootstrap Methods: Another Look at the Jackknife. The Annals of Statistics 7(1). https://doi.org/10.1214/aos/1176344552
 8. Grace, M., Hadfield, J., Olivares, R., De Jonghe, J. (2026). Demystifying evals for AI agents. Anthropic. https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents
-9. arXiv:2610.33958. https://arxiv.org/abs/2610.33958
+9. Removed: an earlier citation here did not support the claim it was cited for.
 10. RepoReason. arXiv:2601.03731. https://arxiv.org/abs/2601.03731
 11. CGRizz. arXiv:2611.29745. https://arxiv.org/abs/2611.29745

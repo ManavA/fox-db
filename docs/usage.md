@@ -36,7 +36,10 @@ Resolution is by name with scope awareness: same file, then the caller's own typ
 imported name (JVM imports must match the candidate's package directory), then the same
 directory. `x.f()` does not resolve to a free function in another file, and `f()` does not
 resolve to another type's member. Names with no scope signal stay unresolved, except in
-languages where imports are not modelled, where a unique project-wide name is accepted.
+languages where imports are not modelled, where a unique project-wide name is accepted. A bare
+Rust call stays a guess when a glob import from outside the project (`use std::mem::*`), the
+prelude (`drop`) or a glob of another file's module that does not hold the function
+(`use crate::prelude::*`) may supply its name.
 
 Index a project once (later refreshes happen in the background, or with `fox watch`):
 
@@ -98,7 +101,7 @@ can search the checked-out files. A separately registered worktree has its own
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh]
+fox check [--project P] [--no-fresh] [--json]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
 fox mcp
@@ -297,8 +300,9 @@ write one JSON object to stdout.
 }
 ```
 
-- `matches` lists the resolved definitions in preference order. If `ambiguous` is true,
-  the edges describe the first match. A missing target has empty `matches` and `edges`.
+- `matches` lists the resolved definitions in preference order. Tree-sitter matches that
+  rank equally go in path and line order, so the order does not depend on index history.
+  If `ambiguous` is true, the edges describe the first match. A missing target has empty `matches` and `edges`.
 - `edges` list call sites for `callers` (reference sites for symbols that cannot
   be called) and dependent definitions or top-level uses for `impact`. Codanna
   lists caller definition lines. Line numbers are one-based. Top-level uses have
@@ -426,7 +430,7 @@ To find or trace code, run `~/.foxdb/bin/fox` first, even when a grep looks quic
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh]` compares parsed signatures against HEAD, including
+`fox check [--project P] [--no-fresh] [--json]` compares parsed signatures against HEAD, including
 signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
@@ -435,10 +439,10 @@ enclosing function, or its own line at file top level.
 ```
 $ fox check
 fox check: 1 of 3 certain callers of the changed definitions are not in the diff
-changed: compute src/lib.rs:1
-  src/lib.rs:14 third c:10 calls compute
+changed: compute src/lib.rs:1, Square.area src/shapes.rs:5
+  src/lib.rs:14 third c:18 calls compute
 guessed callers not in the diff (not blocking; confirm the ones that matter):
-  src/shapes.rs:17 total c:13 calls area guess 1 of 2
+  src/shapes.rs:17 total c:1d calls area guess 1 of 2
 ```
 
 Callers resolved with certainty are the ones that block; callers resolved by a guess between
@@ -452,6 +456,60 @@ cached using the HEAD commit, eligible source contents and index version. Later 
 reuse the index when those inputs match. Python caller evidence from HEAD is checked against
 the working tree before it can block. With `--no-fresh`, stale
 caller rows are used only when their indexed source can be checked against the working tree or HEAD.
+
+### Check JSON
+
+`fox check --json` writes one JSON object and a newline to stdout, with the same exit codes.
+On an error it prints the message to stderr and no JSON. For the edit above:
+
+```json
+{
+  "version": 1,
+  "changed": [
+    {"name": "compute", "path": "src/lib.rs", "line": 1},
+    {"name": "Square.area", "path": "src/shapes.rs", "line": 5}
+  ],
+  "certain_callers": 3,
+  "untouched": [
+    {"path": "src/lib.rs", "line": 14, "caller": "third", "handle": "c:18", "targets": ["compute"], "certainty": "certain"}
+  ],
+  "guessed": [
+    {"path": "src/shapes.rs", "line": 17, "caller": "total", "handle": "c:1d", "targets": ["area"], "certainty": "guessed", "candidates": 2}
+  ],
+  "coverage": {
+    "complete": false,
+    "notes": [
+      "1 guessed caller is neither a proven caller nor a proven non-caller.",
+      "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+      "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it"
+    ]
+  },
+  "stale": false
+}
+```
+
+- `changed` lists the definitions whose signature changed, then those the diff removed or
+  renamed (a rename lists the new name and the old one). Lines are one-based.
+- `certain_callers` counts the certain call sites of the changed definitions, touched or not.
+- `untouched` lists every certain call site the diff leaves alone; it is non-empty exactly when
+  the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
+  has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
+  name. Certain rows omit the `candidates` key.
+- `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
+  definition that only the HEAD index holds, `caller` is set and `handle` is null. `targets`
+  names the changed definitions the site uses. Paths are stored strings, so any filename
+  survives.
+- `coverage.complete` is true only when no known limit applies and, for each changed
+  definition, the `fox code --rel callers` accounting proves every line naming it is accounted
+  for and the check read each of its call sites. `notes` give that accounting and each limit
+  that applies: guessed callers, renamed or deleted definitions (checked against HEAD, so new
+  calls to the old name are not listed), changed files that were not compared, definitions
+  without a parsed signature, changed files with more than one callable of the same name
+  (overloads are matched by name, so a changed or removed overload can go unlisted), changed
+  definitions with no indexed symbol, and Swift definitions (Swift index-store edges are not
+  used).
+- `stale` is true when indexed source used for the answer is out of date, for example
+  `--no-fresh` with changed files the index has not seen. A stale answer is never complete.
 
 The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.md step 6) runs
 the same check from `fox hook stop` and `fox hook subagent-stop`, and blocks the stop once with
@@ -671,10 +729,12 @@ a test checks the tool list, instructions, briefs, answers and the report schema
 ## Limitations
 
 - Swift symbols need an Xcode index store (a build must have run); unbuilt targets only show `~` tree-sitter rows. On Linux Swift needs `FOXDB_INDEXSTORE_LIB`. Existing records without reliable build timestamps stay guessed after a database upgrade until the index store supplies replacement records.
-- Non-Swift callers use tree-sitter and may use a fresh SCIP import (see [Precise tier](#precise-tier-scip)). Treat `callers` and `impact` as a lower bound. Outside C, C++, JS/TS and Python, a call through a receiver resolves by its last name: certainly when the receiver is named like the type (`inputs.render()` reaches `Inputs.render`), as a guess when the name has several words and at most three members share it, and not at all for one-word names (`push`, `get`) with no scope signal, so calls on interfaces, generics and library types are often missed. Guessed rows are marked `guess 1 of N` (or `guess by name` for a lone candidate) and counted in the header (`12 call sites in 4 files, 5 guessed by name`).
-- For C and C++, supported Clang commands in a root `compile_commands.json` can resolve direct calls, including namespace and overload selection. The proof applies to the recorded compiler invocations. With no compilation database, the source-only resolver can prove a limited set of calls with visible compatible declarations and a unique definition. It checks for conflicting bindings such as macros and function-pointer aliases. The database must cover every indexed C/C++ translation unit. Clang sees headers through inclusion. When the database is present, calls without a replayed compiler proof remain guesses. Adding, removing, or changing the compilation database makes stored C/C++ call proofs stale until reindexing.
+- Non-Swift callers use tree-sitter and may use a fresh SCIP import (see [Precise tier](#precise-tier-scip)). Treat `callers` and `impact` as a lower bound. Outside C, C++, JS/TS and Python, a call through a receiver resolves by its last name: certainly when the receiver is named like the type (`inputs.render()` reaches `Inputs.render`; a Go local or parameter counts only by its declared type: `x := &T{}`, `x *T`, or `x := NewT()` with `NewT` declared in the same file), as a guess when the name has several words and at most three members share it, and not at all for one-word names (`push`, `get`) with no scope signal, so calls on interfaces, generics and library types are often missed. Guessed rows are marked `guess 1 of N` (or `guess by name` for a lone candidate) and counted in the header (`12 call sites in 4 files, 5 guessed by name`).
+- For C and C++, supported Clang commands in a root `compile_commands.json` can resolve direct calls, including namespace and overload selection. The proof applies to the recorded compiler invocations. With no compilation database, the source-only resolver can prove a limited set of calls with visible compatible declarations and a unique definition. It checks for conflicting bindings such as macros and function-pointer aliases. A C/C++ source file the database does not list keeps the other files' proofs only when it has no preprocessor directives, `asm` or `_Pragma`; calls to a function whose source or linker name that file spells as an identifier stay guesses. Clang sees headers through inclusion. When the database is present, calls without a replayed compiler proof remain guesses. Adding, removing, or changing the compilation database makes stored C/C++ call proofs stale until reindexing.
 - TypeScript and JavaScript caller answers say `certain` when every reported call has a lexical proof and the index accounts for all indexed lines naming the symbol. Proofs cover unambiguous local const functions and exported declarations, named and default bindings through relative ES imports and explicit re-exports, and directly constructed receivers or single-use local `const` receivers with a class private to their module or block and whose methods cannot access the instance. Overloaded imports link to the implementation. Cyclic relative dependencies, unsupported compiler resolution settings, dynamic dispatch and SCIP line/name matches remain likely.
-- Python caller certainty covers bare-name calls to stable, undecorated module-level functions. A module-level `from module import name` can also earn certainty when it resolves to an unambiguous indexed module under the project root. Shadowing, including by a package or module skipped by the index, can prevent a proof. Reassignment, star imports and detected namespace mutation can also prevent a proof. Method and other dynamically resolved calls are guesses. Certainty also requires a fresh check of the indexed Python files, bounded at 4,096 files and 32 MiB.
+- Python caller certainty covers bare-name calls to stable, undecorated module-level functions. A call inside a function body can reach a function defined later in the module, unless the name could fall back to a builtin before that definition runs or an indexed file uses `runpy`, which can start a module with names already in its globals. A module-level `from module import name` can also earn certainty when it resolves to an unambiguous indexed module under the project root. Shadowing, including by a package or module skipped by the index, can prevent a proof. Reassignment, star imports and detected namespace mutation can also prevent a proof. Method and other dynamically resolved calls are guesses. Certainty also requires a fresh check of the indexed Python files, bounded at 4,096 files and 32 MiB.
+- One indexed Python file, tests and `conftest.py` included, can turn off Python certainty for the whole project. Any `setattr`, `delattr` or `patch` call does it (`patch.object`, `mock.patch`, `monkeypatch.setattr` and others), whatever its arguments: a literal name does not bound what the call can change. So do a `getattr` with a computed or unsafe name, `exec`, `eval` and `reload`, and a namespace (`__dict__`, `vars()`, `f_locals`, `f_globals`, `sys.modules`) used for more than its keys. Changes to `sys.path` or the import system also turn it off, and so does any `monkeypatch` use other than `setenv`, `delenv` and `undo`. Any other use of these names that fox does not recognise turns it off too. Defining or importing a function named `patch`, a `monkeypatch` parameter, a `getattr(obj, "name")` with an ordinary literal name and `"key" in sys.modules` leave certainty on.
+- Python proofs trust code outside the index not to rebind project functions or change how imports resolve: installed packages, pytest plugins, `sitecustomize` and `.pth` files. fox does not model `os.chdir`. It does not follow values reached through `operator.attrgetter`, `inspect.getmembers` or unpickled data. A plain attribute assignment such as `SourceFileLoader.get_data = f` counts only as a write of that name, even when it changes how imports resolve.
 - `impact` lists, level by level, the definitions that call or name the symbol (a d1 row also shows the line that uses it, as `| :line code`) (a function passed as an argument or named in an initializer table counts), and files that use it at their top level (a C command table, a Python module-level call, a test registered inside an anonymous callback) as `  :line (top)`; such a file is counted but not followed further. Through dispatch it also lists the callers of the interface or base methods the symbol implements or overrides (` via Router.add`) and, for an interface method, its implementations (` implements Router.add`) and their callers. Supertypes are the ones a class names (`implements`, `extends`, base classes). Go dispatch candidates must have every interface method (including embedded ones) and package evidence. This means the types share a directory or the type's package imports the interface's package and names the interface. Certainty requires compatible method signatures from fresh indexed source. A caller of the interface method found only by a name guess is listed but not followed further; in Python and JS it counts only through `self`/`this` or a receiver named like the base type. Lines starting `partial at dN:` say where the answer may be missing something: a line naming it is unresolved, a call that could have meant a dependent the walk expanded (through a receiver named like its type, or with no nearer candidate) was guessed to another same-name definition, the walk stopped (5000 dependents, or past depth 4), or the dispatch candidate list was capped. A longer proved path can take precedence over a shorter guessed path within the requested depth. Guessed rows are marked `guess`; a guess among more than eight same-name definitions, through a receiver not named like the target's type, is not listed, only counted in the header (`, 3 weak guesses left out`) with a `partial` (or, for `callers`, `may be incomplete`) line, since it may be real. Supertypes are followed only when resolved with certainty.
 - Go dispatch certainty requires a shared build configuration. Release tags such as `go1.22` need an exact `toolchain` version in the nearest enclosing `go.work`, or in the nearest project `go.mod` when there is no workspace file. A `go` directive sets a minimum version. Without an exact toolchain version, edges involving release tags stay guessed. Fox evaluates the toolchain suggested in the manifest. Ambient Go toolchain overrides are outside this check. Legacy `// +build` parsing is conservative. Blank-line placement, malformed terms and directives over 101 terms can leave valid edges guessed.
 - `callers`, `refs` and `impact` account for every line of the code files of the target's language that names it as a whole word (what `rg -w name` finds there, comments and strings included, case as typed; Swift and Objective-C count as one language). The first line counts them by group: `16 lines name `fetch_page`: 7 calls, 1 definition, 5 imports, 2 declarations/prototypes, 1 in 1 same-name definition elsewhere, 1 comment; all accounted for in indexed Python code`. The verdict covers only the indexed code of the target's language family: templates of other languages (`.vue`), foreign-function bindings, directories the index skips and calls under another spelling (PHP's case-insensitive names) are out of its scope. Every occurrence on a line needs its own reference row or definition: a second use beside a resolved one, an alias (`plan = core.plan`) or a delegating wrapper (`fun plan() = inner.plan()`) leaves the line unresolved. Comments and strings come from the file's tree-sitter parse (interpolations count as code); a name in a string may be looked up at run time, so strings are counted as `N in strings (may be dynamic uses)`. A line is accounted for only when it is a resolved use, the definition, an import under the same name, a declaration (C/C++ prototypes, `extern`, forward declarations, TypeScript `declare`, Python `@overload` stubs), another same-name definition or a use resolved with certainty to one, a comment or a string; anything else, including a renamed import (`plan as p`, a default import under another name), is unresolved. A bare call of a builtin with a method's name (`len(x)` for `T.len`) in Go, Python, JS or Rust is no candidate. `all accounted for` also needs a complete scan and a fresh index (an ignore rule changed since indexing makes the check walk the whole project; a long-running server checks again at most once a second): no cited file changed (size and time, then content), no code file added or changed since indexing that names it (a walk of the project with the index's ignore rules, once per index generation), none too big to index, and no re-index or re-score pending; otherwise the first line says which (`the index is stale for ...`, `may be incomplete: ...`, `partial at d1: ...` for `impact`). For `callers` of a C function-pointer member, a line storing a function in it (`.irq_mask = foo_mask,`, `chip->irq_mask = foo_mask;`) is no call: such lines are counted as `N lines store a function in it (not calls)` and listed after the call sites under `stores a function in it (not calls): N`, complete answer or not (at most 4 rows); `refs` and `impact` count them as resolved. `callers` of a function also counts the lines of documentation files (`.md`, `.rst`, `.txt`, AsciiDoc, `Documentation/` and `docs/`) naming it after the verdict, as `plus N in docs (not code, not listed)`; documentation is never listed and never makes an answer incomplete. Otherwise a complete answer lists nothing more. An incomplete one lists at most 20 rows at any budget besides the stores: unresolved lines first (those whose receiver is named like the target's type lead), then references that are not calls, declarations and imports, and counts the rest. When a reference the answer does not resolve already makes it incomplete, or past 16 MB of parsed source, lines that would need a parse are counted as `not parsed (comments, strings or uses)` instead. The count is built once per index generation on a few threads, reading at most 5000 files, 200 MB or 2 s; when it stops early the first line says how many files it covered. A name with no indexed definition lists its lines the same way instead of answering nothing. Same-name parameters and locals have no definition row, so they read as unresolved. A field's uses are not tracked: `callers`, `refs` and `impact` of a field say so and list the files that name it.
