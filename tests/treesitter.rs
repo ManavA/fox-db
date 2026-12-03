@@ -4054,7 +4054,7 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
 }
 
 #[test]
-fn python_literal_patches_block_only_the_patched_name() {
+fn python_literal_patches_disable_every_proof() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(lib, \"other\", lambda: None)\n",
@@ -4069,7 +4069,7 @@ fn python_literal_patches_block_only_the_patched_name() {
     ];
     for test in cases {
         let (target, other) = python_with_test(test);
-        sure(&target, "run");
+        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
         assert_eq!(certain_calls(&other), 0, "{test}\n{other}");
     }
 }
@@ -4078,7 +4078,17 @@ fn python_literal_patches_block_only_the_patched_name() {
 fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
-        // A literal patch blocks the name in every module, not just the patched one.
+        // Writes into objects the import system calls: a named write cannot bound them.
+        "import builtins\n\n\ndef test(monkeypatch, fake):\n    monkeypatch.setattr(builtins, \"compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"builtins.compile\", fake)\n",
+        "def test(monkeypatch, fake):\n    monkeypatch.setattr(\"_io.open_code\", fake)\n",
+        "from importlib.machinery import SourceFileLoader\n\n\ndef test(fake):\n    setattr(SourceFileLoader, \"get_data\", fake)\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(importlib.machinery.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "import importlib._bootstrap_external as ext\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(ext.SourceFileLoader, \"get_data\", fake):\n        pass\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.chdir(d)\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
+        "def test(monkeypatch):\n    getattr(monkeypatch, \"setattr\")(\"lib.other\", None)\n",
+        "import lib\n\n\ndef test(o):\n    getattr(o, \"exec\")(\"target = None\")\n",
         "def test(monkeypatch):\n    monkeypatch.setattr(\"elsewhere.target\", None)\n",
         "import lib\n\n\ndef test(name):\n    setattr(lib, name, None)\n",
         "import lib\n\n\ndef test():\n    getattr(lib, \"__dict__\")[\"other\"] = None\n",
@@ -4194,7 +4204,7 @@ fn python_literal_patch_edits_match_a_full_rebuild() {
     };
     std::fs::create_dir(repo.path().join("tests")).unwrap();
     let test = repo.path().join("tests/test_x.py");
-    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.target\", None)\n").unwrap();
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
     check(false);
     std::fs::remove_file(&test).unwrap();
     check(true);

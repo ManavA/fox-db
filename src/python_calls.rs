@@ -165,7 +165,7 @@ fn writes_attribute<'t>(mut node: Node<'t>, ancestors: &[Node<'t>]) -> bool {
 }
 
 // Spellings that can expose a namespace or write a computed name. A use outside the shapes
-// `classify` accepts records an unknown write.
+// `exempt` accepts records an unknown write.
 const FLAGGED: &[&str] = &[
     "__dict__",
     "__globals__",
@@ -195,38 +195,14 @@ const NAMESPACES: &[&str] = &["__dict__", "__globals__", "__builtins__", "__path
 // A key-only read through `len` or `hasattr` hands a namespace to the builtin, so their names are guarded too.
 const TRUSTED_BUILTINS: &[&str] = &["len", "hasattr"];
 const IMPORT_SYSTEM: &[&str] = &["sys", "modules", "path", "meta_path", "path_hooks", "path_importer_cache"];
-// Patching these changes how imports resolve, whatever object holds them.
-const IMPORT_MACHINERY: &[&str] = &[
-    "importlib",
-    "_bootstrap",
-    "_bootstrap_external",
-    "_frozen_importlib",
-    "_frozen_importlib_external",
-    "machinery",
-    "find_spec",
-    "find_module",
-    "load_module",
-    "exec_module",
-    "create_module",
-    "_find_spec",
-    "_find_and_load",
-    "import_module",
-];
-// `chdir` is left out: with an empty `sys.path` entry the working directory decides imports.
-const MONKEYPATCH_METHODS: &[&str] = &["setattr", "delattr", "setenv", "delenv", "undo", "context"];
+// Fixture methods that touch only the environment. `setattr`, `chdir`, `context` and the rest stay unknown.
+const MONKEYPATCH_METHODS: &[&str] = &["setenv", "delenv", "undo"];
 
 fn dangerous(name: &str) -> bool {
     FLAGGED.contains(&name)
         || TRUSTED_BUILTINS.contains(&name)
         || IMPORT_SYSTEM.contains(&name)
         || matches!(name, "__class__" | "__bases__" | "__getattribute__" | "globals" | "locals")
-        || IMPORT_MACHINERY.contains(&name)
-}
-
-enum Use {
-    None,
-    Named(Vec<String>),
-    Unknown,
 }
 
 fn identifier(name: &str) -> bool {
@@ -254,35 +230,20 @@ fn literal<'s>(node: Node, src: &'s [u8]) -> Option<&'s str> {
     content.map_or(Some(""), |content| content.utf8_text(src).ok())
 }
 
-/// The segments of a dotted patch target. Only the last one is written; `sys` may lead to it.
-fn dotted(target: &str) -> Option<Vec<String>> {
-    let segments: Vec<&str> = target.split('.').collect();
-    let (last, path) = segments.split_last()?;
-    let safe = |s: &&str| identifier(s) && (*s == "sys" || !dangerous(s));
-    (!path.is_empty() && identifier(last) && !dangerous(last) && path.iter().all(safe))
-        .then(|| segments.iter().map(|s| s.to_string()).collect())
-}
-
-fn named(node: Node, src: &[u8]) -> Option<Vec<String>> {
-    literal(node, src).filter(|name| identifier(name) && !dangerous(name)).map(|name| vec![name.to_string()])
-}
-
 struct Args<'t> {
     positional: Vec<Node<'t>>,
-    keywords: Vec<(&'t str, Node<'t>)>,
+    keywords: usize,
 }
 
 /// A call's arguments, or None when a splat or a generator hides them.
-fn arguments<'t>(call: Node<'t>, src: &'t [u8]) -> Option<Args<'t>> {
+fn arguments<'t>(call: Node<'t>) -> Option<Args<'t>> {
     let list = call.child_by_field_name("arguments").filter(|a| a.kind() == "argument_list")?;
-    let mut args = Args { positional: Vec::new(), keywords: Vec::new() };
+    let mut args = Args { positional: Vec::new(), keywords: 0 };
     for arg in list.named_children(&mut list.walk()) {
         match arg.kind() {
             "comment" => {}
             "list_splat" | "dictionary_splat" => return None,
-            "keyword_argument" => {
-                args.keywords.push((arg.child_by_field_name("name")?.utf8_text(src).ok()?, arg.child_by_field_name("value")?));
-            }
+            "keyword_argument" => args.keywords += 1,
             _ => args.positional.push(arg),
         }
     }
@@ -321,7 +282,7 @@ fn keys_only(ns: Node, src: &[u8], uses_len: &mut bool) -> bool {
         && field(parent, "object", ns)
         && attribute_name(parent, src) == Some("keys")
         && let Some(call) = called(parent)
-        && arguments(call, src).is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty())
+        && arguments(call).is_some_and(|args| args.positional.is_empty() && args.keywords == 0)
         && let Some(user) = call.parent()
     {
         return membership(call, user) || (matches!(user.kind(), "for_statement" | "for_in_clause") && field(user, "right", call));
@@ -329,7 +290,7 @@ fn keys_only(ns: Node, src: &[u8], uses_len: &mut bool) -> bool {
     if parent.kind() == "argument_list"
         && let Some(call) = parent.parent()
         && calls_builtin(call, "len", src)
-        && arguments(call, src).is_some_and(|args| args.positional == [ns] && args.keywords.is_empty())
+        && arguments(call).is_some_and(|args| args.positional == [ns] && args.keywords == 0)
     {
         *uses_len = true;
         return true;
@@ -340,7 +301,7 @@ fn keys_only(ns: Node, src: &[u8], uses_len: &mut bool) -> bool {
 /// `x.__dict__.copy()`: a fresh dict. A shared `x.__dict__` would let outside code write `x`'s namespace.
 fn copied_dict(node: Node, src: &[u8]) -> bool {
     node.kind() == "call"
-        && arguments(node, src).is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty())
+        && arguments(node).is_some_and(|args| args.positional.is_empty() && args.keywords == 0)
         && node.child_by_field_name("function").is_some_and(|copy| {
             copy.kind() == "attribute"
                 && attribute_name(copy, src) == Some("copy")
@@ -399,43 +360,13 @@ fn binds<'t>(node: Node<'t>, parent: Node<'t>, ancestors: &[Node<'t>], name: &st
     }
 }
 
-fn patch(callee: Node, src: &[u8]) -> Use {
-    if let Some(call) = called(callee) {
-        let Some(args) = arguments(call, src) else { return Use::Unknown };
-        let target = match args.positional.first() {
-            Some(&target) => Some(target),
-            None => args.keywords.iter().find(|&&(k, _)| k == "target").map(|&(_, value)| value),
-        };
-        return target.and_then(|target| literal(target, src)).and_then(dotted).map_or(Use::Unknown, Use::Named);
-    }
-    let Some(method) = callee.parent().filter(|p| p.kind() == "attribute" && field(*p, "object", callee)) else { return Use::Unknown };
-    let Some(args) = called(method).and_then(|call| arguments(call, src)) else { return Use::Unknown };
-    let names = match attribute_name(method, src) {
-        Some("object") if args.positional.len() >= 2 => named(args.positional[1], src),
-        Some("multiple") if args.positional.len() == 1 && !args.keywords.is_empty() => {
-            let target = args.positional[0];
-            let module = if matches!(target.kind(), "string" | "concatenated_string") {
-                literal(target, src).and_then(dotted)
-            } else {
-                Some(Vec::new())
-            };
-            module.filter(|_| args.keywords.iter().all(|&(k, _)| identifier(k) && !dangerous(k))).map(|mut names| {
-                names.extend(args.keywords.iter().map(|&(k, _)| k.to_string()));
-                names
-            })
-        }
-        _ => None,
-    };
-    names.map_or(Use::Unknown, Use::Named)
-}
-
 /// `hasattr(sys, "name")` for a name outside the import system: the builtin only reads.
 fn probes(node: Node, parent: Node, src: &[u8]) -> bool {
     parent.kind() == "argument_list"
         && parent.parent().is_some_and(|call| {
             calls_builtin(call, "hasattr", src)
-                && arguments(call, src).is_some_and(|args| {
-                    args.keywords.is_empty()
+                && arguments(call).is_some_and(|args| {
+                    args.keywords == 0
                         && args.positional.len() == 2
                         && args.positional[0] == node
                         && literal(args.positional[1], src).is_some_and(|name| identifier(name) && !IMPORT_SYSTEM.contains(&name))
@@ -443,37 +374,21 @@ fn probes(node: Node, parent: Node, src: &[u8]) -> bool {
         })
 }
 
-/// What one use of a flagged spelling can write. `Unknown` unless the use matches a shape
-/// that provably writes nothing or only a literal name.
-fn classify<'t>(node: Node<'t>, name: &str, parent: Node<'t>, ancestors: &[Node<'t>], src: &[u8], uses_len: &mut bool) -> Use {
+/// A use of a flagged spelling that provably writes no namespace and leaks none. Any other use,
+/// including every `setattr`, `delattr` and `patch` call, records an unknown write: a literal
+/// name does not bound the write when the receiver is something the import system calls.
+fn exempt<'t>(node: Node<'t>, name: &str, parent: Node<'t>, ancestors: &[Node<'t>], src: &[u8], uses_len: &mut bool) -> bool {
     if binds(node, parent, ancestors, name) {
-        return Use::None;
+        return true;
     }
     let attribute = parent.kind() == "attribute" && field(parent, "attribute", node);
-    let callee = if attribute { parent } else { node };
-    let exempt = match name {
-        "setattr" | "delattr" => {
-            let value = usize::from(name == "setattr");
-            let names = called(callee).and_then(|call| arguments(call, src)).and_then(|args| {
-                if !attribute {
-                    (args.keywords.is_empty() && args.positional.len() == 2 + value).then(|| named(args.positional[1], src)).flatten()
-                } else if !args.keywords.iter().all(|&(k, _)| k == "raising") {
-                    None
-                } else if args.positional.len() == 2 + value {
-                    named(args.positional[1], src)
-                } else if args.positional.len() == 1 + value {
-                    literal(args.positional[0], src).and_then(dotted)
-                } else {
-                    None
-                }
-            });
-            return names.map_or(Use::Unknown, Use::Named);
-        }
-        "patch" => return patch(callee, src),
+    match name {
         "getattr" => {
             !attribute
-                && called(node).and_then(|call| arguments(call, src)).is_some_and(|args| {
-                    args.keywords.is_empty() && matches!(args.positional.len(), 2 | 3) && named(args.positional[1], src).is_some()
+                && called(node).and_then(arguments).is_some_and(|args| {
+                    args.keywords == 0
+                        && matches!(args.positional.len(), 2 | 3)
+                        && literal(args.positional[1], src).is_some_and(|n| identifier(n) && !dangerous(n))
                 })
         }
         "monkeypatch" => {
@@ -486,15 +401,13 @@ fn classify<'t>(node: Node<'t>, name: &str, parent: Node<'t>, ancestors: &[Node<
         "vars" => {
             !attribute
                 && called(node).is_some_and(|call| {
-                    arguments(call, src).is_some_and(|args| args.positional.len() <= 1 && args.keywords.is_empty())
-                        && keys_only(call, src, uses_len)
+                    arguments(call).is_some_and(|args| args.positional.len() <= 1 && args.keywords == 0) && keys_only(call, src, uses_len)
                 })
         }
         _ => {
             attribute && NAMESPACES.contains(&name) && (keys_only(parent, src, uses_len) || (name == "__dict__" && transplant(parent, src)))
         }
-    };
-    if exempt { Use::None } else { Use::Unknown }
+    }
 }
 
 #[derive(Default)]
@@ -579,14 +492,8 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
             if !name.is_ascii() {
                 writes.insert(UNKNOWN_WRITE.to_string());
             }
-            if FLAGGED.contains(&name) {
-                match classify(node, name, parent, &ancestors, src, &mut uses_len) {
-                    Use::None => {}
-                    Use::Named(names) => writes.extend(names),
-                    Use::Unknown => {
-                        writes.insert(UNKNOWN_WRITE.to_string());
-                    }
-                }
+            if FLAGGED.contains(&name) && !exempt(node, name, parent, &ancestors, src, &mut uses_len) {
+                writes.insert(UNKNOWN_WRITE.to_string());
             }
             let member = parent.kind() == "attribute" && field(parent, "attribute", node);
             let keyword = parent.kind() == "keyword_argument" && field(parent, "name", node);
