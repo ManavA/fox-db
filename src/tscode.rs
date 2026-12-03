@@ -72,12 +72,14 @@ fn is_test(p: &str) -> bool {
 /// Resolve a name, `Type.name`, `name(...)` or `c:` handle, best first.
 /// Tree-sitter symbols of project ?1 named ?2 (any case), with their inbound reference counts.
 /// Without statistics SQLite prefers the (project, source, kind) probe index and walks every
-/// symbol of the project; the name index is a direct seek.
+/// symbol of the project; the name index is a direct seek. The cap keeps the first 300 by path and
+/// line, never by id: an incremental reindex renumbers the files it touches.
 fn resolve_sql() -> String {
     format!(
         "SELECT {COLS}, (SELECT COUNT(*) FROM ts_ref r WHERE r.dst = n.id AND r.dst != 0), json_extract(n.meta,'$.d')
          FROM node n INDEXED BY node_sym_name
-         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE LIMIT 300"
+         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE
+         ORDER BY n.path, n.line LIMIT 300"
     )
 }
 

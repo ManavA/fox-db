@@ -692,3 +692,29 @@ fn ambiguous_name_preference_matches_a_full_index() {
     let full = preferred(full_home.path());
     assert_eq!(inc, full);
 }
+
+/// Python: more same-name definitions than the resolver's candidate cap. After an edit renumbers
+/// the first file's symbol, the incremental index still offers the same candidates, in the same
+/// order, as a fresh full index.
+#[test]
+fn capped_candidates_match_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "def target():\n    pass\n";
+    let repo = tempfile::tempdir().unwrap();
+    for i in 0..320 {
+        std::fs::write(repo.path().join(format!("a{i:03}.py")), body).unwrap();
+    }
+    let candidates = |home: &Path| {
+        set_home(home);
+        let p = index(repo.path());
+        let c = db::open_ro().unwrap();
+        foxdb::tscode::resolve(&c, p.id, "target").unwrap().into_iter().map(|s| s.path).collect::<Vec<_>>()
+    };
+    let inc_home = tempfile::tempdir().unwrap();
+    candidates(inc_home.path());
+    std::fs::write(repo.path().join("a000.py"), format!("{body}# edited\n")).unwrap();
+    let inc = candidates(inc_home.path());
+    let full_home = tempfile::tempdir().unwrap();
+    let full = candidates(full_home.path());
+    assert_eq!(inc, full);
+}
