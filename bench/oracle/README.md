@@ -23,8 +23,7 @@ answer would hold more than `--depth2-max-gold` functions. `log.txt` gives each 
 Hops follow direct calls only. Calls through function pointers, callbacks, tables and interface
 or trait dispatch are invisible to this oracle, and the prompts say to leave them out.
 
-Hop depth is the axis to stratify on: arXiv 2610.33958 finds that each extra hop halves the
-odds of localization (https://arxiv.org/abs/2610.33958).
+Hop depth is the axis to stratify on, because each hop is another resolution a tool can miss.
 
 ## Fox's own label for each item
 
@@ -73,6 +72,5 @@ in the row.
 
 ## Related work
 
-- arXiv 2610.33958, each extra hop halves the odds of localization: https://arxiv.org/abs/2610.33958
 - RepoReason: https://arxiv.org/abs/2601.03731
 - CGRizz: https://arxiv.org/abs/2611.29745

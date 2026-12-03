@@ -6,6 +6,7 @@
 - TypeScript and JavaScript calls through a typed parameter or local, `new Name()` or a typed `this` field are guessed callers of that class's method instead of a guess among every same-name method.
 - `fox check --strict` exits 3 when a guessed caller of a changed definition is not in the diff and lists those callers as blocking. Default output and exit codes are unchanged.
 - Go, TypeScript and JavaScript files parse again once after the upgrade.
+- `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.
 
 ## 0.3.0 (2026-11-30)
 

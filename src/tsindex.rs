@@ -2007,6 +2007,10 @@ struct RustScopes {
     mods: HashSet<(String, String)>,
     /// Modules that take their parent's names (`use super::*;`).
     glob_super: HashSet<String>,
+    /// Modules declared with a body in this file (`a::b`).
+    inline: HashSet<String>,
+    /// The paths of glob imports (`use std::mem::*;`), by (module, block) as in `uses`.
+    globs: HashMap<(String, usize), Vec<Vec<String>>>,
     /// See [`Walk::rust_fns`]: a module's own function shadows a name a glob brings in.
     fns: HashSet<(String, String)>,
     /// See [`Walk::rust_block_fns`].
@@ -2050,7 +2054,11 @@ fn rust_scopes(walk: &Walk, src: &[u8]) -> RustScopes {
         match n.kind() {
             "mod_item" => {
                 if let Some(name) = n.child_by_field_name("name").and_then(|x| x.utf8_text(src).ok()) {
-                    sc.mods.insert((walk.rust_place(*n).mods.join("::"), name.to_string()));
+                    let at = &walk.rust_place(*n).mods;
+                    if n.child_by_field_name("body").is_some() {
+                        sc.inline.insert(at.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join("::"));
+                    }
+                    sc.mods.insert((at.join("::"), name.to_string()));
                 }
             }
             "use_declaration" => {
@@ -2098,8 +2106,11 @@ fn rust_use(n: tree_sitter::Node, prefix: &[String], key: &(String, usize), src:
             }
         }
         "use_wildcard" => {
-            if key.1 == 0 && path(n.named_child(0)).is_some_and(|p| p == ["super"]) {
-                sc.glob_super.insert(key.0.clone());
+            if let Some(p) = path(n.named_child(0)) {
+                if key.1 == 0 && p == ["super"] {
+                    sc.glob_super.insert(key.0.clone());
+                }
+                sc.globs.entry(key.clone()).or_default().push(p);
             }
         }
         // `use a::{self}`: `a` itself.
@@ -2174,12 +2185,120 @@ const RUST_MACRO: &str = "!";
 /// followed by the path before the item's name.
 const RUST_USE: &str = "use:";
 
+/// Rust: the path [`rust_imported`] gives a bare call whose name a glob import from outside the
+/// project or the prelude may supply.
+const RUST_GLOB: &str = "*";
+
+/// Rust: the functions of the standard prelude (2024 edition).
+const RUST_PRELUDE: &[&str] = &["drop", "size_of", "size_of_val", "align_of", "align_of_val"];
+
+/// Rust: what supplies a bare call's name through glob imports (see [`rust_glob_source`]).
+#[derive(Clone, PartialEq)]
+enum RustGlob {
+    /// A `use` or function of the call's own scope names it, which beats any glob.
+    Here,
+    /// An item a module of this file holds or imports, which the file's own modules see: (its
+    /// name, its path before the name).
+    Item(String, String),
+    /// One project module the glob names and the index cannot read here: the name, the module.
+    Maybe(String, String),
+    /// A glob from outside the project, or more than one module, may supply it.
+    Outside,
+    /// No glob brings it in.
+    None,
+}
+
+/// Rust: what supplies a bare call's name, from the innermost block out; a glob of another file's
+/// module may re-export outside globs (`pub use std::mem::*`).
+fn rust_glob_source(name: &str, at: &RustPlace, sc: &RustScopes) -> RustGlob {
+    let key = at.mods.join("::");
+    for i in (0..=at.blocks.len()).rev() {
+        let b = if i == 0 { 0 } else { at.blocks[i - 1] };
+        let own = if b == 0 { sc.fns.contains(&(key.clone(), name.to_string())) } else { sc.block_fns.contains(&(b, name.to_string())) };
+        if own || sc.uses.contains_key(&(key.clone(), b, name.to_string())) {
+            return RustGlob::Here;
+        }
+        let g = rust_globs_at(name, &at.mods, &at.blocks[..i], b, at.ty.as_deref(), sc, 0);
+        if g != RustGlob::None {
+            return g;
+        }
+    }
+    RustGlob::None
+}
+
+/// Rust: what the glob imports of module `mods`, block `b` (inside `blocks`) bring in for `name`.
+fn rust_globs_at(name: &str, mods: &[String], blocks: &[usize], b: usize, ty: Option<&str>, sc: &RustScopes, depth: usize) -> RustGlob {
+    let mut found = RustGlob::None;
+    for g in sc.globs.get(&(mods.join("::"), b)).into_iter().flatten() {
+        // An enum's variants (`use Color::*`): no function.
+        if g.last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase())) {
+            continue;
+        }
+        let Some(q) = rust_qualifier(g, mods, blocks, ty, sc, 0) else { return RustGlob::Outside };
+        let segs: Vec<String> = q.split("::").map(str::to_string).collect();
+        let x = match segs[0].as_str() {
+            "self" if depth < 8 && (segs.len() == 1 || sc.inline.contains(&segs[1..].join("::"))) => {
+                let target = &segs[1..];
+                if target == mods {
+                    continue;
+                }
+                let x = rust_module_names(name, target, sc, depth + 1);
+                if mods.starts_with(target) {
+                    x
+                } else {
+                    // Another module's private items do not come through a glob.
+                    match x {
+                        RustGlob::Item(n, p) => RustGlob::Maybe(n, p),
+                        x => x,
+                    }
+                }
+            }
+            "crate" | "self" | "super" => RustGlob::Maybe(name.to_string(), q),
+            _ => RustGlob::Outside,
+        };
+        found = match (found, x) {
+            (RustGlob::Item(n, p), _) | (_, RustGlob::Item(n, p)) => return RustGlob::Item(n, p),
+            (f, RustGlob::None) => f,
+            (RustGlob::None, x) => x,
+            (RustGlob::Maybe(n, p), RustGlob::Maybe(m, r)) if (&n, &p) == (&m, &r) => RustGlob::Maybe(n, p),
+            _ => RustGlob::Outside,
+        };
+    }
+    found
+}
+
+/// Rust: what module `mods` of this file brings in for `name` at its top level: its own function
+/// or `use`, else its globs.
+fn rust_module_names(name: &str, mods: &[String], sc: &RustScopes, depth: usize) -> RustGlob {
+    let key = mods.join("::");
+    let here = std::iter::once("self").chain(mods.iter().map(String::as_str)).collect::<Vec<_>>().join("::");
+    if sc.fns.contains(&(key.clone(), name.to_string())) {
+        return RustGlob::Item(name.to_string(), here);
+    }
+    if sc.uses.contains_key(&(key, 0, name.to_string())) {
+        let full = rust_qualifier(&[name.to_string()], mods, &[], None, sc, 0).unwrap_or_default();
+        return match full.rsplit_once("::") {
+            Some((p, l)) => RustGlob::Item(l.to_string(), p.to_string()),
+            None => RustGlob::Outside,
+        };
+    }
+    rust_globs_at(name, mods, &[], 0, None, sc, depth)
+}
+
 /// Rust: the item a bare call names when a `use` around it brings the name in: (its name, its
-/// path before the name), past a rename (`use a::f as g`). None when no `use` names it, or for a
-/// type (`Wrapper(x)`).
+/// path before the name), past a rename (`use a::f as g`); the name and [`RUST_GLOB`] when a
+/// glob from outside the project or the prelude may supply it. None when nothing of these names
+/// it, or for a type (`Wrapper(x)`).
 fn rust_imported(name: &str, at: &RustPlace, sc: &RustScopes) -> Option<(String, String)> {
     if name.starts_with(|c: char| c.is_ascii_uppercase()) {
         return None;
+    }
+    match rust_glob_source(name, at, sc) {
+        RustGlob::Here => {}
+        RustGlob::Item(n, p) => return Some((n, p)),
+        RustGlob::Maybe(n, p) if !RUST_PRELUDE.contains(&name) => return Some((n, p)),
+        RustGlob::None if !RUST_PRELUDE.contains(&name) => {}
+        _ => return Some((name.to_string(), RUST_GLOB.to_string())),
     }
     // A function a block around the call declares, nearer than any `use` of the name, is the one.
     let module = at.mods.join("::");
@@ -3150,7 +3269,7 @@ struct RefRow {
     amb: i64,
     /// Container of the calling definition (-1 when unknown).
     caller_parent: i64,
-    /// Last segment of the calling definition's container name (Go: its receiver's type).
+    /// Last segment of the calling definition's container name (Rust: its impl's type).
     caller_type: String,
     /// The calling definition and the definitions enclosing it, innermost first.
     enclosing: Vec<i64>,
@@ -3790,6 +3909,7 @@ impl PythonCalls {
         let package_path;
         let path = match r.via.as_deref()? {
             python_calls::LOCAL => r.path.as_str(),
+            python_calls::LOCAL_LATER if !self.writes.contains(python_calls::SEEDED_GLOBALS) => r.path.as_str(),
             via => {
                 let module = via.strip_prefix(python_calls::IMPORT)?;
                 let first = module.split('.').next()?;
@@ -3872,7 +3992,7 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
         && !r.recv
         && let Some(path) = r.via.as_deref().and_then(|v| v.strip_prefix(RUST_USE))
     {
-        let x = if path.is_empty() { (0, 0) } else { rust_path_score(Some(path), &r.path, cands) };
+        let x = if path.is_empty() || path == RUST_GLOB { (0, 0) } else { rust_path_score(Some(path), &r.path, cands) };
         if x.0 != 0 || matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
             return x;
         }
@@ -4030,7 +4150,11 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     // A receiver named exactly like a candidate's type (`pl.Evaluator.Preempt()`) rules out a
     // same-file member of another type (a local interface with the same method).
     let via = if r.recv { r.via.as_deref() } else { None };
-    let via_hit = via.is_some_and(|v| cands.iter().any(|s| s.family == fam && via_match(v, &s.parent) == 20));
+    // Go: a local or parameter receiver names a type by its declared type (`x := &pkg.T{}`,
+    // `x *T`), never by its own name: `var widget Runner = other{}` is no `Widget`.
+    let go_local = fam == "go" && r.recv_local;
+    let named = |v: &str, s: &Cand| if go_local { 0 } else { via_match(v, &s.parent) };
+    let via_hit = via.is_some_and(|v| cands.iter().any(|s| s.family == fam && named(v, s) == 20));
     // Go: `pkg.Name` through an imported package's name reaches only a package of that name
     // (`io.Reader` is not this package's `Reader`).
     let pkg_qualified = fam == "go" && !r.recv_local && via.is_some_and(|v| imp.is_some_and(|i| i.lasts.contains(v)));
@@ -4047,7 +4171,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         if !lang::interop(fam, s.family) || s.id == r.src && call && is_type_kind(&s.kind) {
             continue;
         }
-        if via_hit && s.path == r.path && via.is_some_and(|v| via_match(v, &s.parent) < 20) {
+        if via_hit && s.path == r.path && via.is_some_and(|v| named(v, s) < 20) {
             continue;
         }
         if pkg_qualified && via.is_some_and(|v| !imp.is_some_and(|i| i.qualifier_names_dir(v, dir_of(&s.path)))) {
@@ -4089,11 +4213,8 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         // language is no more certain than one elsewhere.
         // A value (not a call) through any receiver inside the candidate's own type
         // (`connect(o.spider_opened)` in a method of that type) counts as its own too.
-        let own_receiver = via.is_some_and(|v| SELF_NAMES.contains(&v) || via_match(v, &s.parent) == 20)
-            || !call && s.pid != 0 && s.pid == r.caller_parent
-            // Go: a method's receiver parameter or a local inside a method of the candidate's
-            // type (`func (s *Server) a() { s.b() }`); a local of another type is no evidence.
-            || fam == "go" && r.recv_local && !s.parent.is_empty() && s.parent == r.caller_type;
+        let own_receiver = via.is_some_and(|v| !go_local && SELF_NAMES.contains(&v) || named(v, s) == 20)
+            || !call && s.pid != 0 && s.pid == r.caller_parent;
         // Through a receiver or qualifier, a same-file definition is certain only through its
         // own: a member through `self`/`this`/its type or its method's receiver, a free function
         // through nothing that names another module (`core.plan()`, `inner::plan()` are not this
@@ -4140,7 +4261,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         // The receiver is named like the candidate's type (`inputs.render()` -> `Inputs`,
         // `pl.Evaluator.Preempt()` -> `Evaluator`, an embedded field), or like its last word
         // (`inputs` -> `SessionInputs`).
-        let via_bonus = if !same_file && !s.parent.is_empty() { via.map_or(0, |v| via_match(v, &s.parent)) } else { 0 };
+        let via_bonus = if !same_file && !s.parent.is_empty() { via.map_or(0, |v| named(v, s)) } else { 0 };
         score += via_bonus;
         if call && !(is_callable_kind(&s.kind) || is_type_kind(&s.kind)) {
             score -= 5;
@@ -5069,13 +5190,13 @@ fn resolve_with_proofs(
     //    the container of every definition involved.
     let mut cands: HashMap<String, Vec<Cand>> = HashMap::new();
     let mut parent_of: HashMap<i64, (i64, bool)> = HashMap::new(); // id -> (container id, callable)
-    // Go and Rust calling definitions: id -> its receiver's or impl's type (methods are not
-    // nested in their type).
+    // Rust calling definitions through `self`: id -> its impl's type (methods are not nested in
+    // their type).
     let go_srcs: HashSet<i64> = refs
         .iter()
         .filter(|r| {
             let fam = lang::for_path(&r.path).map_or("", |l| l.family);
-            r.recv_local && fam == "go" || fam == "rust" && r.via.as_deref() == Some("self") && !r.qual
+            fam == "rust" && r.via.as_deref() == Some("self") && !r.qual
         })
         .map(|r| r.src)
         .collect();

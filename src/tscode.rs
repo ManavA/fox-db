@@ -72,12 +72,14 @@ fn is_test(p: &str) -> bool {
 /// Resolve a name, `Type.name`, `name(...)` or `c:` handle, best first.
 /// Tree-sitter symbols of project ?1 named ?2 (any case), with their inbound reference counts.
 /// Without statistics SQLite prefers the (project, source, kind) probe index and walks every
-/// symbol of the project; the name index is a direct seek.
+/// symbol of the project; the name index is a direct seek. The cap keeps the first 300 by path and
+/// line, never by id: an incremental reindex renumbers the files it touches.
 fn resolve_sql() -> String {
     format!(
         "SELECT {COLS}, (SELECT COUNT(*) FROM ts_ref r WHERE r.dst = n.id AND r.dst != 0), json_extract(n.meta,'$.d')
          FROM node n INDEXED BY node_sym_name
-         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE LIMIT 300"
+         WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'treesitter' AND n.name = ?2 COLLATE NOCASE
+         ORDER BY n.path, n.line LIMIT 300"
     )
 }
 
@@ -109,11 +111,23 @@ pub fn resolve(c: &Connection, pid: i64, q: &str) -> Result<Vec<TSym>> {
     // The name as typed (and its type as typed) beats a same-name symbol in another case
     // (`render` the method, not `Render` the class); a definition beats its C prototype. A shell
     // function (a test or build script's helper) yields to a same-name definition in the
-    // project's code, however often the scripts call their own.
-    v.sort_by_key(|(t, n, decl, exact, score)| {
+    // project's code, however often the scripts call their own. Ties go to the first by path and
+    // line, never by id: an incremental reindex renumbers the files it touches.
+    v.sort_by_cached_key(|(t, n, decl, exact, score)| {
         let rank = if is_callable_kind(&t.kind) || is_type_kind(&t.kind) { 0 } else { 1 };
         let script = crate::lang::for_path(&t.path).is_some_and(|l| l.family == "bash");
-        (t.name != name || !exact, std::cmp::Reverse(*score), rank, script, *decl, is_test(&t.path) as u8, std::cmp::Reverse(*n), t.id)
+        (
+            t.name != name || !exact,
+            std::cmp::Reverse(*score),
+            rank,
+            script,
+            *decl,
+            is_test(&t.path) as u8,
+            std::cmp::Reverse(*n),
+            t.path.clone(),
+            t.line,
+            t.id,
+        )
     });
     Ok(v.into_iter().map(|x| x.0).collect())
 }
@@ -284,6 +298,24 @@ impl<'a> CallProofFreshness<'a> {
 /// `guess 1 of N`; one guessed among more than [`WEAK_GUESS`] is only counted. A site of a
 /// target in `macros` (a C macro that stands for the first target) is labelled `via macro M`;
 /// the call in M's own body is no site.
+/// Interface calls are possible calls to an implementation, even when the
+/// reference itself binds unambiguously to the interface method.
+pub(crate) fn caller_interfaces(c: &Connection, p: &Project, top: &TSym) -> Result<Vec<i64>> {
+    if !crate::lang::for_path(&top.path).is_some_and(|l| matches!(l.family, "go" | "js")) || top.parent.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut owners = Owners::default();
+    let mut ids = Vec::new();
+    for method in dispatch(c, p, top)?.up {
+        if owner_type(c, p.id, &method, &mut owners)?.is_some_and(|owner| owner.kind == "interface") {
+            ids.push(method.id);
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) const TYPED_INTERFACE_CALL: &str = "(r.rtype GLOB 'gt:*' OR r.rtype GLOB 'gr:*' OR r.rtype GLOB 'jt:*')";
+
 fn sites(
     proofs: &mut CallProofFreshness<'_>,
     project: &Project,
@@ -297,11 +329,18 @@ fn sites(
     let name = &top.name;
     let ids = std::iter::once(&top.id).chain(macros.keys()).map(i64::to_string).collect::<Vec<_>>().join(",");
     let kind = if calls_only { "AND r.kind = 'call'" } else { "" };
+    let interfaces = if calls_only { caller_interfaces(c, project, top)? } else { Vec::new() };
+    let extra = if interfaces.is_empty() {
+        String::new()
+    } else {
+        let ids = interfaces.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        format!(" OR (r.dst IN ({ids}) AND {TYPED_INTERFACE_CALL})")
+    };
     let sql = format!(
         "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.recv, r.via, json_extract(d.meta,'$.parent'),
                 d.path, r.project_id, r.dst, r.name, r.kind, r.rtype
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src LEFT JOIN node d ON d.id = r.dst
-         WHERE r.dst != 0 AND r.dst IN ({ids}) {kind} ORDER BY r.path, r.line, r.amb"
+         WHERE r.dst != 0 AND (r.dst IN ({ids}){extra}) {kind} ORDER BY r.path, r.line, r.amb"
     );
     let mut q = c.prepare(&sql)?;
     let mut sites = BTreeMap::<_, SiteLine>::new();
@@ -333,6 +372,7 @@ fn sites(
         if macros.contains_key(&src) {
             continue;
         }
+        let amb = if interfaces.contains(&dst) { 1 } else { amb };
         let scip = amb < 0;
         let js = kind == "call" && crate::lang::for_path(&path).is_some_and(|l| l.family == "js");
         let amb = if kind == "call" { proofs.ambiguity(&path, pid, dst, via.as_deref(), rtype.as_deref(), amb) } else { amb };
@@ -940,7 +980,7 @@ pub(crate) fn run_with_graph(
         let tied = cands.iter().filter(|s| s.name == top.name && qual_matches(s, qual) == q0).count();
         if tied > 1 {
             lines.push(format!(
-                "{tied} equally good matches for {sym:?}; using {} at {}, the lowest id (name a longer path to pick another)",
+                "{tied} equally good matches for {sym:?}; using {} at {}, the first by path (name a longer path to pick another)",
                 top.h(),
                 top.path
             ));
