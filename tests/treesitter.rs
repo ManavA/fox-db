@@ -4478,7 +4478,28 @@ fn ts_receiver_typed_by_an_external_import_reaches_no_project_method() {
         TS_USER,
         ("src/x.ts", "import { UserService } from \"some-lib\";\n\nexport function f(u: UserService) {\n  return u.load(\"a\");\n}\n"),
     ]);
-    assert!(!user_load(&p).iter().any(|s| s.starts_with("src/x.ts")));
+    assert!(user_load(&p).iter().filter(|s| s.starts_with("src/x.ts")).all(|s| s.ends_with(" guess")));
+    let c = db::open_ro().unwrap();
+    let rtype: Option<String> =
+        c.query_row("SELECT rtype FROM ts_ref WHERE path = 'src/x.ts' AND name = 'load'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rtype.as_deref(), Some("jt:UserService"));
+}
+
+#[test]
+fn ts_reassignable_local_from_new_gives_no_typed_row() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, _p) = inline_project(&[
+        TS_USER,
+        TS_ORDER,
+        (
+            "src/x.ts",
+            "import { UserService } from \"./user-service\";\nimport { OrderService } from \"./order-service\";\n\nexport function f() {\n  let s = new UserService();\n  s = new OrderService();\n  return s.load(\"a\");\n}\n",
+        ),
+    ]);
+    let c = db::open_ro().unwrap();
+    let rtype: Option<String> =
+        c.query_row("SELECT rtype FROM ts_ref WHERE path = 'src/x.ts' AND name = 'load'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rtype, None);
 }
 
 #[test]
@@ -4544,4 +4565,17 @@ fn go_typed_row_needs_the_module_path_to_prove_its_import() {
     let external = svc("github.com/other/store");
     let (_h, _r, p) = inline_project(&[GO_MOD, store, ("svc/x.go", &external)]);
     assert!(callers_of(&p, "store/store.go", "Put").iter().all(|s| s.ends_with(" guess")));
+    // A go.mod above the indexed root names the root's own package path.
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::write(outer.path().join("go.mod"), "module example.com/outer\n").unwrap();
+    let nested = svc("example.com/outer/fx/store");
+    let (_h, r, _) = inline_project(&[store, ("svc/x.go", &nested)]);
+    let root = outer.path().join("fx");
+    std::fs::create_dir_all(&root).unwrap();
+    copy_dir(r.path(), &root);
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(&root)).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(callers_of(&p, "store/store.go", "Put"), ["svc/x.go:6"]);
 }

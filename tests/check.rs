@@ -759,6 +759,15 @@ fn stop_hook_does_not_block_on_guessed_callers() {
     assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }
 
+#[test]
+fn strict_ignores_a_removed_definitions_guess_that_still_resolves() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", "impl Square {\n    pub fn area(&self, k: i32) -> i32 {\n        k\n    }\n}\n\n", "");
+    let (code, text) = fox_check(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
 const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\ntype AuditStore struct {\n\t*Store\n}\n";
 const GO_SVC: &str = "package svc\n\nimport \"example.com/fx/store\"\n\nfunc Audit() {\n\ta := store.AuditStore{Store: store.New()}\n\ta.Put(\"audit\", \"1\")\n}\n";
 

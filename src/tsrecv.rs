@@ -375,9 +375,15 @@ fn js_decl(n: Node, anc: &[Node], src: &[u8]) -> Option<Decl> {
             (p.child_by_field_name("type").and_then(|t| js_annot(t, src)), nearest(up, JS_FNS)?)
         }
         "variable_declarator" if is("name") => {
+            // Only a `const` keeps the class it was constructed with; `let` and `var` may be
+            // reassigned another.
+            let constant = up.last().is_some_and(|d| {
+                let mut w = d.walk();
+                d.kind() == "lexical_declaration" && d.children(&mut w).any(|c| c.kind() == "const")
+            });
             let ty = match p.child_by_field_name("type") {
                 Some(t) => js_annot(t, src),
-                None => p.child_by_field_name("value").and_then(|v| js_new_type(v, src)),
+                None => p.child_by_field_name("value").filter(|_| constant).and_then(|v| js_new_type(v, src)),
             };
             (ty, nearest(up, JS_BLOCKS)?)
         }
@@ -386,8 +392,9 @@ fn js_decl(n: Node, anc: &[Node], src: &[u8]) -> Option<Decl> {
     Some(Decl { ty: ty.unwrap_or_else(|| CONFLICT.into()), from: p.end_byte(), to })
 }
 
-/// JS/TS: a class body's instance fields with a declared type: annotated or `new`-initialized
-/// fields, and constructor parameter properties (`private readonly svc: UserService`).
+/// JS/TS: a class body's instance fields with a declared type: annotated fields, readonly
+/// `new`-initialized fields, and constructor parameter properties
+/// (`private readonly svc: UserService`).
 fn js_fields(body: Node, src: &[u8]) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
     let mut add = |name: Option<String>, ty: Option<String>| {
@@ -405,7 +412,7 @@ fn js_fields(body: Node, src: &[u8]) -> HashMap<String, String> {
                 let Some(name) = m.child_by_field_name("name").filter(|x| x.kind() == "property_identifier") else { continue };
                 let ty = match m.child_by_field_name("type") {
                     Some(t) => js_annot(t, src),
-                    None => m.child_by_field_name("value").and_then(|v| js_new_type(v, src)),
+                    None => m.child_by_field_name("value").filter(|_| modifiers.contains(&"readonly")).and_then(|v| js_new_type(v, src)),
                 };
                 add(text(name, src), ty);
             }
@@ -594,32 +601,18 @@ impl<'f> TypedRecv<'f> {
 }
 
 /// JS/TS: the target of a call through a receiver typed `jt:Name`: the class's own method in
-/// the file or in the module `Name` is imported from, always a guess (a subclass may override
-/// it, and types are structural).
+/// the file or in the relative module `Name` is imported from, always a guess (a subclass may
+/// override it, and types are structural). A class from a bare specifier (a package, a path
+/// alias) is left to name scoring.
 pub(super) fn js(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> Option<Hit> {
     let name = r.rtype.as_deref()?.strip_prefix("jt:")?;
-    let mut external = false;
     let hits: Vec<i64> = cands
         .iter()
         .filter(|s| s.family == "js" && s.kind == "method" && s.parent == name)
-        .filter(|s| {
-            s.path == r.path
-                || match imp.and_then(|i| i.source("js", name, &r.path, s)) {
-                    Some(Source::Match) => true,
-                    Some(Source::External) => {
-                        external = true;
-                        false
-                    }
-                    _ => false,
-                }
-        })
+        .filter(|s| s.path == r.path || imp.and_then(|i| i.source("js", name, &r.path, s)) == Some(Source::Match))
         .map(|s| s.id)
         .collect();
-    match hits.len() {
-        0 if external => Some(Hit::At(0, 0)),
-        0 => None,
-        n => Some(Hit::At(hits[0], n as i64)),
-    }
+    hits.first().map(|&h| Hit::At(h, hits.len() as i64))
 }
 
 /// The targets of every typed call among `refs`, by index.
@@ -709,27 +702,41 @@ pub(super) fn rescope(tx: &Connection, pid: i64, paths: &HashSet<String>, names:
 }
 
 /// Go module files read for typed-call proofs, by directory: the nearest `go.mod` directory
-/// and its module path.
+/// and its module path; and each file's imports and each target's path, as read once.
 #[derive(Default)]
 pub(crate) struct GoMods {
     near: HashMap<(std::path::PathBuf, String), Option<(String, String)>>,
+    imports: HashMap<(i64, String), Vec<(String, String)>>,
+    paths: HashMap<i64, Option<String>>,
+}
+
+fn module_path(go_mod: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(go_mod).ok()?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("module").filter(|r| r.starts_with([' ', '\t'])))
+        .map(|m| m.split("//").next().unwrap_or("").trim().trim_matches('"').to_string())
+        .filter(|m| !m.is_empty())
 }
 
 impl GoMods {
+    /// The nearest `go.mod` at or above project directory `dir`: its directory and module path.
+    /// Above the project root, the root stands for its own package path in that module.
     fn nearest(&mut self, root: &std::path::Path, dir: &str) -> Option<(String, String)> {
         let key = (root.to_path_buf(), dir.to_string());
         if let Some(v) = self.near.get(&key) {
             return v.clone();
         }
-        let found = match std::fs::read_to_string(root.join(dir).join("go.mod")) {
-            Ok(text) => text
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("module").filter(|r| r.starts_with([' ', '\t'])))
-                .map(|m| m.split("//").next().unwrap_or("").trim().trim_matches('"').to_string())
-                .filter(|m| !m.is_empty())
-                .map(|m| (dir.to_string(), m)),
-            Err(_) if dir.is_empty() => None,
-            Err(_) => self.nearest(root, dir_of(dir)),
+        let file = root.join(dir).join("go.mod");
+        let found = if file.exists() {
+            module_path(&file).map(|m| (dir.to_string(), m))
+        } else if !dir.is_empty() {
+            self.nearest(root, dir_of(dir))
+        } else {
+            root.ancestors().skip(1).find(|a| a.join("go.mod").exists()).and_then(|a| {
+                let m = module_path(&a.join("go.mod"))?;
+                let rel = root.strip_prefix(a).ok()?.to_str()?.replace('\\', "/");
+                Some((String::new(), format!("{m}/{rel}")))
+            })
         };
         self.near.insert(key, found.clone());
         found
@@ -749,27 +756,29 @@ impl GoMods {
     ) -> bool {
         let Some(spec) = rtype.and_then(|t| t.strip_prefix("gt:").or_else(|| t.strip_prefix("gr:"))) else { return true };
         let Some((q, _)) = spec.split('#').next().and_then(|s| s.split_once('.')) else { return true };
-        let imports: Vec<(String, Option<String>)> = db
-            .prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
-            .and_then(|mut s| s.query_map(params![pid, path], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-            .unwrap_or_default();
-        let raws: Vec<String> = imports
-            .into_iter()
-            .filter_map(|(name, via)| {
-                let i = super::Import::parse(&name);
-                let qual = via.filter(|a| !a.is_empty() && a != "_" && a != ".").unwrap_or(i.last);
-                (qual == q).then_some(i.raw)
-            })
-            .collect();
+        let imports = self.imports.entry((pid, path.to_string())).or_insert_with(|| {
+            db.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
+                .and_then(|mut s| {
+                    s.query_map(params![pid, path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect()
+                })
+                .unwrap_or_else(|_| vec![])
+                .into_iter()
+                .map(|(name, via)| {
+                    let i = super::Import::parse(&name);
+                    (i.raw, via.filter(|a| !a.is_empty() && a != "_" && a != ".").unwrap_or(i.last))
+                })
+                .collect()
+        });
+        let raws: Vec<String> = imports.iter().filter(|(_, qual)| qual == q).map(|(raw, _)| raw.clone()).collect();
         let [raw] = &raws[..] else { return false };
-        let Ok(dpath) = db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get::<_, String>(0)) else { return false };
-        let dir = dir_of(&dpath);
-        let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, dir)) else { return false };
+        let dpath = self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0)).ok());
+        let Some(dir) = dpath.as_deref().map(|p| dir_of(p).to_string()) else { return false };
+        let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, &dir)) else { return false };
         if g != dg {
             return false;
         }
         let rel = if g.is_empty() {
-            dir
+            dir.as_str()
         } else {
             dir.strip_prefix(g.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(if dir == g { "" } else { "\0" })
         };
