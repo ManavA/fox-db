@@ -4,12 +4,13 @@
 
 ### Security
 
-- `fox_read` and every other file read refuse absolute paths and `..` and no longer follow symlinks below a project root, so a read cannot leave the indexed roots or reach a denied file through a link.
+- `fox_read` and the other reads of repo text refuse absolute paths and `..` and follow a symlink below a project root only when it resolves inside that root to a name that is not denied, so a read cannot leave the indexed roots or reach a denied file through a link.
+- `compile_commands.json`, `Cargo.toml` and `package.json` are read only from regular files and up to a size cap, so a link to `/dev/zero` or a FIFO no longer exhausts memory or blocks indexing.
 - Names, paths, titles and session fields are printed on one line without control characters or escape sequences. The session brief quotes the milestone log's current gate on `>` lines labelled as repo text, session digests label the prompt and last answer as quoted, and board posts name their poster. A crafted `.git/HEAD` yields one cleaned branch name.
-- A JavaScript or TypeScript file nested deeper than 1,000 syntax levels is indexed without symbols instead of stalling the indexer, and nothing resolves to it with certainty.
+- A JavaScript or TypeScript file nested deeper than 5,000 syntax levels is indexed without symbols instead of stalling the indexer, and nothing resolves to it with certainty. The upgrade re-parses every JavaScript and TypeScript file once.
 - Multibyte text in a milestone heading or `.git/HEAD` no longer panics the session hook; hooks print nothing on a panic.
 - `foxd` uses a fallback socket directory only when it is private to the user, checks the peer's user id on both ends, and bounds request size, request time and concurrent connections.
-- Git runs with `core.fsmonitor` and hooks disabled and with `--no-ext-diff`/`--no-textconv` on diffs, so a repo's `.git/config` cannot start a program through them.
+- Git runs with `core.fsmonitor`, hooks and the repo's own filter drivers disabled and with `--no-ext-diff`/`--no-textconv` on diffs, so a repo's `.git/config` cannot start a program through them.
 - Clang replay gives no proofs for more than 5,000 compile entries or a unit that takes over 20 seconds.
 - New [docs/security.md](docs/security.md) describes the threat model and its limits.
 

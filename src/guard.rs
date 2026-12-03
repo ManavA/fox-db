@@ -23,11 +23,11 @@ pub fn opened() -> Vec<String> {
 }
 
 /// Read up to `cap` bytes of the text file `rel` under `root`. For `head_tail`, read the first and last `cap/2` bytes.
-/// `rel` must stay inside `root`: absolute paths, `..` and symlinks anywhere below `root` are refused.
+/// `rel` must stay inside `root`: absolute paths, `..` and symlinks that leave `root` are refused.
 /// Returns None for denied paths, unreadable or non-UTF-8-ish content.
 pub fn read_text(root: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<String> {
     check_path(rel)?;
-    let mut f = open_source(root, Path::new(rel))?;
+    let mut f = open_linked(root, rel)?;
     let md = f.metadata().ok()?;
     if !md.is_file() {
         return None;
@@ -53,9 +53,25 @@ pub fn read_text(root: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// True when `rel` names a regular file inside `root`, reached without following a symlink.
+/// True when `rel` names a regular file inside `root`, through symlinks that stay inside it.
 pub fn is_source_file(root: &Path, rel: &str) -> bool {
-    open_source(root, Path::new(rel)).and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file())
+    open_linked(root, rel).and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file())
+}
+
+/// `rel` under `root`, opened without following links. Failing that, the path it resolves to
+/// when that stays inside `root` and is not denied (`CLAUDE.md -> AGENTS.md`), opened the same
+/// way, so a link swapped in after the check is refused.
+fn open_linked(root: &Path, rel: &str) -> Option<File> {
+    open_source(root, Path::new(rel)).or_else(|| {
+        inside(Path::new(rel))?;
+        let real_root = root.canonicalize().ok()?;
+        let real = root.join(rel).canonicalize().ok()?;
+        let inner = real.strip_prefix(&real_root).ok()?;
+        if tiers::is_denied_path(inner.to_str()?) {
+            return None;
+        }
+        open_source(&real_root, inner)
+    })
 }
 
 /// The normal components of `rel`, or None when it is absolute or climbs with `..`.

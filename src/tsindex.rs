@@ -25,9 +25,11 @@ pub const MAX_FILE: u64 = 2 << 20;
 /// Deepest JavaScript or TypeScript syntax nesting parsed for symbols. The JS passes look up a
 /// node's parent, which costs its depth, so a deeply nested file (a hostile `[[[[...]]]]`) would
 /// take time quadratic in its size. A deeper file is indexed as a file with no symbols and no
-/// `ts_file` row, like an oversized one: nothing can resolve to it with certainty. Other
-/// languages index deep nesting in linear time and have no cap.
-pub const MAX_DEPTH: usize = 1_000;
+/// `ts_file` row, like an oversized one: nothing can resolve to it with certainty. Left-recursive
+/// syntax nests a level or two per item, so ordinary code reaches thousands of levels (a union of
+/// 1,200 members, an `else if` chain of 600 arms); the cap sits above that. Other languages
+/// index deep nesting in linear time and have no cap.
+pub const MAX_DEPTH: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Def {

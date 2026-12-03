@@ -401,11 +401,13 @@ fn target_project(ro: Option<Connection>, target: &str) -> Result<(Connection, p
 }
 
 fn file_lines(root: &std::path::Path, rel: &str, from: usize, to: usize, a: &Value, header: String) -> Result<String> {
-    let Some(text) = crate::guard::read_text(root, rel, 16 << 20, false) else { bail!("cannot read {rel} (denied or binary)") };
+    let Some(text) = crate::guard::read_text(root, rel, 16 << 20, false) else {
+        bail!("cannot read {} (denied or binary)", query::one_line(rel))
+    };
     let all: Vec<&str> = text.lines().collect();
     let from = from.max(1);
     let to = to.min(all.len()).max(from);
-    let mut lines = vec![format!("{header} {rel}:{from}-{to} of {}", all.len())];
+    let mut lines = vec![query::one_line(&format!("{header} {rel}:{from}-{to} of {}", all.len())).into_owned()];
     for (i, l) in all.iter().enumerate().take(to).skip(from - 1) {
         lines.push(format!("{}\t{}", i + 1, query::clip(l, 240)));
     }
@@ -534,7 +536,7 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                             file_lines(&home, &rel, f, e, a, "memory".into())
                         }
                     }
-                    k => Ok(format!("{t}: {k} {} {}:{}\n", n.name, rel, n.line)),
+                    k => Ok(format!("{}\n", query::one_line(&format!("{t}: {k} {} {}:{}", n.name, rel, n.line)))),
                 };
             }
             let (c, p) = match current {

@@ -312,7 +312,7 @@ user service; fox-db never starts it for you.
 ## Security
 
 Repository content, session text and other local users are untrusted. Reads are confined to the
-indexed roots without following symlinks, quoted text is cleaned and labelled in output, parsing
+indexed roots without following symlinks out of them, quoted text is cleaned and labelled in output, parsing
 is bounded, and the daemon socket is private to the user. See [security.md](security.md).
 
 ## Decisions

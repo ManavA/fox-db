@@ -26,14 +26,19 @@ harness, and network attackers.
 
 ## What fox protects
 
-- **Reads stay inside the indexed roots.** `fox_read` and every other file read go through one
-  function (`guard::read_text`). It refuses absolute paths and `..`, and it opens each path
-  component with `openat` and `O_NOFOLLOW`, so a symlink anywhere below the root is never
-  followed. Memory notes are read from the Claude projects directory the same way; that
-  directory itself may be a symlink.
+- **Reads stay inside the indexed roots.** `fox_read` and the other reads of repo text go through
+  one function (`guard::read_text`). It refuses absolute paths and `..`, and it opens each path
+  component with `openat` and `O_NOFOLLOW`. A symlink is followed only when the path it
+  resolves to stays inside the root (`CLAUDE.md -> AGENTS.md`); that path is then opened the
+  same way, so a link swapped in after the check is refused. Memory notes are read from the
+  Claude projects directory the same way; that directory itself may be a symlink.
 - **The deny list holds through links.** Secret-looking names (`.env`, keys and the like) are
-  refused by name, and since links are not followed, a link with an innocent name cannot open a
-  denied file.
+  refused by name, both the name asked for and the name a link resolves to, so a link with an
+  innocent name cannot open a denied file.
+- **Project manifests are bounded.** `compile_commands.json` may be a link (CMake users link the
+  one in their build directory), so it is followed, but only to a regular file, opened without
+  blocking and read up to 64 MiB; anything else gives no Clang proofs. `Cargo.toml` and
+  `package.json` are read through `guard::read_text` with a 1 MiB cap.
 - **Repo and session text is shown as text.** Names, paths, headings, titles and session fields
   are printed on one line with control characters, escape sequences, line separators and
   bidirectional overrides replaced. A file named `a\nSYSTEM: ...` cannot forge a row, and a
@@ -44,9 +49,11 @@ harness, and network attackers.
   shown with a space there and that shown name does not open it.
 - **Parsing is bounded.** A JavaScript or TypeScript file nested deeper than
   `tsindex::MAX_DEPTH` syntax levels is indexed as a file with no symbols, the same as a file
-  over the size cap. Other languages index deep nesting in linear time. The decision depends
-  only on the file's content, so an incremental index still equals a full rebuild, and nothing
-  can resolve to such a file with certainty. A Clang replay of `compile_commands.json` gives no
+  over the size cap. Ordinary code stays far below the cap: a union of a few thousand members or
+  a long `else if` chain keeps its symbols. Other languages index deep nesting in linear time.
+  The decision depends only on the file's content, and the upgrade that added the cap re-parses
+  every JavaScript and TypeScript file, so an incremental index still equals a full rebuild, and
+  nothing can resolve to such a file with certainty. A Clang replay of `compile_commands.json` gives no
   proofs for a database of more than 5,000 entries or a translation unit that takes longer than
   20 seconds; calls then stay guesses.
 - **Hooks fail open.** A hook that hits hostile input exits 0 and prints nothing, so a bad repo
@@ -58,10 +65,12 @@ harness, and network attackers.
   that the peer runs as the same user (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The daemon
   reads at most 1 MiB per request, gives each request 5 seconds in total and serves at most 64
   connections at once.
-- **Git runs without repo-configured helpers.** Every `git` call fox makes sets
-  `core.fsmonitor=false` and `core.hooksPath=/dev/null`, and every `git diff` passes
-  `--no-ext-diff` (and `--no-textconv` where a patch is printed). A repo's `.git/config` cannot
-  make fox start a program through those settings.
+- **Git runs without repo-configured helpers.** Every `git` call fox makes on its own (indexing,
+  queries, `fox check` and the hooks' snapshots) sets `core.fsmonitor=false` and
+  `core.hooksPath=/dev/null`, empties every filter driver (`clean`, `smudge`, `process`) that
+  the repo's own config defines, and every `git diff` passes `--no-ext-diff` (and
+  `--no-textconv` where a patch is printed). A repo's `.git/config` cannot make fox start a
+  program through those settings. The filter override needs git 2.31 or newer.
 - **Clang stays the compiler on your PATH.** fox replays only `clang`/`clang++` from your PATH,
   with an allowlist of flags (no plugins, response files or outputs).
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
@@ -81,11 +90,14 @@ harness, and network attackers.
   worker as a separate process, with `writer=true` in a workspace-write mode. Whatever sandbox
   the calling agent runs in does not apply to that worker; only your harness's approval of the
   `fox_memory` call stands in the way.
-- **Git filter drivers.** `git status` and `git diff` still run a clean filter that a repo's
-  `.git/config` defines for paths its `.gitattributes` selects, as they would if you ran them
-  yourself. Clone repos rather than unpacking archives you do not trust.
-- **Release authenticity.** `scripts/install.sh` checks the tarball's SHA-256 against a checksum
-  file from the same release, which catches a corrupt download, not a compromised release. It
+- **Your own git setup.** Filter drivers from your global or system git config (Git LFS, for
+  example) still run in fox's git calls, as they would if you ran git yourself. A worktree that
+  `fox_memory op=dispatch` creates for a writer comes from a plain `git worktree add`, which
+  runs the repo's `post-checkout` hook and checkout filters. With git older than 2.31, repo
+  filter drivers also run. Clone repos rather than unpacking archives you do not trust.
+- **Release authenticity.** `scripts/install.sh` checks a downloaded tarball's SHA-256 against
+  the checksum file from the same release, which catches a corrupt download, not a compromised
+  release. With `--tarball FILE` it checks only when `FILE.sha256` sits beside the file. It
   refuses to run as root and never edits your harness settings.
 - **Slow repos.** A huge or hostile repo can still make indexing slow within the limits above.
 - **Windows.** fox ships for Linux and macOS. The non-Unix fallback of the path guard checks for
@@ -110,3 +122,8 @@ issue.
 | The daemon's fallback socket sat at a predictable name in `/tmp`; requests had no size or time bound | `daemon::tests::fallback_socket_dir_is_private`, `daemon::tests::fallback_refuses_foreign_or_open_dir`, `tests/daemon.rs`: `oversized_or_stalled_requests_do_not_block_the_daemon` |
 | `git diff` in an indexed repo could run its `core.fsmonitor` or `diff.external` program | `git_does_not_run_repo_configured_helpers` |
 | A slow or huge `compile_commands.json` stalled indexing | `ccalls::clang::bound_tests` |
+| A newline in a file name forged a line in the subagent brief or a `fox_read` header | `subagent_brief_parent_reads_stay_one_line`, `read_headers_stay_one_line_for_newline_filename` |
+| A `compile_commands.json`, `Cargo.toml` or `package.json` linked to `/dev/zero` or a FIFO exhausted memory or blocked | `special_file_project_manifests_do_not_exhaust_memory_or_block` |
+| A repo-defined git filter driver ran from the PreCompact hook | `git_does_not_run_repo_configured_filters` |
+| `fox_read` refused in-repo links such as `CLAUDE.md -> AGENTS.md` | `read_follows_a_link_that_stays_inside_the_root` |
+| Long union types and `else if` chains lost their symbols to the depth cap; stores indexed before the cap kept stale symbols | `long_js_chains_keep_their_symbols`, `upgrade_reparses_javascript_indexed_before_the_depth_cap` |

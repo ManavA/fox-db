@@ -137,7 +137,7 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
 /// The project's own command names: Cargo `[package]` and `[[bin]]` names, `package.json` name.
 fn own_bins(root: &Path) -> HashSet<String> {
     let mut v = HashSet::new();
-    if let Ok(t) = std::fs::read_to_string(root.join("Cargo.toml")) {
+    if let Some(t) = crate::guard::read_text(root, "Cargo.toml", 1 << 20, false) {
         let mut sec = String::new();
         for l in t.lines().map(str::trim) {
             if l.starts_with('[') {
@@ -149,7 +149,7 @@ fn own_bins(root: &Path) -> HashSet<String> {
             }
         }
     }
-    if let Ok(t) = std::fs::read_to_string(root.join("package.json"))
+    if let Some(t) = crate::guard::read_text(root, "package.json", 1 << 20, false)
         && let Ok(j) = serde_json::from_str::<serde_json::Value>(&t)
     {
         if let Some(n) = j["name"].as_str() {
