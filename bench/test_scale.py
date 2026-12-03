@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scale import diff_dirs, edit_plan, parse_trace, percentiles, probe, run_measured
+from scale import diff_dirs, edit_plan, masked, parse_trace, percentiles, probe, run_measured
 
 
 class ScaleTests(unittest.TestCase):
@@ -28,17 +28,19 @@ class ScaleTests(unittest.TestCase):
         self.assertNotEqual(probe(".c", 0, 1), probe(".c", 1, 1))
         self.assertIn("fn fox_scale_probe_2_3()", probe(".rs", 2, 3))
 
-    def test_diff_reports_first_differing_query_and_masks_only_named_lines(self):
+    def test_diff_reports_first_differing_query_and_masks_only_named_files(self):
+        cap = "partial: counted in 3 of 9 files naming it (the scan stops at a size and time cap)"
         with tempfile.TemporaryDirectory() as t:
             a, b = Path(t, "a"), Path(t, "b")
-            for d, (q1, ms) in ((a, ("x:1", "12 ms")), (b, ("x:2", "15 ms"))):
+            for d, (n, q1) in ((a, ("3 lines", "x:1")), (b, ("5 lines", "x:2"))):
                 (d / "q").mkdir(parents=True)
-                (d / "q" / "000.txt").write_text(f"find x\n{ms}\n")
+                (d / "q" / "000.txt").write_text(f"impact x\n{n}; {cap}\n")
                 (d / "q" / "001.txt").write_text(f"find y\n{q1}\n")
             self.assertEqual(diff_dirs(a, b)[0], "q/000.txt")
-            self.assertEqual(diff_dirs(a, b, ["elapsed"]), ("q/001.txt", 2, "x:1", "x:2"))
+            self.assertEqual(diff_dirs(a, b, ["time-capped-scan"]), ("q/001.txt", 2, "x:1", "x:2"))
             (b / "q" / "001.txt").write_text("find y\nx:1\n")
-            self.assertIsNone(diff_dirs(a, b, ["elapsed"]))
+            self.assertIsNone(diff_dirs(a, b, ["time-capped-scan"]))
+            self.assertEqual(masked(a, ["time-capped-scan"]), ["q/000.txt"])
 
     def test_trace_parse_turns_cumulative_stamps_into_stage_deltas(self):
         text = "ts parse 2.5s\nresolve: refs loaded 500ms\nts parse+store 10s\nresolve: scored 1.5s\ntotal: node insert 3s\nnoise\n"

@@ -26,10 +26,13 @@ import time
 import tomllib
 from pathlib import Path
 
-# Lines a run may legitimately vary in. Each rule must be shown necessary by an A/A run.
+# Answers a run may legitimately vary in, each shown necessary by an A/A run (the same binary on
+# the same store, twice). A rule names a marker; a query whose output holds it in either run is left
+# out of the byte comparison and counted as masked.
 MASKS = {
-    "elapsed": re.compile(r".*\b\d+(\.\d+)? ?(ms|s)\b.*"),
-    "age": re.compile(r".*\b(indexed|updated) .* ago\b.*"),
+    # `code --rel impact` scans the files naming a symbol up to a size and time cap, so on a busy
+    # host the counts and the listed lines vary from run to run.
+    "time-capped-scan": "(the scan stops at a size and time cap)",
 }
 
 
@@ -114,27 +117,28 @@ def probe(ext, rnd, i):
     return f"\nint fox_scale_probe_{rnd}_{i}(void) {{ return 0; }}\n"
 
 
-def mask_line(line, names):
-    for n in names:
-        if MASKS[n].fullmatch(line):
-            return f"<masked:{n}>"
-    return line
-
-
 def diff_dirs(a, b, names=()):
-    """First differing file and line between two dump directories, after the named masks, or None."""
+    """First difference between two dump directories as (file, line, a, b), or None; files the named
+    masks leave out are skipped (see `MASKS`)."""
     a, b = Path(a), Path(b)
     fa = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
     fb = sorted(p.relative_to(b) for p in b.rglob("*") if p.is_file())
     if fa != fb:
         return ("file list", sorted(set(fa) ^ set(fb))[:5])
     for rel in fa:
-        la = [mask_line(x, names) for x in (a / rel).read_text(errors="replace").splitlines()]
-        lb = [mask_line(x, names) for x in (b / rel).read_text(errors="replace").splitlines()]
-        if la != lb:
-            i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
-            return (str(rel), i + 1, la[i] if i < len(la) else None, lb[i] if i < len(lb) else None)
+        la = (a / rel).read_text(errors="replace")
+        lb = (b / rel).read_text(errors="replace")
+        if la == lb or any(MASKS[n] in la or MASKS[n] in lb for n in names):
+            continue
+        la, lb = la.splitlines(), lb.splitlines()
+        i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
+        return (str(rel), i + 1, la[i] if i < len(la) else None, lb[i] if i < len(lb) else None)
     return None
+
+
+def masked(a, names):
+    return sorted(str(p.relative_to(a)) for p in Path(a).rglob("*") if p.is_file()
+                  and any(MASKS[n] in p.read_text(errors="replace") for n in names))
 
 
 def load_queries(path):
@@ -335,7 +339,8 @@ def cmd_diff(a):
         print("DIFF", d)
         return 1
     n = sum(1 for p in Path(a.a).rglob("*") if p.is_file())
-    print(f"identical: {n} files")
+    m = sorted(set(masked(a.a, a.mask)) | set(masked(a.b, a.mask)))
+    print(f"identical: {n - len(m)} of {n} files; masked: {', '.join(m) or 'none'}")
     return 0
 
 
