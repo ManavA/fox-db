@@ -195,13 +195,32 @@ const NAMESPACES: &[&str] = &["__dict__", "__globals__", "__builtins__", "__path
 // A key-only read through `len` or `hasattr` hands a namespace to the builtin, so their names are guarded too.
 const TRUSTED_BUILTINS: &[&str] = &["len", "hasattr"];
 const IMPORT_SYSTEM: &[&str] = &["sys", "modules", "path", "meta_path", "path_hooks", "path_importer_cache"];
-const MONKEYPATCH_METHODS: &[&str] = &["setattr", "delattr", "setenv", "delenv", "chdir", "undo", "context"];
+// Patching these changes how imports resolve, whatever object holds them.
+const IMPORT_MACHINERY: &[&str] = &[
+    "importlib",
+    "_bootstrap",
+    "_bootstrap_external",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
+    "machinery",
+    "find_spec",
+    "find_module",
+    "load_module",
+    "exec_module",
+    "create_module",
+    "_find_spec",
+    "_find_and_load",
+    "import_module",
+];
+// `chdir` is left out: with an empty `sys.path` entry the working directory decides imports.
+const MONKEYPATCH_METHODS: &[&str] = &["setattr", "delattr", "setenv", "delenv", "undo", "context"];
 
 fn dangerous(name: &str) -> bool {
     FLAGGED.contains(&name)
         || TRUSTED_BUILTINS.contains(&name)
         || IMPORT_SYSTEM.contains(&name)
-        || matches!(name, "__class__" | "__bases__")
+        || matches!(name, "__class__" | "__bases__" | "__getattribute__" | "globals" | "locals")
+        || IMPORT_MACHINERY.contains(&name)
 }
 
 enum Use {
@@ -318,17 +337,21 @@ fn keys_only(ns: Node, src: &[u8], uses_len: &mut bool) -> bool {
     false
 }
 
-/// `x.__dict__` or `x.__dict__.copy()`.
-fn instance_dict(node: Node, src: &[u8]) -> bool {
-    let copied = node.kind() == "call"
-        && node.child_by_field_name("function").is_some_and(|f| f.kind() == "attribute" && attribute_name(f, src) == Some("copy"))
-        && arguments(node, src).is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty());
-    let dict = if copied { node.child_by_field_name("function").and_then(|f| f.child_by_field_name("object")) } else { Some(node) };
-    dict.is_some_and(|dict| dict.kind() == "attribute" && attribute_name(dict, src) == Some("__dict__"))
+/// `x.__dict__.copy()`: a fresh dict. A shared `x.__dict__` would let outside code write `x`'s namespace.
+fn copied_dict(node: Node, src: &[u8]) -> bool {
+    node.kind() == "call"
+        && arguments(node, src).is_some_and(|args| args.positional.is_empty() && args.keywords.is_empty())
+        && node.child_by_field_name("function").is_some_and(|copy| {
+            copy.kind() == "attribute"
+                && attribute_name(copy, src) == Some("copy")
+                && copy
+                    .child_by_field_name("object")
+                    .is_some_and(|dict| dict.kind() == "attribute" && attribute_name(dict, src) == Some("__dict__"))
+        })
 }
 
-/// `a.__dict__ = b.__dict__` or `a.__dict__ = b.__dict__.copy()` as a whole statement. Only an
-/// instance accepts it: module and class `__dict__` are read-only.
+/// `a.__dict__ = b.__dict__.copy()` as a whole statement. Only an instance accepts it: module and
+/// class `__dict__` are read-only.
 fn transplant(dict: Node, src: &[u8]) -> bool {
     let mut value = dict;
     if let Some(copy) = dict.parent().filter(|p| p.kind() == "attribute" && field(*p, "object", dict))
@@ -345,7 +368,7 @@ fn transplant(dict: Node, src: &[u8]) -> bool {
         && assignment.parent().is_some_and(|s| s.kind() == "expression_statement")
         && left.kind() == "attribute"
         && attribute_name(left, src) == Some("__dict__")
-        && instance_dict(right, src)
+        && copied_dict(right, src)
 }
 
 fn in_class(definition: Node) -> bool {

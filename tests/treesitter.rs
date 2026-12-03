@@ -4043,7 +4043,7 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
         "import sys\nimport lib\n\n\ndef test():\n    assert \"lib\" in sys.modules and \"x\" not in sys.modules\n    assert \"target\" in vars(lib) and len(lib.__dict__) > 1\n    assert len(sys.path) and \"x\" not in sys.path\n    for k in vars(lib).keys():\n        assert k\n",
         "import lib\n\n\ndef test():\n    assert getattr(lib, \"target\") and getattr(lib, \"x\", None) is None\n",
         "import sys\n\n\ndef test():\n    assert hasattr(sys, \"argv\")\n",
-        "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\na.__dict__ = b.__dict__\n",
+        "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\n",
         "from unittest.mock import patch\n\n\ndef test(patch=None, *setattr, **getattr):\n    exec = 1\n    del exec\n",
     ];
     for test in cases {
@@ -4124,6 +4124,14 @@ fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
         "def test(monkeypatch):\n    monkeypatch.setattr(\"sys.path\", [])\n",
         "from unittest.mock import patch\n\npatch += 1\n",
         "__builtins__ = {}\n",
+        // A shared instance dict lets code outside the index write the module's globals.
+        "import lib\n\n\nclass A:\n    pass\n\n\na = A()\na.__dict__ = lib.__dict__\n",
+        // Literal names that hand back a namespace or reach the import machinery.
+        "import builtins\n\ngetattr(builtins, \"globals\")()[\"target\"] = None\n",
+        "import builtins\n\ngetattr(builtins, \"locals\")()\n",
+        "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test():\n    patch.object(importlib.machinery.PathFinder, \"find_spec\", None)\n",
+        "def test(monkeypatch):\n    monkeypatch.setattr(\"importlib._bootstrap._find_spec\", None)\n",
+        "def test(monkeypatch, d):\n    monkeypatch.chdir(d)\n",
         // A namespace read leans on builtin `len` and `hasattr`; rebinding them leaks the value.
         "import lib\n\n\ndef len(ns):\n    ns[\"target\"] = None\n\n\nlen(lib.__dict__)\n",
         "import builtins\n\nbuiltins.len = print\n",
