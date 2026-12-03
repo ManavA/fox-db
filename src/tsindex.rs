@@ -3044,14 +3044,9 @@ fn fill_rest(tx: &Connection, sink: &Sink, pid: i64, emitted: &HashSet<i64>) -> 
                 sink.put(tx, pid, TBL_BODY, id, &[&split, &q, &path, ""])?;
             }
             ("session", _) => {
-                let s = |k: &str| meta[k].as_str().unwrap_or("").to_string();
-                let anchors = meta["anchors"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default();
-                let title = if name == "(no prompt)" { String::new() } else { name.clone() };
-                let body = format!("{title}\n{}\n{anchors}", s("last"));
-                sink.put(tx, pid, TBL_NODE, id, &[&name, &s("harness"), &path, &body])?;
+                let title = if name == "(no prompt)" { "" } else { name.as_str() };
+                let body = crate::sessions::fts_body(title, &meta);
+                sink.put(tx, pid, TBL_NODE, id, &[&name, meta["harness"].as_str().unwrap_or(""), &path, &body])?;
                 sink.put(tx, pid, TBL_TRI, id, &[&path, &name])?;
             }
             ("memory", "note") => {

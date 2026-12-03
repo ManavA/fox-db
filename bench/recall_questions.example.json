@@ -1,0 +1,4 @@
+[
+ {"id": "cache-key", "q": "what was decided about the cache key", "sid": "rollout-2026-11-02", "fact": ["generation"]},
+ {"id": "tantivy", "q": "why is tantivy opt-in", "sid": "c-1", "fact": ["FTS5"]}
+]

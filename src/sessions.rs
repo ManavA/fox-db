@@ -1,7 +1,8 @@
 //! Read-only ingest of Claude Code and Codex session transcripts, so one harness can find what
 //! another did. Transcripts are opened read-only (`.jsonl`, or `.jsonl.zst` for Codex) and never
 //! written. Each becomes one `session` node holding a digest, not a dump: the first real prompt,
-//! the last answer, up to 15 file anchors, turn count and dates. Everything is redacted first.
+//! the last answer, up to 15 file anchors, turn count and dates, and up to 10 decision rows (see
+//! [`Decisions`]). Everything is redacted first.
 //!
 //! - Claude: `~/.claude/projects/<project>/<session>.jsonl` and `<session>/subagents/*.jsonl`
 //!   (root override `FOXDB_CLAUDE_PROJECTS`).
@@ -18,6 +19,11 @@ use std::path::{Path, PathBuf};
 const TITLE_MAX: usize = 160;
 const LAST_MAX: usize = 1_200;
 const ANCHORS_MAX: usize = 15;
+const DECISIONS_MAX: usize = 10;
+const DECISION_MAX: usize = 220;
+const CITES_MAX: usize = 4;
+/// Digest format; a stored digest of an older one is digested again even when its file is unchanged.
+const DIGEST_VERSION: i64 = 2;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -33,6 +39,19 @@ pub struct Digest {
     pub last: String,
     pub anchors: Vec<String>,
     pub parent: Option<String>,
+    pub decisions: Vec<Decision>,
+}
+
+/// A decision-shaped sentence of a session and the paths and names it cites, verbatim: citations
+/// are resolved against the index only when shown.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Decision {
+    #[serde(rename = "k")]
+    pub kind: String,
+    #[serde(rename = "t")]
+    pub text: String,
+    #[serde(rename = "c", default, skip_serializing_if = "Vec::is_empty")]
+    pub cites: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -116,9 +135,161 @@ impl Anchors {
     }
 }
 
+/// Decision rows by lexical cues, no model: sentences outside code fences that state a decision, a
+/// failure or a finding (a prompt's are `asked`), plus the final answer's first sentence (`outcome`).
+/// Narration ("Let me ...") and questions are skipped. A session keeps the [`DECISIONS_MAX`] best by
+/// cue, citation, final answer and lateness, in transcript order.
+#[derive(Default)]
+struct Decisions {
+    cwd: Option<String>,
+    /// (score, order, (message, first sentence of it), decision)
+    cands: Vec<(i32, usize, (usize, bool), Decision)>,
+    msg: usize,
+}
+
+const NARRATION: &[&str] = &[
+    "let me",
+    "let's",
+    "i'll",
+    "i will",
+    "i'm going",
+    "now ",
+    "now,",
+    "next,",
+    "first,",
+    "okay",
+    "ok,",
+    "good",
+    "great",
+    "perfect",
+    "hmm",
+];
+
+fn cue(lower: &str) -> Option<(&'static str, i32)> {
+    static RE: std::sync::OnceLock<[(regex::Regex, &str, i32); 3]> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let r = |p: &str| regex::Regex::new(p).unwrap();
+        [
+            (
+                r(r"\b(decided|decision|decide|chose|choose|going with|switch(ed)? to|instead of|rather than|from now on|opt-in|we (will|keep|use|drop)|keep (it|the)|never|must|should not|do not|don't)\b"),
+                "decision",
+                3,
+            ),
+            (r(r"\b(root cause|fail(s|ed|ing|ure)?|does ?n[o']t work|did ?n[o']t work|broke|broken|regress(ed|ion)|crash(es|ed)?|panic(s|ked)?|revert(ed)?|flaky|bug)\b"), "failure", 3),
+            (r(r"\b(found|turns out|because|caused by|the cause|confirmed|verified|measured|fixed|shows? that|which means)\b"), "finding", 2),
+        ]
+    });
+    re.iter().find(|(r, _, _)| r.is_match(lower)).map(|(_, k, s)| (*k, *s))
+}
+
+/// Paths (with or without `:line`) and backticked names a sentence cites.
+pub(crate) fn cites_of(s: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+    let (path, name) = RE.get_or_init(|| {
+        (
+            regex::Regex::new(r"(?:^|[\s`(\[])((?:[A-Za-z0-9_\-.]+/)*[A-Za-z0-9_\-]+\.[A-Za-z][A-Za-z0-9]{0,5}(?::\d+)?)\b").unwrap(),
+            regex::Regex::new(r"`([A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*)(?:\(\))?`").unwrap(),
+        )
+    });
+    let mut v: Vec<String> = vec![];
+    let mut push = |x: &str| {
+        if v.len() < CITES_MAX && !v.iter().any(|y| y == x) {
+            v.push(x.to_string());
+        }
+    };
+    for m in path.captures_iter(s) {
+        if m[1].contains('/') || m[1].contains(':') {
+            push(&m[1]);
+        }
+    }
+    // Names shaped like code only: a plain word in backticks is as often a label as a symbol.
+    for m in name.captures_iter(s) {
+        let n = &m[1];
+        if n.contains(['_', '.', ':']) || n.chars().skip(1).any(|c| c.is_ascii_uppercase()) || m[0].ends_with("()`") {
+            push(n);
+        }
+    }
+    v
+}
+
+/// Sentences of one line: cut after `.`, `!` or `?` followed by a space and a capital or backtick.
+fn sentences(line: &str) -> Vec<&str> {
+    let b = line.as_bytes();
+    let mut out = vec![];
+    let mut start = 0;
+    for i in 0..b.len().saturating_sub(2) {
+        if matches!(b[i], b'.' | b'!' | b'?') && b[i + 1] == b' ' && (b[i + 2].is_ascii_uppercase() || b[i + 2] == b'`') {
+            out.push(&line[start..=i]);
+            start = i + 2;
+        }
+    }
+    out.push(&line[start..]);
+    out
+}
+
+impl Decisions {
+    fn scan(&mut self, text: &str, user: bool) {
+        self.msg += 1;
+        let mut text = redact::redact(text);
+        if let Some(c) = self.cwd.as_deref().filter(|c| c.len() > 1) {
+            text = text.replace(&format!("{}/", c.trim_end_matches('/')), "");
+        }
+        let (mut fenced, mut opened) = (false, false);
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced || t.starts_with('|') || t.starts_with('<') {
+                continue;
+            }
+            let t = t.trim_start_matches(['#', '>', '-', '*', '+', ' ']);
+            let t = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')']).trim();
+            let t = t.replace("**", "");
+            for s in sentences(&t) {
+                let s = s.trim().trim_matches('*').trim();
+                let lower = s.to_lowercase().replace('\u{2019}', "'");
+                if s.chars().count() < 20 || s.ends_with('?') || s.ends_with(':') || NARRATION.iter().any(|n| lower.starts_with(n)) {
+                    continue;
+                }
+                // A message's first sentence is its outcome when it has no cue; only the final
+                // answer's is kept (see `finish`).
+                let first = !std::mem::replace(&mut opened, true);
+                let (kind, mut score) = match cue(&lower) {
+                    Some((k, sc)) => (if user { "asked" } else { k }, sc),
+                    None if first && !user => ("outcome", 0),
+                    None => continue,
+                };
+                let cites = cites_of(s);
+                score += i32::from(!cites.is_empty()) - i32::from(user);
+                let order = self.cands.len();
+                let text: String = query::clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), DECISION_MAX);
+                self.cands.push((score, order, (self.msg, first), Decision { kind: kind.to_string(), text, cites }));
+            }
+        }
+    }
+
+    /// The kept rows. Sentences of message `last` (the final answer) score one more, and its
+    /// first sentence is always kept.
+    fn finish(mut self, last: usize) -> Vec<Decision> {
+        self.cands.retain(|c| c.3.kind != "outcome" || c.2.0 == last);
+        for c in self.cands.iter_mut().filter(|c| c.2.0 == last) {
+            c.0 += if c.2.1 { 10 } else { 1 };
+        }
+        self.cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut seen = std::collections::HashSet::new();
+        self.cands.retain(|c| seen.insert(c.3.text.clone()));
+        self.cands.truncate(DECISIONS_MAX);
+        self.cands.sort_by_key(|c| c.1);
+        self.cands.into_iter().map(|c| c.3).collect()
+    }
+}
+
 pub fn digest_claude(path: &Path) -> Option<Digest> {
     let mut d = Digest { harness: "claude", ..Default::default() };
     let mut anchors = Anchors { cwd: None, v: vec![] };
+    let (mut dec, mut last_msg) = (Decisions::default(), 0);
     for v in json_lines(open(path)?) {
         let ty = v["type"].as_str().unwrap_or("");
         if ty != "user" && ty != "assistant" {
@@ -134,6 +305,7 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
         {
             d.cwd = Some(c.to_string());
             anchors.cwd = Some(c.to_string());
+            dec.cwd = Some(c.to_string());
         }
         if let Some(t) = v["timestamp"].as_str() {
             if d.started.is_none() {
@@ -153,6 +325,7 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
                 if d.title.is_empty() {
                     d.title = clip_redacted(t, TITLE_MAX);
                 }
+                dec.scan(t, true);
             }
             continue;
         }
@@ -162,6 +335,17 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
                     if let Some(t) = block["text"].as_str().filter(|t| !t.trim().is_empty()) {
                         d.last = t.to_string();
                         anchors.scan(t);
+                        dec.scan(t, false);
+                        last_msg = dec.msg;
+                    }
+                }
+                // A subagent's final report is the input of its hand-back tool call.
+                Some("tool_use") if block["name"] == "SubagentHandback" => {
+                    if let Some(t) = block["input"]["message"].as_str().filter(|t| !t.trim().is_empty()) {
+                        d.last = t.to_string();
+                        anchors.scan(t);
+                        dec.scan(t, false);
+                        last_msg = dec.msg;
                     }
                 }
                 Some("tool_use") => {
@@ -180,12 +364,14 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
     }
     d.last = clip_redacted(&d.last, LAST_MAX);
     d.anchors = anchors.v.iter().map(|a| redact::redact(a)).collect();
+    d.decisions = dec.finish(last_msg);
     (d.turns > 0 || !d.last.is_empty()).then_some(d)
 }
 
 pub fn digest_codex(path: &Path) -> Option<Digest> {
     let mut d = Digest { harness: "codex", ..Default::default() };
     let mut anchors = Anchors { cwd: None, v: vec![] };
+    let (mut dec, mut last_msg) = (Decisions::default(), 0);
     for v in json_lines(open(path)?) {
         if let Some(t) = v["timestamp"].as_str() {
             if d.started.is_none() {
@@ -202,25 +388,36 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
                 if let Some(c) = p["cwd"].as_str() {
                     d.cwd = Some(c.to_string());
                     anchors.cwd = Some(c.to_string());
+                    dec.cwd = Some(c.to_string());
                 }
                 if let Some(parent) = p["parent_thread_id"].as_str().or_else(|| p["source"]["subagent"]["parent_thread_id"].as_str()) {
                     d.parent = Some(parent.to_string());
                 }
             }
-            ("event_msg", "user_message") => {
-                if let Some(t) = p["message"].as_str()
-                    && !is_noise_prompt(t)
-                {
-                    d.turns += 1;
-                    if d.title.is_empty() {
-                        d.title = clip_redacted(t, TITLE_MAX);
+            ("event_msg", kind @ ("user_message" | "agent_message" | "item_completed")) => {
+                // Newer rollouts carry the turns as `item_completed` UserMessage / AgentMessage items.
+                let (user, text) = match (kind, p["item"]["type"].as_str()) {
+                    ("item_completed", Some(t @ ("UserMessage" | "AgentMessage"))) => {
+                        let parts: Vec<&str> =
+                            p["item"]["content"].as_array().into_iter().flatten().filter_map(|x| x["text"].as_str()).collect();
+                        (t == "UserMessage", parts.join("\n"))
                     }
-                }
-            }
-            ("event_msg", "agent_message") => {
-                if let Some(t) = p["message"].as_str().filter(|t| !t.trim().is_empty()) {
-                    d.last = t.to_string();
-                    anchors.scan(t);
+                    ("user_message" | "agent_message", _) => (kind == "user_message", p["message"].as_str().unwrap_or("").to_string()),
+                    _ => continue,
+                };
+                if user {
+                    if !is_noise_prompt(&text) {
+                        d.turns += 1;
+                        if d.title.is_empty() {
+                            d.title = clip_redacted(&text, TITLE_MAX);
+                        }
+                        dec.scan(&text, true);
+                    }
+                } else if !text.trim().is_empty() {
+                    anchors.scan(&text);
+                    dec.scan(&text, false);
+                    last_msg = dec.msg;
+                    d.last = text;
                 }
             }
             ("event_msg", "task_complete") => {
@@ -246,6 +443,7 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
     }
     d.last = clip_redacted(&d.last, LAST_MAX);
     d.anchors = anchors.v.iter().map(|a| redact::redact(a)).collect();
+    d.decisions = dec.finish(last_msg);
     (d.turns > 0 || !d.last.is_empty()).then_some(d)
 }
 
@@ -341,17 +539,17 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
             continue;
         }
         let shown = display(&path);
-        let prev: Option<(i64, i64, i64)> = tx
-            .query_row("SELECT id, size, mtime FROM node WHERE key = ?1", [format!("sess:{shown}")], |r| {
-                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(-1), r.get::<_, Option<i64>>(2)?.unwrap_or(-1)))
+        let prev: Option<(i64, i64, i64, Option<i64>)> = tx
+            .query_row("SELECT id, size, mtime, json_extract(meta, '$.v') FROM node WHERE key = ?1", [format!("sess:{shown}")], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(-1), r.get::<_, Option<i64>>(2)?.unwrap_or(-1), r.get(3)?))
             })
             .optional()?;
-        if prev.is_some_and(|p| p.1 == size && p.2 == mtime) {
+        if prev.is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION)) {
             st.skipped += 1;
             continue;
         }
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
-        if let Some((id, _, _)) = prev {
+        if let Some((id, ..)) = prev {
             if let Ok(old_pid) = tx.query_row("SELECT project_id FROM node WHERE id = ?1", [id], |r| r.get::<_, i64>(0)) {
                 sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
                 sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
@@ -374,15 +572,15 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
                 .flatten()
         });
         let title = if d.title.is_empty() { "(no prompt)".to_string() } else { d.title.clone() };
-        let meta = serde_json::json!({"harness": d.harness, "sid": d.sid, "cwd": d.cwd, "started": d.started, "ended": d.ended,
-            "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last});
+        let meta = serde_json::json!({"v": DIGEST_VERSION, "harness": d.harness, "sid": d.sid, "cwd": d.cwd, "started": d.started,
+            "ended": d.ended, "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last, "decisions": d.decisions});
         tx.execute(
             "INSERT OR REPLACE INTO node(project_id, kind, key, name, path, line, tier, size, mtime, source, meta, updated_at)
              VALUES (?1,'session',?2,?3,?4,1,2,?5,?6,?7,?8,?9)",
             params![pid, format!("sess:{shown}"), title, shown, size, mtime, d.harness, meta.to_string(), db::now()],
         )?;
         let id = tx.last_insert_rowid();
-        let body = format!("{}\n{}\n{}", d.title, d.last, d.anchors.join(" "));
+        let body = fts_body(&d.title, &meta);
         tx.execute(
             "INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1,?2,?3,?4,?5)",
             params![id, title, d.harness, shown, body],
@@ -397,6 +595,19 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     }
     tx.commit()?;
     Ok(st)
+}
+
+/// The full-text body of a session node: prompt, last answer, anchors and decision rows. The
+/// outbox fill rebuilds it from `meta` with this same function.
+pub(crate) fn fts_body(title: &str, meta: &Value) -> String {
+    let strs = |k: &str| meta[k].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    let dec: Vec<&str> = meta["decisions"].as_array().into_iter().flatten().filter_map(|x| x["t"].as_str()).collect();
+    format!("{title}\n{}\n{}\n{}", meta["last"].as_str().unwrap_or(""), strs("anchors"), dec.join("\n"))
+}
+
+/// Decision rows stored in a session's `meta`.
+pub(crate) fn decisions(meta: &Value) -> Vec<Decision> {
+    serde_json::from_value(meta["decisions"].clone()).unwrap_or_default()
 }
 
 /// Render a stored digest (from `meta`) for `fox_read x:<id>`.
@@ -419,6 +630,9 @@ pub fn render_digest(name: &str, path: &str, meta: &str) -> String {
     let anchors: Vec<&str> = m["anchors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !anchors.is_empty() {
         s.push_str(&format!("files: {}\n", anchors.join(", ")));
+    }
+    for d in decisions(&m) {
+        s.push_str(&format!("{}: {}\n", d.kind, d.text));
     }
     if let Some(l) = m["last"].as_str().filter(|l| !l.is_empty()) {
         s.push_str(&format!("last answer: {l}\n"));

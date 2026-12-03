@@ -1,0 +1,139 @@
+//! Recall rows: matching decision rows of a session or note, with the handles they cite.
+
+use crate::query::{Hit, clip, handle, render, render_id, render_skeleton};
+use crate::sessions::{Decision, decisions};
+use crate::spare::Row;
+use rusqlite::{Connection, OptionalExtension};
+
+/// Decision rows shown under a session in a full row, and their text length there.
+const FULL_ROWS: usize = 2;
+const FULL_TEXT: usize = 200;
+const SKELETON_TEXT: usize = 110;
+
+/// Lowercase words of `s`, each also without underscores (`cache_key` matches `cachekey`).
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .flat_map(|w| {
+            let l = w.to_lowercase();
+            let sq = l.replace('_', "");
+            [l, sq]
+        })
+        .collect()
+}
+
+/// Query terms that start a word of `text`.
+fn overlap(terms: &[String], text: &str) -> usize {
+    let w = words(text);
+    terms.iter().filter(|t| w.iter().any(|x| x.starts_with(t.as_str()))).count()
+}
+
+/// The rows of `ds` that share a term with the question, best first: more shared terms, then the
+/// session's own rows before what its prompts asked, then transcript order.
+fn matching(ds: Vec<Decision>, terms: &[String]) -> Vec<Decision> {
+    let mut v: Vec<(usize, usize, Decision)> =
+        ds.into_iter().enumerate().map(|(i, d)| (overlap(terms, &d.text), i, d)).filter(|x| x.0 > 0).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then((a.2.kind == "asked").cmp(&(b.2.kind == "asked"))).then(a.1.cmp(&b.1)));
+    v.into_iter().map(|x| x.2).collect()
+}
+
+/// The handle of a symbol node as search rows print it.
+fn symbol_handle(id: i64, meta: Option<&str>) -> String {
+    if meta.is_some_and(|m| m.contains("\"ts\"")) { format!("c:{id:x}") } else { handle("symbol", id) }
+}
+
+/// `cite` as `handle text` when it resolves in project `pid`: a path (optionally `:line`) to its
+/// file, a bare file name to the one file of that name, a name (`a::b`, `a.b`) to its one symbol.
+fn resolve(c: &Connection, pid: i64, cite: &str) -> Option<String> {
+    let (path, line) = match cite.rsplit_once(':') {
+        Some((p, l)) if l.bytes().all(|b| b.is_ascii_digit()) && !l.is_empty() => (p, Some(l)),
+        _ => (cite, None),
+    };
+    let path = path.trim_start_matches("./");
+    let sql = if path.contains('/') {
+        "SELECT id, path FROM node WHERE project_id = ?1 AND kind = 'file' AND path = ?2 LIMIT 2"
+    } else {
+        "SELECT id, path FROM node WHERE project_id = ?1 AND kind = 'file' AND name = ?2 COLLATE NOCASE AND name = ?2 LIMIT 2"
+    };
+    let mut q = c.prepare_cached(sql).ok()?;
+    let files: Vec<(i64, String)> = q.query_map(rusqlite::params![pid, path], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    if let [(id, shown)] = &files[..] {
+        return Some(format!("{} {shown}{}", handle("file", *id), line.map(|l| format!(":{l}")).unwrap_or_default()));
+    }
+    if path.contains('/') || line.is_some() {
+        return None;
+    }
+    // A name that is also a file's stem (a test target, a module) may mean the file.
+    let stem = cite.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_") + ".%";
+    let mut q = c.prepare_cached("SELECT 1 FROM node WHERE project_id = ?1 AND kind = 'file' AND name LIKE ?2 ESCAPE '\\'").ok()?;
+    if q.exists(rusqlite::params![pid, stem]).ok()? {
+        return None;
+    }
+    let (parent, name) = match cite.rsplit_once("::").or_else(|| cite.rsplit_once('.')) {
+        Some((p, n)) => (Some(p.rsplit(['.', ':']).next().unwrap_or(p)), n),
+        None => (None, cite),
+    };
+    let mut q = c
+        .prepare_cached(
+            "SELECT id, meta FROM node WHERE project_id = ?1 AND kind = 'symbol' AND path IS NOT NULL AND name = ?2 COLLATE NOCASE
+             AND name = ?2 AND (?3 IS NULL OR json_extract(meta, '$.parent') = ?3) LIMIT 2",
+        )
+        .ok()?;
+    let rows: Vec<(i64, Option<String>)> =
+        q.query_map(rusqlite::params![pid, name, parent], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
+    match &rows[..] {
+        [(id, meta)] => Some(format!("{} {cite}", symbol_handle(*id, meta.as_deref()))),
+        _ => None,
+    }
+}
+
+/// The project whose index a hit's citations resolve against: its own, never the global notes.
+fn own_project(c: &Connection, id: i64) -> Option<i64> {
+    c.query_row(
+        "SELECT n.project_id FROM node n JOIN project p ON p.id = n.project_id WHERE n.id = ?1 AND p.name != '~global'",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn evidence(c: &Connection, pid: Option<i64>, d: &Decision) -> String {
+    let hs: Vec<String> = pid.map(|p| d.cites.iter().filter_map(|x| resolve(c, p, x)).collect()).unwrap_or_default();
+    if hs.is_empty() { String::new() } else { format!("  [{}]", hs.join(", ")) }
+}
+
+/// The decision-shaped rows of a hit: a session's stored rows, or the lines of a note's text.
+fn rows_of(h: &Hit) -> Vec<Decision> {
+    let meta: serde_json::Value = h.meta.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+    match h.kind.as_str() {
+        "session" => decisions(&meta),
+        "memory" => {
+            let text = meta["text"].as_str().unwrap_or("");
+            let body = text.strip_prefix("---").and_then(|r| r.split_once("\n---").map(|x| x.1)).unwrap_or(text);
+            body.lines()
+                .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
+                .filter(|l| l.chars().count() >= 20)
+                .map(|l| Decision { kind: "note".into(), text: clip(l, 300), cites: crate::sessions::cites_of(l) })
+                .collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// One recall row for `h`: the usual row, then up to [`FULL_ROWS`] decision rows that match `q`.
+pub fn row(c: &Connection, h: &Hit, terms: &[String], show_project: bool) -> Row {
+    let head = render(h, show_project);
+    let found = matching(rows_of(h), terms);
+    let Some(best) = found.first() else { return Row { full: head, skeleton: render_skeleton(h, show_project), id: render_id(h) } };
+    let pid = own_project(c, h.id);
+    let mut full = head;
+    for d in found.iter().take(FULL_ROWS) {
+        full += &format!("\n  {}: {}{}", d.kind, clip(&d.text, FULL_TEXT), evidence(c, pid, d));
+    }
+    let hd = render_id(h);
+    let hd = hd.split_once(' ').map(|x| x.0).unwrap_or(&hd);
+    let skeleton = format!("{hd} {}: {}{}", best.kind, clip(&best.text, SKELETON_TEXT), evidence(c, pid, best));
+    Row { full, skeleton, id: render_id(h) }
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `fox_memory op=recall` (CLI `fox find --kind recall`) shows, under each past session or memory note, the decision rows that share words with the question, with the code handles they cite. Session ingest keeps up to 10 rows per transcript, chosen by word cues (decision, failure, finding, plus the final answer's first sentence) after redaction; no model runs. A cited path or backticked name gets an `f:`/`s:`/`c:` handle only when it resolves to one file or symbol of the session's own project in the current index. Digests from older versions are rebuilt on the next `fox ingest sessions`. Session digests now also read Claude subagent reports handed back through a tool call and newer Codex rollouts that log turns as `item_completed` items.
+- On a fixed set of 29 questions about this repository's own past sessions (private transcripts, scored with `bench/recall_eval.py`), the expected session was in the top 3 for 23 questions instead of 19 and in the top 1 for 14 in both versions; the answer contained the expected fact for 10 instead of 2, at a median of 404 instead of 555 o200k tokens per answer. All 11 printed evidence handles resolved with `fox code`. In two interleaved runs on a heavily loaded host (load average about 150), median wall time per CLI call was 64 and 87 ms before and 122 and 177 ms after.
+- Paged answers reserve room for the longest footer, so a tight `--budget` is no longer exceeded by the footer line.
+
 ## 0.3.0 (2026-11-30)
 
 ### Commands and integrations

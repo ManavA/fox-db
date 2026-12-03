@@ -1304,8 +1304,14 @@ fn find_inner(
 ) -> Result<String> {
     let hits = ranked(c, pool, warm, derived, cur, q, o, o.offset + o.limit.max(1))?;
     let show_project = o.all || cur.is_none();
-    let mut rows: Vec<Row> =
-        hits.iter().map(|h| Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) }).collect();
+    let terms: Vec<String> = if o.kind == "recall" { terms(q).iter().map(|t| t.to_lowercase()).collect() } else { vec![] };
+    let mut rows: Vec<Row> = hits
+        .iter()
+        .map(|h| match h.kind.as_str() {
+            "session" | "memory" if o.kind == "recall" => crate::recall::row(c, h, &terms, show_project),
+            _ => Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) },
+        })
+        .collect();
     if hits.is_empty() {
         let none = format!("no matches for {q:?}");
         rows.push(Row { full: none.clone(), skeleton: none.clone(), id: none });
