@@ -24,7 +24,8 @@
  },
  "binaries": {
   "before": "cx-scale 72825cc plus the trace commit (7ce976f): main with FOXDB_TRACE points, default build",
-  "after": "before plus the cache_size fix (branch cx-scale-cache 3f28393)"
+  "after": "before plus the cache_size fix (branch cx-scale-cache 3f28393)",
+  "after_cache_size": "min(1 GiB, MemAvailable/4), at least 64 MiB, read at run start; neither MemAvailable nor the applied size was recorded for these runs"
  },
  "linux_full_index": {
   "note": "one run per binary, both stopped by SIGTERM before finishing (see doc); stages are those reached",
@@ -562,5 +563,6 @@
    "store_dump_incremental_before_vs_incremental_after_vs_fresh_full": "node, ts_ref, edge by location identical",
    "queries_note": "node ids differ between edit histories, so handles and same-score tie order differ; not compared byte for byte"
   }
- }
+ },
+ "stages_note": "Each stage is the time since the previous FOXDB_TRACE stamp of its group; 'total:' keys are totals. So 'ts parse+store' is the store loop, words write and bulk index build after 'ts parse', not a cumulative stamp."
 }
