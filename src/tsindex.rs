@@ -20,6 +20,9 @@ use tree_sitter::{Parser, QueryCursor};
 
 #[path = "python_calls.rs"]
 pub(crate) mod python_calls;
+#[path = "tsrecv.rs"]
+mod tsrecv;
+pub(crate) use tsrecv::GoMods;
 
 pub const MAX_FILE: u64 = 2 << 20;
 
@@ -995,6 +998,8 @@ struct Walk<'t> {
     rust_methods: HashSet<usize>,
     /// Rust: the functions declared in a block, as (block node id, name).
     rust_block_fns: HashSet<(usize, String)>,
+    /// Go and JS: receivers typed by their declaration.
+    typed: tsrecv::Typed,
 }
 
 /// Rust: where a node sits: the inline modules around it (outermost first), the type of the impl
@@ -1016,8 +1021,9 @@ impl Walk<'_> {
 /// One top-down pass over the tree (see [`Walk`]). Linear in the tree size: ancestors are kept
 /// on a stack, never looked up with `parent()`, which walks down from the root on every call
 /// and made deeply nested functions (a long `else if` chain) quadratic.
-fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool) -> Walk<'t> {
+fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool, fam: Option<tsrecv::Fam>) -> Walk<'t> {
     let cfam = c_lang || cpp;
+    let mut decl_types = fam.map(tsrecv::Scopes::new);
     let mut parents: HashMap<usize, tree_sitter::Node<'t>> = HashMap::new();
     // Scope 0 is the file. (parent scope, declared names)
     let mut scopes: Vec<(usize, HashSet<String>)> = vec![(0, HashSet::new())];
@@ -1046,6 +1052,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     let mut cur = root.walk();
     'walk: loop {
         let n = cur.node();
+        if let Some(t) = decl_types.as_mut() {
+            t.enter(n, &anc, src);
+        }
         if cpp && let Some(c) = cpp_class_context(n, src) {
             classes.push((anc.len(), c));
         }
@@ -1131,6 +1140,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
             scopes.push((parent, HashSet::new()));
             types.push(HashMap::new());
             let_from.push(HashMap::new());
+            if let Some(t) = decl_types.as_mut() {
+                t.open();
+            }
             open.push((anc.len(), scopes.len() - 1));
         }
         let scope = open.last().map_or(0, |o| o.1);
@@ -1144,6 +1156,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     && !anc.last().is_some_and(|p| p.kind() == "assignment" && anc.iter().any(|a| a.kind() == "module"));
             if file_ok && !(cfam && c_foreign_param(&anc)) && declares(n, &anc, src) {
                 let fresh = scopes[scope].1.insert(name.to_string());
+                if let Some(t) = decl_types.as_mut() {
+                    t.declare(scope, name, n, &anc, src);
+                }
                 if rust {
                     match anc.iter().rev().find(|a| a.kind() == "let_declaration") {
                         Some(d) if fresh => {
@@ -1196,6 +1211,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
         }
         loop {
             // Leaving the node at depth `anc.len()`.
+            if let Some(t) = decl_types.as_mut() {
+                t.leave(anc.len());
+            }
             if open.last().is_some_and(|o| o.0 == anc.len()) {
                 open.pop();
             }
@@ -1216,11 +1234,15 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     }
     let (mut locals, mut file_locals) = (HashSet::new(), HashMap::new());
     let mut recv_types = HashMap::new();
+    let mut declared = HashMap::new();
     for (pos, mut sc, name) in uses {
         loop {
             if scopes[sc].1.contains(&name) && let_from[sc].get(&name).is_none_or(|f| pos >= *f) {
                 if let Some(t) = types[sc].get(&name).filter(|t| *t != C_TYPE_CONFLICT) {
                     recv_types.insert(pos, t.clone());
+                }
+                if let Some(t) = decl_types.as_ref().and_then(|d| d.type_at(sc, &name, pos)) {
+                    declared.insert(pos, t.to_string());
                 }
                 if sc == 0 {
                     file_locals.insert(pos, name);
@@ -1251,6 +1273,7 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
         rust_fns,
         rust_methods,
         rust_block_fns,
+        typed: decl_types.map(|d| d.finish(declared)).unwrap_or_default(),
     }
 }
 
@@ -1403,7 +1426,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let c_lang = l.name == "c";
     let cpp = l.name == "cpp";
     let rust = l.name == "rust";
-    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust);
+    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust, tsrecv::Fam::of(l.name, l.family));
     let rust_scopes = if rust { rust_scopes(&walk, src) } else { RustScopes::default() };
     let c_family = l.family == "c";
     // Python `@overload` stubs and property setters/deleters, by start byte: (name, scope node).
@@ -1482,6 +1505,13 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             // A function typedef's declared type is its return type, no alias.
             if td.is_some() {
                 ty = None;
+            }
+            if l.name == "go" {
+                ty = match kind.as_str() {
+                    "function" => tsrecv::go_results(node, src),
+                    "struct" => tsrecv::go_embeds(node, src),
+                    _ => None,
+                };
             }
             let proto = cpp && !field_fn && kind == "method" && node.kind() == "field_declaration";
             let virt = cpp && !field_fn && kind == "method" && cpp_virtual(node);
@@ -1591,6 +1621,15 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 (true, "ref", Some(p)) => c_slot(nn, p, &walk, src),
                 (false, "call", Some(p)) if cpp && recv && p.kind() == "field_expression" => {
                     cpp_chain(p, &walk, src, 0).map(|t| cpp_with_ns(t, p, src))
+                }
+                (false, "call", Some(p)) if l.name == "go" && recv && p.kind() == "selector_expression" => {
+                    p.child_by_field_name("operand").and_then(|o| {
+                        let local = walk.locals.contains(&o.start_byte()) || walk.file_locals.contains_key(&o.start_byte());
+                        walk.typed.go(o, local)
+                    })
+                }
+                (false, "call", Some(p)) if l.family == "js" && recv && p.kind() == "member_expression" => {
+                    p.child_by_field_name("object").and_then(|o| walk.typed.js(o, src))
                 }
                 _ => None,
             };
@@ -3522,6 +3561,8 @@ struct FileImports {
     sources: HashMap<String, String>,
     /// Python: modules imported whole (`import core`), so `core.plan()` names that module's `plan`.
     modules: HashSet<String>,
+    /// Go: a dot import (`import . "example.com/m/util"`).
+    go_dot: bool,
 }
 
 /// Where an explicitly imported name's module puts a candidate.
@@ -3538,6 +3579,7 @@ enum Source {
 impl FileImports {
     fn push(&mut self, name: &str, source: Option<&str>, go: bool) {
         let mut i = Import::parse(name);
+        self.go_dot |= go && source == Some(".");
         if go {
             // Go: `source` is the import's alias (`ilog "example.com/m/internal/log"`).
             if let Some(alias) = source.filter(|a| !a.is_empty() && *a != "_" && *a != ".") {
@@ -4012,6 +4054,10 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
             continue;
         }
         let member = s.pid != 0 || !s.parent.is_empty();
+        // Go: a bare import name (`util.Parse()`) names a package-level declaration, no method.
+        if pkg_qualified && member && r.rtype.as_deref() == Some(tsrecv::GO_PKG) {
+            continue;
+        }
         // Go: only an imported package's name qualifies a free function (`fzf.Run()`). Through a
         // value (`cmd.Run()`, `exec.Command(c).Run()`) it is a method call; through another name
         // (a package variable, a field) it may be one.
@@ -4979,6 +5025,7 @@ fn resolve_with_proofs(
                 );
             }
             rowids.extend(c.extra.iter().copied());
+            rowids.extend(tsrecv::rescope(tx, pid, paths, names)?);
             rowids.sort_unstable();
             let mut one = tx.prepare_cached(&format!("SELECT {REF_COLS} FROM ts_ref WHERE rowid = ?1"))?;
             for id in rowids {
@@ -5187,6 +5234,7 @@ fn resolve_with_proofs(
         trace("resolve: C type paths", t0);
     }
     drop(ctypes);
+    let typed = tsrecv::targets(tx, pid, &refs, &cands, &imports)?;
     let python_calls = PythonCalls::load(tx, pid, &refs)?;
     // 3. Score in parallel; write only what changed. A C call through a member reaches that
     //    member; a function stored in a member records it as its slot.
@@ -5203,6 +5251,11 @@ fn resolve_with_proofs(
             if let Some(id) = python_calls.target(r, all) {
                 return (id, 0, 0);
             }
+            let unproven = match typed.get(&i) {
+                Some(&tsrecv::Hit::At(d, a)) => return (d, a, 0),
+                Some(tsrecv::Hit::Unproven) => true,
+                None => false,
+            };
             // A value stored in a member (`x->f = name`, `.f = name`) is a function or nothing.
             let (d, a) = if r.rtype.is_some() && r.kind == "ref" {
                 let callable: Vec<Cand> = all.iter().filter(|s| is_callable_kind(&s.kind)).cloned().collect();
@@ -5210,6 +5263,7 @@ fn resolve_with_proofs(
             } else {
                 score(r, all, imports.get(&r.path))
             };
+            let a = if unproven && d != 0 { a.max(1) } else { a };
             let slot = c.filter(|_| d != 0).map_or(0, c_slot_id);
             (d, a, slot)
         })

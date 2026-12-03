@@ -2,7 +2,10 @@
 
 ## Unreleased
 
+- Go calls through a receiver whose declaration states its type (a parameter, a typed `var`, a composite literal or a project function's result) reach that type's method, or the method promoted from its single embedded type. They are certain only when the type and method are unique in the package directory and, for another package's type, the import path matches the nearest `go.mod` module path. A package-qualified call (`util.Parse()`) no longer resolves to a same-name method, and a call through a function-typed struct field reaches no method.
+- TypeScript and JavaScript calls through a typed parameter or local, `new Name()` or a typed `this` field are guessed callers of that class's method instead of a guess among every same-name method.
 - `fox check --strict` exits 3 when a guessed caller of a changed definition is not in the diff and lists those callers as blocking. Default output and exit codes are unchanged.
+- Go, TypeScript and JavaScript files parse again once after the upgrade.
 
 ## 0.3.0 (2026-11-30)
 

@@ -4155,3 +4155,393 @@ fn c_weak_import_is_not_a_certain_call() {
     let out = fox_code(&p, "target", "callers", 4000);
     assert_eq!(certain_calls(&out), 0, "{out}");
 }
+
+/// Call sites in a callers answer as `path:line`, with ` guess` for a guessed one.
+fn call_sites(out: &str) -> Vec<String> {
+    let (mut dir, mut file, mut v) = (String::new(), String::new(), vec![]);
+    for l in resolved(out).lines() {
+        if let Some(row) = l.strip_prefix("  :") {
+            let guess = if row.contains(" guess ") { " guess" } else { "" };
+            for line in row.split_whitespace().next().unwrap_or("").split(',') {
+                v.push(format!("{dir}{file}:{line}{guess}"));
+            }
+        } else if !l.starts_with(' ') && l.ends_with('/') {
+            dir = l.to_string();
+        } else if let Some((f, _)) = l.trim_start().rsplit_once(" (") {
+            if !l.starts_with(' ') {
+                dir.clear();
+            }
+            file = f.to_string();
+        }
+    }
+    v
+}
+
+fn callers_of(p: &project::Project, path: &str, name: &str) -> Vec<String> {
+    let c = db::open_ro().unwrap();
+    let id: i64 = c
+        .query_row("SELECT id FROM node WHERE kind = 'symbol' AND path = ?1 AND name = ?2", [path, name], |r| r.get(0))
+        .unwrap_or_else(|e| panic!("{path} {name}: {e}"));
+    call_sites(&fox_code(p, &format!("c:{id:x}"), "callers", 4000))
+}
+
+const GO_MOD: (&str, &str) = ("go.mod", "module example.com/fx\n\ngo 1.22\n");
+const GO_STORE: (&str, &str) = (
+    "store/store.go",
+    "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\nfunc (s *Store) PutAll(kv map[string]string) {\n\tfor k, v := range kv {\n\t\ts.Put(k, v)\n\t}\n}\n\ntype AuditStore struct {\n\t*Store\n}\n",
+);
+const GO_CACHE: (&str, &str) = (
+    "cache/cache.go",
+    "package cache\n\ntype Putter interface {\n\tPut(key string, val string)\n}\n\ntype Cache struct {\n\tkeys []string\n}\n\nfunc (c *Cache) Put(key string, val string) {\n\tc.keys = append(c.keys, key+val)\n}\n\nfunc Put(p Putter, key string) {\n\tp.Put(key, \"\")\n}\n",
+);
+const GO_SVC: (&str, &str) = (
+    "svc/svc.go",
+    "package svc\n\nimport (\n\t\"example.com/fx/cache\"\n\t\"example.com/fx/store\"\n)\n\nfunc Handle(s *store.Store, c *cache.Cache) {\n\ts.Put(\"a\", \"1\")\n\tc.Put(\"a\", \"1\")\n\tcache.Put(c, \"b\")\n}\n\nfunc Audit() {\n\ta := store.AuditStore{Store: store.New()}\n\ta.Put(\"audit\", \"1\")\n}\n\nfunc Seed() *store.Store {\n\tst := store.New()\n\tst.Put(\"seed\", \"0\")\n\treturn st\n}\n",
+);
+
+fn go_methods_project() -> (tempfile::TempDir, tempfile::TempDir, project::Project) {
+    inline_project(&[GO_MOD, GO_STORE, GO_CACHE, GO_SVC])
+}
+
+#[test]
+fn go_typed_parameter_receiver_reaches_its_types_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_methods_project();
+    let store = callers_of(&p, "store/store.go", "Put");
+    assert!(store.contains(&"svc/svc.go:9".to_string()) && store.contains(&"store/store.go:17".to_string()), "{store:?}");
+    assert!(!store.iter().any(|s| s.starts_with("svc/svc.go:10") || s.starts_with("svc/svc.go:11")), "{store:?}");
+    let c = db::open_ro().unwrap();
+    let id: i64 =
+        c.query_row("SELECT id FROM node WHERE path = 'cache/cache.go' AND name = 'Put' AND line = 11", [], |r| r.get(0)).unwrap();
+    let cache = call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
+    assert_eq!(cache, ["svc/svc.go:10"], "{cache:?}");
+}
+
+#[test]
+fn go_constructor_typed_local_reaches_the_returned_types_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_methods_project();
+    assert!(callers_of(&p, "store/store.go", "Put").contains(&"svc/svc.go:21".to_string()));
+}
+
+#[test]
+fn go_composite_literal_local_reaches_a_promoted_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_methods_project();
+    assert!(callers_of(&p, "store/store.go", "Put").contains(&"svc/svc.go:16".to_string()));
+}
+
+#[test]
+fn go_interface_typed_receiver_is_not_a_caller_of_an_implementation() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_methods_project();
+    assert!(!callers_of(&p, "store/store.go", "Put").iter().any(|s| s.starts_with("cache/cache.go:16")));
+    let c = db::open_ro().unwrap();
+    let id: i64 = c.query_row("SELECT id FROM node WHERE path = 'cache/cache.go' AND name = 'Put' AND line = 4", [], |r| r.get(0)).unwrap();
+    let iface = call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
+    assert!(iface.contains(&"cache/cache.go:16".to_string()), "{iface:?}");
+}
+
+const GO_UTIL: (&str, &str) = (
+    "util/util.go",
+    "package util\n\nimport \"strconv\"\n\nfunc Parse(s string) (int, error) {\n\treturn strconv.Atoi(s)\n}\n\ntype Config struct {\n\tRaw string\n}\n\nfunc (c Config) Parse() (int, error) {\n\treturn Parse(c.Raw)\n}\n",
+);
+const GO_CMD: (&str, &str) = (
+    "cmd/cmd.go",
+    "package cmd\n\nimport (\n\t\"example.com/fx/flags\"\n\t\"example.com/fx/util\"\n)\n\ntype Hooks struct {\n\tParse func(string) (int, error)\n}\n\n// Parse runs before the hooks.\nfunc Main(args []string, h Hooks) int {\n\trest := flags.Parse(args)\n\tn, _ := util.Parse(rest[0])\n\tm, _ := h.Parse(\"Parse\")\n\tk, _ := util.Config{Raw: \"7\"}.Parse()\n\treturn n + m + k\n}\n",
+);
+const GO_FLAGS: (&str, &str) = ("flags/flags.go", "package flags\n\nfunc Parse(args []string) []string {\n\treturn args\n}\n");
+
+#[test]
+fn go_package_qualified_call_skips_methods_of_that_package() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[GO_MOD, GO_UTIL, GO_CMD, GO_FLAGS]);
+    let c = db::open_ro().unwrap();
+    let at = |line: i64| -> String {
+        let id: i64 =
+            c.query_row("SELECT id FROM node WHERE path = 'util/util.go' AND name = 'Parse' AND line = ?1", [line], |r| r.get(0)).unwrap();
+        format!("c:{id:x}")
+    };
+    let func = call_sites(&fox_code(&p, &at(5), "callers", 4000));
+    assert!(func.contains(&"cmd/cmd.go:15".to_string()), "{func:?}");
+    let method = call_sites(&fox_code(&p, &at(13), "callers", 4000));
+    assert!(!method.iter().any(|s| s.starts_with("cmd/cmd.go:15")), "{method:?}");
+    let (_h, _r, p) = go_methods_project();
+    let c = db::open_ro().unwrap();
+    let id: i64 =
+        c.query_row("SELECT id FROM node WHERE path = 'cache/cache.go' AND name = 'Put' AND line = 15", [], |r| r.get(0)).unwrap();
+    assert_eq!(call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000)), ["svc/svc.go:11"]);
+}
+
+#[test]
+fn go_call_through_a_func_field_of_a_known_struct_calls_no_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[GO_MOD, GO_UTIL, GO_CMD, GO_FLAGS]);
+    let c = db::open_ro().unwrap();
+    let id: i64 =
+        c.query_row("SELECT id FROM node WHERE path = 'util/util.go' AND name = 'Parse' AND line = 13", [], |r| r.get(0)).unwrap();
+    let method = call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
+    assert!(!method.iter().any(|s| s.starts_with("cmd/cmd.go:16")), "{method:?}");
+}
+
+/// A Go project with the store package and one `svc/x.go`.
+fn go_case(svc: &str) -> (tempfile::TempDir, tempfile::TempDir, project::Project) {
+    inline_project(&[GO_MOD, GO_STORE, GO_CACHE, ("svc/x.go", svc)])
+}
+
+fn store_put_line(p: &project::Project, line: usize) -> Option<String> {
+    callers_of(p, "store/store.go", "Put").into_iter().find(|s| s.starts_with(&format!("svc/x.go:{line}")))
+}
+
+#[test]
+fn go_redeclared_receiver_in_an_inner_block_is_not_certain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_case(
+        "package svc\n\nimport (\n\t\"example.com/fx/cache\"\n\t\"example.com/fx/store\"\n)\n\nfunc F(s *store.Store, ok bool) {\n\tif ok {\n\t\ts := &cache.Cache{}\n\t\ts.Put(\"a\", \"b\")\n\t}\n\ts.Put(\"a\", \"b\")\n}\n",
+    );
+    assert_ne!(store_put_line(&p, 11).as_deref(), Some("svc/x.go:11"));
+    assert_ne!(store_put_line(&p, 13).as_deref(), Some("svc/x.go:13"));
+}
+
+#[test]
+fn go_type_switch_alias_drops_the_declared_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_case(
+        "package svc\n\nimport (\n\t\"example.com/fx/cache\"\n\t\"example.com/fx/store\"\n)\n\nfunc F(s *store.Store, x any) {\n\tswitch s := x.(type) {\n\tcase *cache.Cache:\n\t\ts.Put(\"a\", \"b\")\n\t}\n}\n",
+    );
+    assert_ne!(store_put_line(&p, 11).as_deref(), Some("svc/x.go:11"));
+}
+
+#[test]
+fn go_type_parameter_or_local_type_named_like_the_type_blocks_the_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n"),
+        (
+            "store/use.go",
+            "package store\n\ntype putter interface{ Put(k string) }\n\nfunc G[Store putter](s Store) {\n\ts.Put(\"a\")\n}\n\nfunc H() {\n\ttype Store struct{ putter }\n\tvar s Store\n\ts.Put(\"b\")\n}\n",
+        ),
+    ]);
+    let rows = callers_of(&p, "store/store.go", "Put");
+    for line in [6, 12] {
+        assert!(!rows.contains(&format!("store/use.go:{line}")), "{line}: {rows:?}");
+    }
+}
+
+#[test]
+fn go_field_named_like_an_import_is_not_a_package_call() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        GO_UTIL,
+        (
+            "cmd/cmd.go",
+            "package cmd\n\nimport \"example.com/fx/util\"\n\ntype H struct {\n\tutil util.Config\n}\n\nfunc (h H) Run() {\n\th.util.Parse()\n\t_, _ = util.Parse(\"1\")\n}\n",
+        ),
+    ]);
+    let c = db::open_ro().unwrap();
+    let id: i64 = c.query_row("SELECT id FROM node WHERE path = 'util/util.go' AND name = 'Parse' AND line = 5", [], |r| r.get(0)).unwrap();
+    let func = call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
+    assert!(!func.contains(&"cmd/cmd.go:10".to_string()), "{func:?}");
+    assert!(func.contains(&"cmd/cmd.go:11".to_string()), "{func:?}");
+}
+
+#[test]
+fn go_use_before_the_local_declaration_is_not_typed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        GO_STORE,
+        GO_CACHE,
+        ("svc/vars.go", "package svc\n\nimport \"example.com/fx/cache\"\n\nvar s = &cache.Cache{}\n"),
+        (
+            "svc/x.go",
+            "package svc\n\nimport \"example.com/fx/store\"\n\nfunc F() {\n\ts.Put(\"a\", \"b\")\n\tvar s *store.Store\n\t_ = s\n}\n",
+        ),
+    ]);
+    assert_ne!(store_put_line(&p, 6).as_deref(), Some("svc/x.go:6"));
+}
+
+#[test]
+fn go_dot_import_blocks_the_unqualified_type_proof() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n"),
+        ("other/other.go", "package other\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n"),
+        ("store/use.go", "package store\n\nimport . \"example.com/fx/other\"\n\nfunc F(s *Store) {\n\ts.Put(\"a\")\n}\n"),
+    ]);
+    assert!(!callers_of(&p, "store/store.go", "Put").contains(&"store/use.go:6".to_string()));
+}
+
+#[test]
+fn go_same_directory_test_package_type_of_the_same_name_leaves_a_guess() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n"),
+        (
+            "store/store_test.go",
+            "package store_test\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n\nfunc F(s *Store) {\n\ts.Put(\"a\")\n}\n",
+        ),
+    ]);
+    assert!(!callers_of(&p, "store/store.go", "Put").contains(&"store/store_test.go:8".to_string()));
+}
+
+#[test]
+fn go_build_tagged_duplicate_methods_leave_a_guess() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\ntype Store struct{}\n"),
+        ("store/put_linux.go", "//go:build linux\n\npackage store\n\nfunc (s *Store) Put(k string) {}\n"),
+        ("store/put_other.go", "//go:build !linux\n\npackage store\n\nfunc (s *Store) Put(k string) {}\n"),
+        ("svc/x.go", "package svc\n\nimport \"example.com/fx/store\"\n\nfunc F(s *store.Store) {\n\ts.Put(\"a\")\n}\n"),
+    ]);
+    let rows = callers_of(&p, "store/put_linux.go", "Put");
+    assert!(!rows.contains(&"svc/x.go:6".to_string()), "{rows:?}");
+}
+
+#[test]
+fn go_several_or_external_embeds_do_not_prove_promotion() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n\ntype Log struct{}\n"),
+        (
+            "svc/x.go",
+            "package svc\n\nimport (\n\t\"bytes\"\n\t\"example.com/fx/store\"\n)\n\ntype Two struct {\n\t*store.Store\n\tstore.Log\n}\n\ntype Ext struct {\n\tbytes.Buffer\n}\n\nfunc F(t Two, e Ext) {\n\tt.Put(\"a\")\n\te.Put(\"b\")\n}\n",
+        ),
+    ]);
+    let rows = callers_of(&p, "store/store.go", "Put");
+    assert!(!rows.contains(&"svc/x.go:18".to_string()) && !rows.contains(&"svc/x.go:19".to_string()), "{rows:?}");
+}
+
+#[test]
+fn go_struct_field_named_like_the_method_hides_the_promoted_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        (
+            "store/store.go",
+            "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n\ntype Wrap struct {\n\t*Store\n\tPut func(k string)\n}\n\nfunc F(w Wrap) {\n\tw.Put(\"a\")\n}\n",
+        ),
+    ]);
+    assert!(!callers_of(&p, "store/store.go", "Put").iter().any(|s| s.starts_with("store/store.go:13")));
+}
+
+const TS_USER: (&str, &str) = (
+    "src/user-service.ts",
+    "export class UserService {\n  private seen: string[] = [];\n\n  load(id: string): string {\n    this.seen.push(id);\n    return id;\n  }\n\n  reload(id: string): string {\n    return this.load(id);\n  }\n}\n",
+);
+const TS_ORDER: (&str, &str) = (
+    "src/order-service.ts",
+    "export interface Loader {\n  load(id: string): string;\n}\n\nexport class OrderService implements Loader {\n  load(id: string): string {\n    return `order:${id}`;\n  }\n}\n\nexport function load(path: string): string {\n  return path;\n}\n",
+);
+const TS_APP: (&str, &str) = (
+    "src/app.ts",
+    "import { Loader, OrderService, load } from \"./order-service\";\nimport { UserService } from \"./user-service\";\n\nexport function start(users: UserService, loader: Loader): string[] {\n  const orders = new OrderService();\n  const a = users.load(\"u1\");\n  const b = orders.load(\"o1\");\n  const c = loader.load(\"x\");\n  const d = load(\"/cfg\");\n  const e = new UserService().load(\"u2\");\n  return [a, b, c, d, e];\n}\n\nexport class Admin {\n  constructor(private readonly svc: UserService) {}\n\n  promote(id: string): string {\n    return this.svc.load(id);\n  }\n}\n",
+);
+
+fn user_load(p: &project::Project) -> Vec<String> {
+    callers_of(p, "src/user-service.ts", "load")
+}
+
+#[test]
+fn ts_typed_parameter_receiver_is_a_guessed_caller_of_the_class_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[TS_USER, TS_ORDER, TS_APP]);
+    let rows = user_load(&p);
+    assert!(rows.contains(&"src/app.ts:6 guess".to_string()), "{rows:?}");
+    assert!(!rows.iter().any(|s| s.starts_with("src/app.ts:7") || s.starts_with("src/app.ts:8")), "{rows:?}");
+}
+
+#[test]
+fn ts_new_expression_receiver_reaches_the_imported_class_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[TS_USER, TS_ORDER, TS_APP]);
+    assert!(user_load(&p).contains(&"src/app.ts:10 guess".to_string()));
+}
+
+#[test]
+fn ts_parameter_property_through_this_reaches_the_class_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[TS_USER, TS_ORDER, TS_APP]);
+    assert!(user_load(&p).contains(&"src/app.ts:18 guess".to_string()));
+}
+
+#[test]
+fn ts_receiver_typed_by_an_external_import_reaches_no_project_method() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        TS_USER,
+        ("src/x.ts", "import { UserService } from \"some-lib\";\n\nexport function f(u: UserService) {\n  return u.load(\"a\");\n}\n"),
+    ]);
+    assert!(!user_load(&p).iter().any(|s| s.starts_with("src/x.ts")));
+}
+
+#[test]
+fn ts_type_parameter_named_like_a_class_gives_no_typed_row() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, _p) = inline_project(&[
+        TS_USER,
+        TS_ORDER,
+        (
+            "src/x.ts",
+            "import { UserService } from \"./user-service\";\nimport { OrderService } from \"./order-service\";\n\nexport function f<UserService extends OrderService>(u: UserService) {\n  return u.load(\"a\");\n}\n",
+        ),
+    ]);
+    let c = db::open_ro().unwrap();
+    let rtype: Option<String> =
+        c.query_row("SELECT rtype FROM ts_ref WHERE path = 'src/x.ts' AND name = 'load'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rtype, None);
+}
+
+#[test]
+fn ts_this_inside_a_function_expression_is_not_the_class() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, _p) = inline_project(&[
+        TS_USER,
+        (
+            "src/x.ts",
+            "import { UserService } from \"./user-service\";\n\nexport class A {\n  constructor(private svc: UserService) {}\n\n  run() {\n    return [1].map(function () {\n      return this.svc.load(\"a\");\n    });\n  }\n}\n",
+        ),
+    ]);
+    let c = db::open_ro().unwrap();
+    let rtype: Option<String> =
+        c.query_row("SELECT rtype FROM ts_ref WHERE path = 'src/x.ts' AND name = 'load'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rtype, None);
+}
+
+#[test]
+fn ts_local_redeclared_with_another_type_gives_no_typed_row() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, _p) = inline_project(&[
+        TS_USER,
+        TS_ORDER,
+        (
+            "src/x.ts",
+            "import { UserService } from \"./user-service\";\nimport { OrderService } from \"./order-service\";\n\nexport function f(ok: boolean) {\n  if (ok) {\n    var s = new UserService();\n  } else {\n    var s = new OrderService();\n  }\n  return s.load(\"a\");\n}\n",
+        ),
+    ]);
+    let c = db::open_ro().unwrap();
+    let rtype: Option<String> =
+        c.query_row("SELECT rtype FROM ts_ref WHERE path = 'src/x.ts' AND name = 'load'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rtype, None);
+}
+
+#[test]
+fn go_typed_row_needs_the_module_path_to_prove_its_import() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let store = ("store/store.go", "package store\n\ntype Store struct{}\n\nfunc (s *Store) Put(k string) {}\n");
+    let svc = |imp: &str| format!("package svc\n\nimport \"{imp}\"\n\nfunc F(s *store.Store) {{\n\ts.Put(\"a\")\n}}\n");
+    let proven = svc("example.com/fx/store");
+    let (_h, _r, p) = inline_project(&[GO_MOD, store, ("svc/x.go", &proven)]);
+    assert_eq!(callers_of(&p, "store/store.go", "Put"), ["svc/x.go:6"]);
+    let (_h, _r, p) = inline_project(&[store, ("svc/x.go", &proven)]);
+    assert_eq!(callers_of(&p, "store/store.go", "Put"), ["svc/x.go:6 guess"]);
+    let external = svc("github.com/other/store");
+    let (_h, _r, p) = inline_project(&[GO_MOD, store, ("svc/x.go", &external)]);
+    assert!(callers_of(&p, "store/store.go", "Put").iter().all(|s| s.ends_with(" guess")));
+}

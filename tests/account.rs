@@ -521,9 +521,12 @@ fn go_locals_of_another_type_are_not_certain() {
     let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
     assert!(row("Server.run c:").starts_with("  :8 ") && !row("Server.run c:").contains("guess"), "{out}");
     for other in ["h2 c:", "h3 c:"] {
-        assert!(row(other).is_empty() || row(other).contains("guess"), "{other}: {out}");
+        assert!(row(other).is_empty(), "{other}: {out}");
     }
-    assert!(!ends_complete(&out), "{out}");
+    // The receivers' declared type proves those calls reach `Other.plan`.
+    assert!(ends_complete(&out), "{out}");
+    let out = fox_code(&p, "Other.plan", "callers", 2000);
+    assert!(out.contains(":13 h2 c:") && out.contains(":17 h3 c:") && !out.contains("guess"), "{out}");
 }
 
 /// Swift calls reach Objective-C methods: one family for accounting and resolution.

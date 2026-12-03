@@ -303,7 +303,7 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
 }
 
 // Bump the cache version when a change can alter the historical resolver's output.
-const HEAD_INDEX_VERSION: &str = concat!("1:", env!("CARGO_PKG_VERSION"));
+const HEAD_INDEX_VERSION: &str = concat!("2:", env!("CARGO_PKG_VERSION"));
 
 fn head_cache_key(head: &str, tree: &Path, files: &[crate::inventory::Entry]) -> std::io::Result<String> {
     let mut hash = Sha256::new();
@@ -531,7 +531,7 @@ fn collect_sites(
     }
     let list = targets.keys().map(i64::to_string).collect::<Vec<_>>().join(",");
     let mut q = c.prepare(&format!(
-        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via
+        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via, r.rtype
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
          WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst IN ({list}) ORDER BY r.path, r.line"
@@ -553,11 +553,12 @@ fn collect_sites(
             r.get::<_, i64>(8)?,
             r.get::<_, String>(9)?,
             r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via) = row?;
-        let amb = proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
+        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype) = row?;
+        let amb = proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb);
         let target = targets[&dst];
         if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
             continue;

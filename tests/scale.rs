@@ -33,11 +33,16 @@ fn index(c: &mut Connection, root: &Path) -> (project::Project, tsindex::Stats) 
     (project::find(c, &project::locate(root)).unwrap().unwrap(), st)
 }
 
-/// A small Go module: same-name methods in one package, unique helpers, and leaf files.
+/// A small Go module: same-name methods in one package, a receiver of unknown type, unique
+/// helpers, and leaf files.
 fn go_repo(root: &Path) {
     write(root, "pkg/a/x.go", "package a\n\ntype T struct{}\n\nfunc (t *T) Errorf() {}\n\nfunc Helper() {}\n");
     write(root, "pkg/a/y.go", "package a\n\ntype U struct{}\n\nfunc (u *U) Errorf() {}\n");
-    write(root, "pkg/a/z.go", "package a\n\nfunc Use(t *T) {\n\tt.Errorf()\n\tHelper()\n}\n");
+    write(
+        root,
+        "pkg/a/z.go",
+        "package a\n\nfunc Use(t I) {\n\tt.Errorf()\n\tHelper()\n}\n\n// An alias the index does not follow: the receiver type is unknown.\ntype I = *T\n",
+    );
     for i in 0..12 {
         write(
             root,

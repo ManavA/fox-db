@@ -758,3 +758,16 @@ fn stop_hook_does_not_block_on_guessed_callers() {
     let on = config::parse("[hooks]\nstop_check = true\n");
     assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }
+
+const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\ntype AuditStore struct {\n\t*Store\n}\n";
+const GO_SVC: &str = "package svc\n\nimport \"example.com/fx/store\"\n\nfunc Audit() {\n\ta := store.AuditStore{Store: store.New()}\n\ta.Put(\"audit\", \"1\")\n}\n";
+
+#[test]
+fn go_promoted_method_caller_blocks_the_check() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("store/store.go", GO_STORE), ("svc/svc.go", GO_SVC)]);
+    edit(repo.path(), "store/store.go", "Put(key string, val string) {", "Put(key string, val string, ttl int) {");
+    let (code, text) = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("svc/svc.go:7 "), "{text}");
+}

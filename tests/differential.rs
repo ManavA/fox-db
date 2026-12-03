@@ -664,3 +664,59 @@ fn seeded_repository_edits_match_a_full_index() {
         set_home(inc_home.path());
     }
 }
+
+/// Go: calls through typed receivers follow edits of the type's embeds, a constructor's
+/// result, a second method, a second type of the embedded name, the type's removal and an
+/// import alias.
+#[test]
+fn go_typed_receiver_edits_match_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let types = "package store\n\ntype Store struct{}\n\ntype Log struct{}\n\ntype Audit struct {\n\t*Store\n}\n\nfunc New() *Store { return nil }\n";
+    let put = "package store\n\nfunc (s *Store) Put(k string) {}\n";
+    let svc = "package svc\n\nimport \"example.com/fx/store\"\n\nfunc F(s *store.Store) {\n\ts.Put(\"a\")\n\ta := store.Audit{}\n\ta.Put(\"b\")\n\tst := store.New()\n\tst.Put(\"c\")\n}\n";
+    let embeds_log = types.replace("\t*Store\n", "\t*Log\n");
+    let new_log = types.replace("func New() *Store", "func New() *Log");
+    let no_store = types.replace("type Store struct{}\n", "");
+    let aliased = svc.replace("import \"", "import st0 \"").replace("store.", "st0.");
+    check(
+        &[("go.mod", "module example.com/fx\n"), ("store/types.go", types), ("store/put.go", put), ("svc/svc.go", svc)],
+        &[
+            ("the embed changes", &[("store/types.go", Some(embeds_log.as_str()))]),
+            ("the constructor's result changes", &[("store/types.go", Some(new_log.as_str()))]),
+            (
+                "a second Put appears",
+                &[("store/types.go", Some(types)), ("store/log.go", Some("package store\n\nfunc (l *Log) Put(k string) {}\n"))],
+            ),
+            ("a second Store type appears", &[("store/dup_test.go", Some("package store_test\n\ntype Store struct{}\n"))]),
+            ("the type goes away", &[("store/dup_test.go", None), ("store/types.go", Some(no_store.as_str()))]),
+            ("the import gets an alias", &[("store/types.go", Some(types)), ("svc/svc.go", Some(aliased.as_str()))]),
+        ],
+    );
+}
+
+/// TypeScript: calls through typed receivers follow a class rename, an import source change
+/// and an added overload.
+#[test]
+fn ts_typed_receiver_edits_match_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let user = "export class UserService {\n  load(id: string): string {\n    return id;\n  }\n}\n";
+    let app = "import { UserService } from \"./user\";\n\nexport function f(u: UserService) {\n  return u.load(\"a\") + new UserService().load(\"b\");\n}\n";
+    let renamed = user.replace("UserService", "Users");
+    let other = app.replace("./user", "./other");
+    check(
+        &[("src/user.ts", user), ("src/other.ts", user), ("src/app.ts", app)],
+        &[
+            ("the class is renamed", &[("src/user.ts", Some(renamed.as_str()))]),
+            ("the import source changes", &[("src/user.ts", Some(user)), ("src/app.ts", Some(other.as_str()))]),
+            (
+                "an overload is added",
+                &[(
+                    "src/other.ts",
+                    Some(
+                        "export class UserService {\n  load(id: string): string;\n  load(id: number): string;\n  load(id: any): string {\n    return String(id);\n  }\n}\n",
+                    ),
+                )],
+            ),
+        ],
+    );
+}
