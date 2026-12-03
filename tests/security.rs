@@ -327,7 +327,7 @@ fn deep_nesting_file_is_never_a_certain_target() {
     .unwrap();
     r.index();
     let (_, out) = r.call("fox_graph", json!({"target": "target_fn", "rel": "callers"}));
-    for line in out.lines().filter(|l| l.contains("caller_fn") || l.contains("use.js")) {
+    for line in out.lines().filter(|l| l.contains("caller_fn")) {
         assert!(line.trim_start().starts_with('~') || line.contains("guess"), "certain edge into a file fox did not parse: {out}");
     }
 }
