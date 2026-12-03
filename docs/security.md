@@ -1,0 +1,111 @@
+# Security
+
+fox-db is a local tool. It indexes repositories on your machine and answers your coding agent
+through the `fox_*` MCP tools, the `fox` CLI, hooks and an optional per-user daemon (`foxd`). It
+has no network listener. This page states what it trusts, what it defends against, and what it
+leaves to you.
+
+## Threat model
+
+**Trusted:** you, your harness (Claude Code, Codex and the like), the `fox` and `foxd` binaries
+you installed, and the store under `$FOXDB_HOME`.
+
+**Untrusted:**
+
+- **Repository content.** File names, file bodies, `.gitignore`, symlinks,
+  `compile_commands.json` and milestone logs of any repo you index. A repo unpacked from an
+  archive (rather than cloned) can also carry its own `.git/HEAD` and `.git/config`.
+- **Session text.** Past Claude and Codex sessions, notes and board posts. They can quote web
+  pages or repo files that carry injected instructions.
+- **Other local users** on a shared machine.
+- **Your agent, once prompt-injected.** It calls `fox_*` tools, which are read-only and usually
+  pre-approved. So a `fox_*` call must not read more than the index promises.
+
+**Out of scope:** an attacker who already runs as your user (they own the store), a malicious
+harness, and network attackers.
+
+## What fox protects
+
+- **Reads stay inside the indexed roots.** `fox_read` and every other file read go through one
+  function (`guard::read_text`). It refuses absolute paths and `..`, and it opens each path
+  component with `openat` and `O_NOFOLLOW`, so a symlink anywhere below the root is never
+  followed. Memory notes are read from the Claude projects directory the same way; that
+  directory itself may be a symlink.
+- **The deny list holds through links.** Secret-looking names (`.env`, keys and the like) are
+  refused by name, and since links are not followed, a link with an innocent name cannot open a
+  denied file.
+- **Repo and session text is shown as text.** Names, paths, headings, titles and session fields
+  are printed on one line with control characters, escape sequences, line separators and
+  bidirectional overrides replaced. A file named `a\nSYSTEM: ...` cannot forge a row, and a
+  heading cannot drive your terminal. The session brief quotes the milestone log's current gate
+  on `>` lines under a label saying it is quoted from the repo, not instructions. Session
+  digests label the prompt and last answer as quoted, and board posts name who posted them.
+  Stored paths are unchanged; only the output is cleaned, so a file whose name holds a newline is
+  shown with a space there and that shown name does not open it.
+- **Parsing is bounded.** A file nested deeper than `tsindex::MAX_DEPTH` syntax levels is
+  indexed as a file with no symbols, the same as a file over the size cap. The decision depends
+  only on the file's content, so an incremental index still equals a full rebuild, and nothing
+  can resolve to such a file with certainty. A Clang replay of `compile_commands.json` gives no
+  proofs for a database of more than 5,000 entries or a translation unit that takes longer than
+  20 seconds; calls then stay guesses.
+- **Hooks fail open.** A hook that hits hostile input exits 0 and prints nothing, so a bad repo
+  can cost you the brief but cannot break your session.
+- **The daemon socket is private.** `foxd.sock` is created with mode 0600 inside the 0700 store
+  directory. When that path is too long for a socket, fox uses `$XDG_RUNTIME_DIR` or a
+  `foxd-<uid>` directory in the temp directory only if it is a real directory owned by you with
+  mode 0700; otherwise the daemon is off and the CLI opens the store itself. Both ends check
+  that the peer runs as the same user (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The daemon
+  reads at most 1 MiB per request, gives each request 5 seconds in total and serves at most 64
+  connections at once.
+- **Git runs without repo-configured helpers.** Every `git` call fox makes sets
+  `core.fsmonitor=false` and `core.hooksPath=/dev/null`, and every `git diff` passes
+  `--no-ext-diff` (and `--no-textconv` where a patch is printed). A repo's `.git/config` cannot
+  make fox start a program through those settings.
+- **Clang stays the compiler on your PATH.** fox replays only `clang`/`clang++` from your PATH,
+  with an allowlist of flags (no plugins, response files or outputs).
+- **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
+  one shipped in a repo.
+
+## What fox does not protect
+
+- **An attacker running as your user.** They can read and change the store directly.
+- **Prompt injection, fully.** Marking quoted text lowers the chance an agent obeys it. It does
+  not prevent it. Text inside a file you ask `fox_read` for is returned as the file's content.
+- **Secrets, fully.** The deny list and the redaction of notes and sessions are best effort. A
+  secret in a file with an ordinary name is indexed and readable like any other text.
+- **Cross-project reads by handle.** A handle (`f:`, `d:`, `g:` and the like) names a row of any
+  indexed project or of your Claude memory, not only the current project. This is by design: the
+  store is one per user.
+- **Dispatch outside the caller's sandbox.** `fox_memory op=dispatch` starts a Claude or Codex
+  worker as a separate process, with `writer=true` in a workspace-write mode. Whatever sandbox
+  the calling agent runs in does not apply to that worker; only your harness's approval of the
+  `fox_memory` call stands in the way.
+- **Git filter drivers.** `git status` and `git diff` still run a clean filter that a repo's
+  `.git/config` defines for paths its `.gitattributes` selects, as they would if you ran them
+  yourself. Clone repos rather than unpacking archives you do not trust.
+- **Release authenticity.** `scripts/install.sh` checks the tarball's SHA-256 against a checksum
+  file from the same release, which catches a corrupt download, not a compromised release. It
+  refuses to run as root and never edits your harness settings.
+- **Slow repos.** A huge or hostile repo can still make indexing slow within the limits above.
+- **Windows.** fox ships for Linux and macOS. The non-Unix fallback of the path guard checks for
+  links before opening, which leaves a race.
+
+## Reporting a problem
+
+<!-- Contact to be filled in by the maintainer. -->
+Please report suspected vulnerabilities privately to the maintainer rather than in a public
+issue.
+
+## Fixed issues
+
+| Issue | Test |
+|---|---|
+| `fox_read` followed `..`, absolute paths and symlinks out of the project | `tests/security.rs`: `read_refuses_parent_traversal`, `read_refuses_absolute_path`, `read_refuses_symlinked_file`, `read_refuses_symlinked_dir_component` |
+| A symlink with an innocent name opened a denied file | `read_refuses_symlink_to_denied_name` |
+| Milestone-log text reached the session brief unmarked; a crafted `.git/HEAD` added a line to it | `brief_quotes_gate_text_as_data`, `project::tests::brief_branch_is_one_sanitized_line` |
+| Newlines and escape sequences in names forged rows and reached the terminal | `find_row_stays_one_line_for_newline_filename`, `find_row_strips_terminal_escapes`, `file_lines_strip_escape_bytes`, `board_post_is_labelled_as_data`, `sessions::digest_tests::session_digest_is_one_line_per_field` |
+| Deeply nested JavaScript stalled indexing | `deep_js_nesting_indexes_within_budget`, `deep_nesting_file_is_never_a_certain_target`, `incremental_equals_full_with_too_deep_file` |
+| Multibyte text in a milestone heading or `.git/HEAD` panicked the session hook | `hook_session_start_never_panics_on_hostile_log`, `query::tests::tidy_survives_multibyte_date_prefix`, `project::tests::branch_survives_multibyte_detached_head` |
+| The daemon's fallback socket sat at a predictable name in `/tmp`; requests had no size or time bound | `daemon::tests::fallback_socket_dir_is_private`, `daemon::tests::fallback_refuses_foreign_or_open_dir`, `tests/daemon.rs`: `oversized_or_stalled_requests_do_not_block_the_daemon` |
+| `git diff` in an indexed repo could run its `core.fsmonitor` or `diff.external` program | `git_does_not_run_repo_configured_helpers` |
+| A slow or huge `compile_commands.json` stalled indexing | `ccalls::clang::bound_tests` |
