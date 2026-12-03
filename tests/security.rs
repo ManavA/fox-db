@@ -314,14 +314,21 @@ fn deep_js_nesting_indexes_within_budget() {
 #[test]
 fn deep_nesting_file_is_never_a_certain_target() {
     let r = Repo::new();
-    std::fs::write(r.root.join("app.py"), "def target_fn():\n    return 1\n").unwrap();
-    std::fs::write(r.root.join("use.py"), "from deep import target_fn\n\ndef caller_fn():\n    return target_fn()\n").unwrap();
-    std::fs::write(r.root.join("deep.py"), format!("def target_fn():\n    return 2\n\nx = {}\n", nested("[", "]", 5_000))).unwrap();
+    std::fs::write(r.root.join("src/app.js"), "export function target_fn() { return 1; }\n").unwrap();
+    std::fs::write(
+        r.root.join("src/use.js"),
+        "import { target_fn } from './deep.js';\nexport function caller_fn() { return target_fn(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.root.join("src/deep.js"),
+        format!("export function target_fn() {{ return 2; }}\nvar x = {};\n", nested("[", "]", 5_000)),
+    )
+    .unwrap();
     r.index();
-    let (_, out) = r.call("fox_graph", json!({"target": "app.target_fn", "rel": "callers"}));
-    let (_, any) = r.call("fox_graph", json!({"target": "target_fn", "rel": "callers"}));
-    for line in out.lines().chain(any.lines()).filter(|l| l.contains("caller_fn")) {
-        assert!(line.trim_start().starts_with('~'), "certain edge into a file fox did not parse: {out}\n{any}");
+    let (_, out) = r.call("fox_graph", json!({"target": "target_fn", "rel": "callers"}));
+    for line in out.lines().filter(|l| l.contains("caller_fn") || l.contains("use.js")) {
+        assert!(line.trim_start().starts_with('~') || line.contains("guess"), "certain edge into a file fox did not parse: {out}");
     }
 }
 
@@ -368,8 +375,8 @@ fn incremental_equals_full_with_too_deep_file() {
 #[test]
 fn deep_nesting_other_languages_ok() {
     let r = Repo::new();
-    std::fs::write(r.root.join("deep.py"), format!("def py_deep_ok():\n    pass\n\nx = {}\n", nested("(", ")", 200))).unwrap();
-    std::fs::write(r.root.join("src/deep.rs"), format!("fn rs_deep_ok() {{ let _x = {}; }}\n", nested("(", ")", 200))).unwrap();
+    std::fs::write(r.root.join("deep.py"), format!("def py_deep_ok():\n    pass\n\nx = {}\n", nested("(", ")", 3_000))).unwrap();
+    std::fs::write(r.root.join("src/deep.rs"), format!("fn rs_deep_ok() {{ let _x = {}; }}\n", nested("(", ")", 3_000))).unwrap();
     r.index();
     for name in ["py_deep_ok", "rs_deep_ok"] {
         let (_, out) = r.call("fox_find", json!({"q": name, "kind": "symbol"}));

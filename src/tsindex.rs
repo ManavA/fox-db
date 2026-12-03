@@ -22,10 +22,11 @@ use tree_sitter::{Parser, QueryCursor};
 pub(crate) mod python_calls;
 
 pub const MAX_FILE: u64 = 2 << 20;
-/// Deepest syntax nesting parsed for symbols. Several passes look up a node's parent, which costs
-/// its depth, so a deeply nested file (a hostile `[[[[...]]]]`) would take time quadratic in its
-/// size. A deeper file is indexed as a file with no symbols and no `ts_file` row, like an
-/// oversized one: nothing can resolve to it with certainty.
+/// Deepest JavaScript or TypeScript syntax nesting parsed for symbols. The JS passes look up a
+/// node's parent, which costs its depth, so a deeply nested file (a hostile `[[[[...]]]]`) would
+/// take time quadratic in its size. A deeper file is indexed as a file with no symbols and no
+/// `ts_file` row, like an oversized one: nothing can resolve to it with certainty. Other
+/// languages index deep nesting in linear time and have no cap.
 pub const MAX_DEPTH: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1425,7 +1426,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         return out;
     }
     let Some(tree) = parser.parse(src, None) else { return out };
-    if deeper_than(tree.root_node(), MAX_DEPTH) {
+    if l.family == "js" && deeper_than(tree.root_node(), MAX_DEPTH) {
         out.too_deep = true;
         return out;
     }

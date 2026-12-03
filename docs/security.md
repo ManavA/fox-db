@@ -42,8 +42,9 @@ harness, and network attackers.
   digests label the prompt and last answer as quoted, and board posts name who posted them.
   Stored paths are unchanged; only the output is cleaned, so a file whose name holds a newline is
   shown with a space there and that shown name does not open it.
-- **Parsing is bounded.** A file nested deeper than `tsindex::MAX_DEPTH` syntax levels is
-  indexed as a file with no symbols, the same as a file over the size cap. The decision depends
+- **Parsing is bounded.** A JavaScript or TypeScript file nested deeper than
+  `tsindex::MAX_DEPTH` syntax levels is indexed as a file with no symbols, the same as a file
+  over the size cap. Other languages index deep nesting in linear time. The decision depends
   only on the file's content, so an incremental index still equals a full rebuild, and nothing
   can resolve to such a file with certainty. A Clang replay of `compile_commands.json` gives no
   proofs for a database of more than 5,000 entries or a translation unit that takes longer than
