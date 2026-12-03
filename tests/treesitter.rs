@@ -4155,3 +4155,34 @@ fn c_weak_import_is_not_a_certain_call() {
     let out = fox_code(&p, "target", "callers", 4000);
     assert_eq!(certain_calls(&out), 0, "{out}");
 }
+
+#[test]
+fn python_calls_from_function_bodies_to_later_definitions_are_certain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let forward = "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\nif __name__ == \"__main__\":\n    caller()\n";
+    let (_h, _r, p) = inline_project(&[("app.py", forward)]);
+    sure(&fox_code(&p, "target", "callers", 4000), "caller");
+
+    let unproven = [
+        "target()\n\n\ndef target():\n    return 1\n",
+        "class Box:\n    value = target()\n\n\ndef target():\n    return 1\n",
+        "def caller(value=target()):\n    return value\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ntarget = len\n",
+        "def caller():\n    return target()\n\n\ndef target():\n    return 1\n\n\ndef target():\n    return 2\n",
+        "def caller():\n    return target()\n\n\nglobals()['target'] = len\n\n\ndef target():\n    return 1\n",
+        "def caller():\n    return open()\n\n\ndef open():\n    return 1\n",
+        "def caller():\n    return _()\n\n\ndef _():\n    return 1\n",
+    ];
+    for source in unproven {
+        let (_h, _r, p) = inline_project(&[("app.py", source)]);
+        let name = if source.contains("def open") {
+            "open"
+        } else if source.contains("def _") {
+            "_"
+        } else {
+            "target"
+        };
+        let out = fox_code(&p, &c_sym_kind(&p, "app.py", name, "function"), "callers", 4000);
+        assert_eq!(certain_calls(&out), 0, "{source}\n{out}");
+    }
+}

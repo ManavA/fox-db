@@ -89,6 +89,19 @@ pub(super) fn runtime_module(name: &str) -> bool {
     MODULES.split_whitespace().any(|module| module == name)
 }
 
+// Before a module-level def runs, a lookup of its name falls through to builtins. Capitalized
+// and underscore names cover the exception classes, constants and names gettext installs.
+fn builtin_fallback(name: &str) -> bool {
+    const BUILTINS: &str = "abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr
+        classmethod compile complex copyright credits delattr dict dir divmod display enumerate eval exec
+        exit filter float format frozenset get_ipython getattr gettext globals hasattr hash help hex id
+        input int isinstance issubclass iter len license list locals map max memoryview min next ngettext
+        npgettext object oct open ord pgettext pow print property quit range repr reversed round set
+        setattr slice sorted staticmethod str sum super tuple type vars zip";
+    name.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()) || BUILTINS.split_whitespace().any(|builtin| builtin == name)
+}
+
+#[derive(Clone, Copy)]
 enum Binding<'a> {
     Def,
     Import(&'a str),
@@ -281,7 +294,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                     let written = if name == "__class__" { UNKNOWN_WRITE } else { name };
                     writes.insert(written.to_string());
                 }
-            } else if let Some(&(binding, end, _)) = bindings.get(name)
+            } else if let Some(&(binding, end, kind)) = bindings.get(name)
                 && node.start_byte() != binding
                 && !(parent.kind() == "dotted_name"
                     && ancestors
@@ -293,6 +306,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 if bare_call(node, parent) {
                     let mut class_namespace = false;
                     let mut recursive = false;
+                    let mut deferred = false;
                     for scope in ancestors.windows(2).rev() {
                         let [owner, inside] = scope else { continue };
                         if owner.kind() == "class_definition" {
@@ -302,10 +316,13 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                         if owner.kind() == "function_definition" && field(*owner, "body", *inside) {
                             recursive =
                                 owner.end_byte() == end && owner.child_by_field_name("name").is_some_and(|n| n.start_byte() == binding);
+                            deferred = true;
                             break;
                         }
                     }
-                    if !class_namespace && (node.start_byte() >= end || recursive) {
+                    // A body that runs before a later def either raises NameError or reaches a builtin.
+                    let forward = deferred && matches!(kind, Binding::Def) && !builtin_fallback(name);
+                    if !class_namespace && (node.start_byte() >= end || recursive || forward) {
                         calls.insert(node.start_byte(), scope);
                     }
                 } else {
