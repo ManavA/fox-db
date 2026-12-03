@@ -4156,6 +4156,7 @@ fn c_unlisted_file_keeps_proofs_unless_it_could_bind_the_call() {
     let extra = p.root.join("extra.c");
     for (source, kept) in [
         ("int unrelated_helper(void) { return 1; }\n", true),
+        ("int count_targets(void) { return 1; }\n", true),
         ("int target(void) { return 2; }\n", false),
         ("int helper(void) __asm__(\"tar\" \"get\");\nint helper(void) { return 2; }\n", false),
         ("#include \"lib.h\"\nint unrelated_helper(void) { return 1; }\n", false),
@@ -4169,6 +4170,32 @@ fn c_unlisted_file_keeps_proofs_unless_it_could_bind_the_call() {
         let out = fox_code(&p, "target", "callers", 4000);
         assert_eq!(certain_calls(&out), usize::from(kept), "{source}: {out}");
     }
+}
+
+#[test]
+fn c_unlisted_file_defining_an_asm_label_target_downgrades_the_call() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let (_home, _repo, p) = inline_project(&[
+        ("lib.c", "int target(void) __asm__(\"impl\");\nint target(void) { return 0; }\n"),
+        ("main.c", "int target(void) __asm__(\"impl\");\nint main(void) { return target(); }\n"),
+    ]);
+    let mut c = db::open_rw().unwrap();
+    let commands: Vec<_> = ["main.c", "lib.c"]
+        .iter()
+        .map(|file| serde_json::json!({"directory": p.root, "file": file, "arguments": ["clang", "-c", file]}))
+        .collect();
+    std::fs::write(p.root.join("compile_commands.json"), serde_json::to_vec(&commands).unwrap()).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    sure(&fox_code(&p, "target", "callers", 4000), "main");
+
+    std::fs::write(p.root.join("extra.c"), "int impl(void) { return 2; }\n").unwrap();
+    inventory::index_inventory(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let out = fox_code(&p, "target", "callers", 4000);
+    assert_eq!(certain_calls(&out), 0, "{out}");
 }
 
 #[test]

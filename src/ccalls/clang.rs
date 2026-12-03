@@ -91,14 +91,21 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
         unit.walk(&ast, &directory, &mut file, false, false, &mut sources);
         units.push(unit);
     }
-    let mut proofs = combine(units);
     // A unit outside the database can still define a function under a callee's
-    // name. Keep only calls whose name no such unit spells.
-    proofs.retain(|(_, _, name), _| {
+    // source or linker name. Keep only calls whose names no such unit spells.
+    Some(combine(units, |name| {
         let mut words = name.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).filter(|word| !word.is_empty());
-        words.all(|word| !unlisted.iter().any(|source| source.windows(word.len()).any(|bytes| bytes == word.as_bytes())))
-    });
-    Some(proofs)
+        words.any(|word| unlisted.iter().any(|source| spells_identifier(source, word)))
+    }))
+}
+
+fn spells_identifier(source: &[u8], word: &str) -> bool {
+    let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    source.windows(word.len()).enumerate().any(|(at, bytes)| {
+        bytes == word.as_bytes()
+            && !at.checked_sub(1).and_then(|before| source.get(before)).is_some_and(identifier)
+            && !source.get(at + word.len()).is_some_and(identifier)
+    })
 }
 
 /// The bytes of a unit whose preprocessing cannot form or rename identifiers.
@@ -411,7 +418,7 @@ fn token_matches(sources: &mut Sources<'_>, file: &Path, loc: &Value, name: &str
     .unwrap_or(false)
 }
 
-fn combine(units: Vec<Unit>) -> Proofs {
+fn combine(units: Vec<Unit>, unlisted_spells: impl Fn(&str) -> bool) -> Proofs {
     let mut external = HashMap::<(&str, &str), HashSet<(&Location, &str)>>::new();
     let mut uncertain = HashSet::new();
     for unit in &units {
@@ -439,7 +446,7 @@ fn combine(units: Vec<Unit>) -> Proofs {
             let definition = reference.as_deref().and_then(|id| {
                 let decl = unit.declarations.get(id)?;
                 let (original, _) = unit.family(id).last()?;
-                if uncertain.contains(decl.mangled.as_str()) {
+                if uncertain.contains(decl.mangled.as_str()) || unlisted_spells(&decl.name) || unlisted_spells(&decl.mangled) {
                     return None;
                 }
                 if let Some(definitions) = local.get(original) {
