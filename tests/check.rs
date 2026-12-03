@@ -747,6 +747,16 @@ fn text_output_is_unchanged() {
         handle_of("total"),
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    // The docs example in docs/usage.md "Check JSON" is this answer.
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(
+        notes(&v),
+        [
+            "1 guessed caller is neither a proven caller nor a proven non-caller.",
+            "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+            "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it",
+        ]
+    );
 }
 
 #[test]
@@ -959,4 +969,126 @@ fn json_error_prints_no_json_and_exits_1() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(!out.stderr.is_empty());
+}
+
+fn notes(v: &Value) -> Vec<String> {
+    v["coverage"]["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()
+}
+
+fn has_note(v: &Value, part: &str) -> bool {
+    notes(v).iter().any(|n| n.contains(part))
+}
+
+const OVERLOADS: &str = "class A {
+    void f(int a) {}
+    void f(String s) {}
+    void g() {
+        f(1);
+        f(\"x\");
+    }
+}
+";
+
+#[test]
+fn json_deleting_one_overload_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("A.java", OVERLOADS)]);
+    edit(repo.path(), "A.java", "    void f(int a) {}\n", "");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "same name"), "{v}");
+}
+
+#[test]
+fn json_changing_one_overload_to_match_another_is_not_complete() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("A.java", OVERLOADS)]);
+    edit(repo.path(), "A.java", "void f(int a) {}", "void f(String s) {}");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "same name"), "{v}");
+}
+
+#[test]
+fn json_for_a_swift_definition_names_the_index_store_limit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) =
+        setup(&[("App.swift", "func compute(a: Int) -> Int {\n    return a\n}\n\nfunc caller() -> Int {\n    return compute(a: 1)\n}\n")]);
+    edit(repo.path(), "App.swift", "compute(a: Int)", "compute(a: Int, b: Int)");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["changed"][0]["name"], "compute", "{v}");
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "Swift index-store edges are not used"), "{v}");
+}
+
+#[test]
+fn json_dropped_index_rows_make_the_answer_stale() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i64)");
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3 + 0)");
+    let (_, v) = check_json(home.path(), repo.path(), &["--no-fresh"]);
+    assert_eq!((&v["coverage"]["complete"], &v["stale"]), (&json!(false), &json!(true)), "{v}");
+    assert!(has_note(&v, "1 indexed call was left out because its file changed"), "{v}");
+}
+
+#[test]
+fn json_counts_a_secret_like_changed_file_as_skipped() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB), ("authkey_helper.py", "def helper(a):\n    return a\n")]);
+    edit(repo.path(), "authkey_helper.py", "helper(a)", "helper(a, b)");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 changed source file was not compared"), "{v}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_counts_a_non_utf8_source_path_as_skipped_and_ignores_other_files() {
+    use std::os::unix::ffi::OsStrExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "a * 2", "a * 4");
+    fs::write(repo.path().join(std::ffi::OsStr::from_bytes(b"notes-\xff.bin")), "x").unwrap();
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"], json!({"complete": true, "notes": []}), "{v}");
+    fs::write(repo.path().join(std::ffi::OsStr::from_bytes(b"src/\xff.rs")), "pub fn odd(a: i32) {}\n").unwrap();
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 changed source file was not compared"), "{v}");
+}
+
+#[test]
+fn json_names_definitions_without_a_parsed_signature() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "    a * 2\n", "    a * 2 +\n");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["coverage"]["complete"], false, "{v}");
+    assert!(has_note(&v, "1 definition in changed files has no parsed signature"), "{v}");
+}
+
+#[test]
+fn text_rows_for_top_level_and_head_only_callers_are_unchanged() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def compute(arg):\n    return arg\n\ncompute(1)\n")]);
+    edit(repo.path(), "api.py", "compute(arg)", "compute(arg, extra)");
+    let out = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "fox check: 1 of 1 certain callers of the changed definitions are not in the diff\n\
+         changed: compute api.py:1\n  \
+         api.py:4 (top) calls compute\n"
+    );
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "fn compute", "fn renamed");
+    let out = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "fox check: 3 of 3 certain callers of the changed definitions are not in the diff\n\
+         changed: renamed src/lib.rs:1, compute src/lib.rs:1\n  \
+         src/lib.rs:6 first calls compute\n  \
+         src/lib.rs:10 second calls compute\n  \
+         src/lib.rs:14 third calls compute\n"
+    );
 }

@@ -475,7 +475,7 @@ On an error it prints the message to stderr and no JSON. For the edit above:
   "coverage": {
     "complete": false,
     "notes": [
-      "1 guessed callers are neither proven callers nor proven non-callers.",
+      "1 guessed caller is neither a proven caller nor a proven non-caller.",
       "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
       "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it"
     ]
@@ -490,17 +490,20 @@ On an error it prints the message to stderr and no JSON. For the edit above:
 - `untouched` lists every certain call site the diff leaves alone; it is non-empty exactly when
   the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
   has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
-  name; certain rows have no `candidates`.
-- `caller` and `handle` are null for a file-level use. `handle` is also null for a caller of a
-  renamed or deleted definition that only the HEAD index holds. `targets` names the changed
-  definitions the site uses. Paths are stored strings, so any filename survives.
+  name. Certain rows omit the `candidates` key.
+- `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
+  definition that only the HEAD index holds, `caller` is set and `handle` is null. `targets`
+  names the changed definitions the site uses. Paths are stored strings, so any filename
+  survives.
 - `coverage.complete` is true only when no known limit applies and, for each changed
   definition, the `fox code --rel callers` accounting proves every line naming it is accounted
   for and the check read each of its call sites. `notes` give that accounting and each limit
   that applies: guessed callers, renamed or deleted definitions (checked against HEAD, so new
   calls to the old name are not listed), changed files that were not compared, definitions
-  without a parsed signature, changed definitions with no indexed symbol, and Swift
-  definitions (Swift index-store edges are not used).
+  without a parsed signature, changed files with more than one callable of the same name
+  (overloads are matched by name, so a changed or removed overload can go unlisted), changed
+  definitions with no indexed symbol, and Swift definitions (Swift index-store edges are not
+  used).
 - `stale` is true when indexed source used for the answer is out of date, for example
   `--no-fresh` with changed files the index has not seen. A stale answer is never complete.
 

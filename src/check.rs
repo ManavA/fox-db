@@ -72,6 +72,7 @@ struct Evidence {
     files: Vec<String>,
     skipped: usize,
     unsigned: usize,
+    overloaded: usize,
     removed: usize,
     unmatched: usize,
     targets: Vec<(i64, String)>,
@@ -148,7 +149,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_output(Command::new("git").arg("-C").arg(root).args(args))?)?)
 }
 
-/// The changed files, and how many changed paths were left out for not being UTF-8.
+/// The changed files, and how many changed source paths were left out for not being UTF-8.
 fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
     let mut unreadable = 0;
     let names = git_output(Command::new("git").arg("-C").arg(root).args(["diff", "--name-status", "-z", "--no-renames", head, "--"]))?;
@@ -157,7 +158,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
     while let Some(status) = entries.next() {
         let Some(path) = entries.next() else { bail!("missing path in git diff") };
         let Ok(path) = std::str::from_utf8(path) else {
-            unreadable += 1;
+            unreadable += usize::from(crate::lang::for_path(&String::from_utf8_lossy(path)).is_some());
             continue;
         };
         if crate::lang::for_path(path).is_none() {
@@ -198,7 +199,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
             Ok(path) => {
                 files.entry(path.to_string()).or_default();
             }
-            Err(_) => unreadable += 1,
+            Err(_) => unreadable += usize::from(crate::lang::for_path(&String::from_utf8_lossy(path)).is_some()),
         }
     }
     Ok((files, unreadable))
@@ -299,6 +300,9 @@ struct Definitions {
     skipped: Vec<String>,
     /// Callables in changed files with no parsed signature to compare.
     unsigned: usize,
+    /// Changed files with more than one callable of the same qualified name, at HEAD or now:
+    /// matching by name can miss a changed or removed overload.
+    overloaded: usize,
 }
 
 fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDiff>) -> Result<Definitions> {
@@ -342,7 +346,11 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
         };
         let old_defs = signatures(path, &old);
         let new_defs = signatures(path, &current);
-        out.unsigned += old_defs.iter().chain(&new_defs).filter(|def| def.text.is_none()).count();
+        out.unsigned += new_defs.iter().filter(|def| def.text.is_none()).count()
+            + old_defs.iter().filter(|old| old.text.is_none() && !new_defs.iter().any(|new| new.name == old.name)).count();
+        let repeats_a_name =
+            |defs: &[Signature]| defs.iter().enumerate().any(|(i, def)| defs[..i].iter().any(|other| other.name == def.name));
+        out.overloaded += usize::from(repeats_a_name(&old_defs) || repeats_a_name(&new_defs));
         for new in &new_defs {
             if new.text.is_some_and(|header| {
                 !old_defs.iter().any(|old| old.name == new.name && old.text.is_none_or(|old| same_signature(path, old, header)))
@@ -698,6 +706,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         files: files.keys().cloned().collect(),
         skipped: defs.skipped.len() + unreadable,
         unsigned: defs.unsigned,
+        overloaded: defs.overloaded,
         removed: defs.removed.len(),
         ..Evidence::default()
     };
@@ -862,22 +871,53 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
     let e = &r.evidence;
     let mut notes = Vec::new();
     let mut complete = true;
-    let mut stale = false;
-    if e.skipped > 0 {
-        limit(
-            &mut notes,
-            &mut complete,
-            format!(
-                "{} changed source files were not compared (secret-like name, too large to index, unreadable, or a path that is not UTF-8).",
-                e.skipped
-            ),
+    let behind = if e.fresh || r.changed.is_empty() { 0 } else { files_behind_index(c, p, &e.files)? };
+    let mut stale = e.dropped > 0 || behind > 0;
+    let mut count = |n: usize, one: &str, many: &str| {
+        if n > 0 {
+            limit(&mut notes, &mut complete, if n == 1 { format!("1 {one}") } else { format!("{n} {many}") });
+        }
+    };
+    count(
+        e.skipped,
+        "changed source file was not compared (secret-like name, too large to index, unreadable, or a path that is not UTF-8).",
+        "changed source files were not compared (secret-like name, too large to index, unreadable, or a path that is not UTF-8).",
+    );
+    count(
+        e.unsigned,
+        "definition in changed files has no parsed signature and was not compared.",
+        "definitions in changed files have no parsed signature and were not compared.",
+    );
+    count(
+        e.overloaded,
+        "changed file defines more than one callable with the same name; a changed or removed overload can go unlisted.",
+        "changed files define more than one callable with the same name; a changed or removed overload can go unlisted.",
+    );
+    if !r.changed.is_empty() {
+        count(
+            e.removed,
+            "renamed or deleted definition was checked against a HEAD index; calls to its old name added since HEAD are not listed.",
+            "renamed or deleted definitions were checked against a HEAD index; calls to their old names added since HEAD are not listed.",
         );
-    }
-    if e.unsigned > 0 {
-        limit(
-            &mut notes,
-            &mut complete,
-            format!("{} definitions in changed files have no parsed signature and were not compared.", e.unsigned),
+        count(
+            e.unmatched,
+            "changed definition has no indexed symbol, so its callers are not listed.",
+            "changed definitions have no indexed symbol, so their callers are not listed.",
+        );
+        count(
+            r.guesses.len(),
+            "guessed caller is neither a proven caller nor a proven non-caller.",
+            "guessed callers are neither proven callers nor proven non-callers.",
+        );
+        count(
+            e.dropped,
+            "indexed call was left out because its file changed since it was indexed.",
+            "indexed calls were left out because their files changed since they were indexed.",
+        );
+        count(
+            behind,
+            "changed file differs from the index (--no-fresh skipped the refresh).",
+            "changed files differ from the index (--no-fresh skipped the refresh).",
         );
     }
     if r.changed.is_empty() {
@@ -886,41 +926,6 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
     }
     if r.changed.iter().any(|d| d.path.ends_with(".swift")) {
         limit(&mut notes, &mut complete, "fox check reads tree-sitter edges only; Swift index-store edges are not used.".into());
-    }
-    if e.removed > 0 {
-        limit(
-            &mut notes,
-            &mut complete,
-            format!(
-                "{} renamed or deleted definitions were checked against a HEAD index; calls to their old names added since HEAD are not listed.",
-                e.removed
-            ),
-        );
-    }
-    if e.unmatched > 0 {
-        limit(
-            &mut notes,
-            &mut complete,
-            format!("{} changed definitions have no indexed symbol, so their callers are not listed.", e.unmatched),
-        );
-    }
-    if !r.guesses.is_empty() {
-        limit(&mut notes, &mut complete, format!("{} guessed callers are neither proven callers nor proven non-callers.", r.guesses.len()));
-    }
-    if e.dropped > 0 {
-        stale = true;
-        limit(
-            &mut notes,
-            &mut complete,
-            format!("{} indexed calls were left out because their file changed since it was indexed.", e.dropped),
-        );
-    }
-    if !e.fresh {
-        let behind = files_behind_index(c, p, &e.files)?;
-        if behind > 0 {
-            stale = true;
-            limit(&mut notes, &mut complete, format!("{behind} changed files differ from the index (--no-fresh skipped the refresh)."));
-        }
     }
     for (id, name) in &e.targets {
         let mut graph = crate::code_json::Graph::default();
@@ -941,7 +946,12 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
             })
             .count();
         if unread > 0 {
-            limit(&mut notes, &mut complete, format!("{unread} call sites of `{name}` were not read by the check."));
+            let sites = if unread == 1 { "1 call site".to_string() } else { format!("{unread} call sites") };
+            limit(
+                &mut notes,
+                &mut complete,
+                format!("{sites} of `{name}` {} not read by the check.", if unread == 1 { "was" } else { "were" }),
+            );
         }
     }
     r.stale = stale;
