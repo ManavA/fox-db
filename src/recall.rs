@@ -45,6 +45,13 @@ fn symbol_handle(id: i64, meta: Option<&str>) -> String {
 /// `cite` as `handle text` when it resolves in project `pid`: a path (optionally `:line`) to its
 /// file, a bare file name to the one file of that name, a name (`a::b`, `a.b`) to its one symbol.
 fn resolve(c: &Connection, pid: i64, cite: &str) -> Option<String> {
+    // Two readings of one relative path (see `sessions`): a handle only when exactly one is a file.
+    if let Some((a, b)) = cite.split_once('|') {
+        return match (file_at(c, pid, a), file_at(c, pid, b)) {
+            (Some(h), None) | (None, Some(h)) => Some(h),
+            _ => None,
+        };
+    }
     let (path, line) = match cite.rsplit_once(':') {
         Some((p, l)) if l.bytes().all(|b| b.is_ascii_digit()) && !l.is_empty() => (p, Some(l)),
         _ => (cite, None),
@@ -89,6 +96,17 @@ fn resolve(c: &Connection, pid: i64, cite: &str) -> Option<String> {
         [(id, meta)] => Some(format!("{} {cite}", symbol_handle(*id, meta.as_deref()))),
         _ => None,
     }
+}
+
+/// `cite` (`path` or `path:line`) as `handle path[:line]` when the project has that exact file.
+fn file_at(c: &Connection, pid: i64, cite: &str) -> Option<String> {
+    let (path, at) = match cite.rsplit_once(':') {
+        Some((p, l)) if l.bytes().all(|b| b.is_ascii_digit()) && !l.is_empty() => (p, format!(":{l}")),
+        _ => (cite, String::new()),
+    };
+    let mut q = c.prepare_cached("SELECT id FROM node WHERE project_id = ?1 AND kind = 'file' AND path = ?2").ok()?;
+    let id: i64 = q.query_row(rusqlite::params![pid, path], |r| r.get(0)).optional().ok()??;
+    Some(format!("{} {path}{at}", handle("file", id)))
 }
 
 /// The project whose index a hit's citations resolve against: its own, never the global notes.

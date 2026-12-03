@@ -288,41 +288,53 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-/// A session whose cwd is a subdirectory of the repo maps to the repo's project; its paths are
-/// relative to that subdirectory, so they resolve below it, never to the root's file of the
-/// same relative path.
+/// A session whose cwd is a subdirectory of the repo maps to the repo's project. Absolute paths
+/// resolve as written; a relative path may be read from the cwd or from the checkout root, so it
+/// gets a handle only when exactly one of the two readings is a file.
 #[test]
-fn subdirectory_session_paths_resolve_below_the_subdirectory() {
+fn subdirectory_session_paths_resolve_only_when_unambiguous() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let repo = tempfile::tempdir().unwrap();
     write(repo.path(), "src/index.ts", "export const root = 1;\n");
     write(repo.path(), "web/src/index.ts", "export const web = 1;\nexport const header = 2;\n");
+    write(repo.path(), "lib/root.ts", "export const lib = 1;\n");
+    write(repo.path(), "web/src/page.ts", "export const page = 1;\n");
     git(repo.path(), &["init", "-q"]);
     git(repo.path(), &["add", "."]);
     git(repo.path(), &["commit", "-qm", "init"]);
     let (_h, mut c, p) = store(repo.path());
     let top = repo.path().canonicalize().unwrap().to_string_lossy().to_string();
-    let web = format!("Root cause: {top}/web/src/index.ts:2 dropped the header. The fix in src/index.ts:1 failed too.");
-    let root = format!("Root cause: the root {top}/src/index.ts:1 failed with the header too.");
+    let rows = [
+        format!("Root cause: {top}/web/src/index.ts:2 dropped the header."),
+        format!("Root cause: the root {top}/src/index.ts:1 failed with the header too."),
+        "Root cause: the header check in src/index.ts:1 failed.".to_string(),
+        "Root cause: the header helper in lib/root.ts failed.".to_string(),
+        "Root cause: the header page in src/page.ts failed.".to_string(),
+    ];
     let tx = tempfile::tempdir().unwrap();
-    write(tx.path(), "-proj/s-1.jsonl", &transcript(&format!("{top}/web"), &[("user", ASK), ("assistant", &web)]));
-    write(tx.path(), "-proj/s-2.jsonl", &transcript(&format!("{top}/web"), &[("user", ASK), ("assistant", &root)]));
+    for (i, r) in rows.iter().enumerate() {
+        write(tx.path(), &format!("-proj/s-{i}.jsonl"), &transcript(&format!("{top}/web"), &[("user", ASK), ("assistant", r)]));
+    }
     sessions::ingest(&mut c, Some(tx.path()), None).unwrap();
-    let out = recall(&c, &p, "header index failed", 2000);
+    let out = recall(&c, &p, "root cause header", 4000);
     let file = |path: &str| -> String {
         let id: i64 = c.query_row("SELECT id FROM node WHERE kind = 'file' AND path = ?1", [path], |r| r.get(0)).unwrap();
         query::handle("file", id)
     };
-    let ev = cited(&out);
-    assert!(ev.contains(&(file("web/src/index.ts"), "web/src/index.ts:2".into())), "{out}");
-    assert!(ev.contains(&(file("web/src/index.ts"), "web/src/index.ts:1".into())), "a relative path is below the cwd: {out}");
-    assert!(ev.contains(&(file("src/index.ts"), "src/index.ts:1".into())), "{out}");
-    let root_cites = ev.iter().filter(|(h, _)| *h == file("src/index.ts")).count();
-    assert_eq!(root_cites, 1, "only the absolute root path names the root file: {out}");
+    let mut ev = cited(&out);
+    ev.sort();
+    let mut want = vec![
+        (file("web/src/index.ts"), "web/src/index.ts:2".to_string()),
+        (file("src/index.ts"), "src/index.ts:1".to_string()),
+        (file("lib/root.ts"), "lib/root.ts".to_string()),
+        (file("web/src/page.ts"), "web/src/page.ts".to_string()),
+    ];
+    want.sort();
+    assert_eq!(ev, want, "the relative src/index.ts:1 has two readings and no handle: {out}");
 }
 
 /// A Codex rollout that logs a turn both as a legacy message and as an `item_completed` item
-/// counts it once.
+/// counts it once; a prompt repeated in one format is two turns.
 #[test]
 fn codex_turns_logged_twice_count_once() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -335,22 +347,73 @@ fn codex_turns_logged_twice_count_once() {
     let item = |t: &str, text: &str| {
         ev("event_msg", serde_json::json!({"type": "item_completed", "item": {"type": t, "content": [{"type": "text", "text": text}]}}))
     };
+    let legacy = |t: &str, text: &str| ev("event_msg", serde_json::json!({"type": t, "message": text}));
+    let meta = |id: &str| ev("session_meta", serde_json::json!({"id": id, "cwd": cwd}));
     let ask = "Make the cache key stable";
     let say = "We decided to hash the generation into `cache_key` instead of the mtime.";
-    let rollout = [
-        ev("session_meta", serde_json::json!({"id": "x-9", "cwd": cwd})),
-        ev("event_msg", serde_json::json!({"type": "user_message", "message": ask})),
-        item("UserMessage", ask),
-        item("AgentMessage", say),
-        ev("event_msg", serde_json::json!({"type": "agent_message", "message": say})),
-    ]
-    .join("\n");
+    let both =
+        [meta("x-9"), legacy("user_message", ask), item("UserMessage", ask), item("AgentMessage", say), legacy("agent_message", say)];
+    let repeated = [
+        meta("x-8"),
+        legacy("user_message", "continue"),
+        legacy("agent_message", say),
+        legacy("user_message", "continue"),
+        item("UserMessage", "continue"),
+    ];
     let codex = tempfile::tempdir().unwrap();
-    write(codex.path(), "2026/11/02/rollout-2026-11-02T09-00-00-x-9.jsonl", &rollout);
+    write(codex.path(), "2026/11/02/rollout-2026-11-02T09-00-00-x-9.jsonl", &both.join("\n"));
+    write(codex.path(), "2026/11/02/rollout-2026-11-02T09-00-01-x-8.jsonl", &repeated.join("\n"));
     sessions::ingest(&mut c, None, Some(codex.path())).unwrap();
     let d = sessions::digest_by_key(&c, "codex", "x-9").unwrap();
     assert!(d.contains("turns:1 "), "{d}");
     assert_eq!(d.matches("We decided to hash").count(), 2, "one row and the last answer: {d}");
+    let d = sessions::digest_by_key(&c, "codex", "x-8").unwrap();
+    assert!(d.contains("turns:2 "), "a repeated prompt is a turn; its item copy is not: {d}");
+}
+
+/// A session first stored under the global notes moves to its project once the project is
+/// indexed and the transcript changes: the store then matches a full rebuild, and the session's
+/// id lies in its project's id ranges.
+#[test]
+fn a_session_moving_to_its_project_matches_a_full_rebuild() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let cwd = repo.path().to_string_lossy().to_string();
+    let tx = tempfile::tempdir().unwrap();
+    let path = "-proj/s-1.jsonl";
+    let norm = |s: String| regex::Regex::new(r"\b[a-z]:[0-9a-f]+\b").unwrap().replace_all(&s, "H").into_owned();
+
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FOXDB_HOME", home.path());
+        std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
+    }
+    let mut c1 = db::open_rw().unwrap();
+    write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER)]));
+    sessions::ingest(&mut c1, Some(tx.path()), None).unwrap();
+    let global: String =
+        c1.query_row("SELECT p.name FROM node n JOIN project p ON p.id = n.project_id WHERE n.kind = 'session'", [], |r| r.get(0)).unwrap();
+    assert_eq!(global, "~global");
+    let p1 = project::ensure(&c1, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c1, &p1).unwrap();
+    tsindex::index_project(&mut c1, &p1).unwrap();
+    let p1 = project::find(&c1, &project::locate(repo.path())).unwrap().unwrap();
+    write(tx.path(), path, &transcript(&cwd, &[("user", ASK), ("assistant", ANSWER), ("assistant", LATER)]));
+    assert_eq!(sessions::ingest(&mut c1, Some(tx.path()), None).unwrap().sessions, 1);
+    let (id, pid): (i64, i64) =
+        c1.query_row("SELECT id, project_id FROM node WHERE kind = 'session'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(pid, p1.id);
+    let ranges = db::ranges(&c1, &[p1.id]).unwrap();
+    assert!(ranges.iter().any(|&(lo, hi)| lo <= id && id <= hi), "session {id} outside its project's ranges {ranges:?}");
+    let snap = |c: &rusqlite::Connection, p: &project::Project| {
+        let meta: String = c.query_row("SELECT meta FROM node WHERE kind = 'session'", [], |r| r.get(0)).unwrap();
+        (meta, norm(recall(c, p, "cache key generation", 500)), norm(recall(c, p, "retry loop", 500)))
+    };
+    let incremental = snap(&c1, &p1);
+
+    let (_h2, mut c2, p2) = store(repo.path());
+    sessions::ingest(&mut c2, Some(tx.path()), None).unwrap();
+    assert_eq!(snap(&c2, &p2), incremental);
 }
 
 /// Backup and editor files (`src/lib.rs.bak`, `src/lib.rs~`) are not the file they extend, and

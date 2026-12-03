@@ -23,7 +23,7 @@ const DECISIONS_MAX: usize = 10;
 const DECISION_MAX: usize = 220;
 const CITES_MAX: usize = 4;
 /// Digest format; a stored digest of an older one is digested again even when its file is unchanged.
-const DIGEST_VERSION: i64 = 3;
+const DIGEST_VERSION: i64 = 4;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -300,19 +300,20 @@ impl Decisions {
         self.checkout = checkout_of(cwd);
     }
 
-    /// A cited path relative to the checkout root, from the root or the cwd; none outside it.
+    /// A cited path relative to the checkout root; none outside it. A relative path in a session
+    /// below the root can mean either, so it keeps both readings, `<cwd part>/<path>|<path>`, and
+    /// recall links it only when exactly one of them is a file.
     fn rooted(&self, cite: &str) -> Option<String> {
         let (top, sub) = self.checkout.as_ref()?;
-        let rel = if cite.starts_with('/') {
-            cite.strip_prefix(top.as_str())?.strip_prefix('/')?.to_string()
+        let clean = |p: &str| (!p.split('/').any(|x| x.is_empty() || x == "." || x == "..")).then(|| p.to_string());
+        if cite.starts_with('/') {
+            clean(cite.strip_prefix(top.as_str())?.strip_prefix('/')?)
         } else if cite.starts_with('~') {
-            return None;
-        } else if sub.is_empty() {
-            cite.trim_start_matches("./").to_string()
+            None
         } else {
-            format!("{sub}/{}", cite.trim_start_matches("./"))
-        };
-        (!rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")).then_some(rel)
+            let rel = clean(cite.trim_start_matches("./"))?;
+            Some(if sub.is_empty() { rel } else { format!("{sub}/{rel}|{rel}") })
+        }
     }
 
     /// `s` as shown: paths below the cwd relative to it, home paths from `~`.
@@ -476,7 +477,7 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
     let mut d = Digest { harness: "codex", ..Default::default() };
     let mut anchors = Anchors { cwd: None, v: vec![] };
     let (mut dec, mut last_msg) = (Decisions::default(), 0);
-    let mut prev: [String; 2] = Default::default();
+    let mut prev: [(String, bool); 2] = Default::default();
     for v in json_lines(open(path)?) {
         if let Some(t) = v["timestamp"].as_str() {
             if d.started.is_none() {
@@ -501,17 +502,21 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
             }
             ("event_msg", kind @ ("user_message" | "agent_message" | "item_completed")) => {
                 // Newer rollouts carry the turns as `item_completed` UserMessage / AgentMessage items.
-                let (user, text) = match (kind, p["item"]["type"].as_str()) {
+                let (user, text, item) = match (kind, p["item"]["type"].as_str()) {
                     ("item_completed", Some(t @ ("UserMessage" | "AgentMessage"))) => {
                         let parts: Vec<&str> =
                             p["item"]["content"].as_array().into_iter().flatten().filter_map(|x| x["text"].as_str()).collect();
-                        (t == "UserMessage", parts.join("\n"))
+                        (t == "UserMessage", parts.join("\n"), true)
                     }
-                    ("user_message" | "agent_message", _) => (kind == "user_message", p["message"].as_str().unwrap_or("").to_string()),
+                    ("user_message" | "agent_message", _) => {
+                        (kind == "user_message", p["message"].as_str().unwrap_or("").to_string(), false)
+                    }
                     _ => continue,
                 };
-                // Some rollouts log a turn both ways; the second copy repeats the previous text.
-                if std::mem::replace(&mut prev[usize::from(user)], text.clone()) == text {
+                // Some rollouts log a turn both ways: the copy in the other format repeats the
+                // previous text of its role. A repeat in the same format is a new turn.
+                let (last, last_item) = std::mem::replace(&mut prev[usize::from(user)], (text.clone(), item));
+                if last == text && last_item != item {
                     continue;
                 }
                 if user {
@@ -648,34 +653,45 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
             continue;
         }
         let shown = display(&path);
-        let prev: Option<(i64, i64, i64, Option<i64>)> = tx
-            .query_row("SELECT id, size, mtime, json_extract(meta, '$.v') FROM node WHERE key = ?1", [format!("sess:{shown}")], |r| {
-                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(-1), r.get::<_, Option<i64>>(2)?.unwrap_or(-1), r.get(3)?))
-            })
+        let prev: Option<(i64, i64, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT id, size, mtime, json_extract(meta, '$.v'), project_id FROM node WHERE key = ?1",
+                [format!("sess:{shown}")],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(-1),
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
             .optional()?;
         if prev.is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION)) {
             st.skipped += 1;
             continue;
         }
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
-        if let Some((id, ..)) = prev {
-            if let Ok(old_pid) = tx.query_row("SELECT project_id FROM node WHERE id = ?1", [id], |r| r.get::<_, i64>(0)) {
-                sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
-                sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
-            }
-            tx.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;
-            tx.execute("DELETE FROM fts_trigram WHERE rowid = ?1", [id])?;
-            if d.is_none() {
-                tx.execute("DELETE FROM node WHERE id = ?1", [id])?;
-            }
-        }
-        let Some(d) = d else { continue };
-        let pid = match &d.cwd {
+        let pid = d.as_ref().map(|d| match &d.cwd {
             Some(cwd) => *project_of
                 .entry(cwd.clone())
                 .or_insert_with(|| project::find(&tx, &project::locate(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)),
             None => global,
-        };
+        });
+        // A re-digested session keeps its node id, so its `x:` handle stays valid, unless it moves
+        // to another project: ids stay inside their project's id ranges (see `db::ranges`).
+        let keep = prev.and_then(|p| (Some(p.4) == pid).then_some(p.0));
+        if let Some((id, _, _, _, old_pid)) = prev {
+            sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
+            sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
+            tx.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;
+            tx.execute("DELETE FROM fts_trigram WHERE rowid = ?1", [id])?;
+            if keep.is_none() {
+                tx.execute("DELETE FROM node WHERE id = ?1", [id])?;
+            }
+        }
+        let (Some(d), Some(pid)) = (d, pid) else { continue };
         // A subagent transcript's parent is the session directory it lives under.
         let parent = d.parent.clone().or_else(|| {
             (path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "subagents"))
@@ -685,9 +701,8 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
         let title = if d.title.is_empty() { "(no prompt)".to_string() } else { d.title.clone() };
         let meta = serde_json::json!({"v": DIGEST_VERSION, "harness": d.harness, "sid": d.sid, "cwd": d.cwd, "started": d.started,
             "ended": d.ended, "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last, "decisions": d.decisions});
-        // A re-digested session keeps its node id, so its `x:` handle stays valid.
-        let id = match prev {
-            Some((id, ..)) => {
+        let id = match keep {
+            Some(id) => {
                 tx.execute(
                     "UPDATE node SET project_id = ?1, name = ?2, size = ?3, mtime = ?4, source = ?5, meta = ?6, updated_at = ?7 WHERE id = ?8",
                     params![pid, title, size, mtime, d.harness, meta.to_string(), db::now(), id],
