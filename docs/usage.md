@@ -630,7 +630,7 @@ anchors
 $ fox notes read "[[Storage#Tables]]"
 note notes/storage.md:3-5 of 5 "Storage"
 3	## Tables
-4	
+4
 5	Sessions are written by [[Auth Flow#Tokens|the token code]].
 ```
 

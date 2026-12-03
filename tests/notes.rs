@@ -520,3 +520,14 @@ fn a_bare_member_name_is_unknown_until_qualified() {
     let a = notes::anchors(&c, &p, "notes/n.md").unwrap();
     assert!(a[0].detail.contains("Stats.stale_count"), "{}", a[0].detail);
 }
+
+#[test]
+fn git_binary_attributes_do_not_hide_changed_code_anchors() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let note = "# N\n\nSee `alpha()` and `src/a.rs:2`.\n";
+    let (_h, repo) = mini(&[(".gitattributes", "*.rs -diff\n"), ("src/a.rs", ALPHA), ("notes/n.md", note)], &[]);
+    let r = repo.path();
+    fs::write(r.join("src/a.rs"), ALPHA.replace("let a = 1", "let a = 12")).unwrap();
+    let (c, p) = index(r);
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "stale"), ("src/a.rs:2".to_string(), "stale")]);
+}

@@ -385,7 +385,7 @@ type NameIn = (String, Option<String>);
 struct Git<'a> {
     root: &'a Path,
     exists: HashMap<(String, String), bool>,
-    diffs: HashMap<(String, String), Vec<Hunk>>,
+    diffs: HashMap<(String, String), Option<Vec<Hunk>>>,
     renames: HashMap<String, HashMap<String, String>>,
     words: HashMap<(Option<String>, String), bool>,
     defined: HashMap<(String, String, Option<String>), Option<BTreeSet<String>>>,
@@ -460,25 +460,31 @@ impl<'a> Git<'a> {
     }
 
     /// The hunks from `base` to the working tree.
-    fn hunks(&mut self, base: &str, rel: &str) -> &[Hunk] {
+    fn hunks(&mut self, base: &str, rel: &str) -> Option<&[Hunk]> {
         let root = self.root;
-        self.diffs.entry((base.into(), rel.into())).or_insert_with(|| {
-            let diff = docref::git(root, &["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", rel]).unwrap_or_default();
-            let n = |s: &str| -> (usize, usize) {
-                let mut it = s.split(',');
-                (it.next().and_then(|x| x.parse().ok()).unwrap_or(0), it.next().map_or(1, |x| x.parse().unwrap_or(1)))
-            };
-            diff.lines()
-                .filter_map(|l| {
-                    let mut it = l.strip_prefix("@@ ")?.split_whitespace();
-                    let (os, oc) = n(it.next()?.strip_prefix('-')?);
-                    let (ns, nc) = n(it.next()?.strip_prefix('+')?);
-                    Some((os, oc, ns, nc))
-                })
-                .collect()
-        })
+        self.diffs
+            .entry((base.into(), rel.into()))
+            .or_insert_with(|| {
+                let diff = docref::git(
+                    root,
+                    &["--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-color", "--no-ext-diff", base, "--", rel],
+                )?;
+                let n = |s: &str| -> Option<(usize, usize)> {
+                    let mut it = s.split(',');
+                    Some((it.next()?.parse().ok()?, it.next().map_or(Some(1), |x| x.parse().ok())?))
+                };
+                diff.lines()
+                    .filter_map(|l| l.strip_prefix("@@ "))
+                    .map(|l| {
+                        let mut it = l.split_whitespace();
+                        let (os, oc) = n(it.next()?.strip_prefix('-')?)?;
+                        let (ns, nc) = n(it.next()?.strip_prefix('+')?)?;
+                        Some((os, oc, ns, nc))
+                    })
+                    .collect()
+            })
+            .as_deref()
     }
-
     /// The files that defined `name` (inside `parent`) at `base`, parsed from that commit with
     /// the indexer's own parser. `None` when that cannot be shown: git failed, or too many files
     /// mention the name to parse them all.
@@ -812,8 +818,11 @@ fn judge_path(p: &Project, g: &mut Git, text: &str, base: Option<&str>) -> (Stat
     if !g.exists(b, rel) {
         return (State::Unknown, format!("{rel} is not in git at {}", short(b)));
     }
+    let Some(hunks) = g.hunks(b, rel) else {
+        return (State::Unknown, format!("cannot compare {rel} with {}", short(b)));
+    };
     let mut off: isize = 0;
-    for &(os, oc, _, nc) in g.hunks(b, rel) {
+    for &(os, oc, _, nc) in hunks {
         if oc > 0 && (os..os + oc).contains(&l) {
             return (State::Stale, format!("line {l} changed since {}", short(b)));
         }
@@ -877,18 +886,19 @@ fn judge_symbol(c: &Connection, p: &Project, g: &mut Git, text: &str, base: Opti
         return unknown(format!("defined in {} now but in {} at {}", list(&now), list(&then), short(b)));
     }
     let found = code;
-    if let Some(d) = found.iter().find(|d| g.hunks(b, &d.path).iter().any(|&(_, _, ns, nc)| ns == 0 && nc == 0)) {
-        return unknown(format!("git shows {} deleted since {}", d.path, short(b)));
-    }
     let at = format!("{}:{}", found[0].path, found[0].line);
-    let touched = found
-        .iter()
-        .filter(|d| {
-            g.hunks(b, &d.path)
-                .iter()
-                .any(|&(_, _, ns, nc)| if nc == 0 { d.line <= ns && ns < d.end } else { ns <= d.end && ns + nc > d.line })
-        })
-        .count();
+    let mut touched = 0;
+    for d in &found {
+        let Some(hunks) = g.hunks(b, &d.path) else {
+            return unknown(format!("cannot compare {} with {}", d.path, short(b)));
+        };
+        if hunks.iter().any(|&(_, _, ns, nc)| ns == 0 && nc == 0) {
+            return unknown(format!("git shows {} deleted since {}", d.path, short(b)));
+        }
+        if hunks.iter().any(|&(_, _, ns, nc)| if nc == 0 { d.line <= ns && ns < d.end } else { ns <= d.end && ns + nc > d.line }) {
+            touched += 1;
+        }
+    }
     Ok(Some(match (touched, found.len()) {
         (0, _) => (State::Fresh, format!("{at}, unchanged since {}", short(b))),
         (1, 1) => (State::Stale, format!("{at} changed since {}", short(b))),
