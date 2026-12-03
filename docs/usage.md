@@ -448,7 +448,8 @@ wording. The exit code is 3 when a certain caller is missed, 0 when every one is
 error. With `--strict`, an untouched guessed caller blocks too: the check exits 3, the list
 header reads `guessed callers not in the diff (blocking with --strict):`, and when no certain
 caller is missed the head line reads `fox check: strict; N guessed callers of the changed
-definitions are not in the diff`. The Stop gate never runs in strict mode. It reads the
+definitions are not in the diff`. That includes a guessed caller of a renamed or deleted
+definition whose call now resolves to another definition of the same name. The Stop gate never runs in strict mode. It reads the
 tree-sitter index only (no Swift index-store edges yet), runs in the checkout the project
 indexes. For a renamed or deleted definition, it checks HEAD for calls that still exist and lack a certain target in the working tree. That historical index is
 cached using the HEAD commit, eligible source contents and index version. Later checks can

@@ -759,13 +759,21 @@ fn stop_hook_does_not_block_on_guessed_callers() {
     assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }
 
+const SHAPES_LIB: &str = "pub mod user;\n\npub struct Square;\npub struct Circle;\n\nimpl Square {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n\nimpl Circle {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n";
+const SHAPES_USER: &str =
+    "use crate::Square;\n\npub fn make() -> Square {\n    Square\n}\n\npub fn total() -> i32 {\n    let s = make();\n    s.area_of(1)\n}\n";
+
 #[test]
-fn strict_ignores_a_removed_definitions_guess_that_still_resolves() {
+fn strict_blocks_on_a_removed_definitions_guess_that_now_resolves_elsewhere() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
-    edit(repo.path(), "src/shapes.rs", "impl Square {\n    pub fn area(&self, k: i32) -> i32 {\n        k\n    }\n}\n\n", "");
+    let (home, repo) = setup(&[("src/lib.rs", SHAPES_LIB), ("src/user.rs", SHAPES_USER)]);
+    edit(repo.path(), "src/lib.rs", "impl Square {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n\n", "");
+    let (code, default) = fox_check(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{default}");
+    assert!(default.contains("  src/user.rs:9 "), "{default}");
     let (code, text) = fox_check(home.path(), repo.path(), &["--strict"]);
-    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("guessed callers not in the diff (blocking with --strict):\n  src/user.rs:9 "), "{text}");
 }
 
 const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\ntype AuditStore struct {\n\t*Store\n}\n";

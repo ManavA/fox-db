@@ -10,7 +10,7 @@ use crate::project::Project;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,8 +48,6 @@ pub struct Report {
     pub guesses: Vec<Site>,
     /// `--strict`: an untouched guessed caller blocks too.
     pub strict: bool,
-    /// Guessed sites found only in HEAD whose calls resolve in the working tree.
-    resolved_guesses: BTreeSet<(String, i64)>,
 }
 
 impl Report {
@@ -480,8 +478,6 @@ fn caller_context_matches(root: &Path, head: &str, path: &str) -> bool {
 struct Sites {
     certain: BTreeMap<(String, i64), (Site, bool)>,
     guesses: BTreeMap<(String, i64), Site>,
-    /// HEAD-era guessed sites whose calls resolve in the working tree.
-    resolved_guesses: BTreeSet<(String, i64)>,
 }
 
 impl Sites {
@@ -719,12 +715,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
                 }
             }
         }
-        for (key, site) in old_sites.guesses {
-            if !sites.guesses.contains_key(&key) && unresolved(&site)?.is_none_or(|r| r.is_empty()) {
-                sites.resolved_guesses.insert(key.clone());
-            }
-            sites.guesses.insert(key, site);
-        }
+        sites.guesses.extend(old_sites.guesses);
     }
     Ok(Report {
         changed: defs.current.iter().chain(&defs.removed).map(|(path, name, line)| format!("{name} {path}:{line}")).collect(),
@@ -732,7 +723,6 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
         strict: false,
-        resolved_guesses: sites.resolved_guesses,
     })
 }
 
@@ -788,9 +778,5 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let at = if a.opt.contains_key("project") { p.root.clone() } else { cwd.to_path_buf() };
     let mut r = run(&mut c, &p, &at, !a.flags.contains("no-fresh"))?;
     r.strict = a.flags.contains("strict");
-    if r.strict {
-        let resolved = std::mem::take(&mut r.resolved_guesses);
-        r.guesses.retain(|g| !resolved.contains(&(g.path.clone(), g.line)));
-    }
     Ok(r)
 }
