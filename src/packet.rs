@@ -11,7 +11,6 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::fmt::Write;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Default)]
 pub struct Spec<'a> {
@@ -26,14 +25,7 @@ pub struct Spec<'a> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let o = crate::gitsnap::command(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -49,7 +41,7 @@ fn touched(root: &Path) -> Vec<(String, String)> {
 
 /// Changed line ranges per file, from `@@` hunk headers only.
 fn hunks(root: &Path) -> Vec<(String, i64, i64)> {
-    let Some(d) = git(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "HEAD"]) else { return vec![] };
+    let Some(d) = git(root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD"]) else { return vec![] };
     let mut out = vec![];
     let mut file = String::new();
     for l in d.lines() {
@@ -226,8 +218,9 @@ pub fn create(w: &Connection, p: &project::Project, s: &Spec) -> Result<i64> {
     if !files.is_empty() {
         let _ = writeln!(b, "files: {}", files.join(", "));
     }
-    if let Some(stat) =
-        git(&p.root, &["diff", "--stat", "HEAD"]).and_then(|s| s.lines().last().map(|l| l.trim().to_string())).filter(|l| !l.is_empty())
+    if let Some(stat) = git(&p.root, &["diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD"])
+        .and_then(|s| s.lines().last().map(|l| l.trim().to_string()))
+        .filter(|l| !l.is_empty())
     {
         let _ = writeln!(b, "diffstat: {stat}");
     }

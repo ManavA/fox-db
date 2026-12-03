@@ -10,9 +10,23 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+/// `git -C root` with the repo-configured programs git would start on its own turned off:
+/// fox runs git in repos it did not create, without the user asking. Callers that print a patch
+/// add `--no-ext-diff --no-textconv`.
+pub(crate) fn command(root: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .arg("-C")
+        .arg(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    c
+}
+
+fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut c = command(repo);
+    c.args(args).stderr(Stdio::null());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -69,6 +83,6 @@ pub fn changed(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
     if base == head {
         return Some(vec![]);
     }
-    let out = git(repo, None, &["diff", "--name-only", "--no-renames", base, head])?;
+    let out = git(repo, None, &["diff", "--name-only", "--no-renames", "--no-ext-diff", base, head])?;
     Some(out.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
