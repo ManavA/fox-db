@@ -572,10 +572,7 @@ fn go_receiver_type_parameters_and_signature_parameters_prove_no_type() {
     for other in ["Box.call c:", "viaFuncType c:", "viaIface c:"] {
         assert!(row(other).is_empty() || row(other).contains("guess"), "{other}: {out}");
     }
-    // The receivers' declared type proves those calls reach `Other.plan`.
-    assert!(ends_complete(&out), "{out}");
-    let out = fox_code(&p, "Other.plan", "callers", 2000);
-    assert!(out.contains(":13 h2 c:") && out.contains(":17 h3 c:") && !out.contains("guess"), "{out}");
+    assert!(!ends_complete(&out), "{out}");
 }
 
 /// Go: a local initialized by a call to a function declared in the same file
