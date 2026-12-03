@@ -36,7 +36,9 @@ Resolution is by name with scope awareness: same file, then the caller's own typ
 imported name (JVM imports must match the candidate's package directory), then the same
 directory. `x.f()` does not resolve to a free function in another file, and `f()` does not
 resolve to another type's member. Names with no scope signal stay unresolved, except in
-languages where imports are not modelled, where a unique project-wide name is accepted.
+languages where imports are not modelled, where a unique project-wide name is accepted. A bare
+Rust call stays a guess when a glob import from outside the project (`use std::mem::*`) or the
+prelude (`drop`) may supply its name.
 
 Index a project once (later refreshes happen in the background, or with `fox watch`):
 

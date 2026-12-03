@@ -3640,6 +3640,32 @@ fn rust_block_names_shadow_uses() {
     sure(&out, "e");
 }
 
+/// Rust: a bare call that a glob import from outside the project (`use std::mem::*`) or the
+/// prelude (`drop`) could supply is no certain call of the project's only function of that name.
+/// An explicit `use` or the module's own function beats such a glob, and a glob in a block beats
+/// the module's `use`.
+#[test]
+fn rust_outside_globs_and_the_prelude_keep_bare_calls_guesses() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("src/main.rs", "mod a;\nmod b;\nmod c;\nmod d;\nfn main() {}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\npub fn drop(_x: u32) {}\n"),
+        ("src/a.rs", "use std::mem::*;\npub fn glob() {\n    forget(1u32);\n}\npub fn prelude() {\n    drop(1u32);\n}\n"),
+        (
+            "src/c.rs",
+            "use crate::b::forget;\nuse std::mem::*;\npub fn named() {\n    forget(1);\n}\npub fn inner() {\n    use std::mem::*;\n    forget(2);\n}\n",
+        ),
+        ("src/d.rs", "use std::mem::*;\nfn swap() {}\npub fn own() {\n    swap();\n}\n"),
+    ]);
+    let guess = |out: &str, f: &str| assert!(row_of(out, f).is_some_and(|r| r.contains("guess")), "{f} must be a guess: {out}");
+    let out = fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000);
+    guess(&out, "glob");
+    guess(&out, "inner");
+    sure(&out, "named");
+    guess(&fox_code(&p, &c_sym(&p, "src/b.rs", "drop"), "callers", 6000), "prelude");
+    sure(&fox_code(&p, &c_sym(&p, "src/d.rs", "swap"), "callers", 6000), "own");
+}
+
 #[test]
 fn ecmascript_caller_certainty_matches_compiler_oracle() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
