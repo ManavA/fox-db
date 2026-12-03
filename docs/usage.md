@@ -300,8 +300,9 @@ write one JSON object to stdout.
 }
 ```
 
-- `matches` lists the resolved definitions in preference order. If `ambiguous` is true,
-  the edges describe the first match. A missing target has empty `matches` and `edges`.
+- `matches` lists the resolved definitions in preference order. Tree-sitter matches that
+  rank equally go in path and line order, so the order does not depend on index history.
+  If `ambiguous` is true, the edges describe the first match. A missing target has empty `matches` and `edges`.
 - `edges` list call sites for `callers` (reference sites for symbols that cannot
   be called) and dependent definitions or top-level uses for `impact`. Codanna
   lists caller definition lines. Line numbers are one-based. Top-level uses have
