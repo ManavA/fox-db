@@ -9,7 +9,7 @@ Every fox run gets an isolated HOME and FOXDB_HOME and `--no-global`. Stdlib onl
   scale.py latency  --bin B --repo R --home H --queries Q [--warm] [--runs 5]
   scale.py edits    --bin B --repo R --home H --ext .c --n 1 [--rounds 5]
   scale.py dump     --bin B --repo R --home H --queries Q --out DIR
-  scale.py diff     A B [--mask time-capped-scan ...]
+  scale.py diff     A B [--mask time-capped-scan] [--min-queries 200]
 """
 
 import argparse
@@ -26,13 +26,14 @@ import time
 import tomllib
 from pathlib import Path
 
-# Answers a run may legitimately vary in, each shown necessary by an A/A run (the same binary on
-# the same store, twice). A rule names a marker; a query whose output holds it in either run is left
-# out of the byte comparison and counted as masked.
+# Capped impact answers are excluded from the verified query count.
 MASKS = {
     # `code --rel impact` scans the files naming a symbol up to a size and time cap, so on a busy
     # host the counts and the listed lines vary from run to run.
-    "time-capped-scan": "(the scan stops at a size and time cap)",
+    "time-capped-scan": re.compile(
+        rb"; partial at d1: counted in [0-9]+ of the [0-9]+ files naming it "
+        rb"\(the scan stops at a size and time cap\)(?:$|;)", re.MULTILINE
+    ),
 }
 
 
@@ -124,6 +125,20 @@ def probe(ext, rnd, i):
     return f"\nint fox_scale_probe_{rnd}_{i}(void) {{ return 0; }}\n"
 
 
+def query_header(rel, data):
+    if rel.parent == Path("q") and rel.stem.isdecimal() and rel.suffix == ".txt":
+        header, sep, _ = data.partition(b"\n")
+        if sep and header.partition(b" ")[0] in (b"find", b"callers", b"impact") and b" " in header:
+            return header
+    return b""
+
+
+def is_masked(rel, data, names):
+    return query_header(rel, data).startswith(b"impact ") and any(
+        MASKS[name].search(data.partition(b"\n")[2]) for name in names
+    )
+
+
 def diff_dirs(a, b, names=()):
     """First difference between two dump directories as (file, line, a, b), or None; files the named
     masks leave out are skipped (see `MASKS`)."""
@@ -133,19 +148,24 @@ def diff_dirs(a, b, names=()):
     if fa != fb:
         return ("file list", sorted(set(fa) ^ set(fb))[:5])
     for rel in fa:
-        la = (a / rel).read_text(errors="replace")
-        lb = (b / rel).read_text(errors="replace")
-        if la == lb or any(MASKS[n] in la or MASKS[n] in lb for n in names):
+        la = (a / rel).read_bytes()
+        lb = (b / rel).read_bytes()
+        if la == lb:
             continue
-        la, lb = la.splitlines(), lb.splitlines()
+        if query_header(rel, la) == query_header(rel, lb) and (
+            is_masked(rel, la, names) or is_masked(rel, lb, names)
+        ):
+            continue
+        la, lb = la.splitlines(keepends=True), lb.splitlines(keepends=True)
         i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
         return (str(rel), i + 1, la[i] if i < len(la) else None, lb[i] if i < len(lb) else None)
     return None
 
 
 def masked(a, names):
-    return sorted(str(p.relative_to(a)) for p in Path(a).rglob("*") if p.is_file()
-                  and any(MASKS[n] in p.read_text(errors="replace") for n in names))
+    root = Path(a)
+    return sorted(str(p.relative_to(root)) for p in (root / "q").glob("*.txt")
+                  if p.is_file() and is_masked(p.relative_to(root), p.read_bytes(), names))
 
 
 def load_queries(path):
@@ -159,8 +179,11 @@ def argv_for(q):
 
 
 def fox_out(bin_dir, repo, env, q):
-    r = subprocess.run([str(Path(bin_dir) / "fox"), *argv_for(q)], cwd=repo, env=env, capture_output=True, text=True)
-    return r.stdout + (f"\n[exit {r.returncode}] {r.stderr}" if r.returncode else "")
+    cmd = [str(Path(bin_dir) / "fox"), *argv_for(q)]
+    r = subprocess.run(cmd, cwd=repo, env=env, capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"{cmd!r} exited {r.returncode}: {r.stderr.decode(errors='replace')}")
+    return r.stdout
 
 
 def cmd_index(a):
@@ -254,11 +277,12 @@ def cmd_latency(a):
     d = None
     if a.warm:
         d = start_foxd(a.bin, env)
-        fox_out(a.bin, a.repo, env, qs[0])
     else:
         env["FOXDB_NO_DAEMON"] = "1"
     res = {}
     try:
+        if d:
+            fox_out(a.bin, a.repo, env, qs[0])
         for cat in ("find", "callers", "impact"):
             runs = []
             for q in (q for q in qs if q["cat"] == cat):
@@ -347,7 +371,8 @@ def cmd_dump(a):
     out = Path(a.out)
     (out / "q").mkdir(parents=True, exist_ok=True)
     for n, q in enumerate(load_queries(a.queries)):
-        (out / "q" / f"{n:03}.txt").write_text(f"{q['cat']} {q['q']}\n" + fox_out(a.bin, a.repo, env, q))
+        header = f"{q['cat']} {json.dumps(q['q'], ensure_ascii=False)}\n".encode()
+        (out / "q" / f"{n:03}.txt").write_bytes(header + fox_out(a.bin, a.repo, env, q))
     if not a.queries_only:
         store_dump(Path(env["FOXDB_HOME"]) / "fox.db", out / "store")
 
@@ -358,8 +383,17 @@ def cmd_diff(a):
         print("DIFF", d)
         return 1
     n = sum(1 for p in Path(a.a).rglob("*") if p.is_file())
-    m = sorted(set(masked(a.a, a.mask)) | set(masked(a.b, a.mask)))
-    print(f"identical: {n - len(m)} of {n} files; masked: {', '.join(m) or 'none'}")
+    m = set(masked(a.a, a.mask)) | set(masked(a.b, a.mask))
+    root = Path(a.a)
+    headers = {
+        query_header(p.relative_to(root), p.read_bytes())
+        for p in (root / "q").glob("*.txt")
+        if p.is_file() and str(p.relative_to(root)) not in m
+    } - {b""}
+    print(f"identical: {n - len(m)} of {n} files; {len(headers)} distinct queries; masked: {', '.join(sorted(m)) or 'none'}")
+    if len(headers) < a.min_queries:
+        print(f"need at least {a.min_queries} distinct unmasked queries")
+        return 1
     return 0
 
 
@@ -385,6 +419,7 @@ def parser():
     s.add_argument("--queries", required=True); s.add_argument("--out", required=True); s.add_argument("--queries-only", action="store_true")
     s = sub.add_parser("diff")
     s.add_argument("a"); s.add_argument("b"); s.add_argument("--mask", action="append", default=[], choices=sorted(MASKS))
+    s.add_argument("--min-queries", type=int, default=0, help="require this many distinct unmasked query answers")
     return ap
 
 

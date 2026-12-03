@@ -1,11 +1,19 @@
+import contextlib
+import io
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import scale
 from scale import build_queries, diff_dirs, edit_plan, masked, mem_available_kib, parse_trace, percentiles, probe, run_measured
+
+
+CAP_MARKER = "(the scan stops at a size and time cap)"
+CAP_STATUS = f"; partial at d1: counted in 3 of the 9 files naming it {CAP_MARKER}"
 
 
 class ScaleTests(unittest.TestCase):
@@ -31,18 +39,78 @@ class ScaleTests(unittest.TestCase):
         self.assertIn("fn fox_scale_probe_2_3()", probe(".rs", 2, 3))
 
     def test_diff_reports_first_differing_query_and_masks_only_named_files(self):
-        cap = "partial: counted in 3 of 9 files naming it (the scan stops at a size and time cap)"
         with tempfile.TemporaryDirectory() as t:
             a, b = Path(t, "a"), Path(t, "b")
             for d, (n, q1) in ((a, ("3 lines", "x:1")), (b, ("5 lines", "x:2"))):
                 (d / "q").mkdir(parents=True)
-                (d / "q" / "000.txt").write_text(f"impact x\n{n}; {cap}\n")
+                (d / "q" / "000.txt").write_text(f"impact x\n{n}{CAP_STATUS}\n")
                 (d / "q" / "001.txt").write_text(f"find y\n{q1}\n")
             self.assertEqual(diff_dirs(a, b)[0], "q/000.txt")
-            self.assertEqual(diff_dirs(a, b, ["time-capped-scan"]), ("q/001.txt", 2, "x:1", "x:2"))
+            self.assertEqual(diff_dirs(a, b, ["time-capped-scan"]), ("q/001.txt", 2, b"x:1\n", b"x:2\n"))
             (b / "q" / "001.txt").write_text("find y\nx:1\n")
             self.assertIsNone(diff_dirs(a, b, ["time-capped-scan"]))
             self.assertEqual(masked(a, ["time-capped-scan"]), ["q/000.txt"])
+
+    def test_query_output_preserves_bytes_and_rejects_failed_queries(self):
+        q = {"cat": "find", "q": "x"}
+        with patch.object(scale.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"x\r\n", b"")) as run:
+            self.assertEqual(scale.fox_out(".", ".", {}, q), b"x\r\n")
+            self.assertFalse(run.call_args.kwargs.get("text"))
+        with patch.object(scale.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"failure")):
+            with self.assertRaisesRegex(RuntimeError, "failure"):
+                scale.fox_out(".", ".", {}, q)
+
+    def test_dump_keeps_multiline_queries_in_single_headers(self):
+        with tempfile.TemporaryDirectory() as t:
+            args = scale.parser().parse_args([
+                "dump", "--bin", ".", "--repo", ".", "--home", t,
+                "--queries", "unused", "--out", t, "--queries-only",
+            ])
+            queries = [{"cat": "impact", "q": "x\n" + CAP_MARKER},
+                       {"cat": "impact", "q": "x\ny"}]
+            with patch.object(scale, "load_queries", return_value=queries), patch.object(scale, "fox_out", return_value=b"answer"):
+                scale.cmd_dump(args)
+            headers = [(Path(t, "q", f"{i:03}.txt")).read_bytes().split(b"\n") for i in range(2)]
+            self.assertEqual([parts[1:] for parts in headers], [[b"answer"], [b"answer"]])
+            self.assertNotEqual(headers[0][0], headers[1][0])
+            self.assertEqual(masked(t, ["time-capped-scan"]), [])
+
+    def test_diff_detects_byte_differences(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t, "a"), Path(t, "b")
+            a.mkdir()
+            b.mkdir()
+            for left, right in ((b"same\r\n", b"same\n"), (b"x\xff", b"x\xfe")):
+                (a / "row").write_bytes(left)
+                (b / "row").write_bytes(right)
+                self.assertEqual(diff_dirs(a, b)[:2], ("row", 1))
+
+    def test_equality_minimum_counts_only_distinct_unmasked_queries(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t, "a"), Path(t, "b")
+            for d in (a, b):
+                (d / "q").mkdir(parents=True)
+                (d / "store.txt").write_text("equal store")
+                for name, header in (("000", "find x"), ("001", "find x"), ("002", "impact y")):
+                    cap = CAP_STATUS if name == "002" else "answer"
+                    (d / "q" / f"{name}.txt").write_text(f"{header}\n{cap}\n")
+            args = [str(a), str(b), "--mask", "time-capped-scan", "--min-queries"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(scale.cmd_diff(scale.parser().parse_args(["diff", *args, "2"])), 1)
+                self.assertEqual(scale.cmd_diff(scale.parser().parse_args(["diff", *args, "1"])), 0)
+
+    def test_mask_leaves_store_files_and_other_query_kinds_in_comparison(self):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t, "a"), Path(t, "b")
+            for d in (a, b):
+                (d / "q").mkdir(parents=True)
+            for rel, header in (("store.txt", "row"), ("q/000.txt", "find x"), ("q/001.txt", "impact x")):
+                cap = CAP_MARKER if header.startswith("impact ") else CAP_STATUS
+                (a / rel).write_text(f"{header}\na{cap}\n")
+                (b / rel).write_text(f"{header}\nb{cap}\n")
+                self.assertEqual(diff_dirs(a, b, ["time-capped-scan"])[0], rel)
+                (a / rel).unlink()
+                (b / rel).unlink()
 
     def test_trace_parse_turns_cumulative_stamps_into_stage_deltas(self):
         text = "ts parse 2.5s\nresolve: refs loaded 500ms\nts parse+store 10s\nresolve: scored 1.5s\ntotal: node insert 3s\nnoise\n"

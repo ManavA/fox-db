@@ -305,125 +305,41 @@ back at host load 16-23: the same `find` answers byte for byte (8 queries), `fin
 
 ## Very large repositories (scale pass)
 
-`bench/results/scale-large-repos.json`, driven by `bench/scale.py`. Shallow clones of Linux
-v6.12 (`adc2186`, 86,680 files) and rust-lang/rust 1.83.0 (`90b35a6`, 49,964 files, no
-submodules, so the tree is smaller than a full checkout). Each run used its own scratch `HOME`
-and `FOXDB_HOME`, `--no-global` and the default build (`backend = "fts5"`).
+The scale driver in `bench/scale.py` was used with shallow clones of Linux v6.12
+(`adc2186`) and Rust 1.83.0 (`90b35a6`, without submodules), using the default FTS5
+backend and separate scratch homes. Both Linux runs were stopped after the store
+phase. The Rust runs completed. The host was heavily contended and sometimes
+exhausted swap. `bench/results/scale-large-repos.json` retains the run log for
+diagnosis. A quiet-host run is needed to evaluate performance.
 
-**Machine.** i9-14900KF (32 threads), 125 GB RAM and 125 GB swap, kernel 7.2, stores on btrfs on
-NVMe (not tmpfs, so the tmpfs numbers above are no baseline). The host ran other jobs throughout:
-load 100-225 and, for hours, full swap. Single runs here can swing 3x (a Rust index took 245 s
-and 920 s on the same binary), so read every number as "under heavy contention".
+The driver reports wall time, peak RSS from `wait4`, SQLite database and WAL size,
+and `MemAvailable` before indexing. Under `FOXDB_TRACE`, the raw `ts parse+store`
+stamp is cumulative. In the driver's parsed output, that stage is the difference
+between the `ts parse` and `ts parse+store` stamps. It covers the transaction setup
+and store phase through the bulk reference index rebuild. Store-step totals are
+included in that interval. Reference resolution and commit follow it.
+
+To check query and store equality, use an absolute binary directory and separate,
+fresh homes and dump directories. Run `scale.py index` on each binary, generate
+one query set from the first store, and use it for both dumps:
 
 ```sh
-S=$HOME/fox-scale-tmp   # clones, homes and outputs; never /tmp (RAM)
-git clone --depth 1 --branch v6.12 https://github.com/torvalds/linux.git $S/repos/linux
-git clone --depth 1 --branch 1.83.0 https://github.com/rust-lang/rust.git $S/repos/rust
-cd bench
-python3 scale.py index   --bin $BIN --repo $S/repos/rust --home $S/h-rust-b1 --trace $S/out/trace-rust-b1.txt
-python3 scale.py queries --db $S/h-rust-b1/fh/fox.db --name rust --out queries/scale-rust.toml
-python3 scale.py latency --bin $BIN --repo $S/repos/rust --home $S/h-rust-b1 --queries queries/scale-rust.toml [--warm]
-python3 scale.py edits   --bin $BIN --repo $S/repos/rust --home $S/h-rust-b1 --ext .rs --n 1|100|1000 [--keep]
-python3 scale.py dump    --bin $BIN --repo $S/repos/rust --home $S/h-rust-b1 --queries queries/scale-rust.toml --out $S/out/dump-b1
-python3 scale.py diff    $S/out/dump-b1 $S/out/dump-a1 --mask time-capped-scan
+python3 scale.py queries --db "$BEFORE_HOME/fh/fox.db" --name rust --out "$QUERIES" --per-kind 80
+python3 scale.py dump --bin "$BEFORE_BIN" --repo "$REPO" --home "$BEFORE_HOME" --queries "$QUERIES" --out "$BEFORE_DUMP"
+python3 scale.py dump --bin "$AFTER_BIN" --repo "$REPO" --home "$AFTER_HOME" --queries "$QUERIES" --out "$AFTER_DUMP"
+python3 scale.py diff "$BEFORE_DUMP" "$AFTER_DUMP" --mask time-capped-scan --min-queries 200
 ```
 
-`index` reports wall time, peak RSS (from `wait4`), store size (`fox.db` plus WAL) and the
-`FOXDB_TRACE` stages. The trace now splits the store loop (`total: store <step>`), the edge
-write-back (`resolve: edges written`) and `index_once` (`total: inventory`, `total: tree-sitter`);
-with `FOXDB_TRACE` unset no clock is read per row. Trace stamps in one group are cumulative, so
-the driver stores each as the time since the previous stamp: `ts parse+store` is the time after
-`ts parse`, which is the store loop, the words write and the bulk index build, without parsing.
+The optional mask excludes entire capped impact answers from the comparison and
+the verified count. The minimum counts distinct query commands. If it falls
+short, expand the query set and repeat the dumps in fresh directories.
 
-**Writer cache treatment.** The fix (branch `cx-scale-cache`) sets the writer's `cache_size` to
-`MemAvailable / 4`, clamped to 64 MiB-1 GiB, for runs past 500 files. Neither `MemAvailable`
-nor the size applied was recorded for these runs, and the host was short of memory, so the
-treatment may have been below 1 GiB and may have differed between runs. `scale.py index` now
-records `mem_available_kib_before`.
-
-**Linux full index: did not finish here.** Two runs, each stopped by hand:
-
-| Stage | Before (SQLite default 2 MB writer cache) | Raised writer cache |
-|---|---|---|
-| inventory | 235 s | 2,330 s (unchanged code; host swapping) |
-| `ts parse` | 230 s | 381 s |
-| store phase after parsing (`ts parse+store`) | 13,018 s | 3,268 s |
-| of it, `node` inserts | 5,894 s | 568 s |
-| of it, `fts_body` / `fts_trigram` / words inserts | 3,095 / 1,088 / 1,084 s | 747 / 429 / 560 s |
-| stopped | 4.5 h in, after the store phase, no later stamp; peak RSS 4.27 GB | 3.0 h in, after the store phase, no later stamp; peak RSS 15.6 GB |
-| store (`fox.db` plus WAL) when stopped | 3.35 GB | 2.55 GB |
-
-With the default cache the writer spills and re-reads `node`, `ts_ref` and full-text pages; the
-raised cache cut `node` inserts 10x and the store phase 4x. Disk reads, swap use and which pass
-held the after run's memory were not recorded. The C call-proof pass (`ccalls::CallProofs::load`,
-which without `compile_commands.json` reads every C source) runs after the store phase and is
-the suspect; that is not measured. No Linux latency, save or equality numbers were taken, since
-no Linux store completed.
-
-**Rust full index, five runs each, alternating B A B A.** The target metric named before the
-"after" runs was full-index wall time.
-
-| Measure (median of 5) | Before | Raised writer cache |
-|---|---|---|
-| wall time | 448 s | 451 s |
-| `total: tree-sitter` | 382 s | 312 s |
-| `ts parse` | 24 s | 30 s |
-| store phase after parsing (`ts parse+store`) | 267 s | 181 s |
-| `node` inserts | 84 s | 41 s |
-| inventory (unchanged code) | 64 s | 134 s |
-| peak RSS | 1.07 GB | 1.56 GB |
-| store | 477 MB | 477 MB |
-
-The store loop got faster, but wall time did not: the unchanged inventory stage swung from 32 to
-176 s between runs and hid the gain. The fix did not clear the 15% bar on the named metric, so
-this branch ships only the measurements and the trace points; the fix (raise `cache_size` on the
-writer for runs past 500 files, restored on every exit path) is on branch `cx-scale-cache` for a
-re-measurement on a quiet host.
-
-**Equality.** On a fresh Rust index, before and after binaries gave byte-identical outputs for 148
-of the 150 queries and identical store dumps (every symbol's id, key and meta, every reference
-and edge by location). That is short of the 200 compared queries the task set, so the fix needs
-a larger check before it merges (`scale.py queries --per-kind 70` builds 210). The other 2 are
-`code --rel impact` answers whose file scan stops at a time cap, so their counts depend on
-timing; the named mask `time-capped-scan` leaves out any query whose output carries that cap
-notice, which hides any other difference in them. The A/A run that showed those counts vary
-was not recorded. After 5 rounds of 1,000-file edits, the incremental store of each binary and a
-fresh full index of the edited tree had identical semantic dumps. Their query outputs differ in handles and in the order
-of same-score results, because node ids follow each store's edit history and ids break ties.
-
-**Rust latency and saves (before binary, n per row as stated).** Percentiles are nearest-rank
-p50/p95 over the 50 per-query medians; each query ran once to warm up and 5 times timed, with
-cwd in the repo, `--budget 500` and process spawn included. Warm runs went through a scratch
-`foxd` (one priming query first).
-
-| Measure | Cold CLI | Warm `foxd` |
-|---|---|---|
-| `find` p50 / p95 | 242 / 3,479 ms | 22 / 56 ms |
-| `code --rel callers` p50 / p95 | 975 / 2,552 ms | 41 / 143 ms |
-| `code --rel impact` p50 / p95 | 992 / 2,976 ms | 61 / 2,155 ms |
-| `foxd` peak RSS | | 710 MB |
-
-The slow cold `find` queries are file names (`issue-2735-3.rs`, `attr-cfg.rs`, `tests.rs`):
-2-3 s each.
-
-| Save (5 rounds each, median) | Edit | No change after it |
-|---|---|---|
-| 1 file | 6.9 s | 3.9 s |
-| 100 files | 37.8 s | 4.5 s |
-| 1,000 files | 104.7 s | 9.6 s |
-
-The Rust checkout has 49,964 files, under the 50,000-file walk record threshold, so every save
-walks the whole tree.
-
-**Open issues found here** (not fixed in this pass):
-- The Linux run with the raised cache reached 15.6 GB peak RSS after the store phase and did not
-  finish; the C call-proof pass is the suspect, not yet traced.
-- The writer's 2 MB default page cache makes the Linux store phase 4x slower (branch
-  `cx-scale-cache` has the fix, pending a quiet-host measurement with the cache size recorded and
-  an equality check on at least 200 queries).
-- Cold-CLI `find` p95 on Rust is 3.5 s, driven by file-name queries; `foxd` serves the same set
-  at 56 ms p95.
-- Warm `impact` p95 is 2.2 s against a 61 ms median: a few queries dominate.
+The historical Rust cache experiment agreed on 148 of 150 dumped query outputs,
+with two capped impact answers excluded. The fresh store dumps agreed. After the
+1,000-file edit rounds, the incremental and fresh full semantic store dumps also
+agreed. A comparison of at least 200 distinct query answers remains outstanding.
+The applied cache sizes were unrecorded. Record them and run the comparison and
+performance check before drawing conclusions about the cache change.
 
 ## Vector arm (milestone 8)
 
