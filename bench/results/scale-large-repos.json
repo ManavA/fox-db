@@ -1,0 +1,566 @@
+{
+ "machine": {
+  "cpu": "Intel Core i9-14900KF, 32 threads",
+  "ram_gb": 125,
+  "swap_gb": 125,
+  "kernel": "7.2.14-zen1",
+  "store_fs": "btrfs on NVMe (not tmpfs)",
+  "load_range": "100-225 on 32 threads; swap full at times (other workers)"
+ },
+ "repos": {
+  "linux": {
+   "tag": "v6.12",
+   "sha": "adc218676eef25575469234709c2d87185ca223a",
+   "files": 86680,
+   "depth": 1
+  },
+  "rust": {
+   "tag": "1.83.0",
+   "sha": "90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf",
+   "files": 49964,
+   "depth": 1,
+   "submodules": false
+  }
+ },
+ "binaries": {
+  "before": "cx-scale 72825cc plus the trace commit (7ce976f): main with FOXDB_TRACE points, default build",
+  "after": "before plus the cache_size fix (branch cx-scale-cache 3f28393)"
+ },
+ "linux_full_index": {
+  "note": "one run per binary, both stopped by SIGTERM before finishing (see doc); stages are those reached",
+  "before": {
+   "wall_s": 16346.23,
+   "peak_rss_kib": 4166400,
+   "store_bytes": 3349051640,
+   "load_before": 104.34,
+   "load_after": 181.31,
+   "exit": -15,
+   "stages": {
+    "inventory walk": 11.908,
+    "inventory known files": 0.0,
+    "inventory store": 220.809,
+    "inventory optimize": 2.217,
+    "total: inventory": 234.935,
+    "ts parse": 229.761,
+    "total: store meta build": 171.485,
+    "total: store node insert": 5893.96,
+    "total: store fts_node insert": 443.917,
+    "total: store fts_trigram insert": 1087.522,
+    "total: store fts_body insert": 3094.69,
+    "total: store sink puts": 0.0,
+    "total: store ts_ref insert": 813.381,
+    "total: store per-file other": 274.345,
+    "total: store words": 1083.554,
+    "ts parse+store": 13018.283
+   }
+  },
+  "after": {
+   "wall_s": 10818.365,
+   "peak_rss_kib": 15241832,
+   "store_bytes": 2548738496,
+   "load_before": 178.37,
+   "load_after": 225.43,
+   "exit": -15,
+   "stages": {
+    "inventory walk": 19.828,
+    "inventory known files": 0.0,
+    "inventory store": 2306.114,
+    "inventory optimize": 3.916,
+    "total: inventory": 2329.861,
+    "ts parse": 381.344,
+    "total: store meta build": 164.788,
+    "total: store node insert": 567.591,
+    "total: store fts_node insert": 196.98,
+    "total: store fts_trigram insert": 429.103,
+    "total: store fts_body insert": 746.901,
+    "total: store sink puts": 0.0,
+    "total: store ts_ref insert": 340.329,
+    "total: store per-file other": 145.034,
+    "total: store words": 559.958,
+    "ts parse+store": 3268.435
+   }
+  }
+ },
+ "rust_full_index": {
+  "order": "b1 a1 b2 a2 b3 a3 b4 a4 b5 a5",
+  "before": [
+   {
+    "wall_s": 920.076,
+    "peak_rss_kib": 1041312,
+    "store_bytes": 477392896,
+    "load_before": 221.6,
+    "load_after": 198.43,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 7.602,
+     "inventory known files": 0.002,
+     "inventory store": 140.693,
+     "inventory optimize": 0.654,
+     "total: inventory": 148.951,
+     "ts parse": 49.105,
+     "total: store meta build": 30.44,
+     "total: store node insert": 167.807,
+     "total: store fts_node insert": 37.6,
+     "total: store fts_trigram insert": 65.031,
+     "total: store fts_body insert": 105.249,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 72.194,
+     "total: store per-file other": 30.648,
+     "total: store words": 52.131,
+     "ts parse+store": 570.403,
+     "resolve: refs loaded": 21.783,
+     "resolve: candidates loaded": 24.362,
+     "resolve: C type paths": 0.006,
+     "resolve: scored": 25.828,
+     "resolve: python mro": 1.414,
+     "resolve: refs written": 25.46,
+     "resolve: edges written": 31.774,
+     "ts resolve": 135.087,
+     "ts optimize": 10.817,
+     "total: tree-sitter": 765.875
+    }
+   },
+   {
+    "wall_s": 244.687,
+    "peak_rss_kib": 1052680,
+    "store_bytes": 477323264,
+    "load_before": 129.46,
+    "load_after": 122.6,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 1.044,
+     "inventory known files": 0.0,
+     "inventory store": 42.862,
+     "inventory optimize": 0.304,
+     "total: inventory": 44.21,
+     "ts parse": 15.917,
+     "total: store meta build": 5.581,
+     "total: store node insert": 32.209,
+     "total: store fts_node insert": 6.923,
+     "total: store fts_trigram insert": 14.63,
+     "total: store fts_body insert": 18.384,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 12.401,
+     "total: store per-file other": 6.642,
+     "total: store words": 17.919,
+     "ts parse+store": 119.185,
+     "resolve: refs loaded": 4.349,
+     "resolve: candidates loaded": 4.75,
+     "resolve: C type paths": 0.001,
+     "resolve: scored": 11.182,
+     "resolve: python mro": 0.118,
+     "resolve: refs written": 5.058,
+     "resolve: edges written": 29.343,
+     "ts resolve": 56.069,
+     "ts optimize": 6.876,
+     "total: tree-sitter": 198.477
+    }
+   },
+   {
+    "wall_s": 297.089,
+    "peak_rss_kib": 1037084,
+    "store_bytes": 477331456,
+    "load_before": 101.85,
+    "load_after": 109.38,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 1.404,
+     "inventory known files": 0.0,
+     "inventory store": 55.178,
+     "inventory optimize": 0.123,
+     "total: inventory": 56.705,
+     "ts parse": 14.208,
+     "total: store meta build": 8.073,
+     "total: store node insert": 46.353,
+     "total: store fts_node insert": 9.696,
+     "total: store fts_trigram insert": 21.109,
+     "total: store fts_body insert": 27.855,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 20.525,
+     "total: store per-file other": 8.58,
+     "total: store words": 23.296,
+     "ts parse+store": 168.738,
+     "resolve: refs loaded": 8.484,
+     "resolve: candidates loaded": 8.594,
+     "resolve: C type paths": 0.002,
+     "resolve: scored": 13.107,
+     "resolve: python mro": 0.145,
+     "resolve: refs written": 4.911,
+     "resolve: edges written": 7.098,
+     "ts resolve": 45.257,
+     "ts optimize": 10.211,
+     "total: tree-sitter": 238.468
+    }
+   },
+   {
+    "wall_s": 448.296,
+    "peak_rss_kib": 1059276,
+    "store_bytes": 477392896,
+    "load_before": 100.64,
+    "load_after": 128.12,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 1.88,
+     "inventory known files": 0.0,
+     "inventory store": 61.681,
+     "inventory optimize": 0.105,
+     "total: inventory": 63.667,
+     "ts parse": 23.666,
+     "total: store meta build": 15.246,
+     "total: store node insert": 83.525,
+     "total: store fts_node insert": 18.373,
+     "total: store fts_trigram insert": 33.247,
+     "total: store fts_body insert": 47.949,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 32.693,
+     "total: store per-file other": 15.945,
+     "total: store words": 13.966,
+     "ts parse+store": 267.116,
+     "resolve: refs loaded": 9.771,
+     "resolve: candidates loaded": 11.912,
+     "resolve: C type paths": 0.002,
+     "resolve: scored": 23.541,
+     "resolve: python mro": 0.303,
+     "resolve: refs written": 10.652,
+     "resolve: edges written": 24.01,
+     "ts resolve": 83.027,
+     "ts optimize": 8.481,
+     "total: tree-sitter": 382.411
+    }
+   },
+   {
+    "wall_s": 726.141,
+    "peak_rss_kib": 991352,
+    "store_bytes": 477347840,
+    "load_before": 142.99,
+    "load_after": 153.64,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 5.076,
+     "inventory known files": 0.0,
+     "inventory store": 105.854,
+     "inventory optimize": 0.848,
+     "total: inventory": 111.779,
+     "ts parse": 28.831,
+     "total: store meta build": 20.213,
+     "total: store node insert": 112.578,
+     "total: store fts_node insert": 23.17,
+     "total: store fts_trigram insert": 42.836,
+     "total: store fts_body insert": 49.709,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 41.268,
+     "total: store per-file other": 22.676,
+     "total: store words": 90.959,
+     "ts parse+store": 419.704,
+     "resolve: refs loaded": 23.969,
+     "resolve: candidates loaded": 30.979,
+     "resolve: C type paths": 0.001,
+     "resolve: scored": 24.317,
+     "resolve: python mro": 1.195,
+     "resolve: refs written": 33.067,
+     "resolve: edges written": 34.072,
+     "ts resolve": 152.307,
+     "ts optimize": 9.877,
+     "total: tree-sitter": 611.328
+    }
+   }
+  ],
+  "after": [
+   {
+    "wall_s": 451.073,
+    "peak_rss_kib": 1523600,
+    "store_bytes": 477376512,
+    "load_before": 195.63,
+    "load_after": 129.46,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 5.227,
+     "inventory known files": 0.003,
+     "inventory store": 132.112,
+     "inventory optimize": 0.31,
+     "total: inventory": 137.652,
+     "ts parse": 33.0,
+     "total: store meta build": 11.211,
+     "total: store node insert": 41.404,
+     "total: store fts_node insert": 14.895,
+     "total: store fts_trigram insert": 24.9,
+     "total: store fts_body insert": 37.268,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 28.821,
+     "total: store per-file other": 8.957,
+     "total: store words": 14.936,
+     "ts parse+store": 203.276,
+     "resolve: refs loaded": 13.16,
+     "resolve: candidates loaded": 25.075,
+     "resolve: C type paths": 0.007,
+     "resolve: scored": 13.993,
+     "resolve: python mro": 0.26,
+     "resolve: refs written": 7.166,
+     "resolve: edges written": 6.778,
+     "ts resolve": 67.796,
+     "ts optimize": 7.197,
+     "total: tree-sitter": 311.472
+    }
+   },
+   {
+    "wall_s": 253.605,
+    "peak_rss_kib": 1512668,
+    "store_bytes": 477310976,
+    "load_before": 122.6,
+    "load_after": 101.85,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 0.945,
+     "inventory known files": 0.0,
+     "inventory store": 31.068,
+     "inventory optimize": 0.11,
+     "total: inventory": 32.124,
+     "ts parse": 15.808,
+     "total: store meta build": 8.552,
+     "total: store node insert": 31.297,
+     "total: store fts_node insert": 10.683,
+     "total: store fts_trigram insert": 21.304,
+     "total: store fts_body insert": 24.201,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 17.938,
+     "total: store per-file other": 9.517,
+     "total: store words": 15.764,
+     "ts parse+store": 151.328,
+     "resolve: refs loaded": 8.417,
+     "resolve: candidates loaded": 4.424,
+     "resolve: C type paths": 0.001,
+     "resolve: scored": 12.687,
+     "resolve: python mro": 1.121,
+     "resolve: refs written": 12.472,
+     "resolve: edges written": 4.041,
+     "ts resolve": 45.962,
+     "ts optimize": 6.132,
+     "total: tree-sitter": 219.377
+    }
+   },
+   {
+    "wall_s": 225.75,
+    "peak_rss_kib": 1525780,
+    "store_bytes": 477368320,
+    "load_before": 109.38,
+    "load_after": 100.64,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 2.231,
+     "inventory known files": 0.004,
+     "inventory store": 55.544,
+     "inventory optimize": 0.113,
+     "total: inventory": 57.892,
+     "ts parse": 17.786,
+     "total: store meta build": 5.682,
+     "total: store node insert": 20.628,
+     "total: store fts_node insert": 7.848,
+     "total: store fts_trigram insert": 13.743,
+     "total: store fts_body insert": 17.295,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 13.207,
+     "total: store per-file other": 5.34,
+     "total: store words": 13.981,
+     "ts parse+store": 104.082,
+     "resolve: refs loaded": 3.743,
+     "resolve: candidates loaded": 6.196,
+     "resolve: C type paths": 0.002,
+     "resolve: scored": 9.568,
+     "resolve: python mro": 0.091,
+     "resolve: refs written": 3.719,
+     "resolve: edges written": 6.092,
+     "ts resolve": 32.324,
+     "ts optimize": 10.407,
+     "total: tree-sitter": 164.735
+    }
+   },
+   {
+    "wall_s": 518.995,
+    "peak_rss_kib": 1526164,
+    "store_bytes": 477446144,
+    "load_before": 128.03,
+    "load_after": 144.47,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 4.305,
+     "inventory known files": 0.0,
+     "inventory store": 170.153,
+     "inventory optimize": 1.29,
+     "total: inventory": 175.749,
+     "ts parse": 30.441,
+     "total: store meta build": 14.466,
+     "total: store node insert": 51.69,
+     "total: store fts_node insert": 15.195,
+     "total: store fts_trigram insert": 31.676,
+     "total: store fts_body insert": 38.5,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 30.975,
+     "total: store per-file other": 14.327,
+     "total: store words": 18.41,
+     "ts parse+store": 223.442,
+     "resolve: refs loaded": 7.067,
+     "resolve: candidates loaded": 9.817,
+     "resolve: C type paths": 0.001,
+     "resolve: scored": 21.643,
+     "resolve: python mro": 0.122,
+     "resolve: refs written": 7.848,
+     "resolve: edges written": 9.782,
+     "ts resolve": 60.158,
+     "ts optimize": 22.708,
+     "total: tree-sitter": 337.273
+    }
+   },
+   {
+    "wall_s": 463.509,
+    "peak_rss_kib": 1507792,
+    "store_bytes": 477368320,
+    "load_before": 153.64,
+    "load_after": 135.78,
+    "exit": 0,
+    "stages": {
+     "inventory walk": 3.563,
+     "inventory known files": 0.0,
+     "inventory store": 129.265,
+     "inventory optimize": 0.664,
+     "total: inventory": 133.492,
+     "ts parse": 36.856,
+     "total: store meta build": 11.803,
+     "total: store node insert": 42.935,
+     "total: store fts_node insert": 13.198,
+     "total: store fts_trigram insert": 26.678,
+     "total: store fts_body insert": 30.079,
+     "total: store sink puts": 0.0,
+     "total: store ts_ref insert": 24.599,
+     "total: store per-file other": 12.437,
+     "total: store words": 11.788,
+     "ts parse+store": 181.417,
+     "resolve: refs loaded": 15.086,
+     "resolve: candidates loaded": 8.979,
+     "resolve: C type paths": 0.002,
+     "resolve: scored": 23.209,
+     "resolve: python mro": 1.162,
+     "resolve: refs written": 20.03,
+     "resolve: edges written": 10.59,
+     "ts resolve": 84.513,
+     "ts optimize": 22.81,
+     "total: tree-sitter": 326.004
+    }
+   }
+  ]
+ },
+ "rust_latency_before_binary": {
+  "definition": "per query: 1 warm-up and 5 timed runs, cwd = repo, --budget 500, process spawn included; p50/p95 by nearest rank over the 50 per-query medians",
+  "cold_cli": {
+   "find": {
+    "p50_ms": 241.5,
+    "p95_ms": 3479.2,
+    "queries": 50,
+    "runs": 5
+   },
+   "callers": {
+    "p50_ms": 974.9,
+    "p95_ms": 2551.7,
+    "queries": 50,
+    "runs": 5
+   },
+   "impact": {
+    "p50_ms": 992.0,
+    "p95_ms": 2975.5,
+    "queries": 50,
+    "runs": 5
+   }
+  },
+  "warm_foxd": {
+   "find": {
+    "p50_ms": 22.3,
+    "p95_ms": 55.9,
+    "queries": 50,
+    "runs": 5
+   },
+   "callers": {
+    "p50_ms": 41.1,
+    "p95_ms": 143.2,
+    "queries": 50,
+    "runs": 5
+   },
+   "impact": {
+    "p50_ms": 60.8,
+    "p95_ms": 2155.0,
+    "queries": 50,
+    "runs": 5
+   },
+   "foxd_vmhwm_kib": 693220
+  }
+ },
+ "rust_edits_before_binary": {
+  "1": {
+   "n": 1,
+   "edit_s": [
+    11.481,
+    11.997,
+    4.715,
+    6.884,
+    5.204
+   ],
+   "nochange_s": [
+    6.318,
+    3.948,
+    4.045,
+    2.562,
+    2.946
+   ],
+   "edit_median_s": 6.884,
+   "nochange_median_s": 3.948
+  },
+  "100": {
+   "n": 100,
+   "edit_s": [
+    42.393,
+    36.562,
+    31.812,
+    37.781,
+    46.845
+   ],
+   "nochange_s": [
+    6.279,
+    4.519,
+    3.285,
+    10.135,
+    3.389
+   ],
+   "edit_median_s": 37.781,
+   "nochange_median_s": 4.519
+  },
+  "1000": {
+   "n": 1000,
+   "edit_s": [
+    89.474,
+    91.25,
+    113.747,
+    104.65,
+    111.926
+   ],
+   "nochange_s": [
+    9.581,
+    2.721,
+    3.908,
+    16.073,
+    23.019
+   ],
+   "edit_median_s": 104.65,
+   "nochange_median_s": 9.581
+  }
+ },
+ "equality": {
+  "cold_index_before_vs_after": {
+   "queries": 150,
+   "identical": 148,
+   "masked_time_capped_scan": 2,
+   "store_dump": "node, ts_ref, edge by location and node id -> key identical"
+  },
+  "after_1000_file_edits": {
+   "store_dump_incremental_before_vs_incremental_after_vs_fresh_full": "node, ts_ref, edge by location identical",
+   "queries_note": "node ids differ between edit histories, so handles and same-score tie order differ; not compared byte for byte"
+  }
+ }
+}
