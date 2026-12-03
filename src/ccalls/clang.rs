@@ -76,11 +76,11 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
             Some((clang, arguments, directory, file))
         })
         .collect::<Option<Vec<_>>>()?;
-    // An omitted translation unit can bind a call in a shared header differently.
+    let mut unlisted = Vec::new();
     for path in indexed {
         let extension = Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
         if !matches!(extension.as_str(), "h" | "hh" | "hpp" | "hxx") && !seen.contains(&root.join(path).canonicalize().ok()?) {
-            return None;
+            unlisted.push(inert_source(fs::read(root.join(path)).ok()?)?);
         }
     }
     let mut sources = Sources { root: &root, files: HashMap::new() };
@@ -91,7 +91,21 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
         unit.walk(&ast, &directory, &mut file, false, false, &mut sources);
         units.push(unit);
     }
-    Some(combine(units))
+    let mut proofs = combine(units);
+    // A unit outside the database can still define a function under a callee's
+    // name. Keep only calls whose name no such unit spells.
+    proofs.retain(|(_, _, name), _| {
+        let mut words = name.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).filter(|word| !word.is_empty());
+        words.all(|word| !unlisted.iter().any(|source| source.windows(word.len()).any(|bytes| bytes == word.as_bytes())))
+    });
+    Some(proofs)
+}
+
+/// The bytes of a unit whose preprocessing cannot form or rename identifiers.
+fn inert_source(source: Vec<u8>) -> Option<Vec<u8>> {
+    let spelled = |text: &[u8]| source.windows(text.len()).any(|bytes| bytes == text);
+    let unsafe_text: [&[u8]; 9] = [b"#", b"??", b"%:", b"\\u", b"\\U", b"\\\n", b"\\\r", b"asm", b"_Pragma"];
+    (std::str::from_utf8(&source).is_ok() && !unsafe_text.iter().any(|text| spelled(text))).then_some(source)
 }
 
 fn clang_driver(name: &str) -> bool {
