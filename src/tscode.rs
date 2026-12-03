@@ -266,7 +266,7 @@ impl<'a> CallProofFreshness<'a> {
         }
         let Some(lang) = crate::lang::for_path(path) else { return amb };
         if lang.name == "go" {
-            return i64::from(!self.go_mods.typed_import_proven(self.db, self.root, pid, path, dst, rtype));
+            return i64::from(!self.go_mods.typed_call_proven(self.db, self.root, pid, path, dst, rtype));
         }
         if matches!(lang.name, "c" | "cpp") {
             let current = self.compile_commands.entry(pid).or_insert_with(|| crate::ccalls::proof_current(self.db, pid, self.root));

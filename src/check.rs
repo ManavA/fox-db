@@ -774,13 +774,11 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         }
         let mut hashes = HashMap::new();
         let mut unchanged_context = HashMap::new();
-        // The targets a HEAD-era site still calls without a live resolution; None when the
-        // diff changed the caller's context.
-        let mut unresolved = |site: &Site| -> Result<Option<Vec<String>>> {
+        for (key, (site, hit)) in old_sites.certain {
             if files.contains_key(&site.path)
                 && !*unchanged_context.entry(site.path.clone()).or_insert_with(|| caller_context_matches(&p.root, head, &site.path))
             {
-                return Ok(None);
+                continue;
             }
             let hash = hashes
                 .entry(site.path.clone())
@@ -812,10 +810,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
                     calls_by_name.entry(name).and_modify(|single| *single = false).or_insert(dst == 0 || cached_removal);
                 }
             }
-            Ok(Some(site.targets.iter().filter(|name| calls_by_name.get(name.as_str()) == Some(&true)).cloned().collect()))
-        };
-        for (key, (site, hit)) in old_sites.certain {
-            let Some(remaining) = unresolved(&site)? else { continue };
+            let remaining = site.targets.iter().filter(|name| calls_by_name.get(name.as_str()) == Some(&true)).collect::<Vec<_>>();
             if !remaining.is_empty() {
                 let (entry, touched) = sites.certain.entry(key).or_insert_with(|| {
                     let site = Site { targets: Vec::new(), ..site.clone() };
@@ -823,7 +818,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
                 });
                 *touched &= hit;
                 for name in remaining {
-                    entry.add_target(&name);
+                    entry.add_target(name);
                 }
             }
         }

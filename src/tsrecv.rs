@@ -737,6 +737,8 @@ pub(crate) struct GoMods {
     near: HashMap<(std::path::PathBuf, String), Option<(String, String)>>,
     imports: HashMap<(i64, String), Vec<(String, String)>>,
     paths: HashMap<i64, Option<String>>,
+    packages: HashMap<(i64, String), Option<String>>,
+    factories: HashMap<(i64, String, String), Option<String>>,
 }
 
 fn module_path(go_mod: &std::path::Path) -> Option<String> {
@@ -771,10 +773,44 @@ impl GoMods {
         found
     }
 
-    /// A typed Go call through a package qualifier (`gt:q.T`, `gr:q.F`) is proven only when the
-    /// import `q` names is exactly the module path of the target's directory; any other row
-    /// keeps its stored certainty.
-    pub(crate) fn typed_import_proven(
+    fn package(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str) -> Option<String> {
+        self.packages
+            .entry((pid, path.to_string()))
+            .or_insert_with(|| {
+                let source = crate::tsjs::indexed_source(db, root, pid, path)?;
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&crate::lang::for_path(path)?.language()).ok()?;
+                let tree = parser.parse(&source, None)?;
+                let tree = tree.root_node();
+                let mut cursor = tree.walk();
+                let package = tree.named_children(&mut cursor).find(|node| node.kind() == "package_clause")?;
+                text(package.named_child(0)?, &source)
+            })
+            .clone()
+    }
+
+    fn factory_path(&mut self, db: &Connection, pid: i64, dir: &str, name: &str) -> Option<String> {
+        self.factories
+            .entry((pid, dir.to_string(), name.to_string()))
+            .or_insert_with(|| {
+                let mut q = db
+                    .prepare_cached(
+                        "SELECT path FROM node WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter'
+                     AND name = ?2 AND lang = 'go' AND json_extract(meta,'$.k') = 'function'
+                     AND COALESCE(json_extract(meta,'$.parent'),'') = ''",
+                    )
+                    .ok()?;
+                let mut paths =
+                    q.query_map(params![pid, name], |r| r.get::<_, String>(0)).ok()?.flatten().filter(|path| dir_of(path) == dir);
+                let path = paths.next()?;
+                paths.next().is_none().then_some(path)
+            })
+            .clone()
+    }
+
+    /// Check the live files behind a typed Go call. An imported receiver also needs a
+    /// module path that matches its import.
+    pub(crate) fn typed_call_proven(
         &mut self,
         db: &Connection,
         root: &std::path::Path,
@@ -784,7 +820,23 @@ impl GoMods {
         rtype: Option<&str>,
     ) -> bool {
         let Some(spec) = rtype.and_then(|t| t.strip_prefix("gt:").or_else(|| t.strip_prefix("gr:"))) else { return true };
-        let Some((q, _)) = spec.split('#').next().and_then(|s| s.split_once('.')) else { return true };
+        let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
+        let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
+        let dpath =
+            self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0).ok())).clone();
+        let Some(target) = dpath else { return false };
+        let Some(target_package) = self.package(db, root, pid, &target) else { return false };
+        let Some(caller_package) = self.package(db, root, pid, path) else { return false };
+        if qualifier.is_none() && (caller_package != target_package || dir_of(path) != dir_of(&target)) {
+            return false;
+        }
+        if result.is_some() {
+            let Some(factory) = self.factory_path(db, pid, dir_of(&target), name) else { return false };
+            if self.package(db, root, pid, &factory).as_deref() != Some(&target_package) {
+                return false;
+            }
+        }
+        let Some(q) = qualifier else { return true };
         let imports = self.imports.entry((pid, path.to_string())).or_insert_with(|| {
             db.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
                 .and_then(|mut s| {
@@ -800,14 +852,13 @@ impl GoMods {
         });
         let raws: Vec<String> = imports.iter().filter(|(_, qual)| qual == q).map(|(raw, _)| raw.clone()).collect();
         let [raw] = &raws[..] else { return false };
-        let dpath = self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0)).ok());
-        let Some(dir) = dpath.as_deref().map(|p| dir_of(p).to_string()) else { return false };
-        let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, &dir)) else { return false };
+        let dir = dir_of(&target);
+        let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, dir)) else { return false };
         if g != dg {
             return false;
         }
         let rel = if g.is_empty() {
-            dir.as_str()
+            dir
         } else {
             dir.strip_prefix(g.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(if dir == g { "" } else { "\0" })
         };

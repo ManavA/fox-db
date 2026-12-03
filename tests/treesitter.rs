@@ -5054,3 +5054,35 @@ fn python_forward_calls_are_guesses_when_a_runner_can_seed_module_globals() {
         assert_eq!(certain_calls(&out), 1, "{runner}\n{out}");
     }
 }
+
+#[test]
+fn go_factory_cannot_prove_a_call_across_packages_in_one_directory() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        ("store.go", "package store\n\ntype A struct{}\nfunc (A) Run() {}\nfunc Make() A { return A{} }\n"),
+        (
+            "store_test.go",
+            "package store_test\n\ntype B struct{}\nfunc (B) Run() {}\nvar Make = func() B { return B{} }\nfunc caller() { v := Make(); v.Run() }\n",
+        ),
+    ]);
+    let rows = callers_of(&p, "store.go", "Run");
+    assert!(!rows.contains(&"store_test.go:6".to_string()), "{rows:?}");
+}
+
+#[test]
+fn go_stale_factory_cannot_prove_a_call_to_its_old_result_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[
+        GO_MOD,
+        ("store.go", "package store\n\ntype A struct{}\nfunc (A) Run() {}\n"),
+        ("factory.go", "package store\n\nfunc Make() A { return A{} }\n"),
+        ("use.go", "package store\n\nfunc caller() { v := Make(); v.Run() }\n"),
+    ]);
+    let rows = callers_of(&p, "store.go", "Run");
+    assert!(rows.contains(&"use.go:3".to_string()), "{rows:?}");
+    std::fs::write(repo.path().join("factory.go"), "package store\n\ntype B struct{}\nfunc (B) Run() {}\nfunc Make() B { return B{} }\n")
+        .unwrap();
+    let rows = callers_of(&p, "store.go", "Run");
+    assert!(rows.contains(&"use.go:3 guess".to_string()), "{rows:?}");
+}
