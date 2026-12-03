@@ -446,3 +446,26 @@ fn a_section_handle_reads_that_section_not_the_first_of_its_name() {
     let out = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
     assert!(out.contains("[[Second]]") && !out.contains("[[First]]"), "{out}");
 }
+
+/// The whole check report, short commit ids masked: a change in how anchors are looked up must not
+/// change a label or its reason.
+#[test]
+fn check_report_is_pinned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = setup();
+    let (c, p) = index(repo.path());
+    let out = notes::check(&c, &p, None).unwrap();
+    let masked: String = out
+        .split_inclusive(|ch: char| !ch.is_ascii_hexdigit())
+        .map(|w| {
+            let hex = w.trim_end_matches(|ch: char| !ch.is_ascii_hexdigit());
+            if hex.len() == 7 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) && w.len() == 8 {
+                format!("<sha>{}", &w[7..])
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    let want = "notes/: 14 anchors (4 fresh, 5 stale, 5 unknown)\n  stale   notes/auth-flow.md:10 `legacy_token` gone: defined in src/auth.rs at <sha>, neither defined nor used now\n  stale   notes/auth-flow.md:10 `src/auth.rs:13` line 13 changed since <sha>\n  unknown notes/auth-flow.md:11 `HashMap` no project definition now or at <sha>\n  unknown notes/auth-flow.md:11 `only_in_tests` only test code defines it (tests/storage.rs:2)\n  unknown notes/auth-flow.md:11 `s:1a` a handle is a node id that changes on reindex; anchor by name or path:line\n  unknown notes/auth-flow.md:11 `src/gone.rs` no such file, nor in git at <sha>\n  stale   notes/auth-flow.md:11 `src/old.rs` deleted since <sha>\n  unknown notes/auth-flow.md:11 `src/util.rs:99` line 99 is past the end (4 lines), and was not in range at the note line's commit\n  stale   notes/auth-flow.md:11 `src/auth.rs:15` line 15 is past the end (13 lines; it was in range at <sha>)\n  stale   notes/storage.md:7 `src/auth.rs:9` moved to src/auth.rs:10 since <sha>\n";
+    assert_eq!(masked, want);
+}

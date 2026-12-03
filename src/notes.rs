@@ -389,7 +389,14 @@ struct Git<'a> {
     renames: HashMap<String, HashMap<String, String>>,
     words: HashMap<(Option<String>, String), bool>,
     defined: HashMap<(String, String, Option<String>), Option<BTreeSet<String>>>,
-    parsed: HashMap<(String, String), Option<Vec<NameIn>>>,
+    /// Definitions per blob id and language, so a file unchanged across commits is parsed once.
+    parsed: HashMap<(String, &'static str), Vec<NameIn>>,
+    /// The files that mention a name at a commit, filled for many names at once by `prefetch`.
+    mentions: HashMap<(String, String), Option<Vec<String>>>,
+    /// Blob id of a file at a commit, and the contents of blobs not parsed yet.
+    shas: HashMap<(String, String), String>,
+    blobs: HashMap<String, Vec<u8>>,
+    blames: HashMap<String, HashMap<usize, String>>,
 }
 
 impl<'a> Git<'a> {
@@ -402,13 +409,26 @@ impl<'a> Git<'a> {
             words: HashMap::new(),
             defined: HashMap::new(),
             parsed: HashMap::new(),
+            mentions: HashMap::new(),
+            shas: HashMap::new(),
+            blobs: HashMap::new(),
+            blames: HashMap::new(),
         }
     }
 
     /// The commit that last wrote each line of the note. Lines not committed have none, and
     /// in a shallow clone neither do lines blamed on the graft (`boundary`): their real commit
     /// is not in the clone.
-    fn blame(&self, rel: &str) -> HashMap<usize, String> {
+    fn blame(&mut self, rel: &str) -> HashMap<usize, String> {
+        if let Some(b) = self.blames.get(rel) {
+            return b.clone();
+        }
+        let b = self.blame_now(rel);
+        self.blames.insert(rel.to_string(), b.clone());
+        b
+    }
+
+    fn blame_now(&self, rel: &str) -> HashMap<usize, String> {
         let shallow = docref::git(self.root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|o| o.trim() == "true");
         let mut lines: Vec<(usize, String)> = vec![];
         let mut boundary = std::collections::HashSet::new();
@@ -475,25 +495,15 @@ impl<'a> Git<'a> {
     }
 
     fn find_defined(&mut self, base: &str, name: &str, parent: Option<&str>) -> Option<BTreeSet<String>> {
-        let excludes = [":(exclude)*.md", ":(exclude)*.markdown", ":(exclude)*.MD"];
-        let o = Command::new("git")
-            .args(["grep", "-l", "-w", "-F", "-e", name, base, "--", "."])
-            .args(excludes)
-            .current_dir(self.root)
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let listed = match o.status.code() {
-            Some(0) => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Some(1) => String::new(),
-            _ => return None,
+        let files = match self.mentions.get(&(base.to_string(), name.to_string())) {
+            Some(v) => v.clone()?,
+            None => self.grep(base, &[name])?,
         };
-        let files: Vec<&str> = listed.lines().filter_map(|l| l.strip_prefix(base)?.strip_prefix(':')).collect();
         if files.len() > 64 {
             return None;
         }
         let mut out = BTreeSet::new();
-        for f in files {
+        for f in &files {
             if crate::lang::for_path(f).is_none() {
                 continue;
             }
@@ -505,25 +515,103 @@ impl<'a> Git<'a> {
         Some(out)
     }
 
+    /// Files at `base` (Markdown excluded) where any of `names` occurs as a whole word.
+    fn grep(&self, base: &str, names: &[&str]) -> Option<Vec<String>> {
+        let mut cmd = Command::new("git");
+        cmd.args(["grep", "-l", "-w", "-F"]);
+        for n in names {
+            cmd.args(["-e", n]);
+        }
+        let o = cmd
+            .args([base, "--", ".", ":(exclude)*.md", ":(exclude)*.markdown", ":(exclude)*.MD"])
+            .current_dir(self.root)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let listed = match o.status.code() {
+            Some(0) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Some(1) => String::new(),
+            _ => return None,
+        };
+        Some(listed.lines().filter_map(|l| Some(l.strip_prefix(base)?.strip_prefix(':')?.to_string())).collect())
+    }
+
+    /// Learn which files mention each of `names` at `base` with one `git grep` and one
+    /// `git cat-file --batch`, matching whole words as `git grep -w` does. Names that are not
+    /// plain ASCII words, and any batch that does not come back whole, are left to the
+    /// one-name-at-a-time path.
+    fn prefetch(&mut self, base: &str, names: &BTreeSet<&str>) {
+        let todo: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .filter(|n| !self.mentions.contains_key(&(base.to_string(), n.to_string())))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let Some(files) = self.grep(base, &todo) else { return };
+        if files.iter().any(|f| f.starts_with('"')) {
+            return;
+        }
+        let Some(blobs) = cat_batch(self.root, base, &files) else { return };
+        let want: std::collections::HashSet<&[u8]> = todo.iter().map(|n| n.as_bytes()).collect();
+        let mut hit: HashMap<&[u8], Vec<String>> = HashMap::new();
+        for (f, (_, bytes)) in files.iter().zip(&blobs) {
+            let mut seen = std::collections::HashSet::new();
+            for w in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+                if let Some(&name) = want.get(w)
+                    && seen.insert(name)
+                {
+                    hit.entry(name).or_default().push(f.clone());
+                }
+            }
+        }
+        for n in &todo {
+            self.mentions.insert((base.to_string(), n.to_string()), Some(hit.get(n.as_bytes()).cloned().unwrap_or_default()));
+        }
+        // Parse, in parallel, the files the lookups will read: those of names few enough files mention.
+        let needed: std::collections::HashSet<&String> = hit.values().filter(|v| v.len() <= 64).flatten().collect();
+        let mut jobs = vec![];
+        for (f, (sha, bytes)) in files.iter().zip(blobs) {
+            let Some(lang) = crate::lang::for_path(f) else { continue };
+            self.shas.insert((base.to_string(), f.clone()), sha.clone());
+            if !needed.contains(f) {
+                self.blobs.insert(sha, bytes);
+            } else if !self.parsed.contains_key(&(sha.clone(), lang.name)) {
+                jobs.push((sha, lang, bytes));
+            }
+        }
+        use rayon::prelude::*;
+        let done: Vec<_> = jobs
+            .into_par_iter()
+            .map(|(sha, lang, bytes)| {
+                let d = blob_defs(&sha, lang, &bytes);
+                ((sha, lang.name), d)
+            })
+            .collect();
+        self.parsed.extend(done);
+    }
+
     /// Each definition's name and the last segment of its container in `f` at `base`, parsed once.
     fn defs_at(&mut self, base: &str, f: &str) -> Option<&[NameIn]> {
-        let root = self.root;
-        self.parsed
-            .entry((base.to_string(), f.to_string()))
-            .or_insert_with(|| {
-                let lang = crate::lang::for_path(f)?;
-                let text = docref::git(root, &["cat-file", "-p", &format!("{base}:{f}")])?;
-                let parsed = crate::tsindex::extract(lang, text.as_bytes());
-                Some(
-                    (0..parsed.defs.len())
-                        .map(|i| {
-                            let c = parsed.container_of(i).map(|c| c.rsplit(['.', ':']).next().unwrap_or(&c).to_string());
-                            (parsed.defs[i].name.clone(), c)
-                        })
-                        .collect(),
-                )
-            })
-            .as_deref()
+        let lang = crate::lang::for_path(f)?;
+        let key = (base.to_string(), f.to_string());
+        let sha = match self.shas.get(&key) {
+            Some(sha) => sha.clone(),
+            None => {
+                let (sha, bytes) = cat_batch(self.root, base, &[f.to_string()])?.pop()?;
+                self.shas.insert(key, sha.clone());
+                self.blobs.insert(sha.clone(), bytes);
+                sha
+            }
+        };
+        let pk = (sha, lang.name);
+        if !self.parsed.contains_key(&pk) {
+            let defs = blob_defs(&pk.0, lang, &self.blobs.remove(&pk.0)?);
+            self.parsed.insert(pk.clone(), defs);
+        }
+        self.parsed.get(&pk).map(Vec::as_slice)
     }
 
     fn lines_at(&self, base: &str, rel: &str) -> Option<usize> {
@@ -560,6 +648,71 @@ impl<'a> Git<'a> {
             !matches!(st.map(|s| s.code()), Ok(Some(1)))
         })
     }
+}
+
+// Bump when a change can alter what `parse_defs` returns for the same blob.
+const BLOB_DEFS_VERSION: &str = concat!("1-", env!("CARGO_PKG_VERSION"));
+
+/// `parse_defs` of a blob, kept on disk by blob id: a blob never changes, so a later check reads
+/// the result instead of parsing again.
+fn blob_defs(sha: &str, lang: &crate::lang::Lang, bytes: &[u8]) -> Vec<NameIn> {
+    let dir = crate::db::home().join("cache").join(format!("blob-defs-{BLOB_DEFS_VERSION}-{}", crate::db::LATEST)).join(lang.name);
+    let path = dir.join(format!("{sha}.json"));
+    if let Some(d) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        return d;
+    }
+    let d = parse_defs(lang, bytes);
+    let tmp = dir.join(format!("{sha}.{}.tmp", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_ok() && serde_json::to_vec(&d).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    d
+}
+
+/// Each definition's name and the last segment of its container, as the indexer parses the file.
+fn parse_defs(lang: &crate::lang::Lang, bytes: &[u8]) -> Vec<NameIn> {
+    let text = String::from_utf8_lossy(bytes);
+    let parsed = crate::tsindex::extract(lang, text.as_bytes());
+    (0..parsed.defs.len())
+        .map(|i| {
+            let c = parsed.container_of(i).map(|c| c.rsplit(['.', ':']).next().unwrap_or(&c).to_string());
+            (parsed.defs[i].name.clone(), c)
+        })
+        .collect()
+}
+
+/// The blob id and contents of `files` at `base`, in order, from one `git cat-file --batch`;
+/// `None` unless every one came back.
+fn cat_batch(root: &Path, base: &str, files: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
+    use std::io::{Read, Write};
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = files.iter().map(|f| format!("{base}:{f}\n")).collect();
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let mut out = vec![];
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    let ok = writer.join().ok()?.is_ok() & child.wait().ok()?.success();
+    let mut blobs = Vec::with_capacity(files.len());
+    let mut rest = &out[..];
+    for _ in files {
+        let nl = rest.iter().position(|&b| b == b'\n')?;
+        let head = std::str::from_utf8(&rest[..nl]).ok()?;
+        let mut it = head.split(' ');
+        let (sha, kind, size) = (it.next()?, it.next()?, it.next()?.parse::<usize>().ok()?);
+        if kind != "blob" || rest.len() < nl + 1 + size + 1 {
+            return None;
+        }
+        blobs.push((sha.to_string(), rest[nl + 1..nl + 1 + size].to_vec()));
+        rest = &rest[nl + 1 + size + 1..];
+    }
+    (ok && rest.is_empty()).then_some(blobs)
 }
 
 struct Def {
@@ -710,12 +863,44 @@ fn read_note(p: &Project, rel: &str) -> Result<String> {
     crate::guard::read_text(&p.root.join(rel), rel, 4 << 20, false).ok_or_else(|| anyhow::anyhow!("cannot read {rel}"))
 }
 
+/// The name a symbol anchor is looked up by, for anchors judged as symbols.
+fn symbol_name(text: &str) -> Option<&str> {
+    if is_handle(text) || docref::is_path(text) || !docref::strong(text) {
+        return None;
+    }
+    text.strip_suffix("()").unwrap_or(text).split("::").flat_map(|x| x.split('.')).last()
+}
+
+fn anchor_spans(text: &str, range: (usize, usize)) -> Vec<Cite> {
+    docref::spans(text, |s| is_handle(s) || docref::is_path(s) || docref::is_ident(s))
+        .into_iter()
+        .filter(|s| (range.0..=range.1).contains(&s.line))
+        .collect()
+}
+
+/// Fetch, for each baseline commit, which files mention the names these notes anchor.
+fn prefetch(g: &mut Git, notes: &[(&str, &str, (usize, usize))]) {
+    let mut by_base: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
+    for &(rel, text, range) in notes {
+        let blame = g.blame(rel);
+        for sp in anchor_spans(text, range) {
+            if let (Some(b), Some(n)) = (blame.get(&sp.line), symbol_name(&sp.text)) {
+                by_base.entry(b.clone()).or_default().insert(n.to_string());
+            }
+        }
+    }
+    for (b, names) in &by_base {
+        g.prefetch(b, &names.iter().map(String::as_str).collect());
+    }
+}
+
 fn judge_all(c: &Connection, p: &Project, g: &mut Git, rel: &str, text: &str, range: (usize, usize)) -> Result<Vec<Anchor>> {
+    prefetch(g, &[(rel, text, range)]);
     let blame = g.blame(rel);
-    let spans: Vec<Cite> = docref::spans(text, |s| is_handle(s) || docref::is_path(s) || docref::is_ident(s));
+    let spans = anchor_spans(text, (1, usize::MAX));
     let mut out: Vec<Anchor> = vec![];
     for sp in spans.into_iter().filter(|s| (range.0..=range.1).contains(&s.line)) {
-        if out.iter().any(|a| a.line == sp.line && a.text == sp.text) {
+        if out.iter().any(|a: &Anchor| a.line == sp.line && a.text == sp.text) {
             continue;
         }
         let base = blame.get(&sp.line).map(String::as_str);
@@ -840,9 +1025,11 @@ pub fn check(c: &Connection, p: &Project, note: Option<&str>) -> Result<String> 
     let mut all = vec![];
     let mut rows = vec![];
     let mut g = Git::new(&p.root);
-    for n in picked {
-        let rel = &notes.list[n].path;
-        for a in judge_all(c, p, &mut g, rel, &read_note(p, rel)?, (1, usize::MAX))? {
+    let texts: Vec<(&str, String)> =
+        picked.iter().map(|&n| Ok((notes.list[n].path.as_str(), read_note(p, &notes.list[n].path)?))).collect::<Result<_>>()?;
+    prefetch(&mut g, &texts.iter().map(|(r, t)| (*r, t.as_str(), (1, usize::MAX))).collect::<Vec<_>>());
+    for (rel, text) in &texts {
+        for a in judge_all(c, p, &mut g, rel, text, (1, usize::MAX))? {
             if a.state != State::Fresh {
                 rows.push(anchor_row(rel, &a));
             }

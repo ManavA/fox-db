@@ -531,6 +531,8 @@ write and edit them; fox indexes and reads them but never writes them.
     baseline, names only test code defines, code files changed since the last index run, missing
     paths git never had, note lines not yet committed, lines blamed on the graft commit of a
     shallow clone, and projects without git.
+  - To learn what a commit defined, fox parses each file version once and keeps the result by
+    blob id under `$FOXDB_HOME/cache/blob-defs-*`, so a repeated check reads it back.
   - Known limits: the baseline moves when a note line is rewritten (reflowing a paragraph
     re-dates its anchors), and nested brackets such as `[[a [[b]] c]]` are not parsed as links.
 - **Reads.** Use `fox_read` with a note path, `path.md#Heading` or `[[link]]`. With no mode it
