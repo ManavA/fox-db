@@ -5,7 +5,7 @@ use crate::project::Project;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -228,6 +228,7 @@ impl Notes {
         let mut keys: [HashMap<String, Vec<usize>>; 4] = Default::default();
         for (i, n) in list.iter_mut().enumerate() {
             let mut hs = sections.remove(&n.path).unwrap_or_default();
+            hs.sort_by_key(|h| h.line);
             hs.dedup_by_key(|h| h.line);
             for k in 0..hs.len() {
                 hs[k].end = hs[k + 1..].iter().find(|x| x.level <= hs[k].level).map_or(usize::MAX, |x| x.line - 1);
@@ -377,6 +378,9 @@ fn is_handle(s: &str) -> bool {
 /// `(old start, old count, new start, new count)` of a diff hunk.
 type Hunk = (usize, usize, usize, usize);
 
+/// A definition's name and the last segment of its container.
+type NameIn = (String, Option<String>);
+
 /// git answers for one note's anchors, asked once each.
 struct Git<'a> {
     root: &'a Path,
@@ -384,28 +388,49 @@ struct Git<'a> {
     diffs: HashMap<(String, String), Vec<Hunk>>,
     renames: HashMap<String, HashMap<String, String>>,
     words: HashMap<(Option<String>, String), bool>,
+    defined: HashMap<(String, String, Option<String>), Option<BTreeSet<String>>>,
+    parsed: HashMap<(String, String), Option<Vec<NameIn>>>,
 }
 
 impl<'a> Git<'a> {
     fn new(root: &'a Path) -> Self {
-        Git { root, exists: HashMap::new(), diffs: HashMap::new(), renames: HashMap::new(), words: HashMap::new() }
+        Git {
+            root,
+            exists: HashMap::new(),
+            diffs: HashMap::new(),
+            renames: HashMap::new(),
+            words: HashMap::new(),
+            defined: HashMap::new(),
+            parsed: HashMap::new(),
+        }
     }
 
-    /// The commit that last wrote each line of the note; `None` for lines not committed.
+    /// The commit that last wrote each line of the note. Lines not committed have none, and
+    /// in a shallow clone neither do lines blamed on the graft (`boundary`): their real commit
+    /// is not in the clone.
     fn blame(&self, rel: &str) -> HashMap<usize, String> {
-        let mut out = HashMap::new();
+        let shallow = docref::git(self.root, &["rev-parse", "--is-shallow-repository"]).is_some_and(|o| o.trim() == "true");
+        let mut lines: Vec<(usize, String)> = vec![];
+        let mut boundary = std::collections::HashSet::new();
+        let mut cur = String::new();
         for l in docref::git(self.root, &["blame", "--porcelain", "--", rel]).unwrap_or_default().lines() {
+            if l == "boundary" {
+                boundary.insert(cur.clone());
+                continue;
+            }
             let mut it = l.split(' ');
             if let (Some(sha), Some(_), Some(fin)) = (it.next(), it.next(), it.next())
                 && sha.len() == 40
                 && sha.chars().all(|c| c.is_ascii_hexdigit())
-                && sha.chars().any(|c| c != '0')
                 && let Ok(fin) = fin.parse()
             {
-                out.insert(fin, sha.to_string());
+                cur = sha.to_string();
+                if sha.chars().any(|c| c != '0') {
+                    lines.push((fin, cur.clone()));
+                }
             }
         }
-        out
+        lines.into_iter().filter(|(_, sha)| !(shallow && boundary.contains(sha))).collect()
     }
 
     fn exists(&mut self, base: &str, rel: &str) -> bool {
@@ -434,6 +459,71 @@ impl<'a> Git<'a> {
                 })
                 .collect()
         })
+    }
+
+    /// The files that defined `name` (inside `parent`) at `base`, parsed from that commit with
+    /// the indexer's own parser. `None` when that cannot be shown: git failed, or too many files
+    /// mention the name to parse them all.
+    fn defined_at(&mut self, base: &str, name: &str, parent: Option<&str>) -> Option<BTreeSet<String>> {
+        let key = (base.to_string(), name.to_string(), parent.map(str::to_string));
+        if let Some(v) = self.defined.get(&key) {
+            return v.clone();
+        }
+        let v = self.find_defined(base, name, parent);
+        self.defined.insert(key, v.clone());
+        v
+    }
+
+    fn find_defined(&mut self, base: &str, name: &str, parent: Option<&str>) -> Option<BTreeSet<String>> {
+        let excludes = [":(exclude)*.md", ":(exclude)*.markdown", ":(exclude)*.MD"];
+        let o = Command::new("git")
+            .args(["grep", "-l", "-w", "-F", "-e", name, base, "--", "."])
+            .args(excludes)
+            .current_dir(self.root)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let listed = match o.status.code() {
+            Some(0) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Some(1) => String::new(),
+            _ => return None,
+        };
+        let files: Vec<&str> = listed.lines().filter_map(|l| l.strip_prefix(base)?.strip_prefix(':')).collect();
+        if files.len() > 64 {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        for f in files {
+            if crate::lang::for_path(f).is_none() {
+                continue;
+            }
+            let defs = self.defs_at(base, f)?;
+            if defs.iter().any(|(n, c)| n == name && parent.is_none_or(|want| c.as_deref() == Some(want))) {
+                out.insert(f.to_string());
+            }
+        }
+        Some(out)
+    }
+
+    /// Each definition's name and the last segment of its container in `f` at `base`, parsed once.
+    fn defs_at(&mut self, base: &str, f: &str) -> Option<&[NameIn]> {
+        let root = self.root;
+        self.parsed
+            .entry((base.to_string(), f.to_string()))
+            .or_insert_with(|| {
+                let lang = crate::lang::for_path(f)?;
+                let text = docref::git(root, &["cat-file", "-p", &format!("{base}:{f}")])?;
+                let parsed = crate::tsindex::extract(lang, text.as_bytes());
+                Some(
+                    (0..parsed.defs.len())
+                        .map(|i| {
+                            let c = parsed.container_of(i).map(|c| c.rsplit(['.', ':']).next().unwrap_or(&c).to_string());
+                            (parsed.defs[i].name.clone(), c)
+                        })
+                        .collect(),
+                )
+            })
+            .as_deref()
     }
 
     fn lines_at(&self, base: &str, rel: &str) -> Option<usize> {
@@ -503,8 +593,9 @@ fn short(sha: &str) -> &str {
 }
 
 fn judge_path(p: &Project, g: &mut Git, text: &str, base: Option<&str>) -> (State, String) {
-    let rel = docref::path_part(text).trim_start_matches("./");
-    let line: Option<usize> = (rel.len() < text.len()).then(|| text[rel.len() + 1..].parse().ok()).flatten();
+    let part = docref::path_part(text);
+    let line: Option<usize> = text[part.len()..].strip_prefix(':').and_then(|n| n.parse().ok());
+    let rel = part.trim_start_matches("./");
     if rel.starts_with('/') || rel.split('/').any(|s| s == "..") {
         return (State::Unknown, "outside the project".into());
     }
@@ -561,47 +652,57 @@ fn judge_symbol(c: &Connection, p: &Project, g: &mut Git, text: &str, base: Opti
     if !docref::strong(text) {
         return Ok(None);
     }
-    let mut found = defs(c, p.id, name, parent)?;
-    if !found.is_empty() && found.iter().all(|d| crate::search::is_test_path(&d.path)) {
-        return Ok(Some((State::Unknown, format!("only test code defines it ({}:{})", found[0].path, found[0].line))));
+    let all = defs(c, p.id, name, parent)?;
+    if !all.is_empty() && all.iter().all(|d| crate::search::is_test_path(&d.path)) {
+        return Ok(Some((State::Unknown, format!("only test code defines it ({}:{})", all[0].path, all[0].line))));
     }
-    found.retain(|d| !crate::search::is_test_path(&d.path));
-    if let Some(first) = found.first() {
-        let at = format!("{}:{}", first.path, first.line);
-        let Some(b) = base else {
-            return Ok(Some((State::Fresh, format!("{at}; the note line is not committed, so edits are unchecked"))));
-        };
-        let (mut touched, mut new) = (0, 0);
-        for d in &found {
-            if !g.exists(b, &d.path) {
-                new += 1;
-            } else if g
-                .hunks(b, &d.path)
+    let unknown = |why: String| -> Result<Option<(State, String)>> { Ok(Some((State::Unknown, why))) };
+    let Some(b) = base else {
+        return unknown(match all.first() {
+            Some(d) => format!("{}:{}; the note line has no commit to compare with", d.path, d.line),
+            None => "not found; the note line has no commit to compare with".into(),
+        });
+    };
+    if crate::db::reindex_pending(c, p.id) {
+        return unknown("the code index is waiting for a refresh".into());
+    }
+    let then = g.defined_at(b, name, parent);
+    let now: BTreeSet<String> = all.iter().map(|d| d.path.clone()).collect();
+    if let Some(f) =
+        now.iter().chain(then.iter().flatten()).find(|f| p.root.join(f).exists() && !crate::toolhook::fresh(c, p.id, f, &p.root.join(f)))
+    {
+        return unknown(format!("{f} changed since it was indexed"));
+    }
+    let Some(then) = then else { return unknown(format!("cannot list its definitions at {}", short(b))) };
+    if all.is_empty() {
+        if parent.is_some() && !defs(c, p.id, name, None)?.is_empty() {
+            return unknown(format!("no {s}, but {name} is defined elsewhere"));
+        }
+        let Some(was) = then.first() else { return unknown(format!("no project definition now or at {}", short(b))) };
+        if g.word(None, name) {
+            return unknown(format!("defined in {was} at {}; used but not defined now", short(b)));
+        }
+        return Ok(Some((State::Stale, format!("gone: defined in {was} at {}, neither defined nor used now", short(b)))));
+    }
+    if then != now {
+        let list =
+            |s: &BTreeSet<String>| if s.is_empty() { "no file".to_string() } else { s.iter().cloned().collect::<Vec<_>>().join(", ") };
+        return unknown(format!("defined in {} now but in {} at {}", list(&now), list(&then), short(b)));
+    }
+    let found: Vec<&Def> = all.iter().filter(|d| !crate::search::is_test_path(&d.path)).collect();
+    let at = format!("{}:{}", found[0].path, found[0].line);
+    let touched = found
+        .iter()
+        .filter(|d| {
+            g.hunks(b, &d.path)
                 .iter()
                 .any(|&(_, _, ns, nc)| if nc == 0 { d.line <= ns && ns < d.end } else { ns <= d.end && ns + nc > d.line })
-            {
-                touched += 1;
-            }
-        }
-        return Ok(Some(match (touched, new, found.len()) {
-            (0, 0, _) => (State::Fresh, format!("{at}, unchanged since {}", short(b))),
-            (1, 0, 1) => (State::Stale, format!("{at} changed since {}", short(b))),
-            (_, _, k) => (State::Unknown, format!("{k} definitions, {touched} changed and {new} in files new since {}", short(b))),
-        }));
-    }
-    if parent.is_some() && !defs(c, p.id, name, None)?.is_empty() {
-        return Ok(Some((State::Unknown, format!("no {s}, but {name} is defined elsewhere"))));
-    }
-    if crate::db::reindex_pending(c, p.id) {
-        return Ok(Some((State::Unknown, "not found; the code index is waiting for a refresh".into())));
-    }
-    if g.word(None, name) {
-        return Ok(Some((State::Unknown, "used in the code but not defined in this project".into())));
-    }
-    Ok(Some(match base {
-        None => (State::Unknown, "not found; the note line is not committed".into()),
-        Some(b) if g.word(Some(b), name) => (State::Stale, format!("gone: in the code at {}, neither defined nor used now", short(b))),
-        Some(b) => (State::Unknown, format!("not in the code now or at {}", short(b))),
+        })
+        .count();
+    Ok(Some(match (touched, found.len()) {
+        (0, _) => (State::Fresh, format!("{at}, unchanged since {}", short(b))),
+        (1, 1) => (State::Stale, format!("{at} changed since {}", short(b))),
+        (_, k) => (State::Unknown, format!("{k} definitions, {touched} changed since {}", short(b))),
     }))
 }
 
@@ -755,6 +856,11 @@ pub fn check(c: &Connection, p: &Project, note: Option<&str>) -> Result<String> 
 /// or section read the note or its section; context lists links, backlinks and anchors; outline
 /// lists headings.
 pub fn read(c: &Connection, p: &Project, target: &str, mode: &str, budget: usize, cursor: usize) -> Option<Result<String>> {
+    let link = target.starts_with("[[") && target.ends_with("]]");
+    let rel = target.split_once('#').map_or(target, |x| x.0).trim_start_matches("./");
+    if !link && !is_note(rel) {
+        return None;
+    }
     let notes = match Notes::load(c, p) {
         Ok(n) => n,
         Err(e) => return Some(Err(e)),
@@ -764,6 +870,29 @@ pub fn read(c: &Connection, p: &Project, target: &str, mode: &str, budget: usize
         Err(e) => return Some(Ok(e)),
     };
     Some(render(c, p, &notes, n, s, mode).map(|lines| crate::query::page(&lines, cursor, budget)))
+}
+
+/// fox_read on the note section that starts at `line` (a `d:` handle): `None` when `rel` is not
+/// a note or no indexed heading starts there.
+pub fn read_section(
+    c: &Connection,
+    p: &Project,
+    rel: &str,
+    line: usize,
+    mode: &str,
+    budget: usize,
+    cursor: usize,
+) -> Option<Result<String>> {
+    if !is_note(rel) {
+        return None;
+    }
+    let notes = match Notes::load(c, p) {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    let n = notes.index(rel)?;
+    let s = notes.list[n].heads.iter().position(|h| h.line == line)?;
+    Some(render(c, p, &notes, n, Some(s), mode).map(|lines| crate::query::page(&lines, cursor, budget)))
 }
 
 fn render(c: &Connection, p: &Project, notes: &Notes, n: usize, s: Option<usize>, mode: &str) -> Result<Vec<String>> {

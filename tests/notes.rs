@@ -171,13 +171,12 @@ fn anchors_are_fresh_stale_or_unknown() {
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].state.label(), "stale");
     assert!(moved[0].detail.contains("moved to src/auth.rs:10"), "{}", moved[0].detail);
-    // A note line not yet committed has no baseline: a symbol that resolves is fresh, a line's
-    // content cannot be judged.
+    // A note line not yet committed has no baseline: neither a symbol nor a line can be judged.
     let r = repo.path();
     write(r, "notes/storage.md", &format!("{STORAGE_NOTE}New: `src/util.rs:1` and `helper()`.\n"));
     let (c, p) = index(r);
     let got = states(&c, &p, "notes/storage.md");
-    assert_eq!(got[1..], [("src/util.rs:1".to_string(), "unknown"), ("helper()".to_string(), "fresh")]);
+    assert_eq!(got[1..], [("src/util.rs:1".to_string(), "unknown"), ("helper()".to_string(), "unknown")]);
 }
 
 #[test]
@@ -303,4 +302,147 @@ fn cli_notes_lists_links_and_checks() {
     assert!(check.contains("stale") && check.contains("legacy_token"), "{check}");
     let read = fox(&["notes", "read", "[[Storage#Tables]]"]);
     assert!(read.contains("Rows live"), "{read}");
+}
+
+/// A repo with `files` committed, then `then` applied (None deletes) and committed.
+fn mini(files: &[(&str, &str)], then: &[(&str, Option<&str>)]) -> (tempfile::TempDir, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    set_home(home.path());
+    let r = repo.path();
+    for (f, b) in files {
+        write(r, f, b);
+    }
+    git(r, &["init", "-q"]);
+    git(r, &["add", "."]);
+    git(r, &["commit", "-q", "-m", "a"]);
+    if !then.is_empty() {
+        for (f, b) in then {
+            match b {
+                Some(b) => write(r, f, b),
+                None => fs::remove_file(r.join(f)).unwrap(),
+            }
+        }
+        git(r, &["add", "-A"]);
+        git(r, &["commit", "-q", "-m", "b"]);
+    }
+    (home, repo)
+}
+
+const ALPHA: &str = "pub fn alpha() -> u32 {\n    let a = 1;\n    a + 1\n}\n";
+
+#[test]
+fn dot_slash_path_keeps_its_line_and_multibyte_paths_do_not_panic() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(
+        &[("src/a.rs", ALPHA), ("src/é", "x\n"), ("notes/n.md", "# N\n\n`./src/a.rs:3` and `src/a.rs:3` and `./src/é:1`\n")],
+        &[("src/a.rs", Some(&ALPHA.replace("a + 1", "a + 9")))],
+    );
+    let (c, p) = index(repo.path());
+    let got = states(&c, &p, "notes/n.md");
+    assert_eq!(got[..2], [("./src/a.rs:3".to_string(), "stale"), ("src/a.rs:3".to_string(), "stale")]);
+    assert_eq!(got[2], ("./src/é:1".to_string(), "fresh"));
+}
+
+#[test]
+fn a_file_edited_since_the_index_is_not_fresh() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let top = "// 1\n// 2\n// 3\n// 4\n// 5\n";
+    let (_h, repo) = mini(&[("src/a.rs", &format!("{top}{ALPHA}")), ("notes/n.md", "# N\n\nSee `alpha()`.\n")], &[]);
+    let r = repo.path();
+    let (c, p) = index(r);
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "fresh")]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(r, "src/a.rs", &ALPHA.replace("a + 1", "a + 2"));
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "unknown")], "the index's line range is out of date");
+}
+
+#[test]
+fn a_shallow_clone_has_no_baseline_for_grafted_lines() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(
+        &[("src/a.rs", ALPHA), ("notes/n.md", "# N\n\n`alpha()` and `src/a.rs:3`\n")],
+        &[("src/a.rs", Some(&ALPHA.replace("a + 1", "a + 9")))],
+    );
+    let r = repo.path();
+    git(r, &["commit", "-q", "--allow-empty", "-m", "c"]);
+    let shallow = tempfile::tempdir().unwrap();
+    let to = shallow.path().join("s");
+    git(r, &["clone", "-q", "--depth", "1", &format!("file://{}", r.display()), to.to_str().unwrap()]);
+    let (c, p) = index(&to);
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "unknown"), ("src/a.rs:3".to_string(), "unknown")]);
+}
+
+#[test]
+fn a_name_defined_in_another_file_than_at_the_baseline_is_unknown() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(
+        &[("src/a.rs", "pub fn parse() {}\n"), ("src/b.rs", "pub fn parse() {}\n"), ("notes/n.md", "# N\n\n`parse()` in a.rs\n")],
+        &[("src/a.rs", None)],
+    );
+    let (c, p) = index(repo.path());
+    assert_eq!(states(&c, &p, "notes/n.md"), [("parse()".to_string(), "unknown")]);
+}
+
+#[test]
+fn an_outside_name_the_code_stopped_using_is_unknown_not_gone() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(
+        &[
+            ("src/a.rs", "use std::collections::HashMap;\npub fn beta() -> HashMap<u8, u8> { HashMap::new() }\npub fn gamma_gone() {}\n"),
+            ("notes/n.md", "# N\n\nWe use `HashMap` from std; `gamma_gone()` was ours.\n"),
+        ],
+        &[("src/a.rs", Some("pub fn beta() -> u8 { 1 }\n"))],
+    );
+    let (c, p) = index(repo.path());
+    assert_eq!(states(&c, &p, "notes/n.md"), [("HashMap".to_string(), "unknown"), ("gamma_gone()".to_string(), "stale")]);
+}
+
+#[test]
+fn a_project_without_git_has_no_fresh_names() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    set_home(home.path());
+    write(repo.path(), "src/a.rs", ALPHA);
+    write(repo.path(), "notes/n.md", "# N\n\n`alpha()`\n");
+    let (c, p) = index(repo.path());
+    assert_eq!(states(&c, &p, "notes/n.md"), [("alpha()".to_string(), "unknown")]);
+}
+
+#[test]
+fn overlapping_note_folders_list_each_heading_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = mini(&[("notes/n.md", "# A\n\n## B\n\ntext\n\n## C\n\nmore\n")], &[]);
+    write(home.path(), "config.toml", "[notes]\ndirs = [\".\", \"notes\"]\n");
+    let fox = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_fox"))
+            .args(args)
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .env("FOXDB_HOME", home.path())
+            .env("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    fox(&["index", "--quiet", "--no-global"]);
+    let outline = fox(&["notes", "read", "notes/n.md", "--mode", "outline"]);
+    assert_eq!(outline.matches("§ B").count(), 1, "{outline}");
+    let sec = fox(&["notes", "read", "notes/n.md#B"]);
+    assert!(sec.contains("text") && !sec.contains("more"), "{sec}");
+}
+
+#[test]
+fn a_section_handle_reads_that_section_not_the_first_of_its_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = mini(&[("notes/n.md", "# N\n\n## Log\n\n[[First]]\n\n## Log\n\n[[Second]]\n")], &[]);
+    let (c, p) = index(repo.path());
+    let id: i64 =
+        c.query_row("SELECT id FROM node WHERE project_id = ?1 AND kind = 'doc_section' AND line = 7", [p.id], |r| r.get(0)).unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    let r = mcp::handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fox_read","arguments":{"target": format!("d:{id:x}"), "mode": "context"}}})).unwrap();
+    let out = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(out.contains("[[Second]]") && !out.contains("[[First]]"), "{out}");
 }

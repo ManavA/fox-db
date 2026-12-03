@@ -516,21 +516,23 @@ write and edit them; fox indexes and reads them but never writes them.
   lowercase words such as `node` are prose. Each anchor is `fresh`, `stale` or `unknown`, judged
   from the index and git only. The baseline is the commit that last wrote the anchor's line in
   the note (`git blame`).
-  - A name is fresh when it resolves to an indexed definition outside test code that has not
-    been edited since the baseline. It is also fresh when it resolves and the note line is not
-    committed yet.
+  - A name is fresh when the files that define it now are the files that defined it at the
+    baseline (fox parses that commit with the indexer's parser), those files are as indexed, and
+    its definitions outside test code are unchanged since the baseline.
   - A name is stale when its single definition was edited since the baseline. It is also stale
-    when it occurred in the project's non-Markdown files at the baseline and now has no
-    definition or use.
+    when a project file defined it at the baseline and nothing defines or uses it now.
   - A path is fresh when it exists. It is stale when git shows it deleted or moved since the
     baseline (the new path is named).
   - A `path:line` is fresh only when git proves the line unchanged and in the same place since
     the baseline. It is stale when the line changed, moved (the new line is named), or was in
     range at the baseline and is now past the end of the file.
-  - Everything else is unknown: handles (node ids change on reindex), names that were never in
-    the code (an outside API), names the code uses but does not define, names only test code
-    defines, several definitions with mixed results, missing paths git never had, and anything
-    on note lines not yet committed that needs a baseline.
+  - Everything else is unknown: handles (node ids change on reindex), names no project file
+    defined at the baseline (an outside API), names now defined in other files than at the
+    baseline, names only test code defines, code files changed since the last index run, missing
+    paths git never had, note lines not yet committed, lines blamed on the graft commit of a
+    shallow clone, and projects without git.
+  - Known limits: the baseline moves when a note line is rewritten (reflowing a paragraph
+    re-dates its anchors), and nested brackets such as `[[a [[b]] c]]` are not parsed as links.
 - **Reads.** Use `fox_read` with a note path, `path.md#Heading` or `[[link]]`. With no mode it
   returns the note or section text. `mode=context` returns the outgoing links, backlinks and
   anchor states, and `mode=outline` returns the headings. Every read pages within `budget`. A note
@@ -555,10 +557,10 @@ links
 backlinks
   notes/storage.md:5 [[Auth Flow#Tokens|the token code]] -> #Tokens
 anchors
-  fresh   notes/auth-flow.md:3 `login()` src/auth.rs:6, unchanged since 6b00cd3
-  fresh   notes/auth-flow.md:3 `Session` src/auth.rs:2, unchanged since 6b00cd3
-  stale   notes/auth-flow.md:3 `src/auth.rs:5` moved to src/auth.rs:6 since 6b00cd3
-  stale   notes/auth-flow.md:7 `legacy_token` gone: in the code at 6b00cd3, neither defined nor used now
+  fresh   notes/auth-flow.md:3 `login()` src/auth.rs:6, unchanged since df421d7
+  fresh   notes/auth-flow.md:3 `Session` src/auth.rs:2, unchanged since df421d7
+  stale   notes/auth-flow.md:3 `src/auth.rs:5` moved to src/auth.rs:6 since df421d7
+  stale   notes/auth-flow.md:7 `legacy_token` gone: defined in src/auth.rs at df421d7, neither defined nor used now
 $ fox notes read "[[Storage#Tables]]"
 note notes/storage.md:3-5 of 5 "Storage"
 3	## Tables

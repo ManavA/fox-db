@@ -511,13 +511,13 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
             {
                 let rel = n.path.clone().unwrap_or_default();
                 let note = match n.kind.as_str() {
-                    "file" if range.is_none() => Some(rel.clone()),
-                    "doc_section" if mode == "context" => Some(format!("{rel}#{}", n.name)),
+                    "file" if range.is_none() => crate::notes::read(&c, &n.project, &rel, mode, budget, cursor),
+                    "doc_section" if mode == "context" => {
+                        crate::notes::read_section(&c, &n.project, &rel, n.line as usize, mode, budget, cursor)
+                    }
                     _ => None,
                 };
-                if let Some(t) = note.filter(|_| crate::notes::is_note(&rel))
-                    && let Some(r) = crate::notes::read(&c, &n.project, &t, mode, budget, cursor)
-                {
+                if let Some(r) = note {
                     return r;
                 }
                 return match n.kind.as_str() {
