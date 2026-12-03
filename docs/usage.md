@@ -37,8 +37,9 @@ imported name (JVM imports must match the candidate's package directory), then t
 directory. `x.f()` does not resolve to a free function in another file, and `f()` does not
 resolve to another type's member. Names with no scope signal stay unresolved, except in
 languages where imports are not modelled, where a unique project-wide name is accepted. A bare
-Rust call stays a guess when a glob import from outside the project (`use std::mem::*`) or the
-prelude (`drop`) may supply its name.
+Rust call stays a guess when a glob import from outside the project (`use std::mem::*`), the
+prelude (`drop`) or a glob of another file's module that does not hold the function
+(`use crate::prelude::*`) may supply its name.
 
 Index a project once (later refreshes happen in the background, or with `fox watch`):
 

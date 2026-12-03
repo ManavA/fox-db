@@ -3666,6 +3666,47 @@ fn rust_outside_globs_and_the_prelude_keep_bare_calls_guesses() {
     sure(&fox_code(&p, &c_sym(&p, "src/d.rs", "swap"), "callers", 6000), "own");
 }
 
+/// Rust: a glob that reaches another module (`use super::*` in a file or a block,
+/// `use super::super::*`, `use crate::prelude::*`) may bring in that module's outside globs, so
+/// a bare call through it stays a guess unless the module it names holds the function. A glob of
+/// an enum's variants (`use Color::*`) brings in no function.
+#[test]
+fn rust_globs_through_other_modules_keep_outside_names_guesses() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        ("src/main.rs", "use std::mem::*;\nmod a;\nmod b;\nfn main() {\n    a::g();\n}\n"),
+        ("src/a.rs", "use super::*;\npub fn g() {\n    forget(1u32);\n}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\n"),
+    ]);
+    not_certain(&fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000), "g");
+    let (_h, _r, p) = inline_project(&[
+        ("src/prelude.rs", "pub use std::mem::*;\n"),
+        ("src/main.rs", "mod prelude;\nmod b;\nuse crate::prelude::*;\nfn main() {\n    forget(1u32);\n}\n"),
+        ("src/b.rs", "pub fn forget(_x: u32) {}\n"),
+    ]);
+    not_certain(&fox_code(&p, &c_sym(&p, "src/b.rs", "forget"), "callers", 6000), "main");
+    let (_h, _r, p) = inline_project(&[(
+        "src/main.rs",
+        "use std::mem::*;\nmod b {\n    pub fn forget(_x: u32) {}\n}\nmod a {\n    pub fn g() {\n        use super::*;\n        forget(1u32);\n    }\n    pub mod c {\n        use super::super::*;\n        pub fn h() {\n            forget(1u32);\n        }\n    }\n}\nfn main() {\n    a::g();\n    a::c::h();\n}\n",
+    )]);
+    let out = fox_code(&p, "b.forget", "callers", 6000);
+    not_certain(&out, "g");
+    not_certain(&out, "h");
+    let (_h, _r, p) = inline_project(&[
+        (
+            "src/main.rs",
+            "mod util;\nmod kid;\nmod tools;\nfn helper() {}\nmod child {\n    use super::*;\n    pub enum Color {\n        Red,\n    }\n    use Color::*;\n    pub fn run() {\n        helper();\n    }\n}\nfn main() {\n    child::run();\n}\n",
+        ),
+        ("src/util.rs", "pub fn tool() {}\n"),
+        ("src/kid.rs", "use super::*;\npub fn go() {\n    helper();\n}\n"),
+        ("src/tools.rs", "use crate::util::*;\npub fn work() {\n    tool();\n}\n"),
+    ]);
+    let out = fox_code(&p, &c_sym(&p, "src/main.rs", "helper"), "callers", 6000);
+    sure(&out, "child.run");
+    sure(&out, "go");
+    sure(&fox_code(&p, &c_sym(&p, "src/util.rs", "tool"), "callers", 6000), "work");
+}
+
 #[test]
 fn ecmascript_caller_certainty_matches_compiler_oracle() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

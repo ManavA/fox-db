@@ -1968,6 +1968,8 @@ struct RustScopes {
     mods: HashSet<(String, String)>,
     /// Modules that take their parent's names (`use super::*;`).
     glob_super: HashSet<String>,
+    /// Modules declared with a body in this file (`a::b`).
+    inline: HashSet<String>,
     /// The paths of glob imports (`use std::mem::*;`), by (module, block) as in `uses`.
     globs: HashMap<(String, usize), Vec<Vec<String>>>,
     /// See [`Walk::rust_fns`]: a module's own function shadows a name a glob brings in.
@@ -2013,7 +2015,11 @@ fn rust_scopes(walk: &Walk, src: &[u8]) -> RustScopes {
         match n.kind() {
             "mod_item" => {
                 if let Some(name) = n.child_by_field_name("name").and_then(|x| x.utf8_text(src).ok()) {
-                    sc.mods.insert((walk.rust_place(*n).mods.join("::"), name.to_string()));
+                    let at = &walk.rust_place(*n).mods;
+                    if n.child_by_field_name("body").is_some() {
+                        sc.inline.insert(at.iter().map(String::as_str).chain([name]).collect::<Vec<_>>().join("::"));
+                    }
+                    sc.mods.insert((at.join("::"), name.to_string()));
                 }
             }
             "use_declaration" => {
@@ -2147,34 +2153,97 @@ const RUST_GLOB: &str = "*";
 /// Rust: the functions of the standard prelude (2024 edition).
 const RUST_PRELUDE: &[&str] = &["drop", "size_of", "size_of_val", "align_of", "align_of_val"];
 
-/// Rust: whether a glob import from outside the project (`use std::mem::*`) or the prelude may
-/// supply a bare call's name: no `use` or own function of the name comes first, from the
-/// innermost block out, through the modules `use super::*` reaches.
-fn rust_outside_glob(name: &str, at: &RustPlace, sc: &RustScopes) -> bool {
-    let mut m = at.mods.len();
-    loop {
-        let key = at.mods[..m].join("::");
-        let blocks: &[usize] = if m == at.mods.len() { &at.blocks } else { &[] };
-        for i in (0..=blocks.len()).rev() {
-            let b = if i == 0 { 0 } else { blocks[i - 1] };
-            let own =
-                if b == 0 { sc.fns.contains(&(key.clone(), name.to_string())) } else { sc.block_fns.contains(&(b, name.to_string())) };
-            if own || sc.uses.contains_key(&(key.clone(), b, name.to_string())) {
-                return false;
-            }
-            for g in sc.globs.get(&(key.clone(), b)).into_iter().flatten() {
-                let q = rust_qualifier(g, &at.mods[..m], &blocks[..i], at.ty.as_deref(), sc, 0);
-                if !q.as_deref().and_then(|q| q.split("::").next()).is_some_and(|f| matches!(f, "crate" | "self" | "super")) {
-                    return true;
-                }
-            }
+/// Rust: what supplies a bare call's name through glob imports (see [`rust_glob_source`]).
+#[derive(Clone, PartialEq)]
+enum RustGlob {
+    /// A `use` or function of the call's own scope names it, which beats any glob.
+    Here,
+    /// An item a module of this file holds or imports, which the file's own modules see: (its
+    /// name, its path before the name).
+    Item(String, String),
+    /// One project module the glob names and the index cannot read here: the name, the module.
+    Maybe(String, String),
+    /// A glob from outside the project, or more than one module, may supply it.
+    Outside,
+    /// No glob brings it in.
+    None,
+}
+
+/// Rust: what supplies a bare call's name, from the innermost block out; a glob of another file's
+/// module may re-export outside globs (`pub use std::mem::*`).
+fn rust_glob_source(name: &str, at: &RustPlace, sc: &RustScopes) -> RustGlob {
+    let key = at.mods.join("::");
+    for i in (0..=at.blocks.len()).rev() {
+        let b = if i == 0 { 0 } else { at.blocks[i - 1] };
+        let own = if b == 0 { sc.fns.contains(&(key.clone(), name.to_string())) } else { sc.block_fns.contains(&(b, name.to_string())) };
+        if own || sc.uses.contains_key(&(key.clone(), b, name.to_string())) {
+            return RustGlob::Here;
         }
-        if m > 0 && sc.glob_super.contains(&key) {
-            m -= 1;
+        let g = rust_globs_at(name, &at.mods, &at.blocks[..i], b, at.ty.as_deref(), sc, 0);
+        if g != RustGlob::None {
+            return g;
+        }
+    }
+    RustGlob::None
+}
+
+/// Rust: what the glob imports of module `mods`, block `b` (inside `blocks`) bring in for `name`.
+fn rust_globs_at(name: &str, mods: &[String], blocks: &[usize], b: usize, ty: Option<&str>, sc: &RustScopes, depth: usize) -> RustGlob {
+    let mut found = RustGlob::None;
+    for g in sc.globs.get(&(mods.join("::"), b)).into_iter().flatten() {
+        // An enum's variants (`use Color::*`): no function.
+        if g.last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase())) {
             continue;
         }
-        return RUST_PRELUDE.contains(&name);
+        let Some(q) = rust_qualifier(g, mods, blocks, ty, sc, 0) else { return RustGlob::Outside };
+        let segs: Vec<String> = q.split("::").map(str::to_string).collect();
+        let x = match segs[0].as_str() {
+            "self" if depth < 8 && (segs.len() == 1 || sc.inline.contains(&segs[1..].join("::"))) => {
+                let target = &segs[1..];
+                if target == mods {
+                    continue;
+                }
+                let x = rust_module_names(name, target, sc, depth + 1);
+                if mods.starts_with(target) {
+                    x
+                } else {
+                    // Another module's private items do not come through a glob.
+                    match x {
+                        RustGlob::Item(n, p) => RustGlob::Maybe(n, p),
+                        x => x,
+                    }
+                }
+            }
+            "crate" | "self" | "super" => RustGlob::Maybe(name.to_string(), q),
+            _ => RustGlob::Outside,
+        };
+        found = match (found, x) {
+            (RustGlob::Item(n, p), _) | (_, RustGlob::Item(n, p)) => return RustGlob::Item(n, p),
+            (f, RustGlob::None) => f,
+            (RustGlob::None, x) => x,
+            (RustGlob::Maybe(n, p), RustGlob::Maybe(m, r)) if (&n, &p) == (&m, &r) => RustGlob::Maybe(n, p),
+            _ => RustGlob::Outside,
+        };
     }
+    found
+}
+
+/// Rust: what module `mods` of this file brings in for `name` at its top level: its own function
+/// or `use`, else its globs.
+fn rust_module_names(name: &str, mods: &[String], sc: &RustScopes, depth: usize) -> RustGlob {
+    let key = mods.join("::");
+    let here = std::iter::once("self").chain(mods.iter().map(String::as_str)).collect::<Vec<_>>().join("::");
+    if sc.fns.contains(&(key.clone(), name.to_string())) {
+        return RustGlob::Item(name.to_string(), here);
+    }
+    if sc.uses.contains_key(&(key, 0, name.to_string())) {
+        let full = rust_qualifier(&[name.to_string()], mods, &[], None, sc, 0).unwrap_or_default();
+        return match full.rsplit_once("::") {
+            Some((p, l)) => RustGlob::Item(l.to_string(), p.to_string()),
+            None => RustGlob::Outside,
+        };
+    }
+    rust_globs_at(name, mods, &[], 0, None, sc, depth)
 }
 
 /// Rust: the item a bare call names when a `use` around it brings the name in: (its name, its
@@ -2185,8 +2254,12 @@ fn rust_imported(name: &str, at: &RustPlace, sc: &RustScopes) -> Option<(String,
     if name.starts_with(|c: char| c.is_ascii_uppercase()) {
         return None;
     }
-    if rust_outside_glob(name, at, sc) {
-        return Some((name.to_string(), RUST_GLOB.to_string()));
+    match rust_glob_source(name, at, sc) {
+        RustGlob::Here => {}
+        RustGlob::Item(n, p) => return Some((n, p)),
+        RustGlob::Maybe(n, p) if !RUST_PRELUDE.contains(&name) => return Some((n, p)),
+        RustGlob::None if !RUST_PRELUDE.contains(&name) => {}
+        _ => return Some((name.to_string(), RUST_GLOB.to_string())),
     }
     // A function a block around the call declares, nearer than any `use` of the name, is the one.
     let module = at.mods.join("::");
