@@ -22,6 +22,11 @@ use tree_sitter::{Parser, QueryCursor};
 pub(crate) mod python_calls;
 
 pub const MAX_FILE: u64 = 2 << 20;
+/// Deepest syntax nesting parsed for symbols. Several passes look up a node's parent, which costs
+/// its depth, so a deeply nested file (a hostile `[[[[...]]]]`) would take time quadratic in its
+/// size. A deeper file is indexed as a file with no symbols and no `ts_file` row, like an
+/// oversized one: nothing can resolve to it with certainty.
+pub const MAX_DEPTH: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Def {
@@ -95,6 +100,8 @@ pub struct Ref {
 pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    /// The syntax tree nests deeper than [`MAX_DEPTH`]: nothing was extracted.
+    pub too_deep: bool,
     py_writes: HashSet<String>,
     rust_traits: Option<Box<crate::rusttrait::File>>,
 }
@@ -1387,6 +1394,28 @@ fn signature_end(node: tree_sitter::Node, last: tree_sitter::Node) -> Option<usi
     }
 }
 
+/// True when some node of the tree sits more than `max` levels below `root`. Linear: the cursor
+/// keeps its own path, so moving up is free.
+fn deeper_than(root: tree_sitter::Node<'_>, max: usize) -> bool {
+    let mut cur = root.walk();
+    let mut depth = 0;
+    loop {
+        if cur.goto_first_child() {
+            depth += 1;
+            if depth > max {
+                return true;
+            }
+            continue;
+        }
+        while !cur.goto_next_sibling() {
+            if !cur.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 /// Parse one file and extract definitions and references.
 pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let mut out = Parsed::default();
@@ -1396,6 +1425,10 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         return out;
     }
     let Some(tree) = parser.parse(src, None) else { return out };
+    if deeper_than(tree.root_node(), MAX_DEPTH) {
+        out.too_deep = true;
+        return out;
+    }
     let names = q.capture_names();
     let mut cur = QueryCursor::new();
     let mut it = cur.matches(q, tree.root_node(), src);
@@ -2403,6 +2436,8 @@ pub struct Stats {
 
 enum Work {
     Touch(String, i64, i64),
+    /// A file nested deeper than [`MAX_DEPTH`]: its old rows go, no new ones are written.
+    TooDeep(String),
     Parse {
         path: String,
         lang: &'static str,
@@ -2569,6 +2604,9 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 return Some(Work::Touch(path.clone(), *size, *mtime));
             }
             let parsed = extract(l, &bytes);
+            if parsed.too_deep {
+                return Some(Work::TooDeep(path.clone()));
+            }
             let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
             let words = file_words(&bytes);
             if same {
@@ -2626,6 +2664,21 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let mut words_rows: Vec<(String, String)> = Vec::new();
     for w in work {
         match w {
+            Work::TooDeep(path) => {
+                if old.contains_key(&path) {
+                    if !full && !bulk && is_py(&path) {
+                        py_old_classes(&tx, p.id, &path, &mut cchange)?;
+                    }
+                    if !full && !bulk && is_c(&path) {
+                        cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &HashSet::new());
+                    }
+                    old_names(&path, &mut sc_names)?;
+                    sc_paths.insert(path.clone());
+                    sc_names.extend(drop_file(&tx, &sink, p.id, &path)?);
+                    tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, &path])?;
+                    st.removed += 1;
+                }
+            }
             Work::Touch(path, size, mtime) => {
                 tx.execute(
                     "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",

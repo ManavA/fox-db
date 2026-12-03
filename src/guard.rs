@@ -22,12 +22,17 @@ pub fn opened() -> Vec<String> {
     OPENED.lock().unwrap().clone()
 }
 
-/// Read up to `cap` bytes of a text file. For `head_tail`, read the first and last `cap/2` bytes.
+/// Read up to `cap` bytes of the text file `rel` under `root`. For `head_tail`, read the first and last `cap/2` bytes.
+/// `rel` must stay inside `root`: absolute paths, `..` and symlinks anywhere below `root` are refused.
 /// Returns None for denied paths, unreadable or non-UTF-8-ish content.
-pub fn read_text(abs: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<String> {
+pub fn read_text(root: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<String> {
     check_path(rel)?;
-    let mut f = File::open(abs).ok()?;
-    let len = f.metadata().ok()?.len() as usize;
+    let mut f = open_source(root, Path::new(rel))?;
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    let len = md.len() as usize;
     let mut buf = Vec::with_capacity(len.min(cap));
     if head_tail && len > cap {
         let half = cap / 2;
@@ -46,6 +51,24 @@ pub fn read_text(abs: &Path, rel: &str, cap: usize, head_tail: bool) -> Option<S
         return None; // binary
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// True when `rel` names a regular file inside `root`, reached without following a symlink.
+pub fn is_source_file(root: &Path, rel: &str) -> bool {
+    open_source(root, Path::new(rel)).and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file())
+}
+
+/// The normal components of `rel`, or None when it is absolute or climbs with `..`.
+fn inside(rel: &Path) -> Option<Vec<&std::ffi::OsStr>> {
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 fn check_path(rel: &str) -> Option<()> {
@@ -91,9 +114,10 @@ fn open_source(root: &Path, rel: &Path) -> Option<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
+    let parts = inside(rel)?;
     let mut parent = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root).ok()?;
-    let mut parts = rel.components().peekable();
-    while let Some(Component::Normal(part)) = parts.next() {
+    let mut parts = parts.into_iter().peekable();
+    while let Some(part) = parts.next() {
         let name = CString::new(part.as_bytes()).ok()?;
         let last = parts.peek().is_none();
         let target = if last { libc::O_NONBLOCK } else { libc::O_DIRECTORY };
@@ -116,12 +140,32 @@ fn open_source(root: &Path, rel: &Path) -> Option<File> {
 #[cfg(not(unix))]
 fn open_source(root: &Path, rel: &Path) -> Option<File> {
     let mut path = root.to_path_buf();
-    for component in rel.components() {
-        let Component::Normal(part) = component else { return None };
+    for part in inside(rel)? {
         path.push(part);
         if path.symlink_metadata().ok()?.is_symlink() {
             return None;
         }
     }
     path.metadata().ok()?.is_file().then(|| File::open(path).ok()).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_text_rejects_non_normal_components() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/b.txt"), "inside").unwrap();
+        std::fs::write(t.path().join("out.txt"), "outside").unwrap();
+        for rel in ["a/b.txt", "./a/b.txt", "a/./b.txt", "a//b.txt"] {
+            assert_eq!(read_text(&root, rel, 100, false).as_deref(), Some("inside"), "{rel}");
+        }
+        let abs = t.path().join("out.txt");
+        for rel in ["../out.txt", "a/../../out.txt", abs.to_str().unwrap(), "", ".", "a"] {
+            assert_eq!(read_text(&root, rel, 100, false), None, "{rel}");
+        }
+    }
 }

@@ -226,6 +226,10 @@ fn main() -> ExitCode {
     };
     let verb: Vec<&str> = a.pos.iter().map(String::as_str).take(2).collect();
     // `mem brief` is the SessionStart hook: fail open, silent on error, exit 0.
+    if verb == ["mem", "brief"] || verb.first() == Some(&"hook") {
+        // A panic on hostile repo text ends the worker thread; the hook still exits 0 and prints nothing.
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     if verb == ["mem", "brief"] {
         // Hard 1.5 s deadline: print nothing rather than delay session start.
         let deadline_ms = std::env::var("FOXDB_BRIEF_DEADLINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);

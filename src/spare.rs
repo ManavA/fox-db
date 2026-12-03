@@ -64,7 +64,7 @@ pub fn tiered(rows: &[Row], offset: usize, budget_tokens: usize, max_rows: usize
         if shown > 0 && out.len() + l.len() + 1 > room {
             break;
         }
-        out.push_str(l);
+        out.push_str(&crate::query::strip_controls(l));
         out.push('\n');
         shown += 1;
     }

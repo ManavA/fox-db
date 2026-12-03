@@ -43,7 +43,7 @@ impl TSym {
     }
     /// `~c:1f method Type.name  path:line`
     pub fn row(&self) -> String {
-        format!("~{} {} {}  {}:{}", self.h(), self.kind, self.qname(), self.path, self.line)
+        crate::query::one_line(&format!("~{} {} {}  {}:{}", self.h(), self.kind, self.qname(), self.path, self.line)).into_owned()
     }
 }
 
@@ -459,9 +459,7 @@ impl<'a> SrcLines<'a> {
         let root = self.root;
         self.files
             .entry(path.to_string())
-            .or_insert_with(|| {
-                crate::guard::read_text(&root.join(path), path, 4 << 20, false).map(|t| t.lines().map(str::to_string).collect())
-            })
+            .or_insert_with(|| crate::guard::read_text(root, path, 4 << 20, false).map(|t| t.lines().map(str::to_string).collect()))
             .as_ref()
     }
 }
@@ -1080,8 +1078,7 @@ pub(crate) fn run_with_graph(
             lines.extend(v.iter().map(|m| format!(" {} {} {} {}", m.line, m.kind, m.name, m.h())));
         }
         "src" => {
-            let abs = p.root.join(&top.path);
-            let Some(text) = crate::guard::read_text(&abs, &top.path, 4 << 20, false) else { bail!("cannot read {}", top.path) };
+            let Some(text) = crate::guard::read_text(&p.root, &top.path, 4 << 20, false) else { bail!("cannot read {}", top.path) };
             lines.push(format!("~{} {}:{}-{}", top.h(), top.path, top.line, top.end_line));
             let first = (top.line as usize).saturating_sub(1);
             for (i, l) in text.lines().enumerate().take(top.end_line.max(top.line) as usize).skip(first) {

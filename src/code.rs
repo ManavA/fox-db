@@ -51,7 +51,7 @@ impl Sym {
             Some(p) => format!("  {p}:{}", self.line),
             None => "  (external)".into(),
         };
-        format!("{mark}{} {} {}{at}", self.h(), self.kind, disp)
+        crate::query::one_line(&format!("{mark}{} {} {}{at}", self.h(), self.kind, disp)).into_owned()
     }
 }
 
@@ -783,8 +783,7 @@ pub fn decl_end(src: &[&str], start: usize) -> usize {
 
 fn src(p: &Project, top: &Sym, o: &CodeOpts, lines: &mut Vec<String>) -> Result<()> {
     let Some(rel) = &top.path else { bail!("{} is external (no source in this project)", top.qname()) };
-    let abs = p.root.join(rel);
-    let Some(text) = crate::guard::read_text(&abs, rel, 4 << 20, false) else { bail!("cannot read {rel}") };
+    let Some(text) = crate::guard::read_text(&p.root, rel, 4 << 20, false) else { bail!("cannot read {rel}") };
     let all: Vec<&str> = text.lines().collect();
     let Some(start) = locate(&all, top) else {
         bail!("{} no longer at {rel}:{} (file changed; rebuild to refresh)", top.qname(), top.line)
@@ -935,7 +934,7 @@ fn emit_impact(c: &Connection, title: &str, levels: &[ImpactLevel], lines: &mut 
 
 /// `impact` with no target: symbols defined in files changed vs HEAD (git diff), then their callers.
 fn impact_diff(c: &Connection, p: &Project, o: &CodeOpts) -> Result<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(&p.root).args(["diff", "--name-only", "HEAD"]).output()?;
+    let out = crate::gitsnap::command(&p.root).args(["diff", "--name-only", "--no-ext-diff", "HEAD"]).output()?;
     let files: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).filter(|f| f.ends_with(".swift")).collect();
     if files.is_empty() {
         return Ok("no changed Swift files vs HEAD\n".into());
