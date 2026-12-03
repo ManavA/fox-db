@@ -2624,6 +2624,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
     let mut words_rows: Vec<(String, String)> = Vec::new();
+    let mut laps = Laps::new();
     for w in work {
         match w {
             Work::Touch(path, size, mtime) => {
@@ -2657,7 +2658,8 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 }
                 sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
                 sc_paths.insert(path.clone());
-                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
+                laps.lap(7);
+                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted), &mut laps)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![p.id, path, lang, hash, size, mtime, py_writes(&parsed), parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
@@ -2669,11 +2671,14 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
             }
         }
     }
+    laps.lap(7);
     words_rows.sort_by_cached_key(|(path, _)| word_rowid(p.id, path));
     for (path, words) in &words_rows {
         store_words(&tx, p.id, path, words)?;
     }
     drop(words_rows);
+    laps.lap(8);
+    laps.print();
     if bulk {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS ts_ref_name ON ts_ref(project_id, name);
@@ -2725,9 +2730,54 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     Ok(st)
 }
 
-pub(crate) fn trace(what: &str, t0: std::time::Instant) {
+/// Print `what` and the time since `t0` to stderr under `FOXDB_TRACE`.
+pub fn trace(what: &str, t0: std::time::Instant) {
     if std::env::var_os("FOXDB_TRACE").is_some() {
         eprintln!("{what} {:?}", t0.elapsed());
+    }
+}
+
+/// Per-row time spent in each step of the store loop, summed over a run and printed once under
+/// `FOXDB_TRACE`. Off, it reads no clock.
+pub(crate) struct Laps {
+    on: Option<std::time::Instant>,
+    total: [std::time::Duration; LAPS.len()],
+}
+
+const LAPS: [&str; 9] = [
+    "meta build",
+    "node insert",
+    "fts_node insert",
+    "fts_trigram insert",
+    "fts_body insert",
+    "sink puts",
+    "ts_ref insert",
+    "per-file other",
+    "words",
+];
+
+impl Laps {
+    pub(crate) fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("FOXDB_TRACE").is_some());
+        Laps { on: on.then(std::time::Instant::now), total: Default::default() }
+    }
+
+    /// Charge the time since the previous lap to step `i`.
+    fn lap(&mut self, i: usize) {
+        if let Some(t) = self.on.as_mut() {
+            let now = std::time::Instant::now();
+            self.total[i] += now - *t;
+            *t = now;
+        }
+    }
+
+    fn print(&self) {
+        if self.on.is_some() {
+            for (name, d) in LAPS.iter().zip(&self.total) {
+                eprintln!("total: store {name} {d:?}");
+            }
+        }
     }
 }
 
@@ -2912,6 +2962,7 @@ fn store_file(
     p: &Parsed,
     texts: &[String],
     mut emitted: Option<&mut HashSet<i64>>,
+    laps: &mut Laps,
 ) -> Result<()> {
     let mut ins = tx.prepare_cached(
         "INSERT INTO node(project_id, kind, key, name, path, line, end_line, sig, lang, tier, source, meta, updated_at)
@@ -2922,6 +2973,7 @@ fn store_file(
     let mut body = tx.prepare_cached("INSERT INTO fts_body(rowid, name, sig, path, body) VALUES (?1,?2,?3,?4,?5)")?;
     let now = crate::db::now();
     let mut ids: Vec<i64> = Vec::with_capacity(p.defs.len());
+    laps.lap(0);
     for (i, d) in p.defs.iter().enumerate() {
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
@@ -2971,18 +3023,26 @@ fn store_file(
         {
             meta["ps"] = 1.into();
         }
-        ins.execute(params![pid, format!("t:{pid}:{path}#{i}"), d.name, path, d.line, d.end_line, lang, meta.to_string(), now])?;
+        let key = format!("t:{pid}:{path}#{i}");
+        let meta = meta.to_string();
+        laps.lap(0);
+        ins.execute(params![pid, key, d.name, path, d.line, d.end_line, lang, meta, now])?;
         let id = tx.last_insert_rowid();
         ids.push(id);
+        laps.lap(1);
         let q = match &parent {
             Some(pn) => format!("{pn}.{}", d.name),
             None => d.name.clone(),
         };
         let split = crate::inventory::split_ident(&d.name);
         let text = texts.get(i).map(String::as_str).unwrap_or("");
+        laps.lap(0);
         fts.execute(params![id, split, q, path])?;
+        laps.lap(2);
         tri.execute(params![id, path, d.name])?;
+        laps.lap(3);
         body.execute(params![id, split, q, path, text])?;
+        laps.lap(4);
         if sink.on(pid) {
             sink.put(tx, pid, TBL_NODE, id, &[&split, &q, path, ""])?;
             sink.put(tx, pid, TBL_TRI, id, &[path, &d.name])?;
@@ -2990,6 +3050,7 @@ fn store_file(
             if let Some(e) = emitted.as_deref_mut() {
                 e.insert(id);
             }
+            laps.lap(5);
         }
     }
     let mut r = tx.prepare_cached(
@@ -3007,6 +3068,7 @@ fn store_file(
         };
         r.execute(params![pid, path, src, x.name, x.line, x.kind, recv, x.via, x.rtype])?;
     }
+    laps.lap(6);
     Ok(())
 }
 
@@ -5335,6 +5397,7 @@ fn resolve_with_proofs(
             }
         }
     }
+    trace("resolve: edges written", t0);
     // Python calls whose method resolution order a changed class may touch: a second pass, over
     // what the first one stored.
     if !py_extra.is_empty() {

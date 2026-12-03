@@ -111,7 +111,9 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
 
 /// One index run under the caller's project run lock.
 fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> anyhow::Result<String> {
+    let t0 = std::time::Instant::now();
     let res = inventory::index_inventory(c, p);
+    tsindex::trace("total: inventory", t0);
     let delta = res.as_ref().ok().and_then(|s| s.delta.clone());
     let g = if a.no_global { Ok(0) } else { inventory::index_global(c) };
     let st = res?;
@@ -131,7 +133,10 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
         inventory::mark_indexed(c, p)?;
         String::new()
     } else {
-        match tsindex::index_project_with(c, p, delta.as_ref()) {
+        let t1 = std::time::Instant::now();
+        let r = tsindex::index_project_with(c, p, delta.as_ref());
+        tsindex::trace("total: tree-sitter", t1);
+        match r {
             Ok(s) => {
                 inventory::mark_indexed(c, p)?;
                 format!(
