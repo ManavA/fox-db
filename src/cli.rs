@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage:
   fox mem stale                            indexed auto-memory references missing from indexed code
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
   fox pack <doc.md> [--budget TOKENS]      the doc plus skeletons of the code it cites (for a fresh reviewer)
+  fox notes [list] | links <note[#Heading]> | check [note] | read <note[#Heading]|[[link]]> [--mode context|outline] [--budget TOKENS]
   fox scip import <index.scip> [--project P] [--trust-mtime]   precise tier from a SCIP index your own build produced
   fox vectors setup [--yes] | build [--project P] | status   the opt-in vector arm (builds with --features vectors)
   fox ingest sessions [--since-days N] [--claude DIR] [--codex DIR]   (read-only transcript digests)
@@ -118,7 +119,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role" | "--pid"
-            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" => {
+            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" | "--mode" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
@@ -481,6 +482,36 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         ("drift", Some(d)) => crate::docref::drift(&c, &p, &d),
         ("drift", None) => crate::docref::drift_all(&c, &p),
         ("pack", Some(d)) => crate::docref::pack(&c, &p, &d, a.budget.unwrap_or(4000)),
+        _ => anyhow::bail!("{USAGE}"),
+    }
+}
+
+/// `fox notes`: project notes, their links, backlinks and code anchors.
+pub fn notes(a: &Args, cwd: &Path) -> anyhow::Result<String> {
+    let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
+    let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let note = a.pos.get(2).map(|d| {
+        if d.starts_with("[[") {
+            return d.clone();
+        }
+        let (file, head) = d.split_once('#').map_or((d.as_str(), None), |(f, h)| (f, Some(h)));
+        let abs = std::fs::canonicalize(cwd.join(file)).unwrap_or_else(|_| cwd.join(file));
+        let rel = abs.strip_prefix(&p.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| file.to_string());
+        head.map_or(rel.clone(), |h| format!("{rel}#{h}"))
+    });
+    let split = |n: &str| n.split_once('#').map_or((n.to_string(), None), |(f, h)| (f.to_string(), Some(h.to_string())));
+    match (a.pos.get(1).map(String::as_str), note) {
+        (None | Some("list"), _) => crate::notes::list(&c, &p),
+        (Some("links"), Some(n)) => {
+            let (f, h) = split(&n);
+            crate::notes::context(&c, &p, &f, h.as_deref())
+        }
+        (Some("check"), n) => crate::notes::check(&c, &p, n.as_deref()),
+        (Some("read"), Some(n)) => {
+            let mode = a.opt.get("mode").map_or("", String::as_str);
+            crate::notes::read(&c, &p, &n, mode, a.budget.unwrap_or(4000), a.cursor)
+                .unwrap_or_else(|| Err(anyhow::anyhow!("{n} is not a note")))
+        }
         _ => anyhow::bail!("{USAGE}"),
     }
 }

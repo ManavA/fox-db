@@ -49,12 +49,17 @@ pub(crate) fn is_path(s: &str) -> bool {
 
 /// Identifier with a code signal: `_`, `.`, `::`, `()` or an uppercase letter. Plain lowercase
 /// words still count when they resolve to a symbol.
-fn strong(s: &str) -> bool {
+pub(crate) fn strong(s: &str) -> bool {
     s.contains('_') || s.contains('.') || s.contains("::") || s.ends_with("()") || s.chars().any(char::is_uppercase)
 }
 
 /// Code-shaped backtick spans outside fenced blocks, in order, with their section.
 pub fn citations(md: &str) -> Vec<Cite> {
+    spans(md, |s| is_path(s) || is_ident(s))
+}
+
+/// Backtick spans outside fenced blocks that `keep` accepts, in order, with their section.
+pub(crate) fn spans(md: &str, keep: impl Fn(&str) -> bool) -> Vec<Cite> {
     let mut out = vec![];
     let (mut section, mut section_line) = (String::new(), 0);
     let mut fence = false;
@@ -76,7 +81,7 @@ pub fn citations(md: &str) -> Vec<Cite> {
         for (k, span) in parts.iter().enumerate() {
             if k % 2 == 1 && k + 1 < parts.len() {
                 let s = span.trim();
-                if is_path(s) || is_ident(s) {
+                if keep(s) {
                     out.push(Cite { text: s.to_string(), line: i + 1, section: section.clone(), section_line });
                 }
             }
@@ -127,7 +132,7 @@ fn file_known(c: &Connection, p: &Project, rel: &str) -> bool {
         || p.root.join(rel).is_file()
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
     let o = Command::new("git").args(args).current_dir(root).stderr(std::process::Stdio::null()).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }

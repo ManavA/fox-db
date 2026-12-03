@@ -67,6 +67,7 @@ cd ~/src/my-app && ~/.foxdb/bin/fox index .
 | `vectors` (config.toml) | `false` | The opt-in vector arm (builds with `--features vectors`). See [Vector arm](#vector-arm-opt-in) |
 | `FOXDB_VECTORS` | unset | `1` or `0` overrides `vectors` |
 | `FOXDB_VECTORS_MODEL` | unset | A directory holding a model2vec model (`tokenizer.json`, `model.safetensors`) to use instead of the one `fox vectors setup` fetches |
+| `[notes] dirs` (config.toml) | `["notes"]` | Folders, relative to each project root, whose Markdown files are project notes; `"."` makes every Markdown file a note. See [Project notes](#project-notes) |
 | `codanna` (config.toml) | `false` | Use an external [codanna](https://github.com/bartolli/codanna) binary at `~/.foxdb/bin/codanna` instead of the built-in tree-sitter index |
 
 `~/.foxdb/config.toml` (see [`config.example.toml`](../config.example.toml)) maps build
@@ -118,6 +119,7 @@ fox mem stale
 fox hook session-start|subagent-start|subagent-stop|stop|pre-compact [--harness claude|codex]
 fox drift [doc.md]
 fox pack <doc.md> [--budget TOKENS]
+fox notes [list] | links <note[#Heading]> | check [note] | read <note[#Heading]|[[link]]> [--mode context|outline] [--budget TOKENS]
 fox scip import <index.scip> [--project P] [--trust-mtime]
 fox vectors setup [--yes] | build [--project P] | status
 fox ingest sessions [--since-days N] [--claude DIR] [--codex DIR]
@@ -494,6 +496,75 @@ memory/cli.md:5 | Preview with `my-app sync --dry-run`. | `--dry-run` (no such f
   it cites (and the top-level symbols of every file it cites), within the budget: the minimal,
   reproducible context a fresh reviewer gets. Citations that no longer resolve are listed as
   `not found:`.
+
+## Project notes
+
+Project notes are plain Markdown files under `notes/` (set `[notes] dirs` in config.toml). People
+write and edit them; fox indexes and reads them but never writes them.
+
+- **Links.** `[[Note Title]]`, `[[note-file]]`, `[[dir/note]]`, `[[Note|alias]]`,
+  `[[Note#Heading]]`, `[[#Heading]]` (same note) and `![[Note]]` link notes. Links inside fenced
+  blocks and inline code are ignored. A link resolves by the note's path below the notes folder,
+  then its file name, then its title (frontmatter `title:`, else the first `# ` heading), then
+  a slug of either (lowercase, spaces to `-`), ignoring case. If two notes match at the first
+  rule that matches, the link is reported as ambiguous and fox does not pick one. A heading that
+  does not exist leaves the link unresolved. `^block` ids are not checked. The index stores
+  each file's title and raw links, and links resolve when you read them. Creating, renaming or
+  deleting a note therefore updates every link to it without reindexing the linking notes.
+- **Anchors.** Backticked code-shaped spans in a note are anchors: names with a code signal
+  (`fn_name`, `Type.member`, `a::b`, `f()`, `CamelCase`), `path`, `path:line` and handles. Plain
+  lowercase words such as `node` are prose. Each anchor is `fresh`, `stale` or `unknown`, judged
+  from the index and git only. The baseline is the commit that last wrote the anchor's line in
+  the note (`git blame`).
+  - A name is fresh when it resolves to an indexed definition outside test code that has not
+    been edited since the baseline. It is also fresh when it resolves and the note line is not
+    committed yet.
+  - A name is stale when its single definition was edited since the baseline. It is also stale
+    when it occurred in the project's non-Markdown files at the baseline and now has no
+    definition or use.
+  - A path is fresh when it exists. It is stale when git shows it deleted or moved since the
+    baseline (the new path is named).
+  - A `path:line` is fresh only when git proves the line unchanged and in the same place since
+    the baseline. It is stale when the line changed, moved (the new line is named), or was in
+    range at the baseline and is now past the end of the file.
+  - Everything else is unknown: handles (node ids change on reindex), names that were never in
+    the code (an outside API), names the code uses but does not define, names only test code
+    defines, several definitions with mixed results, missing paths git never had, and anything
+    on note lines not yet committed that needs a baseline.
+- **Reads.** Use `fox_read` with a note path, `path.md#Heading` or `[[link]]`. With no mode it
+  returns the note or section text. `mode=context` returns the outgoing links, backlinks and
+  anchor states, and `mode=outline` returns the headings. Every read pages within `budget`. A note
+  section's `d:` handle with `mode=context` returns that section's links, anchors and backlinks.
+  `fox_find kind=doc` finds note sections as it does other docs.
+- **CLI.** `fox notes` lists the notes with link and backlink counts. `fox notes links <note>`
+  is the context view. `fox notes check [note]` prints anchor counts and the stale and unknown
+  rows. `fox notes read <note|[[link]]>` prints a note.
+
+A repo whose `src/auth.rs` gained a first line and lost `legacy_token` after the notes were
+committed:
+
+```
+$ fox notes
+notes/auth-flow.md "Auth Flow": 2 links (1 unresolved), 1 backlinks
+notes/storage.md "Storage": 1 links (0 unresolved), 1 backlinks
+$ fox notes links notes/auth-flow.md
+note notes/auth-flow.md "Auth Flow": 2 links (1 unresolved), 1 backlinks, 4 anchors (2 fresh, 2 stale, 0 unknown)
+links
+  notes/auth-flow.md:3 [[Storage#Tables]] -> notes/storage.md#Tables
+  notes/auth-flow.md:7 [[Token Rotation]] unresolved: no such note
+backlinks
+  notes/storage.md:5 [[Auth Flow#Tokens|the token code]] -> #Tokens
+anchors
+  fresh   notes/auth-flow.md:3 `login()` src/auth.rs:6, unchanged since 6b00cd3
+  fresh   notes/auth-flow.md:3 `Session` src/auth.rs:2, unchanged since 6b00cd3
+  stale   notes/auth-flow.md:3 `src/auth.rs:5` moved to src/auth.rs:6 since 6b00cd3
+  stale   notes/auth-flow.md:7 `legacy_token` gone: in the code at 6b00cd3, neither defined nor used now
+$ fox notes read "[[Storage#Tables]]"
+note notes/storage.md:3-5 of 5 "Storage"
+3	## Tables
+4	
+5	Sessions are written by [[Auth Flow#Tokens|the token code]].
+```
 
 ## Precise tier (SCIP)
 

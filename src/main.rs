@@ -329,7 +329,7 @@ fn main() -> ExitCode {
         };
     }
     // Short read verbs may open the store lockless in a read-only sandbox (see db::open_ro).
-    let lockless = matches!(verb.first().copied(), Some("find" | "code" | "packet" | "status" | "stats" | "drift" | "pack"))
+    let lockless = matches!(verb.first().copied(), Some("find" | "code" | "packet" | "status" | "stats" | "drift" | "pack" | "notes"))
         || matches!(&verb[..], ["mem", "check" | "stale"]);
     if lockless {
         db::allow_lockless_reads();
@@ -365,6 +365,7 @@ fn main() -> ExitCode {
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),
             Some("drift" | "pack") => cli::docref(&a, &cwd()),
+            Some("notes") => cli::notes(&a, &cwd()),
             Some("scip") => cli::scip(&a, &cwd()),
             Some("vectors") => cli::vectors(&a, &cwd()),
             Some("ingest") if a.pos.get(1).map(String::as_str) == Some("sessions") => cli::ingest(&a),

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Project notes: Markdown files under `notes/` (`[notes] dirs` in config.toml) with `[[wikilinks]]` resolved at read time (path, file name, title, slug; ambiguous links are reported, not guessed), backlinks, unresolved links, and code anchors (`symbol`, `Type.member`, `path`, `path:line`) reported as fresh, stale or unknown from the index and git blame of the note. `fox notes` lists, links, checks and reads notes; `fox_read` accepts a note path, `path.md#Heading` or `[[link]]`, with `mode=context` for links, backlinks and anchors. The MCP tool text is unchanged.
+
 ## 0.3.0 (2026-11-30)
 
 ### Commands and integrations

@@ -669,6 +669,9 @@ fn index_file(tx: &Transaction, sink: &Sink, pid: i64, e: &Entry, tier: Tier, st
         params![file_id, split_ident(&name), e.rel],
     )?;
     sink.put(tx, pid, TBL_NODE, file_id, &[&split_ident(&name), "", &e.rel, ""])?;
+    if doc_ext.is_none() {
+        tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![crate::notes::meta(&text, &e.rel).to_string(), file_id])?;
+    }
     let mlog = markdown::is_milestone_log(&name);
     let sections = match &doc_ext {
         Some(ext) => markdown::split_doc(&text, ext),
