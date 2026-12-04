@@ -4555,7 +4555,7 @@ fn go_typed_parameter_receiver_reaches_its_types_method() {
     let id: i64 =
         c.query_row("SELECT id FROM node WHERE path = 'cache/cache.go' AND name = 'Put' AND line = 11", [], |r| r.get(0)).unwrap();
     let cache = call_sites(&fox_code(&p, &format!("c:{id:x}"), "callers", 4000));
-    assert_eq!(cache, ["svc/svc.go:10"], "{cache:?}");
+    assert_eq!(cache, ["cache/cache.go:16 guess", "svc/svc.go:10"], "{cache:?}");
 }
 
 #[test]
