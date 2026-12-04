@@ -206,8 +206,15 @@ impl<'t> Scopes<'t> {
     }
 
     /// The type a use of `name` at `pos`, declared in `scope`, has.
-    pub(super) fn type_at(&self, scope: usize, name: &str, pos: usize) -> Option<&str> {
-        self.decls[scope].get(name).filter(|d| d.ty != CONFLICT && d.from <= pos && pos < d.to).map(|d| d.ty.as_str())
+    pub(super) fn type_at(&self, scope: usize, name: &str, pos: usize, parent: impl Fn(usize) -> usize) -> Option<&str> {
+        let decl = self.decls[scope].get(name).filter(|d| d.ty != CONFLICT && d.from <= pos && pos < d.to)?;
+        if let Some(factory) = decl.ty.strip_prefix("gr:").and_then(|t| t.split_once('#')).map(|(f, _)| f)
+            && !factory.contains('.')
+            && std::iter::successors(Some(scope), |&s| (s != 0).then(|| parent(s))).any(|s| s != 0 && self.decls[s].contains_key(factory))
+        {
+            return None;
+        }
+        Some(&decl.ty)
     }
 
     /// Can a type text name a project type here (no type parameter, local type or local
@@ -220,7 +227,7 @@ impl<'t> Scopes<'t> {
             return false;
         }
         if t.starts_with("gr:") {
-            return q.is_some() || !self.local_names.contains(name) && !self.hidden_types.contains(name);
+            return q.is_some() || !self.hidden_types.contains(name);
         }
         q.is_some() || !self.hidden_types.contains(name)
     }

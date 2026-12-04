@@ -1241,7 +1241,7 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                 if let Some(t) = types[sc].get(&name).filter(|t| *t != C_TYPE_CONFLICT) {
                     recv_types.insert(pos, t.clone());
                 }
-                if let Some(t) = decl_types.as_ref().and_then(|d| d.type_at(sc, &name, pos)) {
+                if let Some(t) = decl_types.as_ref().and_then(|d| d.type_at(sc, &name, pos, |s| scopes[s].0)) {
                     declared.insert(pos, t.to_string());
                 }
                 if sc == 0 {
