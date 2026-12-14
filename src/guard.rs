@@ -58,6 +58,19 @@ fn check_path(rel: &str) -> Option<()> {
     Some(())
 }
 
+pub(crate) fn indexed_source(root: &Path, rel: &str, expected: &str) -> Option<String> {
+    check_path(rel)?;
+    let file = open_source(root, Path::new(rel))?;
+    let meta = file.metadata().ok()?;
+    const MAX: u64 = 512 * 1024;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut source = String::new();
+    file.take(MAX + 1).read_to_string(&mut source).ok()?;
+    (source.len() <= MAX as usize && crate::tsindex::content_hash(source.as_bytes()) == expected).then_some(source)
+}
+
 pub(crate) fn file_sha256(root: &Path, rel: &str) -> Option<(SystemTime, [u8; 32])> {
     check_path(rel)?;
     let mut file = open_source(root, Path::new(rel))?;

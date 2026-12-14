@@ -67,7 +67,7 @@ fn warm() -> &'static std::sync::Mutex<crate::search::Warm> {
 pub const INSTRUCTIONS: &str = "fox-db answers code questions from an index of this repo. \
 Where is X, or what the docs say about X: fox_find q=X. Who calls X, what breaks if X changes: fox_graph target=X rel=callers or impact. \
 X's body, or a file's declarations: fox_read target=X. A past decision or handoff: fox_memory op=recall. \
-Call them first, even when a grep looks quicker: they resolve qualified names and show each call site. \
+Skip Fox when a known file or one grep answers the question. \
 After a signature change, rename or removal, run fox check in the checkout before stopping; it lists untouched certain callers. \
 For a literal string, error message or config value, use Grep. \
 Rows end in path:line; pass a row's handle to fox_read or fox_graph.";
@@ -76,34 +76,31 @@ Rows end in path:line; pass a row's handle to fox_read or fox_graph.";
 /// client's version when it is one of these, else with the newest.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// The tool list (`fox_find`, `fox_graph` and `fox_read` carry `_meta["anthropic/alwaysLoad"]`). Never add `outputSchema` or return `structuredContent`: Codex replaces a
+/// Never add `outputSchema` or return `structuredContent`: Codex replaces a
 /// result's text with the structured JSON, losing foxdb's budgeted line format. The three
 /// read tools carry `readOnlyHint` so Claude Code may run them in parallel; `fox_memory` writes.
 pub fn tools() -> Value {
     let ro = json!({"readOnlyHint": true});
-    // Claude Code defers MCP tools behind tool search; these three load up front, so a where-is,
-    // who-calls or read-this question can reach them without a search round-trip. Never toggled mid-session.
-    let always = json!({"anthropic/alwaysLoad": true});
     let budget = json!({"type": "integer", "description": "tokens, default 500, max 4000"});
     let cursor = json!({"type": "integer", "description": "from a '+N more · cursor=K' footer"});
     json!([
-        {"name": "fox_find", "_meta": always,
-         "description": "Where is X? What do docs say on X? Finds a function, type, field, file or doc section by name or words; rows end in path:line. Use it for every where-is or docs question, even when a grep looks quicker. For a literal string, error message or config value, use Grep. Earlier decisions: fox_memory op=recall. Handles: s/c symbol, f file, d doc, m milestone, a dir, g memory, x session. ~ = not compiler-resolved (tree-sitter, or Swift changed since the build).",
+        {"name": "fox_find",
+         "description": "Where is X? What do docs say on X? Finds a function, type, field, file or doc section by name or words; rows end in path:line. Use for ambiguous names or scattered docs. For a literal string, error message or config value, use Grep. Earlier decisions: fox_memory op=recall. Handles: s/c symbol, f file, d doc, m milestone, a dir, g memory, x session. ~ = not compiler-resolved (tree-sitter, or Swift changed since the build).",
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["q"], "properties": {
             "q": {"type": "string", "description": "name, substring or words"},
             "kind": {"type": "string", "enum": ["any", "symbol", "file", "dir", "doc", "milestone", "memory"]},
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
-        {"name": "fox_graph", "_meta": always,
-         "description": "Who calls X, and what breaks if X changes? Includes Rust trait implementors. Tree-sitter callers, refs and impact show source lines. Use before changing a symbol, even when a grep looks quicker. target: handle, name, Type.member or pkg.Name. Impact without a target uses the git diff. For packet, use target=question.",
+        {"name": "fox_graph",
+         "description": "Who calls X, and what breaks if X changes? Includes Rust trait implementors. Tree-sitter callers, refs and impact show source lines. Use for cross-file changes or a behavior question that needs source excerpts. target: handle, name, Type.member or pkg.Name. Impact without a target uses the git diff. For packet, use target=question.",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
             "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "packet"]},
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
-        {"name": "fox_read", "_meta": always,
+        {"name": "fox_read",
          "description": "What does X say? A symbol's body, a file's declarations with line ranges, a doc section, a handoff (h:) or a session digest (x:). Use it to read one symbol or section instead of a whole file.",
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["target"], "properties": {

@@ -104,6 +104,9 @@ pub struct Hooks {
     /// indexed definition or file, add its location (`fox hook user-prompt-submit`). Off unless set.
     #[serde(default)]
     pub prompt_context: bool,
+    /// Only attach evidence to repository questions. Takes precedence over prompt_context.
+    #[serde(default)]
+    pub task_context: bool,
     /// SubagentStart: add the swarm board protocol line (read the board from the parent's
     /// snapshot on, post fact/failed/question with handles). Off unless set.
     #[serde(default)]

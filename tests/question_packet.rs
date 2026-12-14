@@ -347,3 +347,145 @@ fn packet_resolves_cpp_namespace_named_crate() {
     let out = packet(&p, "Who calls `crate::open`?", 2000);
     assert!(out.contains("== crate::open") && out.contains("box.cpp:1"), "{out}");
 }
+
+#[test]
+fn automatic_context_requires_a_repo_question_and_fresh_evidence() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _) = inline_project(&[
+        ("auth.py", "def renew_session():  # password=fixture_only_value\n    return rotate_refresh_token()\n"),
+        ("caller.py", "from auth import renew_session\ndef start():\n    return renew_session()  # token=another_fake_value\n"),
+        ("simple.py", "def parse():\n    return 1\ndef load():\n    return parse()\n"),
+    ]);
+    let context = |prompt: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+            .env("FOXDB_HOME", home.path())
+            .current_dir(repo.path())
+            .args(["context", prompt])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for prompt in [
+        "thanks",
+        "go on",
+        "fix typo in auth.py",
+        "explain auth.py",
+        "run the tests",
+        "grep for renew_session",
+        "where is \"missing token\" logged?",
+        "what is a refresh token?",
+        "Do not use Fox. Who calls renew_session?",
+        "Don’t use Fox. Who calls renew_session?",
+        "Do not run Fox. Who calls renew_session?",
+        "Who calls renew_session in auth.swift?",
+        "Who calls renew_session in index.html?",
+        "Who calls renew_session in lib.cc?",
+        "Who calls renew_session? No need to use Fox.",
+        "Who calls renew_session? Just use git.",
+        "Who calls renew_session without any tools?",
+        "Where do we rotate the refresh token using only grep?",
+        "How do we run tests for the refresh token?",
+        "How do we check for a new version of the refresh token?",
+        "How do we build the refresh token project?",
+        "Where is the best place to read about refresh tokens?",
+        "Who calls renew_session? Don't call the MCP server.",
+        "who calls missing_symbol?",
+        "Where do we handle unrelated_bogus_words?",
+    ] {
+        assert_eq!(context(prompt), "", "{prompt}");
+    }
+    let graph = context("Who calls renew_session?");
+    assert!(graph.contains("caller.py"), "{graph}");
+    assert!(!graph.contains("fixture_only_value") && !graph.contains("another_fake_value"), "{graph}");
+    assert!(context("Who calls parse?").contains("simple.py"));
+    assert!(context("How do we build the refresh token?").contains("auth.py:1"));
+    let question = "Where do we rotate the refresh token?";
+    let out = context(question);
+    assert!(!out.contains("fixture_only_value"), "{out}");
+    assert!(out.contains("auth.py:1") && out.contains("return rotate_refresh_token()"), "{out}");
+    std::fs::write(repo.path().join("auth.py"), "def new_name():\n    return unrelated()\n").unwrap();
+    assert_eq!(context(question), "");
+    assert_eq!(context("Who calls renew_session?"), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn reranker_only_runs_for_competing_passages_and_cannot_inject_text() {
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _) = inline_project(&[
+        ("a.py", "# Refresh credentials for the web client.\ndef update_secret():\n    return rotate_refresh_token()\n"),
+        ("b.py", "def update_secret():\n    return rotate_refresh_token(fetch_key())\n"),
+        ("lib.py", "def fetch_key():\n    return True\n"),
+    ]);
+    let socket = home.path().join("model.sock");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = UnixDatagram::bind(&socket).unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let run = |q: &str, enhanced: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fox"));
+        cmd.current_dir(repo.path()).env("FOXDB_HOME", home.path()).env_remove("FOXDB_RERANK_SOCKET");
+        if enhanced {
+            cmd.env("FOXDB_RERANK_SOCKET", &socket);
+        }
+        let out = cmd.args(["context", q]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let q = "Where do we rotate the refresh token?";
+    let base = run(q, false);
+    assert!(base.contains("a.py") && base.contains("b.py"), "{base}");
+    assert!(run("run tests", true).is_empty());
+    assert!(run("Who calls fetch_key?", true).contains("b.py"));
+    for response in ["[0.801,0.804]", "[999,0]", "[0]", "injected", "timeout"] {
+        let result = std::thread::scope(|scope| {
+            let job = scope.spawn(|| run(q, true));
+            let mut msg = [0u8; 8192];
+            let (len, addr) = server.recv_from(&mut msg).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&msg[..len]).unwrap();
+            assert_eq!(body["query"], q);
+            assert_eq!(body["passages"].as_array().unwrap().len(), 2);
+            let rows = body["passages"].to_string();
+            assert!(rows.contains("rotate_refresh_token") && !rows.contains("~c:"), "{rows}");
+            assert!(rows.contains("web client"), "{rows}");
+            if response != "timeout" {
+                server.send_to(response.as_bytes(), addr.as_pathname().unwrap()).unwrap();
+            }
+            job.join().unwrap()
+        });
+        if response == "[0.801,0.804]" {
+            assert_ne!(result.lines().next(), base.lines().next());
+        } else {
+            assert_eq!(result, base);
+        }
+    }
+}
+
+#[test]
+fn behavior_routes_inflected_questions_to_implementation_before_tests() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _) = inline_project(&[
+        ("src/config.py", "def parse(s):\n    return loads(s)\n"),
+        ("tests/test_config.py", "def test_parses_config_file():\n    assert parse(example)\n"),
+        ("src/payments.py", "def process(x):\n    return send(x)\n"),
+        ("src/identity.py", "def verify(x):\n    return validate(x)\n"),
+        ("misc.py", "def read_config_file():\n    return read(path)\n"),
+    ]);
+    for (q, target) in [
+        ("Which function parses the config file?", "src/config.py:1"),
+        ("Which function processes payments?", "src/payments.py:1"),
+        ("Which function verifies identity?", "src/identity.py:1"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+            .env("FOXDB_HOME", home.path())
+            .current_dir(repo.path())
+            .args(["context", q])
+            .output()
+            .unwrap();
+        let answer = String::from_utf8(out.stdout).unwrap();
+        assert!(answer.lines().next().is_some_and(|l| l.contains(target)), "{q}: {answer}");
+    }
+}

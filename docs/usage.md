@@ -102,6 +102,7 @@ fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
 fox check [--project P] [--no-fresh] [--json]
+fox context "<prompt>" [--budget TOKENS]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
 fox mcp
@@ -215,8 +216,63 @@ top: code callers ~1800/5, code outline ~1300/3, code callees ~700/1, code impac
 - `stats` reports estimated tokens saved: each answer is compared with a ranged read of 30 lines around each line it cites, never more than the whole file (about 4 characters per token). A coarse weekly line ends the session brief; tool answers never carry a note, so identical answers stay byte-identical.
 - `watch` keeps a project fresh with inotify/FSEvents (skip-listed dirs such as `node_modules` are not watched).
 - `mem brief` is fail-open: it never prints errors and always exits 0, so it is safe in hooks.
-- `packet "<question>"` computes a question's answer context up front, for a model that will not chain graph calls itself. It takes the names the question mentions (backticked names, `a::b` and `a.b` paths, snake_case and camelCase words, and otherwise plain PascalCase words for Rust types), resolves each to a unique indexed definition (a `path:line` in the question, such as `defined at diff.c:360`, can pick among same-name definitions) and prints, for up to 4 of them, the definition line, `callers` and 2-hop `impact` as `fox code` prints them, accounting line and verdict included. Ambiguous names are reported with a request for a location. Impact d1 rows that repeat a caller are counted on one `(N more d1 dependents are the callers listed above, not repeated)` line. Rows resolved only by a guess by name move under `guesses by name (not certain; ...)` after the certain rows of their answer, with their full path. Rust packets also list impl headers and source ranges for traits and trait methods, and mark type-name matches as guesses when looking up impls for a Rust type. The default budget is 800 tokens, estimated at four bytes per token. The packet drops guesses first and gives proven Rust impls and affected functions priority over ancillary rows. A line near the top counts what was left out. If there is no unique definition to expand, the packet supplies `fox find` results within the same budget. The output is deterministic. MCP: `fox_graph rel=packet target=<question>`.
+- `packet "<question>"` computes a question's answer context up front, for a model that will not chain graph calls itself. It takes the names the question mentions (backticked names, `a::b` and `a.b` paths, snake_case and camelCase words, and otherwise plain PascalCase words for Rust types), resolves each to a unique indexed definition (a `path:line` in the question, such as `defined at diff.c:360`, can pick among same-name definitions) and prints, for up to 4 of them, the definition line, `callers` and 2-hop `impact` as `fox code` prints them, accounting line and verdict included. Ambiguous names are reported with a request for a location. Impact d1 rows that repeat a caller are counted on one `(N more d1 dependents are the callers listed above, not repeated)` line. Rows resolved only by a guess by name move under `guesses by name (not certain; ...)` after the certain rows of their answer, with their full path. Rust packets also list impl headers and source ranges for traits and trait methods, and mark type-name matches as guesses when looking up impls for a Rust type. The default budget is 800 tokens, estimated at four bytes per token. The packet drops guesses first and gives proven Rust impls and affected functions priority over ancillary rows. A line near the top counts what was left out. If a name does not resolve, the packet looks for verified excerpts, then falls back to `fox find` within the same budget. MCP: `fox_graph rel=packet target=<question>`.
 - `code --rel impact` with no target uses the working-tree git diff; in 0.1.0 this covers changed Swift files only (other languages print `no changed Swift files vs HEAD`; name a symbol instead).
+
+## Selective retrieval
+
+Use `fox context "Who calls checkout_cart?"` to trace a shared function or
+`fox context "Where do we rotate the refresh token?"` when the implementation
+name is unknown. Run `fox index .` once in the project first. This command
+never starts an index or a model. Empty stdout means continue with ordinary tools.
+Known source paths, quoted literals, routine edits and explicit opt-outs are
+skipped. The default budget is 400 tokens and the maximum is 800.
+
+On a behavior question Fox checks up to 24 symbol hits. It only reads indexed
+source files up to 512 KiB whose hashes still match. It considers nearby comments
+and the first 32 lines of each definition. Automatic context requires two
+matching terms and returns at most three excerpts. Caller questions return
+locations without inline source. Questions about running tests or building a
+project, explicit requests to skip tools, and named source files stay quiet. Check the cited file before
+editing. An old index can still miss new code and changes in callers.
+
+To enable this for an installed UserPromptSubmit hook, set `task_context = true`
+under `[hooks]` in `~/.foxdb/config.toml`. See [hook setup](../AGENTS-SETUP.md).
+This suppresses ordinary session and subagent briefs. Compaction recovery and
+an explicitly enabled swarm board remain available.
+
+### Optional local E5 reranking
+
+On Unix, use a local copy of an E5 model such as `intfloat/multilingual-e5-small`
+with safetensors weights and its tokenizer. The helper needs Python, PyTorch
+and Transformers. From the FoxDB checkout run the following in one terminal.
+
+```sh
+python3 scripts/rerank.py /path/to/e5 "$HOME/.foxdb/e5/model.sock"
+```
+
+In another terminal, opt in for an individual command.
+
+```sh
+FOXDB_RERANK_SOCKET="$HOME/.foxdb/e5/model.sock" fox packet "where do we retry a failed request?"
+```
+
+When the top two lexical scores are close, Fox sends a redacted query and up
+to eight short passages to the socket. Use only a trusted service in a private
+directory (mode 0700). Redaction is best effort. The helper loads local files
+only. It holds up to 512 vectors in memory, keyed by a digest of the redacted
+text. Restarting clears the cache. It returns cosine similarities and cannot
+add text to the answer. A missing
+service, invalid reply or 500 ms read timeout keeps the original order. Exact
+graph lookups bypass it. Ctrl+C stops the helper and removes the socket.
+
+Compare the rankings and measure latency on the bundled examples with
+`python3 bench/eval/context.py target/release/fox --socket "$HOME/.foxdb/e5/model.sock"`.
+Omit `--socket` to compare search and packets alone. The two sets of synthetic cases use the same function name in different
+modules. The benchmark also measures repeated queries, six implementation
+questions on FoxDB’s own source and 21 prompts that should produce no output.
+The model can reorder only the lexical shortlist. If the index misses the right
+function entirely, use direct search or look up a related symbol.
 
 ## MCP tools
 
@@ -239,20 +295,10 @@ deadline also covers time spent traversing ignored entries. Set `[index].auto_ma
 | `fox_read` | `target`, `mode?` (outline/signature/body/section/context), `lines?` (`a-b`), `budget?`, `cursor?` | Read a handle or path compactly; `h:` handoffs and `x:` session digests too |
 | `fox_memory` | `op` (brief/recall/note/check/post/read/pickup/take/packet/agents/dispatch/wait), `q?`, `text?`, `kind?`, `topic?`, `since?`, `evidence?`, `next?`, `id?`, `harness?`, `writer?`, `reviewer?`, `any?`, `timeout?`, `budget?` | Session brief, recall, notes, the handoff board, packets, the agent tree, dispatch and bounded wait (see [multi-agent.md](multi-agent.md)) |
 
-Each description says when to use the tool, and `initialize` returns a short server
-instructions string (six short sentences: one question and tool per line, "call them first, even when a grep looks quicker", and "for a literal string, error message or config value, use Grep"). The definitions plus instructions are about 1,100 tokens,
-and a test hashes them: they sit in every request's cached prefix, so they change only on purpose.
-Milestone 2 grew them by about 190 tokens (the multi-agent `fox_memory` ops and arguments) and
-milestone 3 by about 65 (the `readOnlyHint` annotations and the `any` and `reviewer` arguments);
-every session pays that once, in its cached prefix.
+Clients can defer all four tools. Skip Fox when a known file or one grep answers the question. Use the graph for callers across files and ambiguous names.
 
 - `fox_find`, `fox_graph` and `fox_read` carry `readOnlyHint: true`, so Claude Code may run them in
   parallel; `fox_memory` writes and carries none.
-- `fox_find`, `fox_graph` and `fox_read` carry `_meta: {"anthropic/alwaysLoad": true}` in `tools/list`: Claude
-  Code defers MCP tools behind tool search by default, and these three load up front. A user's
-  server-level `alwaysLoad: false` overrides it. `context-budget.json` pins which tools carry it
-  and the bytes every session pays before its first call (instructions, tool list and the
-  brief's tool line); a test fails when either changes, so growth is deliberate.
 - No tool has an `outputSchema` and no result carries `structuredContent`: Codex shows a result's
   structured JSON instead of its text, which would replace fox-db's budgeted rows.
 - `initialize` answers with the client's `protocolVersion` when fox-db implements it (2025-11-25,
@@ -379,6 +425,7 @@ Opt-in tool hooks (off by default; AGENTS-SETUP.md step 6 has the settings entri
   `cd DIR &&`, `$(...)`, redirection to a file), pipes into anything but `head`, `tail`, `sort`,
   `uniq` or a filtering `grep`, `-l`/`-c`/`--json`-style output, hits outside any definition,
   files changed since they were indexed, and projects fox-db has not indexed.
+- `user-prompt-submit` with `[hooks] task_context = true` runs [selective retrieval](#selective-retrieval) and skips ordinary startup briefs. It takes precedence over prompt_context.
 - `user-prompt-submit` with `[hooks] prompt_context = true`: for each code-shaped word in the
   prompt (`snake_case`, `camelCase`, `Type.member`, a backticked name, a source path) that
   resolves to exactly one indexed definition (same case) or file, adds its location, caller
@@ -423,8 +470,8 @@ Or, for any agent that only reads `AGENTS.md`, add:
 
 ```md
 ## Code navigation
-To find or trace code, run `~/.foxdb/bin/fox` first, even when a grep looks quicker: `fox find <q>`, `fox code <sym> --rel callers|outline|src|impact`,
-`fox mem brief`, `fox mem read` / `fox mem post <finding>`. Rows start with handles and end in path:line;
+Skip Fox when a known file or one grep answers the question. Use `fox context "Who calls checkout_cart?"` for a cross-file trace or `fox_graph` for callers and impact.
+For session history, use `fox mem brief`, `fox mem read` / `fox mem post <finding>`. Rows start with handles and end in path:line;
 `~` rows are tree-sitter, not compiler-resolved.
 ```
 

@@ -27,6 +27,8 @@ skip_agents = ["egm-*", "*goldfish*", "*reviewer*"]
 # file, add its location (`fox hook user-prompt-submit`). Both off by default.
 grep_context = false
 prompt_context = false
+# Skip generic startup briefs and only answer repository questions. Overrides prompt_context.
+task_context = false
 # Add the swarm board protocol line to SubagentStart briefs (docs/multi-agent.md). Off by default.
 swarm_board = false
 

@@ -588,6 +588,14 @@ fn prune(lines: &mut [Line]) {
 
 /// The packet for `question` in project `p`, at most `budget` tokens.
 pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result<String> {
+    answer(c, p, question, budget, false)
+}
+
+pub(crate) fn graph_only(c: &Connection, p: &Project, question: &str, budget: usize) -> Result<String> {
+    answer(c, p, question, budget, true)
+}
+
+fn answer(c: &Connection, p: &Project, question: &str, budget: usize, graph_only: bool) -> Result<String> {
     let room = budget.saturating_mul(4);
     if room == 0 {
         return Ok(String::new());
@@ -606,7 +614,22 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
             _ => {}
         }
     }
+    if graph_only {
+        for (_, target) in &targets {
+            let hash: Option<String> = c
+                .query_row("SELECT hash FROM ts_file WHERE project_id=?1 AND path=?2", (p.id, &target.path), |row| row.get(0))
+                .optional()?;
+            if let Some(hash) = hash
+                && crate::guard::indexed_source(&p.root, &target.path, &hash).is_none()
+            {
+                return Ok(String::new());
+            }
+        }
+    }
     if targets.is_empty() {
+        if graph_only {
+            return Ok(String::new());
+        }
         return fallback(c, p, question, room, &missing, &ambiguous);
     }
     let mut lines: Vec<Line> = vec![];
@@ -620,8 +643,12 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
         lines.push(note(format!("not indexed: {}", missing.join(", "))));
     }
     for (name, t) in &targets {
-        let src = crate::guard::read_text(&p.root.join(&t.path), &t.path, 16 << 20, false)
-            .and_then(|s| s.lines().nth((t.line as usize).saturating_sub(1)).map(|l| clip(l.trim(), 160)));
+        let src = if graph_only {
+            None
+        } else {
+            crate::guard::read_text(&p.root.join(&t.path), &t.path, 16 << 20, false)
+                .and_then(|s| s.lines().nth((t.line as usize).saturating_sub(1)).map(|l| clip(l.trim(), 160)))
+        };
         lines.push(note(format!("== {name}")));
         lines.push(note(format!("def {}{}", t.row, src.map(|s| format!(" | {s}")).unwrap_or_default())));
         let rust = t.path.ends_with(".rs") && t.handle.starts_with("c:");
@@ -649,6 +676,17 @@ pub fn run(c: &Connection, p: &Project, question: &str, budget: usize) -> Result
                     lines.push(Line { text: format!("  {}", block.row()), part, heads: vec![heading], code: false, kept: true });
                 }
             }
+        }
+    }
+    if graph_only {
+        // Caller coordinates can predate local edits. Keep navigation metadata only.
+        for line in &mut lines {
+            if line.part == Part::Code {
+                line.kept = false;
+            }
+            let label = line.text.split_once(" | ").map_or(line.text.as_str(), |(label, _)| label);
+            line.text = crate::redact::redact(label);
+            line.code = false;
         }
     }
     prune(&mut lines);
@@ -682,8 +720,7 @@ fn fit_budget(mut text: String, room: usize) -> String {
 /// No name resolves: `fox find` on the question, and a line saying so.
 fn fallback(c: &Connection, p: &Project, question: &str, room: usize, missing: &[String], ambiguous: &[String]) -> Result<String> {
     static NOISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bdo not edit files\.?").unwrap());
-    let mut head =
-        "no name in the question resolves to a unique indexed definition; fox find results for the question instead:\n".to_string();
+    let mut head = "no name in the question resolves to a unique indexed definition; ranked matches for the question:\n".to_string();
     if !ambiguous.is_empty() {
         head += &format!("ambiguous: {} (give a path:line to choose a definition)\n", ambiguous.join(", "));
     }
@@ -694,7 +731,12 @@ fn fallback(c: &Connection, p: &Project, question: &str, room: usize, missing: &
     if remaining > 0 {
         let q = NOISE.replace_all(question, "");
         let o = FindOpts { kind: "any", all: false, budget: remaining / 4, limit: 12, offset: 0 };
-        head += &query::find(c, Some(p), q.trim(), &o)?;
+        let evidence = crate::retrieve::evidence(c, p, q.trim(), remaining, false)?;
+        if evidence.is_empty() {
+            head += &query::find(c, Some(p), q.trim(), &o)?;
+        } else {
+            head += &evidence;
+        }
     }
     Ok(fit_budget(head, room))
 }

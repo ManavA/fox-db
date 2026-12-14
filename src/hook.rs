@@ -549,6 +549,8 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         register(event, &input, h);
     }
     let r = match event {
+        "session-start" if cfg.hooks.task_context && input["source"] != "compact" => Ok(String::new()),
+        "subagent-start" if cfg.hooks.task_context && !cfg.hooks.swarm_board => Ok(String::new()),
         "session-start" => session_start(&input, h),
         "subagent-start" => subagent_start(cfg, &input, h),
         // Opt-in (`[hooks] stop_check`): off, Stop prints nothing and SubagentStop only saves.
@@ -558,8 +560,18 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         // Opt-in hooks only add context when they have a result.
         "pre-tool-use" if cfg.hooks.fact_gate => crate::toolhook::fact_gate(&input).map(|t| context("PreToolUse", t)),
         "post-tool-use" if cfg.hooks.grep_context => crate::toolhook::grep_context(&input).map(|t| context("PostToolUse", t)),
-        "user-prompt-submit" if cfg.hooks.prompt_context => crate::toolhook::prompt_context(&input).map(|t| context("UserPromptSubmit", t)),
+        "user-prompt-submit" if cfg.hooks.prompt_context || cfg.hooks.task_context => {
+            prompt(cfg, &input).map(|t| context("UserPromptSubmit", t))
+        }
         _ => Ok(String::new()),
     };
     r.unwrap_or_default()
+}
+
+fn prompt(cfg: &crate::config::Config, input: &Value) -> Result<String> {
+    if cfg.hooks.task_context {
+        crate::retrieve::context(&cwd_of(input), input["prompt"].as_str().unwrap_or_default(), 400)
+    } else {
+        crate::toolhook::prompt_context(input)
+    }
 }

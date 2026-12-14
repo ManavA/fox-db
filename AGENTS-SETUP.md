@@ -1,8 +1,8 @@
 # Setting up fox-db (for AI agents)
 
 fox-db gives Claude Code, Codex and other coding agents a local code graph for
-finding callers and tracing change impact. Use `fox_graph` with `rel=callers`
-before grepping for callers and `rel=impact` before changing a signature. After a
+finding callers and tracing change impact. Skip Fox when a known file or one grep answers the question.
+For a shared API, use `fox_graph` with `rel=callers` or `rel=impact`. After a
 signature change, run `fox check` before stopping to list untouched `certain` callers.
 Claude Code and Codex share project memory and handoffs through the same
 local store. [Command reference](docs/usage.md) · [Shared workflows](docs/multi-agent.md)
@@ -96,6 +96,7 @@ skip_agents = ["egm-*", "*goldfish*", "*reviewer*"]
 fact_gate = false
 grep_context = false
 prompt_context = false
+task_context = false
 # Restate the swarm board protocol in SubagentStart briefs (docs/multi-agent.md).
 swarm_board = false
 # Opt-in stop gate (step 6, "Stop gate"): block a stop once while certain callers of a changed
@@ -249,6 +250,7 @@ Each hook can add context to the turn, which costs prompt-cache reuse on that tu
 |---|---|---|
 | `PreToolUse` on `Edit\|Write\|Bash` | `fact_gate = true` | One line with a suggestion when an indexed project name or path is provably absent. The tool call runs normally. |
 | `PostToolUse` on `Bash` | `grep_context = true` | After a `grep -n`, `rg -n` or `git grep -n` in an indexed project, the enclosing definition and its handle for each hit: at most 12 rows and 1,200 characters. Silent on compound commands, pipes into anything but `head`/`tail`/`sort`/`uniq`/`grep`, counts and file lists, files changed since indexing, and projects fox-db has not indexed |
+| `UserPromptSubmit` | `task_context = true` | Skip ordinary startup briefs and only attach evidence for repository questions. Overrides prompt_context. |
 | `UserPromptSubmit` | `prompt_context = true` | When the prompt names a code-shaped identifier (`snake_case`, `camelCase`, `Type.member`, a backticked name) or a source path that resolves to exactly one indexed definition or file: its location, caller count and handle, at most 5 rows. Silent otherwise |
 
 The Claude Code entries (add them to `~/.claude/settings.json` next to the four above; the `if`
@@ -328,7 +330,7 @@ project's `AGENTS.md` (show them to the user; do not edit `CLAUDE.md` or memory 
 
 ```md
 ## Code navigation
-To find or trace code, call `fox_find` / `fox find <q>`, `fox_graph` / `fox code <sym> --rel callers|impact` and `fox_read` / `fox code <sym> --rel src|outline` first, even when a grep looks quicker; `fox_memory op=recall` for past decisions. Rows start with handles and end in path:line; `~` rows are tree-sitter, not compiler-resolved.
+Skip Fox when a known file or one grep answers the question. Use `fox context "Who calls checkout_cart?"` for a cross-file trace or `fox_graph` for callers and impact.
 - Shared agent context lives in fox-db: `fox_memory op=read since=me` for new board posts, `op=take id=h:…` before working a handoff, `op=post` for findings; packets via `fox handoff render h:…`.
 ```
 

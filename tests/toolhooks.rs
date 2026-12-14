@@ -419,3 +419,16 @@ fn grep_from_a_subdirectory_of_a_project_that_is_not_a_git_repo() {
     let out = grep(r, "shop", "TOKEN_MARK");
     assert!(ctx(&post(&on(), r, "grep -rn TOKEN_MARK shop", &out), "PostToolUse").contains("PlaceOrder"));
 }
+
+#[test]
+fn task_mode_is_quiet_until_a_question_needs_the_graph() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo) = setup();
+    let cfg = config::parse("[hooks]\ntask_context = true\nprompt_context = true\n");
+    let start = json!({"cwd":repo.path(), "source":"startup"}).to_string();
+    assert_eq!(hook::run_with(&cfg, "session-start", &start, hook::Harness::Claude), "");
+    assert_eq!(prompt(&cfg, repo.path(), "explain shop/cart.py"), "");
+    assert_eq!(prompt(&cfg, repo.path(), "format checkout_cart"), "");
+    let answer = prompt(&cfg, repo.path(), "Who calls checkout_cart?");
+    assert!(ctx(&answer, "UserPromptSubmit").contains("reorder_cart"), "{answer}");
+}

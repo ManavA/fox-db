@@ -278,7 +278,7 @@ pub fn section_text(root: &std::path::Path, rel: &str, line: i64, end: i64) -> S
 /// Session-start brief. Hard cap `budget` tokens.
 /// The brief's second line: how to call foxdb, kept when a brief is cut. Its size is committed
 /// in `context-budget.json`.
-pub const BRIEF_TOOLS_LINE: &str = "To find or trace code here, call fox_find q=<name>, fox_graph target=<name> rel=callers|impact first, then fox_read target=<handle> for a body (Read only the lines they return); fox_memory op=recall for past decisions. CLI: fox find|code|mem";
+pub const BRIEF_TOOLS_LINE: &str = "Skip Fox when a known file or one grep answers the question. Use fox_find for ambiguous names, fox_graph for callers or impact, fox_read for a body and fox_memory op=recall for past decisions.";
 
 /// The brief's reads of `node` that depend on the project's size. Each must reach its rows through
 /// the (project, kind) index: a read of every row of the project (a sum over all kinds, a walk in

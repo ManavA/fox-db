@@ -106,7 +106,7 @@ fn mcp_tool_definitions_are_frozen() {
     assert_eq!(tools, mcp::tools().to_string());
 }
 
-const FROZEN_TOOLS_HASH: &str = "d46e8b121904211f";
+const FROZEN_TOOLS_HASH: &str = "765866e0e2b0a921";
 
 fn fnv_hex(s: &str) -> String {
     // FNV-1a 64: dependency-free and stable across platforms; collisions are irrelevant here.
@@ -173,18 +173,29 @@ fn context_is_injected_only_at_session_and_subagent_start() {
             || l.contains("context(\"SubagentStart\"")
             || (l.contains("context(\"PreToolUse\"") && l.contains("cfg.hooks.fact_gate"))
             || (l.contains("context(\"PostToolUse\"") && l.contains("cfg.hooks.grep_context"))
-            || (l.contains("context(\"UserPromptSubmit\"") && l.contains("cfg.hooks.prompt_context"));
+            || (l.contains("context(\"UserPromptSubmit\"") && src.contains("if cfg.hooks.prompt_context || cfg.hooks.task_context"));
         assert!(ok, "new context carrier: {l}");
     }
     // Each opt-in hook is wired exactly once, as a guarded match arm.
     for (arm, carrier) in [
         ("\"pre-tool-use\" if cfg.hooks.fact_gate =>", "context(\"PreToolUse\""),
         ("\"post-tool-use\" if cfg.hooks.grep_context =>", "context(\"PostToolUse\""),
-        ("\"user-prompt-submit\" if cfg.hooks.prompt_context =>", "context(\"UserPromptSubmit\""),
+        ("\"user-prompt-submit\" if cfg.hooks.prompt_context || cfg.hooks.task_context =>", "context(\"UserPromptSubmit\""),
     ] {
         let lines: Vec<&str> = src.lines().filter(|l| l.contains(carrier)).collect();
         assert_eq!(lines.len(), 1, "{carrier} must appear once: {lines:?}");
-        assert!(lines[0].trim_start().starts_with(arm), "{carrier} must sit behind its switch: {}", lines[0]);
+        assert!(
+            src.split_once(arm).is_some_and(|(_, rest)| rest
+                .trim_start()
+                .trim_start_matches('{')
+                .trim_start()
+                .lines()
+                .next()
+                .unwrap()
+                .contains(carrier)),
+            "{carrier} must sit behind its switch: {}",
+            lines[0]
+        );
     }
 }
 
@@ -451,63 +462,23 @@ fn brief_names_the_mcp_tools_even_when_cut() {
     }
 }
 
-/// What the model reads before choosing a tool (server instructions, tool descriptions, the
-/// skill, the brief's tool line) leads with the question each tool answers, says to call it
-/// even when a grep looks quicker, and hands it no reason to skip foxdb.
 #[test]
-fn tool_wording_leads_with_the_question_and_offers_no_way_out() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (_home, repo) = setup();
-    let (c, p) = indexed(repo.path());
+fn tools_are_deferred_and_routing_leaves_simple_work_alone() {
     let tools = mcp::tools();
-    let desc = |n: &str| -> String {
-        tools.as_array().unwrap().iter().find(|t| t["name"] == n).unwrap()["description"].as_str().unwrap().to_string()
-    };
-    let skill = include_str!("../skill/SKILL.md");
-    let skill_desc = skill.lines().find_map(|l| l.strip_prefix("description: ")).unwrap();
-    let brief = query::brief(&c, &p, Some("main"), 400).unwrap();
-    let tool_line = brief.lines().nth(1).unwrap().to_string();
-    let mut texts = vec![("instructions", mcp::INSTRUCTIONS.to_string()), ("skill", skill.to_string()), ("brief", tool_line.clone())];
-    for n in ["fox_find", "fox_graph", "fox_read", "fox_memory"] {
-        let d = desc(n);
-        let first = d.split_inclusive(['?', '.']).next().unwrap_or("");
-        assert!(first.ends_with('?'), "{n} does not lead with its question: {d}");
-        texts.push((n, d));
+    for tool in tools.as_array().unwrap() {
+        assert_ne!(tool["_meta"]["anthropic/alwaysLoad"], true, "{tool}");
+        let text = tool["description"].as_str().unwrap();
+        assert!(text.split_inclusive(['?', '.']).next().unwrap().ends_with('?'));
+        assert!(!text.contains("even when a grep looks quicker"));
     }
-    for (what, t) in &texts {
-        let l = t.to_lowercase();
-        for bad in ["skip", "one grep", "already in context answers", "before grepping"] {
-            assert!(!l.contains(bad), "{what} says {bad:?}: {t}");
-        }
+    for text in [mcp::INSTRUCTIONS, query::BRIEF_TOOLS_LINE, include_str!("../skill/SKILL.md")] {
+        assert!(text.contains("known file") && text.contains("one grep"), "{text}");
     }
-    for (what, t) in [
-        ("instructions", mcp::INSTRUCTIONS.to_string()),
-        ("fox_find", desc("fox_find")),
-        ("fox_graph", desc("fox_graph")),
-        ("skill", skill_desc.to_string()),
-    ] {
-        assert!(t.contains("even when a grep looks quicker"), "{what}: {t}");
-    }
-    assert!(skill_desc.len() <= 1024, "skill description is {} chars", skill_desc.len());
     for tool in ["fox_find", "fox_graph", "fox_read", "fox_memory"] {
-        assert!(tool_line.contains(tool), "{tool_line}");
+        assert!(query::BRIEF_TOOLS_LINE.contains(tool));
     }
-}
-
-/// `fox_find` and `fox_graph` carry `_meta["anthropic/alwaysLoad"]`, so Claude Code loads them
-/// up front instead of deferring them behind tool search; the brief's second line is the tool line.
-#[test]
-fn find_and_graph_are_always_loaded() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let r = mcp::handle(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
-    for t in r["result"]["tools"].as_array().unwrap() {
-        let on = t["_meta"]["anthropic/alwaysLoad"] == true;
-        assert_eq!(on, matches!(t["name"].as_str(), Some("fox_find" | "fox_graph" | "fox_read")), "{t}");
-    }
-    let (_home, repo) = setup();
-    let (c, p) = indexed(repo.path());
-    let brief = query::brief(&c, &p, Some("main"), 400).unwrap();
-    assert_eq!(brief.lines().nth(1), Some(query::BRIEF_TOOLS_LINE));
+    let skill = include_str!("../skill/SKILL.md");
+    assert!(skill.lines().find(|s| s.starts_with("description:")).unwrap().len() <= 1024);
 }
 
 /// Literal strings go to Grep (a content kind, not an effort call); past decisions to
