@@ -89,16 +89,39 @@ struct Passage {
 
 // In “where do we encrypt the invoice?” the verb distinguishes the operation
 // from every function that receives an invoice. Generic verbs leave the object in focus.
-fn focus_word(q: &str) -> Option<String> {
+fn action_word(q: &str) -> Option<String> {
     static ACTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:please )?(?:where do we|how do we|where does (?:the|this|our) [\w-]+) ([a-z]{3,})\b").unwrap()
+        Regex::new(r"(?i)^(?:please )?(?:where do we|how do we|where does (?:the|this|our) [\w-]+) ([a-z]{3,})(?:\s|$)").unwrap()
     });
-    let action = ACTION.captures(q)?[1].to_ascii_lowercase();
+    Some(ACTION.captures(q)?[1].to_ascii_lowercase())
+}
+
+fn focus_word(q: &str, action: String) -> Option<String> {
     match action.as_str() {
         "handle" | "implement" | "find" | "do" | "use" => {
             q.split_whitespace().last().map(|word| word.trim_end_matches(['?', '.', '!']).to_lowercase())
         }
         _ => Some(action),
+    }
+}
+
+// Code often names the result of an operation, as in encrypted_payload or verified_identity.
+fn past_form(verb: &str) -> String {
+    let bytes = verb.as_bytes(); // action_word matches at least three ASCII letters
+    let n = bytes.len();
+    let vowel = |ch: u8| b"aeiou".contains(&ch);
+    if verb.ends_with('e') {
+        format!("{verb}d")
+    } else if verb.ends_with('y') && !vowel(bytes[n - 2]) {
+        format!("{}ied", &verb[..n - 1])
+    } else if !vowel(bytes[n - 3])
+        && vowel(bytes[n - 2])
+        && b"bdgmnprt".contains(&bytes[n - 1])
+        && !bytes[..n - 3].iter().copied().any(vowel)
+    {
+        format!("{verb}{}ed", char::from(bytes[n - 1]))
+    } else {
+        format!("{verb}ed")
     }
 }
 
@@ -253,7 +276,18 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
                 )
         })
         .collect();
-    let keywords = terms.join(" ");
+    let mut keywords = terms.join(" ");
+    let action = action_word(q);
+    let focus = action.clone().and_then(|word| focus_word(q, word)).filter(|word| terms.contains(word));
+    if automatic
+        && let Some(base) = action
+        && focus.as_ref() == Some(&base)
+    {
+        let past = past_form(&base);
+        keywords.push(' ');
+        keywords.push_str(&past);
+        inflection = Some((base, past));
+    }
     // Search for both forms, but "decode" and "decodes" only support one concept.
     if let Some((base, verb)) = &inflection {
         terms.retain(|t| t != verb);
@@ -270,7 +304,6 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
         "SELECT n.end_line, f.hash FROM node n JOIN ts_file f ON f.project_id=n.project_id AND f.path=n.path
          WHERE n.id=?1 AND n.project_id=?2 AND n.source='treesitter' AND n.kind='symbol'",
     )?;
-    let focus = focus_word(q).filter(|word| terms.contains(word));
     let question = Question { terms: &terms, automatic, focus: focus.as_deref(), inflection: inflection.as_ref() };
     let mut files = HashMap::new();
     let mut passages = Vec::new();

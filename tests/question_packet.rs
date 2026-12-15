@@ -355,6 +355,8 @@ fn automatic_context_requires_a_repo_question_and_fresh_evidence() {
         ("auth.py", "def renew_session():  # password=fixture_only_value\n    return rotate_refresh_token()\n"),
         ("caller.py", "from auth import renew_session\ndef start():\n    return renew_session()  # token=another_fake_value\n"),
         ("simple.py", "def parse():\n    return 1\ndef load():\n    return parse()\n"),
+        ("codec.py", "def verify():\n    return verified()\n"),
+        ("printer.py", "def process(ink):\n    return dried(ink)\n"),
     ]);
     let context = |prompt: &str| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
@@ -404,6 +406,9 @@ fn automatic_context_requires_a_repo_question_and_fresh_evidence() {
         "Who calls renew_session in `app/lib/auth`?",
         "who calls missing_symbol?",
         "Where do we handle unrelated_bogus_words?",
+        "Where do we verify the telemetry?",
+        "Where do we verify verified telemetry?",
+        "Where do we dry-run the ink?",
     ] {
         assert_eq!(context(prompt), "", "{prompt}");
     }
@@ -535,12 +540,18 @@ fn behavior_routes_inflected_questions_to_implementation_before_tests() {
 fn context_locates_the_operation_inside_a_handler() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (home, repo, _) = inline_project(&[
+        ("queue.py", "def consume(messages):\n    # Expired messages are dropped here.\n    return remaining(messages)\n"),
+        ("auth.py", "def validate(record):\n    return record.verified_identity\n"),
+        ("store.py", "def cache(record):\n    return record.encrypted_payload\n"),
         ("api.py", "def invoice_request(items):\n    return forward(items)\n"),
         ("worker.py", "def submit(items):\n    invoice = request(items)\n    if invoice:\n        return encrypt(invoice)\n"),
         ("router.py", "def invoice_request_handler():\n    return route()\n"),
         ("backup.py", "def fallback(request):\n    return invoice(request)\n"),
     ]);
     for (q, path, snippet) in [
+        ("Where do we drop expired messages?", "queue.py:1", "L2: # Expired messages are dropped here."),
+        ("Where do we verify identity?", "auth.py:1", "L2: return record.verified_identity"),
+        ("Where do we encrypt the payload?", "store.py:1", "L2: return record.encrypted_payload"),
         ("Where do we encrypt the invoice request?", "worker.py:1", "L4: return encrypt(invoice)"),
         ("Where do we handle invoice request fallback?", "backup.py:1", "def fallback(request)"),
     ] {
