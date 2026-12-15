@@ -390,6 +390,18 @@ fn automatic_context_requires_a_repo_question_and_fresh_evidence() {
         "How do we build the refresh token project?",
         "Where is the best place to read about refresh tokens?",
         "Who calls renew_session? Don't call the MCP server.",
+        "Rewrite this question: Who calls renew_session?",
+        "Translate 'Who calls renew_session?' to Spanish",
+        "Change the heading to Who calls renew_session?",
+        "Do not look up who calls renew_session",
+        "Who calls renew_session? Answer from memory.",
+        "Who calls renew_session? Use only the provided context.",
+        "Who calls renew_session? No external tools.",
+        "Who calls renew_session? Do not search the repo.",
+        "Who calls renew_session? Do not use any MCP tools.",
+        "Who calls renew_session? Don't use fox_find.",
+        "Who calls renew_session? Please use git only.",
+        "Who calls renew_session in `app/lib/auth`?",
         "who calls missing_symbol?",
         "Where do we handle unrelated_bogus_words?",
     ] {
@@ -399,6 +411,10 @@ fn automatic_context_requires_a_repo_question_and_fresh_evidence() {
     assert!(graph.contains("caller.py"), "{graph}");
     assert!(!graph.contains("fixture_only_value") && !graph.contains("another_fake_value"), "{graph}");
     assert!(context("Who calls parse?").contains("simple.py"));
+    assert!(context("Please trace the call to renew_session?").contains("caller.py"));
+    assert!(context("Can you trace the call to renew_session?").contains("caller.py"));
+    assert!(context("Please show me who calls parse?").contains("simple.py"));
+    assert!(context("Can you check who calls renew_session?").contains("caller.py"));
     assert!(context("How do we build the refresh token?").contains("auth.py:1"));
     let question = "Where do we rotate the refresh token?";
     let out = context(question);
@@ -429,7 +445,9 @@ fn reranker_only_runs_for_competing_passages_and_cannot_inject_text() {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fox"));
         cmd.current_dir(repo.path()).env("FOXDB_HOME", home.path()).env_remove("FOXDB_RERANK_SOCKET");
         if enhanced {
-            cmd.env("FOXDB_RERANK_SOCKET", &socket);
+            let long_tmp = home.path().join("long".repeat(32));
+            std::fs::create_dir_all(&long_tmp).unwrap();
+            cmd.env("FOXDB_RERANK_SOCKET", &socket).env("TMPDIR", long_tmp);
         }
         let out = cmd.args(["context", q]).output().unwrap();
         assert!(out.status.success());
@@ -440,6 +458,14 @@ fn reranker_only_runs_for_competing_passages_and_cannot_inject_text() {
     assert!(base.contains("a.py") && base.contains("b.py"), "{base}");
     assert!(run("run tests", true).is_empty());
     assert!(run("Who calls fetch_key?", true).contains("b.py"));
+    for directive in ["No embeddings.", "Do not use a model.", "Skip the reranker.", "Lexical search only."] {
+        let question = format!("{q} {directive}");
+        let answer = run(&question, true);
+        assert!(answer.contains("a.py") && answer.contains("b.py"), "{question}: {answer}");
+    }
+    server.set_nonblocking(true).unwrap();
+    assert_eq!(server.recv(&mut [0; 64]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    server.set_nonblocking(false).unwrap();
     for response in ["[0.801,0.804]", "[999,0]", "[0]", "injected", "timeout"] {
         let result = std::thread::scope(|scope| {
             let job = scope.spawn(|| run(q, true));
@@ -488,4 +514,73 @@ fn behavior_routes_inflected_questions_to_implementation_before_tests() {
         let answer = String::from_utf8(out.stdout).unwrap();
         assert!(answer.lines().next().is_some_and(|l| l.contains(target)), "{q}: {answer}");
     }
+}
+
+#[test]
+fn context_locates_the_operation_inside_a_handler() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _) = inline_project(&[
+        ("api.py", "def invoice_request(items):\n    return forward(items)\n"),
+        ("worker.py", "def submit(items):\n    invoice = request(items)\n    if invoice:\n        return encrypt(invoice)\n"),
+        ("router.py", "def invoice_request_handler():\n    return route()\n"),
+        ("backup.py", "def fallback(request):\n    return invoice(request)\n"),
+    ]);
+    for (q, path, snippet) in [
+        ("Where do we encrypt the invoice request?", "worker.py:1", "L4: return encrypt(invoice)"),
+        ("Where do we handle invoice request fallback?", "backup.py:1", "def fallback(request)"),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+            .env("FOXDB_HOME", home.path())
+            .env_remove("FOXDB_RERANK_SOCKET")
+            .current_dir(repo.path())
+            .args(["context", q])
+            .output()
+            .unwrap();
+        let answer = String::from_utf8(result.stdout).unwrap();
+        assert!(answer.lines().next().is_some_and(|s| s.contains(path)), "{q}: {answer}");
+        assert!(answer.lines().nth(1).is_some_and(|s| s.contains(snippet)), "{q}: {answer}");
+    }
+}
+
+#[test]
+fn effect_function_bindings_are_searchable_without_indexing_arbitrary_callbacks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, _repo, project) = inline_project(&[
+        ("config.ts", "export const readConfig = Effect.fn(\"readConfig\")(function* (path: string) {\n  return yield* read(path);\n});\n"),
+        ("worker.js", "const runWorker = Effect.fn(function* () { yield* step(); });\n"),
+        ("view.tsx", "const loadData = Effect.fnUntraced(function* () { yield* query(); });\n"),
+        (
+            "other.ts",
+            "const notCallable = values.map(x => x + 1);\nconst notEffect = Other.fn(\"test\")(function* () { yield* read(); });\n",
+        ),
+    ]);
+    for (name, path) in [("readConfig", "config.ts"), ("runWorker", "worker.js"), ("loadData", "view.tsx")] {
+        let out = packet(&project, &format!("Who calls `{name}`?"), 400);
+        assert!(out.contains(&format!("function {name}  {path}:1")), "{out}");
+    }
+    for name in ["notCallable", "notEffect"] {
+        let out = packet(&project, &format!("Who calls `{name}`?"), 400);
+        assert!(!out.contains(&format!("function {name}  ")), "{out}");
+    }
+}
+
+#[test]
+fn existing_indexes_reparse_only_ecma_files_for_effect_bindings() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, _repo, p) = inline_project(&[
+        ("worker.ts", "export const runWorker = Effect.fn(function* () { yield* step(); });\n"),
+        ("keep.py", "def keep():\n    return 1\n"),
+    ]);
+    let c = db::open_rw().unwrap();
+    c.execute_batch("PRAGMA user_version = 43;").unwrap();
+    drop(c);
+    let mut c = db::open_rw().unwrap();
+    let stale = |c: &rusqlite::Connection| {
+        c.query_row("SELECT group_concat(path) FROM ts_file WHERE hash = '' AND size = -1", [], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+    };
+    assert_eq!(stale(&c).as_deref(), Some("worker.ts"));
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(stale(&c), None);
+    assert!(packet(&p, "Who calls runWorker?", 400).contains("function runWorker  worker.ts:1"));
 }

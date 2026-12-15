@@ -13,7 +13,15 @@ const SHORTLIST: usize = 24;
 const PASSAGES: usize = 8;
 
 static GRAPH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:who|what|which (?:functions?|methods?|files?)) (?:calls?|uses?|invokes?|depends? on|implements?)\b|\b(?:callers? of|call sites? (?:of|for)|blast radius|what breaks if|impact of|trace (?:the )?call)\b").unwrap()
+    Regex::new(concat!(
+        r"(?ix)^(?:(?:who|what|which\s+(?:functions?|methods?|files?))\s+",
+        r"(?:calls?|uses?|invokes?|depends?\s+on|implements?)|callers?\s+of|call\s+sites?\s+(?:of|for)",
+        r"|blast\s+radius|what\s+breaks\s+if|impact\s+of|trace\s+(?:the\s+)?call)\b"
+    ))
+    .unwrap()
+});
+static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:can|could|would) you )?(?:please )?(?:(?:show me|tell me|check|find out|identify|list) )?").unwrap()
 });
 static BEHAVIOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:please )?(?:where (?:do we|does (?:the|this|our)|in (?:the|this|our) (?:repo|codebase)|is (?:the|our))|which (?:function|module|method|component|handler|service)|find (?:the )?(?:code|implementation|logic) (?:that|for)|how (?:do we|does (?:this|our|the) (?:repo|app|server|client|codebase)))\b").unwrap()
@@ -22,9 +30,10 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?ix)\b(?:do\s+not|don['’]t|never|skip|without|avoid|no(?:\s+need\s+to)?)\s+",
         r"(?:(?:use|using|run|running|invoke|invoking|call|calling)\s+)?(?:(?:any|the|a)\s+)?",
-        r"(?:fox(?:-?db)?|retrieval|rag|mcp|tools?)\b",
+        r"(?:(?:external|additional|online)\s+)?(?:fox(?:-?db|_\w+)?|retrieval|rag|mcp|tools?|search|look\s+up)\b",
+        r"|\b(?:answer\s+from\s+memory|(?:git|shell|bash)\s+only|use\s+only\s+(?:the\s+)?(?:provided|existing|given|above|git|shell|bash))\b",
         r"|\b(?:(?:just|only)\s+use\s+(?:git|shell|bash)|grep|ripgrep|rg|literal|typo|spelling|formatting|error\s+message)\b",
-        r#"|["\n\r]|(?:^|\s)(?:\./|/|[\w.-]+/)[\w./-]+"#,
+        r#"|["\n\r]|(?:^|[\s`(])(?:\./|/|[\w.-]+/)[\w./-]+"#,
         r"|\b[\w-]+\.(?:md|json|toml|yaml|yml|html?|css|scss|xml|sql|txt|ini|cfg|env|lock|csv|vue|svelte)\b",
         r"|^(?:please\s+)?(?:where\s+is\s+the\s+best\s+place|how\s+do\s+we\s+",
         r"(?:(?:build|compile|install|deploy|run|test|launch|start|publish|update|upgrade)\s+",
@@ -45,6 +54,9 @@ pub fn context(cwd: &Path, prompt: &str, budget: usize) -> Result<String> {
     if budget == 0 || q.is_empty() || q.len() > 512 || SKIP.is_match(q) || names_file(q) {
         return Ok(String::new());
     }
+    // Match graph requests only at the start of the question.
+    let stripped = REQUEST.replace(q, "");
+    let q = stripped.as_ref();
     let graph = GRAPH.is_match(q);
     if !graph && !BEHAVIOR.is_match(q) {
         return Ok(String::new());
@@ -74,7 +86,22 @@ struct Passage {
     score: f64,
 }
 
-fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, automatic: bool) -> Option<Passage> {
+// In “where do we encrypt the invoice?” the verb distinguishes the operation
+// from every function that receives an invoice. Generic verbs leave the object in focus.
+fn focus_word(q: &str) -> Option<String> {
+    static ACTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:please )?(?:where do we|how do we|where does (?:the|this|our) [\w-]+) ([a-z]{3,})\b").unwrap()
+    });
+    let action = ACTION.captures(q)?[1].to_ascii_lowercase();
+    match action.as_str() {
+        "handle" | "implement" | "find" | "do" | "use" => {
+            q.split_whitespace().last().map(|word| word.trim_end_matches(['?', '.', '!']).to_lowercase())
+        }
+        _ => Some(action),
+    }
+}
+
+fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, automatic: bool, focus: Option<&str>) -> Option<Passage> {
     let start = usize::try_from(hit.line?).ok()?.checked_sub(1)?;
     let mut lines = source.lines().skip(start.saturating_sub(3));
     let before: Vec<_> = lines.by_ref().take(start.min(3)).collect();
@@ -88,7 +115,11 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
     let first = body.next()?;
     let mut seen = HashSet::new();
     let mut best = (0, first);
-    for line in std::iter::once(first).chain(body).chain(docs) {
+    let mut best_line = start + 1;
+    let mut action_match = false;
+    let definition = (start + 1..).zip(std::iter::once(first).chain(body));
+    let comments = (1..=start).rev().zip(docs);
+    for (lineno, line) in definition.chain(comments) {
         if line.len() > 2048 {
             continue;
         }
@@ -100,7 +131,12 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
                 count += 1;
             }
         }
+        if lineno > start && focus.is_some_and(|word| words.iter().any(|part| part == word)) {
+            count += 2;
+            action_match = true;
+        }
         if count > best.0 || (count > 0 && count == best.0 && best.1 == first) {
+            best_line = lineno;
             best = (count, line);
         }
     }
@@ -127,7 +163,7 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
     }
     let mut text = query::clip(&crate::redact::redact(first.trim()), 160);
     if best.1 != first {
-        text.push_str(" … ");
+        text.push_str(&format!(" … L{best_line}: "));
         text.push_str(&query::clip(&crate::redact::redact(best.1.trim()), 180));
     }
     #[cfg(unix)]
@@ -138,6 +174,13 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
     } else {
         String::new()
     };
+    let focus_score = if focus.is_some_and(|word| hit.name.eq_ignore_ascii_case(word)) {
+        0.20
+    } else if action_match {
+        0.11
+    } else {
+        0.0
+    };
     Some(Passage {
         #[cfg(unix)]
         name: hit.name.clone(),
@@ -146,7 +189,7 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
         semantic,
         text,
         matched: seen.len(),
-        score: 1.0 / (rank + 5) as f64 + 0.05 * seen.len() as f64 + 0.04 * name_hits as f64 - penalty,
+        score: 1.0 / (rank + 5) as f64 + 0.05 * seen.len() as f64 + 0.04 * name_hits as f64 + focus_score - penalty,
     })
 }
 
@@ -193,6 +236,7 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
         "SELECT n.end_line, f.hash FROM node n JOIN ts_file f ON f.project_id=n.project_id AND f.path=n.path
          WHERE n.id=?1 AND n.project_id=?2 AND n.source='treesitter' AND n.kind='symbol'",
     )?;
+    let focus = focus_word(q).filter(|word| terms.contains(word));
     let mut files = HashMap::new();
     let mut passages = Vec::new();
     for (rank, hit) in hits.iter().take(SHORTLIST).enumerate() {
@@ -202,7 +246,7 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
         };
         let source = files.entry(path).or_insert_with(|| crate::guard::indexed_source(&p.root, path, &hash));
         if let Some(body) = source.as_deref()
-            && let Some(row) = passage(hit, body, end, &terms, rank, automatic)
+            && let Some(row) = passage(hit, body, end, &terms, rank, automatic, focus.as_deref())
             && row.matched >= if automatic { 2 } else { 1 }
         {
             passages.push(row);
@@ -215,6 +259,8 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
     if passages.len() >= 2
         && passages[0].score - passages[1].score <= 0.12
         && q.len() <= 512
+        && std::env::var_os("FOXDB_RERANK_SOCKET").is_some()
+        && allow_model(q)
         && let Some(scores) = similarities(q, &passages)
     {
         if std::env::var_os("FOXDB_RERANK_TRACE").is_some() {
@@ -249,6 +295,21 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
     Ok(output)
 }
 
+#[cfg(unix)]
+fn allow_model(q: &str) -> bool {
+    static OPT_OUT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?ix)\b(?:no|without|skip|disable|avoid|never|do\s+not|don['’]t)\s+",
+            r"(?:(?:use|using|call|calling|run|running|send\s+to)\s+)?",
+            r"(?:(?:a|an|the|any|local|external|embedding|language|ai)\s+)*",
+            r"(?:models?|embeddings?|encoder|rerank(?:er|ing)?|ai|llms?|e5)\b",
+            r"|\b(?:(?:keyword|lexical|text)\s+search\s+only|only\s+(?:use\s+)?(?:keyword|lexical|text)\s+search)\b",
+        ))
+        .unwrap()
+    });
+    !OPT_OUT.is_match(q)
+}
+
 /// A user-started local encoder can reorder existing evidence. It cannot supply text.
 #[cfg(unix)]
 fn similarities(q: &str, rows: &[Passage]) -> Option<Vec<f64>> {
@@ -273,8 +334,14 @@ fn similarities(q: &str, rows: &[Passage]) -> Option<Vec<f64>> {
     }
     let passages: Vec<_> = rows.iter().map(|p| query::clip(&p.semantic, 512)).collect();
     let data = serde_json::to_vec(&serde_json::json!({"query": crate::redact::redact(q), "passages": passages})).ok()?;
-    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().ok()?;
-    let client = UnixDatagram::bind(tmp.path().join("reply")).ok()?;
+    // Either directory may exceed the Unix socket path limit. The service directory
+    // can also be read-only, so prefer the usual temporary directory.
+    let system_tmp = std::env::temp_dir();
+    let (_tmp, client) = [system_tmp.as_path(), path.parent()?].into_iter().find_map(|base| {
+        let tmp = tempfile::Builder::new().prefix("r").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(base).ok()?;
+        let client = UnixDatagram::bind(tmp.path().join("reply")).ok()?;
+        Some((tmp, client))
+    })?;
     client.connect(path).ok()?;
     client.set_nonblocking(true).ok()?;
     client.send(&data).ok()?;

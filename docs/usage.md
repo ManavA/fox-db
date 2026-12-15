@@ -231,15 +231,22 @@ skipped. The default budget is 400 tokens and the maximum is 800.
 On a behavior question Fox checks up to 24 symbol hits. It only reads indexed
 source files up to 512 KiB whose hashes still match. It considers nearby comments
 and the first 32 lines of each definition. Automatic context requires two
-matching terms and returns at most three excerpts. Caller questions return
+matching terms and returns at most three excerpts. The location in each heading
+points to the definition. A second marker such as `L42` points to the matched
+line inside the function or its documentation. Caller questions return
 locations without inline source. Questions about running tests or building a
-project, explicit requests to skip tools, and named source files stay quiet. Check the cited file before
-editing. An old index can still miss new code and changes in callers.
+project, requests to rewrite a question, explicit requests to skip tools, and
+named source files stay quiet. Check the cited file before editing. An old index can still miss new code and changes in callers.
 
 To enable this for an installed UserPromptSubmit hook, set `task_context = true`
 under `[hooks]` in `~/.foxdb/config.toml`. See [hook setup](../AGENTS-SETUP.md).
 This suppresses ordinary session and subagent briefs. Compaction recovery and
 an explicitly enabled swarm board remain available.
+
+Run `fox index .` after upgrading an existing project. The next indexing pass
+reparses JavaScript, TypeScript and TSX files to find callable bindings defined
+with `Effect.fn` and `Effect.fnUntraced`. This is a syntax match, so check that
+`Effect` refers to the expected library before relying on a result.
 
 ### Optional local E5 reranking
 
@@ -264,13 +271,18 @@ only. It holds up to 512 vectors in memory, keyed by a digest of the redacted
 text. Restarting clears the cache. It returns cosine similarities and cannot
 add text to the answer. A missing
 service, invalid reply or 500 ms read timeout keeps the original order. Exact
-graph lookups bypass it. Ctrl+C stops the helper and removes the socket.
+graph lookups bypass it. Add “No embeddings” or “Lexical search only” to a
+question to use local keyword matches without contacting the encoder. Ctrl+C
+stops the helper and removes the socket.
 
 Compare the rankings and measure latency on the bundled examples with
 `python3 bench/eval/context.py target/release/fox --socket "$HOME/.foxdb/e5/model.sock"`.
 Omit `--socket` to compare search and packets alone. The two sets of synthetic cases use the same function name in different
 modules. The benchmark also measures repeated queries, six implementation
-questions on FoxDB’s own source and 21 prompts that should produce no output.
+questions on FoxDB’s own source and 31 prompts that should produce no output.
+Pass `--fox-app /path/to/fox-app` to evaluate eight more questions on a small
+sample of TypeScript files from that checkout. The sample uses keyword search
+and automatic context. No model sees those files.
 The model can reorder only the lexical shortlist. If the index misses the right
 function entirely, use direct search or look up a related symbol.
 

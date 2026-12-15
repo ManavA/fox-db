@@ -15,3 +15,21 @@
 ; A function or method passed as an argument (`app.onError(onError)`, `on(this.handle)`): a reference.
 ; Parameters and locals are dropped.
 (arguments [(identifier) @name (member_expression property: (property_identifier) @name)]) @reference.ref
+
+; Effect.fn and Effect.fnUntraced return callable bindings.
+((lexical_declaration
+  (variable_declarator name: (identifier) @name
+    value: (call_expression
+      function: (member_expression object: (identifier) @_effect property: (property_identifier) @_factory)
+      arguments: (arguments . [(generator_function) (function_expression) (arrow_function)]))) @definition.function)
+  (#eq? @_effect "Effect")
+  (#match? @_factory "^(fn|fnUntraced)$"))
+((lexical_declaration
+  (variable_declarator name: (identifier) @name
+    value: (call_expression
+      function: (call_expression
+        function: (member_expression object: (identifier) @_effect property: (property_identifier) @_factory)
+        arguments: (arguments . [(string) (template_string)]))
+      arguments: (arguments . [(generator_function) (function_expression) (arrow_function)]))) @definition.function)
+  (#eq? @_effect "Effect")
+  (#eq? @_factory "fn"))

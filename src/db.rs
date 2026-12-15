@@ -640,6 +640,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 43;",
         )?;
     }
+    if v < 44 {
+        // Effect.fn bindings add definitions and change the enclosing caller of nested calls.
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('javascript', 'typescript', 'tsx');
+             INSERT OR REPLACE INTO meta(k, v)
+             SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('javascript', 'typescript', 'tsx');
+             PRAGMA user_version = 44;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -941,7 +950,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 43;
+pub const LATEST: i64 = 44;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
