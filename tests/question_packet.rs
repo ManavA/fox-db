@@ -435,6 +435,7 @@ fn reranker_only_runs_for_competing_passages_and_cannot_inject_text() {
         ("a.py", "# Refresh credentials for the web client.\ndef update_secret():\n    return rotate_refresh_token()\n"),
         ("b.py", "def update_secret():\n    return rotate_refresh_token(fetch_key())\n"),
         ("lib.py", "def fetch_key():\n    return True\n"),
+        ("pipeline.py", "class Pipeline(InvoiceProcessor):\n    def dispatch(self):\n        return merge(sparse, dense)\n"),
     ]);
     let socket = home.path().join("model.sock");
     use std::os::unix::fs::PermissionsExt;
@@ -457,6 +458,12 @@ fn reranker_only_runs_for_competing_passages_and_cannot_inject_text() {
     let base = run(q, false);
     assert!(base.contains("a.py") && base.contains("b.py"), "{base}");
     assert!(run("run tests", true).is_empty());
+    let single = run("Where do we merge sparse and dense results?", true);
+    assert!(single.contains("Pipeline.dispatch"), "{single}");
+    assert_eq!(single.matches("merge(sparse, dense)").count(), 1, "{single}");
+    let qualified = run("Where do we merge sparse and dense invoice results?", true);
+    assert!(qualified.contains("class Pipeline(InvoiceProcessor)"), "{qualified}");
+    assert_eq!(qualified.matches("merge(sparse, dense)").count(), 1, "{qualified}");
     assert!(run("Who calls fetch_key?", true).contains("b.py"));
     for directive in ["No embeddings.", "Do not use a model.", "Skip the reranker.", "Lexical search only."] {
         let question = format!("{q} {directive}");
@@ -499,7 +506,15 @@ fn behavior_routes_inflected_questions_to_implementation_before_tests() {
         ("src/payments.py", "def process(x):\n    return send(x)\n"),
         ("src/identity.py", "def verify(x):\n    return validate(x)\n"),
         ("misc.py", "def read_config_file():\n    return read(path)\n"),
+        ("unrelated.py", "def decode(data):\n    # Decodes a stored image.\n    return read(data)\n"),
     ]);
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
+        .env("FOXDB_HOME", home.path())
+        .current_dir(repo.path())
+        .args(["context", "Which function decodes telemetry?"])
+        .output()
+        .unwrap();
+    assert!(missing.status.success() && missing.stdout.is_empty(), "{missing:?}");
     for (q, target) in [
         ("Which function parses the config file?", "src/config.py:1"),
         ("Which function processes payments?", "src/payments.py:1"),

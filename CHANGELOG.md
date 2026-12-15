@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `fox context` counts a verb and its inflected form once. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.
 
 ## 0.3.0 (2026-11-30)

@@ -76,6 +76,7 @@ pub fn context(cwd: &Path, prompt: &str, budget: usize) -> Result<String> {
 }
 
 struct Passage {
+    line: usize,
     #[cfg(unix)]
     name: String,
     title: String,
@@ -101,7 +102,30 @@ fn focus_word(q: &str) -> Option<String> {
     }
 }
 
-fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, automatic: bool, focus: Option<&str>) -> Option<Passage> {
+struct Question<'a> {
+    terms: &'a [String],
+    automatic: bool,
+    focus: Option<&'a str>,
+    inflection: Option<&'a (String, String)>,
+}
+
+impl Question<'_> {
+    fn words(&self, text: &str) -> Vec<String> {
+        let mut words = search::ident_parts(text);
+        if let Some((base, verb)) = self.inflection {
+            for word in &mut words {
+                if word == verb {
+                    word.clone_from(base);
+                }
+            }
+        }
+        words
+    }
+}
+
+fn passage(hit: &Hit, source: &str, end: usize, question: &Question<'_>, rank: usize) -> Option<Passage> {
+    let Question { terms, automatic, focus, inflection } = *question;
+    let action = focus.or_else(|| inflection.map(|(base, _)| base.as_str()));
     let start = usize::try_from(hit.line?).ok()?.checked_sub(1)?;
     let mut lines = source.lines().skip(start.saturating_sub(3));
     let before: Vec<_> = lines.by_ref().take(start.min(3)).collect();
@@ -123,7 +147,7 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
         if line.len() > 2048 {
             continue;
         }
-        let words = search::ident_parts(line);
+        let words = question.words(line);
         let mut count = 0;
         for term in terms {
             if words.contains(term) {
@@ -131,7 +155,7 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
                 count += 1;
             }
         }
-        if lineno > start && focus.is_some_and(|word| words.iter().any(|part| part == word)) {
+        if lineno > start && action.is_some_and(|word| words.iter().any(|part| part == word)) {
             count += 2;
             action_match = true;
         }
@@ -143,13 +167,13 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
     if first.len() > 2048 {
         return None;
     }
-    let name = search::ident_parts(&hit.name);
+    let name = question.words(&hit.name);
     let name_hits = terms.iter().filter(|t| name.contains(t)).count();
     let mut penalty = 0.0;
     if automatic {
         let path = hit.path.as_deref()?;
         if name_hits > 0 {
-            let stem = search::ident_parts(Path::new(path).file_stem()?.to_str()?);
+            let stem = question.words(Path::new(path).file_stem()?.to_str()?);
             seen.extend(terms.iter().filter(|t| stem.contains(t)));
         }
         let meta = hit.meta.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
@@ -182,6 +206,7 @@ fn passage(hit: &Hit, source: &str, end: usize, terms: &[String], rank: usize, a
         0.0
     };
     Some(Passage {
+        line: best_line,
         #[cfg(unix)]
         name: hit.name.clone(),
         title: crate::redact::redact(&query::render(hit, false)),
@@ -200,6 +225,7 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
     // “Which function parses …?” usually names the verb in third person.
     static VERB: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^which (?:function|module|method|component|handler|service) ([a-z]{4,})s\b").unwrap());
+    let mut inflection = None;
     let normalized = if automatic {
         VERB.replace(q, |caps: &regex::Captures| {
             let stem = caps[1].to_ascii_lowercase();
@@ -210,12 +236,13 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
             } else {
                 stem.clone()
             };
+            inflection = Some((base.clone(), format!("{stem}s")));
             format!("{base} {stem}s")
         })
     } else {
         std::borrow::Cow::Borrowed(q)
     };
-    let terms: Vec<_> = search::terms(&normalized)
+    let mut terms: Vec<_> = search::terms(&normalized)
         .into_iter()
         .filter(|s| {
             s.len() >= 3
@@ -226,17 +253,25 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
                 )
         })
         .collect();
+    let keywords = terms.join(" ");
+    // Search for both forms, but "decode" and "decodes" only support one concept.
+    if let Some((base, verb)) = &inflection {
+        terms.retain(|t| t != verb);
+        if !terms.contains(base) {
+            inflection = None;
+        }
+    }
     if terms.len() < 2 {
         return Ok(String::new());
     }
     let opts = FindOpts { kind: "symbol", all: false, budget: room / 4, limit: SHORTLIST, offset: 0 };
-    let keywords = terms.join(" ");
     let hits = search::hits(c, Some(p), if automatic { &keywords } else { q }, &opts, 0)?;
     let mut spans = c.prepare_cached(
         "SELECT n.end_line, f.hash FROM node n JOIN ts_file f ON f.project_id=n.project_id AND f.path=n.path
          WHERE n.id=?1 AND n.project_id=?2 AND n.source='treesitter' AND n.kind='symbol'",
     )?;
     let focus = focus_word(q).filter(|word| terms.contains(word));
+    let question = Question { terms: &terms, automatic, focus: focus.as_deref(), inflection: inflection.as_ref() };
     let mut files = HashMap::new();
     let mut passages = Vec::new();
     for (rank, hit) in hits.iter().take(SHORTLIST).enumerate() {
@@ -246,12 +281,24 @@ pub(crate) fn evidence(c: &Connection, p: &Project, q: &str, room: usize, automa
         };
         let source = files.entry(path).or_insert_with(|| crate::guard::indexed_source(&p.root, path, &hash));
         if let Some(body) = source.as_deref()
-            && let Some(row) = passage(hit, body, end, &terms, rank, automatic, focus.as_deref())
+            && let Some(row) = passage(hit, body, end, &question, rank)
             && row.matched >= if automatic { 2 } else { 1 }
         {
-            passages.push(row);
+            passages.push((path, hit.line, row));
         }
     }
+    if automatic {
+        // A class and its method can point at the same statement. Prefer more query
+        // terms, then the inner definition when both cover the same number.
+        let mut best = HashMap::new();
+        for (path, start, row) in &passages {
+            let quality = (row.matched, *start);
+            let current = best.entry((*path, row.line)).or_insert(quality);
+            *current = (*current).max(quality);
+        }
+        passages.retain(|(path, start, row)| best[&(*path, row.line)] == (row.matched, *start));
+    }
+    let mut passages: Vec<_> = passages.into_iter().map(|(_, _, row)| row).collect();
     passages.sort_by(|a, b| b.score.total_cmp(&a.score));
     passages.truncate(PASSAGES);
     #[cfg(unix)]
