@@ -383,7 +383,16 @@ fn go_scip_impact_requires_a_compatible_interface_method() {
     let p = index(&mut c, r);
     let scip = r.join("shapes.scip");
     fs::copy(fx.join("shapes-scip-go-0.2.9.scip"), &scip).unwrap();
-    scip::import(&mut c, &p, &scip, true).unwrap();
+    // A copy can preserve the fixture's old mtime. Exercise both sides of the
+    // freshness check explicitly, independent of the filesystem clock resolution.
+    let built = fs::metadata(r.join("shapes.go")).unwrap().modified().unwrap();
+    let file = fs::File::options().write(true).open(&scip).unwrap();
+    file.set_modified(built).unwrap();
+    let st = scip::import(&mut c, &p, &scip, true).unwrap();
+    assert_eq!(st.fresh, 0, "{st:?}");
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)).unwrap();
+    let st = scip::import(&mut c, &p, &scip, true).unwrap();
+    assert_eq!(st.fresh, 1, "{st:?}");
 
     for (target, expected) in [
         ("Total", &[("useTotal", true)][..]),
@@ -782,7 +791,7 @@ fn scip_call_into_typescript_from_go_is_a_hint() {
 
 #[test]
 fn rust_trait_implementors_oracle() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _home = home();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -887,7 +896,7 @@ fn rust_trait_implementors_oracle() {
 
 #[test]
 fn rust_trait_paths_preserve_case_and_impl_offsets() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _home = home();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -955,7 +964,7 @@ fn rust_trait_paths_preserve_case_and_impl_offsets() {
 
 #[test]
 fn rust_trait_impl_fallback_respects_conditional_items() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _home = home();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
