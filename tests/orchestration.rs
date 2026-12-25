@@ -413,6 +413,13 @@ fn sibling_briefs_are_byte_identical_and_reviewers_start_empty() {
     assert!(shown.contains("Keep SQLite"), "{shown}");
     let pr = log(&e, &format!("codex-prompt-{r}"));
     assert!(!pr.contains("h:") && !pr.contains("foxdb"), "reviewer got context: {pr}");
+    // The live board is named only where the owner turned the protocol on.
+    assert!(!pa.contains("live board"), "{pa}");
+    fs::write(e.home.path().join("fx/config.toml"), "[hooks]\nswarm_board = true\n").unwrap();
+    let c = first_word(&ok(&e, &["dispatch", "--harness", "codex", "--task", "task C"], &[]));
+    ok(&e, &["wait", &c, "--timeout", "30"], &[]);
+    let pc = log(&e, &format!("codex-prompt-{c}"));
+    assert!(pc.contains("\n- live board: fox_memory op=read since=me") && pc.contains("\nYour final answer"), "{pc}");
 }
 
 #[test]

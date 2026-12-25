@@ -73,7 +73,7 @@ fox mem post <text> --topic T [--kind fact|failed|question]     fox mem read --s
 
 Agents working one task share what they learn through the board, as an append-only log each
 reads incrementally (the design DeLM measured against native subagents). The rules (the skill
-states them; subagent briefs repeat them only with `[hooks] swarm_board = true`, below):
+states them; subagent and dispatch briefs repeat them only with `[hooks] swarm_board = true`, below):
 
 1. **Read what is new before each new lead**: `fox_memory op=read since=me`, or the `since=h:N`
    the brief gives and then the one each read ends with. Repeated reads return only new rows.
@@ -107,6 +107,8 @@ a board line follows the parent packet line:
 board: before each new lead, fox_memory op=read since=h:30, then the since=h:N it ends with. Post fact|failed (approach, why)|question with agent=<your name>, evidence=handles, not content.
 ```
 
+The `fox dispatch` brief names the live board under the same setting.
+
 It is off by default: in two A/B runs it gave parallel subagents no benefit and cost about a
 tenth more. The board itself works either way; agents that follow the skill's protocol still
 read and post.
@@ -120,9 +122,10 @@ record as reads.
 
 **SubagentStop** saves the final answer as a `report` and posts a `summary` entry
 that holds its opening (up to 600 characters), the report's handle, and the paths and handles it
-cites, as handles. Siblings reading the board get the gist without the report. A subagent that reports through a tool
-call (`SubagentHandback` in auto mode, `StructuredOutput` with an output schema) is saved from that
-call by the `subagent-report` hook, and SubagentStop then keeps that report.
+cites, as handles. Siblings reading the board get the gist without the report. A subagent that
+reports through a tool call (`SubagentHandback` in auto mode, `StructuredOutput` with an output
+schema) is saved from that call by the `subagent-report` hook, and SubagentStop then keeps that
+report.
 
 ## Dispatch
 
@@ -202,8 +205,8 @@ Every worker's handoff points at an exact change and has one format.
   agent's packet and `fox agents` (`base..head`) cite `git diff <base> <head>`; the controller's
   own uncommitted edits sit in the base, not in the worker's change.
 - **Fixed format.** The final answer must be one JSON object: `status` (done/partial/blocked),
-  `summary`, `files` (path or path:line), `tests` (`ran`: exact commands, `passed`: true, false, or null when none ran), `decisions`,
-  `next`. Codex gets the schema as `--output-schema`, Claude as `--json-schema` (its validated
+  `summary`, `files` (path or path:line), `tests` (`ran`: exact commands; `passed`: true, false, or
+  null when none ran), `decisions`, `next`. Codex gets the schema as `--output-schema`, Claude as `--json-schema` (its validated
   object arrives as `structured_output`), and the supervisor parses it again. A malformed answer
   marks the worker `failed` with `malformed report: <why>` and the raw text; it is never guessed
   at. The stored report is plain text: `<status>: <summary>`, then `files:`, `tests:`,

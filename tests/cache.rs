@@ -249,7 +249,8 @@ fn context_budget_file_matches() {
         ("subagent_brief_budget_tokens", hook::SUBAGENT_BRIEF_TOKENS),
         ("tools_list_bytes", mcp::tools().to_string().len()),
         ("instructions_bytes", init["result"]["instructions"].as_str().unwrap_or_default().len()),
-        ("dispatch_brief_bytes", foxdb::orch::dispatch_brief("h:0").len()),
+        ("dispatch_brief_bytes", foxdb::orch::dispatch_brief("h:0", false).len()),
+        ("dispatch_brief_with_board_bytes", foxdb::orch::dispatch_brief("h:0", true).len()),
         ("report_schema_bytes", foxdb::report::SCHEMA.len()),
         ("brief_tools_line_bytes", query::BRIEF_TOOLS_LINE.len()),
         // What every session pays before its first tool call (T3's agentContextBudget).
@@ -300,7 +301,7 @@ fn foxdb_output_never_resembles_headroom_markers() {
     outs.push(foxdb::spare::filter_db(&c, Some("s1"), "s:1", body, false));
     let o = query::FindOpts { kind: "any", all: false, budget: 500, limit: 20, offset: 0 };
     outs.push(foxdb::search::find(&c, Some(&p), "alpha", &o).unwrap());
-    outs.push(foxdb::orch::dispatch_brief("h:1"));
+    outs.push(foxdb::orch::dispatch_brief("h:1", true));
     outs.push(foxdb::report::SCHEMA.to_string());
     for o in &outs {
         assert!(!marker.is_match(o), "output resembles a headroom marker: {o}");

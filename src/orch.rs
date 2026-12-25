@@ -95,14 +95,19 @@ fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// The fixed part of every dispatch prompt. It depends only on the parent's packet handle, so
-/// siblings share it byte for byte and it can sit in the cached prefix.
-pub fn dispatch_brief(packet: &str) -> String {
+/// The fixed part of every dispatch prompt. It depends only on the parent's packet handle and
+/// `[hooks] swarm_board` (`board`: name the live board), so siblings share it byte for byte and
+/// it can sit in the cached prefix.
+pub fn dispatch_brief(packet: &str, board: bool) -> String {
+    let board = if board {
+        "- live board: fox_memory op=read since=me before each new lead; post kind=fact|failed (approach, why)|question, evidence=handles, not content\n"
+    } else {
+        ""
+    };
     format!(
         "You are a worker started by `fox dispatch`. Shared context for this task tree is in foxdb:\n\
          - parent packet {packet} - read it with fox_read target={packet} (or `fox handoff render {packet}`)\n\
-         - live board: fox_memory op=read since=me before each new lead; post kind=fact|failed (approach, why)|question, evidence=handles, not content\n\
-         Your final answer is your report for the parent, in the JSON format the harness enforces: \
+         {board}Your final answer is your report for the parent, in the JSON format the harness enforces: \
          status, summary, files (path:line), tests (exact commands run, passed; null if none ran), decisions, next.\n\n--- task ---\n"
     )
 }
@@ -215,7 +220,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
                 handoff::handle(handoff::snapshot(&w, p.id, &owner, d.parent)?)
             }
         };
-        format!("{}{task_text}\n", dispatch_brief(&pk))
+        format!("{}{task_text}\n", dispatch_brief(&pk, crate::config::get().hooks.swarm_board))
     };
     let session = (d.harness == "claude").then(uuid4);
     let role = if reviewer {
