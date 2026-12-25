@@ -87,20 +87,89 @@ pub(crate) fn post_at(w: &Connection, p: &Post, id: Option<i64>) -> Result<i64> 
     Ok(id.unwrap_or_else(|| w.last_insert_rowid()))
 }
 
+type Row<T> = fn(&rusqlite::Row) -> rusqlite::Result<T>;
+
 /// Newest first: `h:1f request 2026-11-16 hana-impl  Title  [claimed by x]`.
 pub fn read(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>, budget: usize, cursor: usize) -> Result<String> {
-    let like = q.map(|q| format!("%{}%", q.replace('%', "")));
-    let mut s = c.prepare_cached(
-        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body FROM handoff
-         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR title LIKE ?3 OR body LIKE ?3)
-           AND scope IS NOT 'snapshot'
-         ORDER BY id DESC LIMIT 200",
-    )?;
-    let rows: Vec<String> = s.query_map(params![pid, kind, like], row_line)?.flatten().collect();
+    let rows = newest(c, pid, kind, q, row_line)?;
     if rows.is_empty() {
         return Ok("no handoffs yet (fox_memory op=post)\n".into());
     }
     Ok(query::page(&rows, cursor, budget))
+}
+
+fn newest<T>(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>, row: Row<T>) -> Result<Vec<T>> {
+    let like = q.map(|q| format!("%{}%", q.replace('%', "")));
+    let mut s = c.prepare_cached(
+        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body, parent_id FROM handoff
+         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR title LIKE ?3 OR body LIKE ?3)
+           AND scope IS NOT 'snapshot'
+         ORDER BY id DESC LIMIT 200",
+    )?;
+    Ok(s.query_map(params![pid, kind, like], row)?.flatten().collect())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn iso(ts: i64) -> String {
+    let s = ts.rem_euclid(86_400);
+    format!("{}T{:02}:{:02}:{:02}Z", crate::mcp::ymd(ts), s / 3600, s % 3600 / 60, s % 60)
+}
+
+/// One row as a JSON object, `body` left null: a list names entries, and reading one handle
+/// gives its text.
+fn row_json(r: &rusqlite::Row) -> rusqlite::Result<String> {
+    entry_json(r, None)
+}
+
+fn entry_json(r: &rusqlite::Row, body: Option<String>) -> rusqlite::Result<String> {
+    #[derive(serde::Serialize)]
+    struct Entry {
+        handle: String,
+        kind: String,
+        at: String,
+        author: Option<String>,
+        title: String,
+        body: Option<String>,
+        topic: Option<String>,
+        claimed_by: Option<String>,
+        parent: Option<String>,
+    }
+    let entry = Entry {
+        handle: handle(r.get(0)?),
+        kind: r.get(1)?,
+        at: iso(r.get(3)?),
+        author: Some(crate::why::clean(&r.get::<_, String>(4)?)).filter(|a| !a.is_empty()),
+        title: crate::why::clean(&r.get::<_, String>(2)?),
+        body: body.map(|b| crate::why::clean(&b)),
+        topic: r.get::<_, Option<String>>(7)?.map(|t| crate::why::clean(&t)),
+        claimed_by: r.get::<_, Option<String>>(5)?.map(|t| crate::why::clean(&t)),
+        parent: r.get::<_, Option<i64>>(9)?.map(handle),
+    };
+    Ok(serde_json::to_string(&entry).expect("strings serialize"))
+}
+
+/// [`read`] as JSON: the same rows, `cursor` and budget (which bounds the entries' bytes).
+pub fn read_json(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>, budget: usize, cursor: usize) -> Result<String> {
+    let rows = newest(c, pid, kind, q, row_json)?;
+    let start = cursor.min(rows.len());
+    let (mut end, mut bytes) = (start, 0);
+    for row in &rows[start..] {
+        bytes += row.len() + 1;
+        if bytes > budget.clamp(32, 4000) * 4 && end > start {
+            break;
+        }
+        end += 1;
+    }
+    let next = if end < rows.len() { end.to_string() } else { "null".into() };
+    Ok(format!("{{\"version\":1,\"entries\":[{}],\"next_cursor\":{next}}}", rows[start..end].join(",")))
+}
+
+/// One handoff as JSON, with its body.
+pub fn show_json(c: &Connection, id: i64) -> Result<String> {
+    let sql = "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body, parent_id
+               FROM handoff WHERE id = ?1";
+    let Some(entry) = c.query_row(sql, [id], |r| entry_json(r, Some(r.get(8)?))).optional()? else { bail!("no handoff {}", handle(id)) };
+    Ok(format!("{{\"version\":1,\"entries\":[{entry}],\"next_cursor\":null}}"))
 }
 
 fn row_line(r: &rusqlite::Row) -> rusqlite::Result<String> {
@@ -139,6 +208,56 @@ pub enum Since<'a> {
 
 /// Board rows newer than a cursor, oldest first, ending in `since=h:N` for the next call.
 pub fn read_since(w: &Connection, pid: i64, since: Since, kind: Option<&str>, topic: Option<&str>, budget: usize) -> Result<String> {
+    let page = since_page(w, pid, since, kind, topic, budget, row_line, true)?;
+    let mut text = String::new();
+    if page.rows.is_empty() {
+        text.push_str("nothing new\n");
+    } else if page.first && page.left > 0 {
+        let _ = writeln!(text, "+{} older (fox_memory op=read)", page.left);
+    }
+    for l in &page.rows {
+        text.push_str(l);
+        text.push('\n');
+    }
+    if !page.first && page.left > 0 {
+        let _ = writeln!(text, "+{} more", page.left);
+    }
+    let _ = writeln!(text, "since={}", handle(page.last));
+    Ok(text)
+}
+
+/// [`read_since`] as JSON. `since` is what to pass next; `more` counts matching rows left out.
+pub fn read_since_json(w: &Connection, pid: i64, since: Since, kind: Option<&str>, topic: Option<&str>, budget: usize) -> Result<String> {
+    let page = since_page(w, pid, since, kind, topic, budget, row_json, false)?;
+    Ok(format!(
+        "{{\"version\":1,\"entries\":[{}],\"next_cursor\":null,\"since\":\"{}\",\"more\":{}}}",
+        page.rows.join(","),
+        handle(page.last),
+        page.left
+    ))
+}
+
+/// Rows of one `read --since`, oldest first.
+struct SincePage {
+    rows: Vec<String>,
+    left: usize,
+    last: i64,
+    /// The agent's first read: the rows left out are older, not newer.
+    first: bool,
+}
+
+/// `clip`: cut a first row longer than the budget (a cut JSON row would not parse).
+#[allow(clippy::too_many_arguments)]
+fn since_page(
+    w: &Connection,
+    pid: i64,
+    since: Since,
+    kind: Option<&str>,
+    topic: Option<&str>,
+    budget: usize,
+    row: Row<String>,
+    clip: bool,
+) -> Result<SincePage> {
     let (after, me, fresh) = match since {
         Since::After(n) => (n, None, false),
         Since::Auto(a) => {
@@ -149,69 +268,67 @@ pub fn read_since(w: &Connection, pid: i64, since: Since, kind: Option<&str>, to
         }
     };
     if fresh {
-        return read_newest(w, pid, me.unwrap_or_default(), kind, topic, budget);
+        return first_page(w, pid, me.unwrap_or_default(), kind, topic, budget, row, clip);
     }
     let mut s = w.prepare_cached(
-        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body FROM handoff
+        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body, parent_id FROM handoff
          WHERE project_id = ?1 AND id > ?2 AND (?3 IS NULL OR kind = ?3) AND (?4 IS NULL OR topic = ?4)
            AND (?5 IS NULL OR agent IS NULL OR agent != ?5) AND scope IS NOT 'snapshot'
          ORDER BY id LIMIT 200",
     )?;
     let rows: Vec<(i64, String)> =
-        s.query_map(params![pid, after, kind, topic, me], |r| Ok((r.get::<_, i64>(0)?, row_line(r)?)))?.flatten().collect();
+        s.query_map(params![pid, after, kind, topic, me], |r| Ok((r.get::<_, i64>(0)?, row(r)?)))?.flatten().collect();
     // Only what fits is marked read: the cursor stops at the last row shown.
-    let (mut text, mut last, mut used) = (String::new(), after, 0usize);
+    let (mut shown, mut last, mut used): (Vec<String>, i64, usize) = (vec![], after, 0);
     let max = budget.max(32) * 4;
-    let mut shown = 0;
     for (id, l) in &rows {
         if used + l.len() + 1 > max {
             // The first row always shows, clipped, so a row longer than the budget cannot
             // freeze the cursor (`fox_read` of its handle gives all of it).
-            if shown == 0 {
-                text.push_str(&query::clip(l, max.saturating_sub(3)));
-                text.push('\n');
+            if shown.is_empty() {
+                shown.push(if clip { query::clip(l, max.saturating_sub(3)) } else { l.clone() });
                 last = *id;
-                shown = 1;
             }
             break;
         }
-        text.push_str(l);
-        text.push('\n');
         used += l.len() + 1;
         last = *id;
-        shown += 1;
+        shown.push(l.clone());
     }
-    if shown == 0 {
-        text.push_str("nothing new\n");
-    } else if shown < rows.len() {
-        let _ = writeln!(text, "+{} more", rows.len() - shown);
-    }
-    let next = last;
     if let Some(a) = me {
         w.execute(
             "INSERT INTO read_cursor(agent, project_id, last) VALUES (?1, ?2, ?3)
              ON CONFLICT(agent, project_id) DO UPDATE SET last = excluded.last",
-            params![a, pid, next],
+            params![a, pid, last],
         )?;
     }
-    let _ = writeln!(text, "since={}", handle(next));
-    Ok(text)
+    Ok(SincePage { left: rows.len() - shown.len(), rows: shown, last, first: false })
 }
 
 /// An agent's first `since=auto` read: the newest rows that fit, shown oldest first, and the
 /// cursor set past everything, so a new agent sees the latest decisions instead of the oldest rows.
-fn read_newest(w: &Connection, pid: i64, me: &str, kind: Option<&str>, topic: Option<&str>, budget: usize) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn first_page(
+    w: &Connection,
+    pid: i64,
+    me: &str,
+    kind: Option<&str>,
+    topic: Option<&str>,
+    budget: usize,
+    row: Row<String>,
+    clip: bool,
+) -> Result<SincePage> {
     // The cursor first, and only rows up to it: a post landing between the two reads is left for
     // the next read instead of being skipped.
     let last: i64 = w.query_row("SELECT COALESCE(MAX(id), 0) FROM handoff WHERE project_id = ?1", [pid], |r| r.get(0))?;
     let mut s = w.prepare_cached(
-        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body FROM handoff
+        "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body, parent_id FROM handoff
          WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR topic = ?3)
            AND (agent IS NULL OR agent != ?4) AND scope IS NOT 'snapshot' AND id <= ?5
          ORDER BY id DESC LIMIT 200",
     )?;
     let rows: Vec<(i64, String)> =
-        s.query_map(params![pid, kind, topic, me, last], |r| Ok((r.get::<_, i64>(0)?, row_line(r)?)))?.flatten().collect();
+        s.query_map(params![pid, kind, topic, me, last], |r| Ok((r.get::<_, i64>(0)?, row(r)?)))?.flatten().collect();
     let max = budget.max(32) * 4;
     let mut used = 0usize;
     let mut shown: Vec<String> = vec![];
@@ -219,30 +336,20 @@ fn read_newest(w: &Connection, pid: i64, me: &str, kind: Option<&str>, topic: Op
         if used + l.len() + 1 > max {
             // The newest row always shows, clipped (see `read_since`).
             if shown.is_empty() {
-                shown.push(query::clip(l, max.saturating_sub(3)));
+                shown.push(if clip { query::clip(l, max.saturating_sub(3)) } else { l.clone() });
             }
             break;
         }
         used += l.len() + 1;
         shown.push(l.clone());
     }
-    let mut text = String::new();
-    if shown.is_empty() {
-        text.push_str("nothing new\n");
-    } else if shown.len() < rows.len() {
-        let _ = writeln!(text, "+{} older (fox_memory op=read)", rows.len() - shown.len());
-    }
-    for l in shown.into_iter().rev() {
-        text.push_str(&l);
-        text.push('\n');
-    }
+    shown.reverse();
     w.execute(
         "INSERT INTO read_cursor(agent, project_id, last) VALUES (?1, ?2, ?3)
          ON CONFLICT(agent, project_id) DO UPDATE SET last = excluded.last",
         params![me, pid, last],
     )?;
-    let _ = writeln!(text, "since={}", handle(last));
-    Ok(text)
+    Ok(SincePage { left: rows.len() - shown.len(), rows: shown, last, first: true })
 }
 
 /// What a handle names: `f:1a file lib.rs src/lib.rs:1`, or `h:2 fact <title>`. None when the

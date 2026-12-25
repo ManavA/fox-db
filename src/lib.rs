@@ -56,3 +56,4 @@ mod tsjs;
 pub mod vectors;
 pub mod walkcache;
 pub mod watch;
+pub mod why;
