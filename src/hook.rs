@@ -214,7 +214,9 @@ pub fn skip_agent_with(cfg: &crate::config::Config, agent_type: &str, agent_id: 
 pub const SUBAGENT_BRIEF_CHARS: usize = 1_500;
 
 /// The brief for a subagent. It depends only on the project's index and board, never on the
-/// agent's id or task, so sibling subagents of one type get byte-identical text.
+/// agent's id or task, so sibling subagents of one type get byte-identical text. The harness runs
+/// SubagentStart again when it resumes an agent and for each message to a teammate; an agent
+/// that already has a brief gets the same bytes, which the harness then leaves out.
 fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Result<String> {
     let agent_type = input["agent_type"].as_str().unwrap_or("");
     let agent_id = input["agent_id"].as_str().or_else(|| input["agent_name"].as_str()).unwrap_or("");
@@ -227,6 +229,13 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     if reviewer_env(&c) {
         return Ok(String::new());
     }
+    let sent = |c: &Connection| -> Option<String> {
+        c.query_row("SELECT handle FROM seen WHERE session = ?1 AND hash = 'SubagentStart'", [format!("subagent:{agent_id}")], |r| r.get(0))
+            .ok()
+    };
+    if let Some(text) = sent(&c) {
+        return Ok(context("SubagentStart", text));
+    }
     let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
     let branch = loc.git_dir.as_deref().and_then(project::branch);
     let mut text = query::brief(&c, &p, branch.as_deref(), SUBAGENT_BRIEF_TOKENS)?;
@@ -237,10 +246,11 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     // swarm_board`: in A/B runs it cost parallel subagents more and gained nothing) reads from
     // that snapshot on; the subagent carries its own cursor (`since=h:N`), since subagents call
     // through their parent's MCP server and share its identity.
-    if let Ok(w) = db::open_rw()
+    let w = db::open_rw().ok();
+    if let Some(w) = &w
         && let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty())
         && let Ok(h) =
-            crate::handoff::snapshot(&w, p.id, &format!("session:{sid}"), Some(&owner_of(input).unwrap_or_else(|| sid.to_string())))
+            crate::handoff::snapshot(w, p.id, &format!("session:{sid}"), Some(&owner_of(input).unwrap_or_else(|| sid.to_string())))
     {
         let h = crate::handoff::handle(h);
         text.push_str(&format!("parent packet {h} - open decisions/requests (fox_read target={h})\n"));
@@ -260,7 +270,15 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
         text.push_str(&parent_read_line(&c, &p, Path::new(t), room));
     }
     text.push_str(LAST);
-    Ok(context("SubagentStart", cap_marked(&text, cap)))
+    text = cap_marked(&text, cap);
+    if let Some(w) = w.filter(|_| !agent_id.is_empty()) {
+        w.execute(
+            "INSERT OR IGNORE INTO seen(session, hash, handle, at) VALUES (?1, 'SubagentStart', ?2, ?3)",
+            rusqlite::params![format!("subagent:{agent_id}"), text, db::now()],
+        )?;
+        text = sent(&w).unwrap_or(text);
+    }
+    Ok(context("SubagentStart", text))
 }
 
 /// The tail of a parent transcript that [`parent_reads`] scans: recent reads matter most, and a

@@ -536,8 +536,8 @@ fn subagent_brief_has_the_parents_files_as_handles_and_the_board_protocol_only_w
     assert!(!plain.lines().any(|l| l.starts_with("board:")) && !plain.contains("since=h:"), "the board line is opt-in: {plain}");
     // On: the board protocol, from the snapshot.
     write(home.path(), "config.toml", "[hooks]\nswarm_board = true\n");
-    let a = run(&input("a1"));
-    let b = run(&input("b2"));
+    let a = run(&input("a3"));
+    let b = run(&input("b4"));
     assert_eq!(a, b, "sibling briefs must be byte-identical");
     let ctx = ctx_of(&a);
     let ctx = ctx.as_str();
@@ -557,6 +557,33 @@ fn subagent_brief_has_the_parents_files_as_handles_and_the_board_protocol_only_w
         json!({"hook_event_name": "SubagentStart", "session_id": "s1", "cwd": repo.path(), "agent_id": "c3", "agent_type": "worker"});
     let out = run(&bare.to_string());
     assert!(!out.contains("src/lib.rs") && out.contains("since=h:"), "{out}");
+}
+
+/// SubagentStart runs again when an agent is resumed and for each message to a teammate: the
+/// agent gets the bytes it already has, whatever the parent read or posted since.
+#[test]
+fn a_restarted_subagent_gets_its_first_brief_again_and_no_new_snapshot() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, c, p) = setup_ts();
+    let tx = tempfile::tempdir().unwrap();
+    let t = parent_transcript(tx.path(), repo.path());
+    let run = |id: &str| {
+        let v = json!({"hook_event_name": "SubagentStart", "session_id": "s1", "cwd": repo.path(), "agent_id": id,
+            "agent_type": "worker", "transcript_path": t});
+        hook::run("subagent-start", &v.to_string(), hook::Harness::Claude)
+    };
+    let first = run("a1");
+    assert!(first.contains("parent packet h:") && first.contains("src/lib.rs"), "{first}");
+    fs::write(&t, "").unwrap();
+    handoff::post(&c, &handoff::Post { project_id: p.id, kind: "decision", text: "Prefer RRF", ..Default::default() }).unwrap();
+    // Every snapshot is old enough to be rebuilt.
+    c.execute("UPDATE handoff SET created_at = created_at - 100000 WHERE scope = 'snapshot'", []).unwrap();
+    let snapshots = || -> i64 { c.query_row("SELECT COUNT(*) FROM handoff WHERE scope = 'snapshot'", [], |r| r.get(0)).unwrap() };
+    assert_eq!(run("a1"), first);
+    assert_eq!(snapshots(), 1);
+    // A new agent gets the current state.
+    assert_ne!(run("b2"), first);
+    assert_eq!(snapshots(), 2);
 }
 
 /// SubagentStop still saves the whole report, and also posts a short `summary` entry that links

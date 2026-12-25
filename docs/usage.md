@@ -414,6 +414,8 @@ JSON form and have a 1.5 s deadline. Stop and report hooks have a 25 s deadline.
   pointer to the parent session's board snapshot (`parent packet h:…`), not the board itself. The
   snapshot is taken once per parent session, so siblings started before and after a board post
   still get byte-identical text and share a cached prefix. The helper is registered as an agent.
+  Claude Code runs this hook again when it resumes a helper or a teammate gets a message; the
+  helper then gets its first brief again, byte for byte.
 - `subagent-report`: saves a report the helper delivers through a tool call instead of its final
   message. In auto mode most subagents report through `SubagentHandback`, and agents with an output
   schema (workflow `agent()` calls) answer through `StructuredOutput`. It runs for those two tools
