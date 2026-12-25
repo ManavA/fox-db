@@ -34,6 +34,7 @@ pub mod procinfo;
 pub mod project;
 pub mod qpacket;
 pub mod query;
+pub mod radar;
 pub mod redact;
 pub mod report;
 pub mod retrieve;
