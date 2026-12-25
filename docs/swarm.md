@@ -16,7 +16,7 @@ id = "scan-api"           # unique in the plan
 harness = "codex"         # codex | claude
 task = "List every HTTP handler under api/ that reads the body twice. Report path:line."
 repo = "."                # relative to the plan file; default "."
-writer = false            # take the repo's writer lease (one writer per repo at a time)
+writer = false            # take the checkout's writer lease (one writer per checkout at a time)
 reviewer = false          # a reviewer gets the task only, no brief, and starts nothing
 # model = "…"             # optional: passed to the harness as its model flag
 depends_on = []           # task ids; their report handles are appended to this task
@@ -235,7 +235,7 @@ either harness reads with `fox_read`.
 
 ## Limits
 
-- One writer per repo at a time (leases are per repo root). Use worktrees for parallel writers.
+- One writer per checkout at a time. For parallel writers, give each task's `repo` its own worktree.
 - At most `FOXDB_MAX_CHILDREN` (default 8) running children per controller, and trees at most
   `FOXDB_MAX_DEPTH` (default 3) deep. A worker that runs its own swarm counts against both.
 - Workers are `codex exec` and `claude -p` only; other harnesses can join through the board and

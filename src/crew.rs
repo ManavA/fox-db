@@ -25,7 +25,7 @@
 //! model = "..."
 //! branch = "crew/api"     # default crew/<name>; an existing branch is checked out
 //! prompt = "Add rate limiting to the login handler"
-//! writer = false          # take the repo's writer lease (at most one per plan)
+//! writer = false          # take the writer lease of its worktree
 //! args = []               # optional Claude --permission-mode and its value
 //! ```
 
@@ -146,9 +146,6 @@ pub fn parse(text: &str, file: &Path, harness: &str) -> Result<Plan> {
             writer: s.writer,
             args: s.args,
         });
-    }
-    if sessions.iter().filter(|s| s.writer).count() > 1 {
-        bail!("at most one session may be the writer (the lease is per repo)");
     }
     Ok(Plan { name, base: p.base.filter(|b| !b.trim().is_empty()), sessions })
 }
@@ -586,7 +583,7 @@ pub fn up(plan: &Plan, cwd: &Path, backend: Backend) -> Result<String> {
             if s.writer
                 && let Err(holder) = agents::lease_take(&w, &agents::repo_key(&wt), &agent, None)?
             {
-                bail!("writer lease on {} held by {holder}", root.display());
+                bail!("writer lease on {} held by {holder}", wt.display());
             }
             if let Some(base) = gitsnap::snapshot(&wt) {
                 agents::set_commit(&w, &agent, Some(&base), None)?;
@@ -977,12 +974,13 @@ args = ["--permission-mode", "acceptEdits"]
 
     #[test]
     fn plan_rejects_bad_sessions() {
+        let two = "[[session]]\nname = \"a\"\nwriter = true\n[[session]]\nname = \"b\"\nwriter = true\n";
+        assert_eq!(parse(two, Path::new("p.toml"), "claude").unwrap().sessions.iter().filter(|s| s.writer).count(), 2);
         let bad = |t: &str| parse(t, Path::new("p.toml"), "claude").unwrap_err().to_string();
         assert!(bad("name = \"x\"\n").contains("no [[session]]"));
         assert!(bad("[[session]]\nname = \"a\"\n[[session]]\nname = \"a\"\n").contains("unique"));
         assert!(bad("[[session]]\nname = \"a b\"\n").contains("session name"));
         assert!(bad("[[session]]\nname = \"a\"\nharness = \"gemini\"\n").contains("claude or codex"));
-        assert!(bad("[[session]]\nname = \"a\"\nwriter = true\n[[session]]\nname = \"b\"\nwriter = true\n").contains("one session"));
         assert!(bad("[[session]]\nname = \"a\"\nsystem_prompt = \"x\"\n").contains("not a crew plan"));
         for f in ["-p", "--print", "exec", "--"] {
             assert!(bad(&format!("[[session]]\nname = \"a\"\nargs = [\"{f}\"]\n")).contains("permission-mode"), "{f}");

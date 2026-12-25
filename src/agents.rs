@@ -1,4 +1,4 @@
-//! Agent registry and per-repo writer leases.
+//! Agent registry and per-checkout writer leases.
 //!
 //! An agent is any harness session or worker: a Claude Code session or subagent (registered by the
 //! hooks), a `codex exec` / `claude -p` child started by `fox dispatch`, or anything that calls
@@ -7,7 +7,8 @@
 //! agent). Hook-registered sessions have no pid we can trust, so their transcript's mtime stands
 //! in; agents with neither fall back to `fox agent heartbeat`.
 //!
-//! A writer lease is advisory, one per repo root. It is held while its holder lives and is freed
+//! A writer lease is advisory, one per checkout: writers in different worktrees of a repo edit
+//! different files on disk, two writers in one worktree do not. It is held while its holder lives and is freed
 //! by an explicit release or the holder's death, never by a timer: a long build must not let a
 //! second writer in.
 
@@ -366,9 +367,9 @@ pub fn live(c: &Connection) -> Result<String> {
     Ok(if v.is_empty() { "no live agents\n".into() } else { v.join("\n") + "\n" })
 }
 
-/// The lease key for a directory: its project root.
+/// The lease key for a directory: the root of the worktree it is in, else of its project.
 pub fn repo_key(dir: &Path) -> String {
-    project::locate(dir).repo_root().to_string_lossy().into_owned()
+    project::locate_checkout(dir).root.to_string_lossy().into_owned()
 }
 
 /// A lease holder is live while its process, or (for a dispatched writer) its harness child, runs.

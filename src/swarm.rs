@@ -21,7 +21,7 @@
 //! harness = "codex"         # codex | claude
 //! task = "List every handler that ..."   # text, or h:ID of a handoff
 //! repo = "."                # relative to the plan file; default "."
-//! writer = false            # take the repo's writer lease
+//! writer = false            # take the writer lease of `repo`'s checkout
 //! reviewer = false          # task only, no brief
 //! depends_on = []           # ids; their report handles are appended to this task
 //!

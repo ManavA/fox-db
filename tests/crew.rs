@@ -349,7 +349,7 @@ fn open_herdr_pane_keeps_an_idle_writers_lease() {
     let (c, out) = expired(&["lease", "list"]);
     assert_eq!(c, 0, "{out}");
     assert!(out.contains("writer cl-1"), "{out}");
-    let (c, out) = expired(&["lease", "take", "--agent", "challenger"]);
+    let (c, out) = expired(&["lease", "take", "--repo", ".claude/worktrees/crew-api", "--agent", "challenger"]);
     assert_ne!(c, 0, "{out}");
     assert!(out.contains("held by cl-1"), "{out}");
 
@@ -461,7 +461,7 @@ fn lease_take_checks_a_crew_pane_without_holding_a_database_write_lock() {
     assert_eq!(c, 0, "{out}");
 
     let child = fox_command(&e, FOX)
-        .args(["lease", "take", "--agent", "challenger"])
+        .args(["lease", "take", "--repo", ".claude/worktrees/crew-api", "--agent", "challenger"])
         .env("FOXDB_STALE_SECS", "-1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

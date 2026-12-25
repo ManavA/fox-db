@@ -210,7 +210,7 @@ MCP and the parent's packet pointer, and posts its final output as a report:
 
 ```
 fox dispatch --harness codex --task "Audit upload.rs for retry bugs" --label audit   # -> cx-3
-fox dispatch --harness codex --task h:12 --writer                                    # one writer per repo
+fox dispatch --harness codex --task h:12 --writer                                    # one writer per checkout
 fox wait cx-3 cx-4 --all --timeout 1800
 fox agents --tree                          # who is running, under whom, and their reports
 ```
@@ -220,7 +220,7 @@ Details: [docs/multi-agent.md](docs/multi-agent.md).
 ### Swarms
 
 `fox swarm run plan.toml` runs a whole plan: tasks with dependencies, a concurrency cap, one
-writer per repo, a single summary at the end, and an optional reviewer panel that votes. Running
+writer per checkout, a single summary at the end, and an optional reviewer panel that votes. Running
 it again resumes and never starts a task twice.
 
 ```toml

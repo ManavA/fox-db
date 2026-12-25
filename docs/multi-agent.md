@@ -48,8 +48,8 @@ fox mem post <text> --topic T [--kind fact|failed|question]     fox mem read --s
   inside `BEGIN IMMEDIATE`. `pickup` is a take without expiry. A refusal says why, starting
   `refused h:N` and a fixed reason: `not_found`, `already_taken by <holder> until <time>` (or
   `with no expiry`), or `already_done: report h:M` when a `done` worker (or a hand-posted report) already reported on it; a failed, blocked, partial or flagged report leaves it open for a retry.
-- **Writer leases** are advisory, one per repo root. A second `--writer` is refused with the
-  holder's id. A lease is held while its holder's process lives and ends on release or death,
+- **Writer leases** are advisory, one per checkout. A second `--writer` in the same checkout is
+  refused with the holder's id; writers in different linked worktrees run side by side. A lease is held while its holder's process lives and ends on release or death,
   never on a timer, so a long build does not let a second writer in.
 - **Board.** Posts carry a topic and the poster's agent id. `read --since me` (`auto` is the same)
   returns only rows newer than this agent's cursor, minus its own posts, and advances the cursor.

@@ -238,6 +238,36 @@ fn writer_lease_refuses_a_second_writer_and_frees_on_exit() {
     assert!(!ok(&e, &["lease", "list"], &[]).contains("ctl"));
 }
 
+/// The lease guards one checkout: a writer in a linked worktree does not hold up the main
+/// checkout or another worktree, and a second writer in the same worktree is refused, also when
+/// it names a subdirectory.
+#[test]
+fn writers_in_different_worktrees_do_not_block_each_other() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    let r = e.repo.path();
+    git(r, &["worktree", "add", "-q", "-b", "one", "wt/one"]);
+    git(r, &["worktree", "add", "-q", "-b", "two", "wt/two"]);
+    let write = |repo: &str| {
+        let args = ["dispatch", "--harness", "codex", "--task", "Edit", "--writer", "--repo", repo];
+        fox(&e, &args, r, &[("STUB_SLEEP", "3"), ("STUB_WRITE", "src/w.rs")])
+    };
+    let mut ids = vec![];
+    for repo in ["wt/one", "wt/two", "."] {
+        let (code, out, err) = write(repo);
+        assert_eq!(code, 0, "{repo}: {err}");
+        ids.push(first_word(&out));
+    }
+    for (repo, holder) in [("wt/one/src", &ids[0]), ("src", &ids[2])] {
+        let (code, out, err) = write(repo);
+        assert!(code != 0 && err.contains(&format!("held by {holder}")), "{repo}: {out}{err}");
+    }
+    let mut wait = vec!["wait"];
+    wait.extend(ids.iter().map(String::as_str));
+    ok(&e, &wait, &[]);
+    assert_eq!(ok(&e, &["lease", "list"], &[]), "no writer leases\n");
+}
+
 /// Codex got flags for effort, approvals, memories and subagents in 0.180. An older one is asked
 /// for nothing it does not know.
 #[test]

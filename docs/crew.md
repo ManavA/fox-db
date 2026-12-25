@@ -40,8 +40,8 @@ For each session, `up` does four things in order:
    the worktree's own project when the session starts. Its index keeps branch content separate
    from the main checkout.
 3. It registers the agent with label `crew:<name>` and records the start commit. A
-   `writer = true` session takes the repo's writer lease. The lease key is the main checkout,
-   so all worktrees of a repo share one lease.
+   `writer = true` session takes the writer lease of its own worktree, so several sessions of a
+   plan can write at once, and a second writer in the same worktree is refused.
 4. It opens the pane and starts the CLI there:
    - **herdr:** `herdr workspace create --cwd <worktree> --label <name> --env FOXDB_…=… --no-focus`,
      then `herdr pane run <root pane> '<cli> [--model M] <prompt>'`.
@@ -71,7 +71,7 @@ prompt = "Add rate limiting to the login handler. Tests first."
 [[session]]
 name = "review"
 prompt = "Review the auth module for token handling bugs."
-writer = false           # true takes the repo's writer lease (one session per plan)
+writer = false           # true takes the writer lease of this session's worktree
 args = ["--permission-mode", "plan"]   # optional Claude permission mode
 ```
 
