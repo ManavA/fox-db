@@ -18,6 +18,14 @@ environment variables:
 
 The fox-db hooks read these values, so each session joins the agent tree under its parent.
 
+## When to use native background sessions
+
+If every session in your plan is Claude, look at Claude Code's own background sessions first:
+`claude --bg "<prompt>"` starts one, `claude agents` lists and opens them, and each moves into its
+own worktree before it edits. Use crew to mix Claude and Codex, to keep each session in a visible
+herdr or tmux pane, or to start a set of sessions from a plan file with fox-db ids and writer
+leases.
+
 ## Commands
 
 ```sh
@@ -64,7 +72,7 @@ base = "main"            # where new branches start; default HEAD
 [[session]]
 name = "api"             # letters, digits, - and _
 harness = "codex"
-model = "gpt-5.5"
+model = "gpt-6.2-sol"
 branch = "crew/api"      # default crew/<name>
 prompt = "Add rate limiting to the login handler. Tests first."
 

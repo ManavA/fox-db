@@ -72,8 +72,9 @@ fox mem post <text> --topic T [--kind fact|failed|question]     fox mem read --s
 ## Swarm protocol
 
 Agents working one task share what they learn through the board, as an append-only log each
-reads incrementally (the design DeLM measured against native subagents). The rules (the skill
-states them; subagent and dispatch briefs repeat them only with `[hooks] swarm_board = true`, below):
+reads incrementally (the design DeLM measured against native subagents). The rules
+(the skill points here; subagent and dispatch briefs state them only with
+`[hooks] swarm_board = true`, below):
 
 1. **Read what is new before each new lead**: `fox_memory op=read since=me`, or the `since=h:N`
    the brief gives and then the one each read ends with. Repeated reads return only new rows.
@@ -110,7 +111,7 @@ board: before each new lead, fox_memory op=read since=h:30, then the since=h:N i
 The `fox dispatch` brief names the live board under the same setting.
 
 It is off by default: in two A/B runs it gave parallel subagents no benefit and cost about a
-tenth more. The board itself works either way; agents that follow the skill's protocol still
+tenth more. The board itself works either way; agents that follow this protocol still
 read and post.
 
 `h:30` is the parent's board snapshot, shared by siblings started together, so their briefs stay
@@ -150,7 +151,8 @@ registered reviewer starts nothing, a read-only worker cannot start a writer, a 
 `FOXDB_MAX_DEPTH` (default 3) deep, and a parent has at most `FOXDB_MAX_CHILDREN` (default 8)
 running children.
 
-Flags used, checked against `codex exec --help` (codex-cli 0.169.0) and `claude --help` (2.1.322):
+Flags used, checked against `codex exec --help` (codex-cli 0.172.0), the Codex 0.180.0 source and
+the Claude Code CLI reference:
 
 | Harness | Command |
 |---|---|
@@ -240,9 +242,11 @@ of hanging. A handoff ends at its first report from a `done` worker (or one post
 when every worker dispatched for it has ended without one. Exit codes: 0 all done, 3 still
 running at the timeout, 4 ended any other way (stale, failed, blocked, partial, flagged, or a
 handoff without a done report), so `fox wait $W && merge` stops on a crash, a blocked or partial
-report and a report that failed its checks; read the report before overriding it. Through MCP, `op=wait` returns within 50 s (Codex's
-default tool timeout is 60 s) with "still running" and you call it again; `any: true` returns as
-soon as one target finishes. For long waits use the harness's own background waits:
+report and a report that failed its checks; read the report before overriding it.
+Through MCP, `op=wait` returns within 50 s with "still running" and you call it again. The bound is
+for Codex, which stops a tool call after 60 s by default (`tool_timeout_sec`); Claude Code lets a
+stdio server's call run far longer. `any: true` returns as soon as one target finishes. For long
+waits use the harness's own background waits:
 Claude's Bash `run_in_background` or Monitor on `fox wait …`; Codex runs `fox wait …` in its shell.
 
 Waking an idle Claude controller when a worker finishes: Claude Code's `asyncRewake` command
@@ -288,8 +292,15 @@ FOXDB_AGENT=cx-2b FOXDB_PARENT=5e55-1 FOXDB_HOME=~/.foxdb codex -C /repo -c 'mcp
 ## Native mechanisms first
 
 fox-db adds the shared store; it does not replace what a harness already does well.
-- Claude in Claude: the Agent tool with the SubagentStart/SubagentStop hooks above. Background
-  sessions: `claude --bg`, then `claude agents`, `logs`, `attach`, `stop`.
+- Claude in Claude: use Claude Code's own agents, not `fox dispatch --harness claude`. With the
+  hooks above they get the brief, and their reports land on the board like a dispatched worker's.
+  - A few helpers whose results you need in this conversation: the Agent tool.
+  - Many agents, or steps worth writing down as a script: a dynamic workflow.
+  - Independent tasks that outlive the conversation: `claude --bg`, then `claude agents`, `logs`,
+    `attach`, `stop`. Each session moves into a worktree of its own before it edits.
+- `fox dispatch --harness claude` fits when the controller is not Claude, when a script or a swarm
+  plan starts the worker, or when you want what only fox-db adds: the writer lease, the fixed
+  report format, the exact base and head commits and the rule checks.
 - Codex: `codex queue --thread <id> --message <text> [--resume]` to message a running thread,
   `codex exec resume <id>`, `codex fork`, `codex agents`. Its `multi_agent_v2` feature is stable but off by default.
 - Same-harness continuation is the native resume; packets are for crossing harnesses or agents.
@@ -311,9 +322,8 @@ env_vars = ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION"]
 tool_timeout_sec = 60
 ```
 
-Codex hooks (`~/.codex/hooks.json`; the `hooks` feature is stable and on in 0.169.0, and Codex asks
-you to trust each hook). The file shape below mirrors Claude's and is not verified against Codex;
-check `/hooks` after adding it. Replace `/path/to/home` with your home directory (absolute paths, so
+Codex hooks (`~/.codex/hooks.json`, in the shape the Codex hooks docs give). Hooks are on by
+default, and Codex skips a new or changed hook until you trust it in `/hooks`. Replace `/path/to/home` with your home directory (absolute paths, so
 the hooks work whatever `PATH` Codex sees):
 
 ```json

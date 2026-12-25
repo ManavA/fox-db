@@ -59,8 +59,9 @@ Run these commands from your project directory, replacing `load_config` with a f
 ```
 
 Start a new session there and ask the agent to use `fox_graph` to find callers of the function you chose.
-In Codex, review the plugin's hooks with `/hooks` before running them. Pick one setup path per
-harness to avoid duplicate tools and hooks.
+In Codex, review the plugin's hooks with `/hooks` before running them. Codex asks again after a
+plugin update that changes the hook script (`hook.sh`), and skips the hooks until you do. Pick one
+setup path per harness to avoid duplicate tools and hooks.
 
 <a id="manual-install-5-minutes"></a>
 

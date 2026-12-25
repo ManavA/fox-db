@@ -492,7 +492,7 @@ args = ["mcp"]
 
 Codex hooks take the same commands with `--harness codex`, which caps hook output at about
 2,200 tokens (Codex spills over 2,500). Keep the command strings stable: Codex asks to trust a
-hook again when its command changes.
+hook again when its command changes, and a plugin hook again when its script changes.
 
 Or, for any agent that only reads `AGENTS.md`, add:
 
