@@ -22,6 +22,22 @@ pub struct Config {
     /// The vector arm (builds with the `vectors` feature, after `fox vectors setup`). Off unless set.
     #[serde(default)]
     pub vectors: bool,
+    #[serde(default)]
+    pub notes: Notes,
+}
+
+/// `[notes]` in config.toml: the folders, relative to each project root, whose Markdown files
+/// are project notes (`fox notes`). `"."` makes every Markdown file in the project a note.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Notes {
+    pub dirs: Vec<String>,
+}
+
+impl Default for Notes {
+    fn default() -> Self {
+        Self { dirs: vec!["notes".into()] }
+    }
 }
 
 /// Limits for first-use indexing by the MCP server.
@@ -141,6 +157,8 @@ mod tests {
         assert!(super::parse("garbage =").module_tags.is_empty());
         assert!(!super::parse("").vectors);
         assert!(super::parse("vectors = true\n").vectors);
+        assert_eq!(super::parse("").notes.dirs, ["notes"]);
+        assert_eq!(super::parse("[notes]\ndirs = [\"docs\", \"notes\"]\n").notes.dirs, ["docs", "notes"]);
     }
 
     #[test]

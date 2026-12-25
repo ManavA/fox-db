@@ -509,6 +509,16 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                 && !t.starts_with("c:")
             {
                 let rel = n.path.clone().unwrap_or_default();
+                let note = match n.kind.as_str() {
+                    "file" if range.is_none() => crate::notes::read(&c, &n.project, &rel, mode, budget, cursor),
+                    "doc_section" if mode == "context" => {
+                        crate::notes::read_section(&c, &n.project, &rel, n.line as usize, mode, budget, cursor)
+                    }
+                    _ => None,
+                };
+                if let Some(r) = note {
+                    return r;
+                }
                 return match n.kind.as_str() {
                     "doc_section" | "milestone" => {
                         let to = if n.end_line > 0 { n.end_line } else { n.line + 80 };
@@ -540,6 +550,11 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                 Some(p) => (c, p),
                 None => target_project(Some(c), t)?,
             };
+            if range.is_none()
+                && let Some(r) = crate::notes::read(&c, &p, t, mode, budget, cursor)
+            {
+                return r;
+            }
             if crate::guard::is_source_file(&p.root, t)
                 && !mode.eq("outline")
                 && let Some((f, e)) = range

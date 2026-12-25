@@ -672,7 +672,7 @@ fn map_def(r: &rusqlite::Row) -> rusqlite::Result<Def> {
 }
 
 /// Has the file on disk changed since foxdb indexed it? (Its line numbers would be off.)
-fn fresh(c: &Connection, pid: i64, rel: &str, abs: &Path) -> bool {
+pub(crate) fn fresh(c: &Connection, pid: i64, rel: &str, abs: &Path) -> bool {
     let Ok(md) = std::fs::metadata(abs) else { return false };
     let row: Option<(i64, i64)> = c
         .query_row(

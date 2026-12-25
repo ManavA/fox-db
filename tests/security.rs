@@ -711,3 +711,25 @@ fn unchanged_too_deep_file_is_not_parsed_again() {
     assert!(!rewrite(mtime), "the skipped file was parsed again");
     assert!(rewrite(mtime + std::time::Duration::from_secs(2)), "a changed file must be parsed");
 }
+
+#[cfg(unix)]
+#[test]
+fn notes_check_does_not_run_repo_configured_programs() {
+    let r = Repo::new();
+    std::fs::create_dir(r.root.join("notes")).unwrap();
+    std::fs::write(r.root.join("notes/a.md"), "# A\n\nsee `plain_lib()` and `src/lib.rs:1`\n").unwrap();
+    git(&r, &["init", "-q"], "");
+    git(&r, &["add", "-A"], "");
+    git(&r, &["commit", "-qm", "init"], "");
+    r.index();
+    let marker = r.outside.join("marker");
+    let helper = r.outside.join("helper.sh");
+    script(&helper, &format!("touch '{}'; cat \"$1\"", marker.display()));
+    std::fs::write(r.root.join(".gitattributes"), "* diff=evil\n").unwrap();
+    for k in ["core.fsmonitor", "diff.external", "diff.evil.textconv", "diff.evil.command"] {
+        git(&r, &["config", k, helper.to_str().unwrap()], "");
+    }
+    let out = r.run(&["notes", "check"], "");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2 anchors (2 fresh"), "{out:?}");
+    assert!(!marker.exists(), "a repo-configured git program ran");
+}
