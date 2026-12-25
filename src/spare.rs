@@ -41,8 +41,8 @@ pub fn tiered(rows: &[Row], offset: usize, budget_tokens: usize, max_rows: usize
     let max = budget_tokens.clamp(32, 4000) * 4;
     let window: Vec<&Row> = rows.iter().skip(offset).take(max_rows).collect();
     let after = rows.len().saturating_sub(offset + window.len());
-    // Leave room for the footer line.
-    let room = max.saturating_sub(64);
+    // Leave room for the longest footer line (four-digit counts).
+    let room = max.saturating_sub(112);
     let full: Vec<&String> = window.iter().map(|r| &r.full).collect();
     let whole = fits(&full, room);
     let top = if whole { window.len() } else { window.len().min(TOP_ROWS) };

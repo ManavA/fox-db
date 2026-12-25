@@ -33,6 +33,7 @@ pub mod procinfo;
 pub mod project;
 pub mod qpacket;
 pub mod query;
+mod recall;
 pub mod redact;
 pub mod report;
 pub mod retrieve;

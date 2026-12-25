@@ -615,7 +615,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             }
             "note" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for note"))?;
-                let text = redact::redact(&text.chars().take(2000).collect::<String>());
+                let text = redact::redact(text).chars().take(2000).collect::<String>();
                 let w = db::open_rw()?;
                 let Some(p) = current_project(None) else { bail!("not in a project") };
                 let id = save_note(&w, p.id, &text)?;

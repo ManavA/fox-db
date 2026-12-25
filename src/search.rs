@@ -1134,6 +1134,7 @@ fn run_arms(main: &Connection, pool: &mut [Connection], arms: Vec<(f64, ArmFn<'_
 /// warm answer is byte-identical to a cold one.
 #[derive(Default)]
 pub struct Warm {
+    database: Option<String>,
     generation: Option<i64>,
     /// Per project: (project generation it was built at, graph).
     graphs: HashMap<i64, (i64, Graph)>,
@@ -1152,6 +1153,10 @@ impl Warm {
     /// Drop cached answers if the index generation moved. Cheap when it did not. Graphs are
     /// rebuilt lazily, per project, by [`Warm::graph`].
     pub fn refresh(&mut self, c: &Connection) -> Result<bool> {
+        let database = c.path();
+        if self.database.as_deref() != database {
+            *self = Self { database: database.map(str::to_owned), ..Self::default() };
+        }
         let g = crate::db::generation(c);
         if self.generation == Some(g) {
             return Ok(false);
@@ -1304,10 +1309,16 @@ fn find_inner(
 ) -> Result<String> {
     let hits = ranked(c, pool, warm, derived, cur, q, o, o.offset + o.limit.max(1))?;
     let show_project = o.all || cur.is_none();
-    let mut rows: Vec<Row> =
-        hits.iter().map(|h| Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) }).collect();
+    let terms: Vec<String> = if o.kind == "recall" { terms(q).iter().map(|t| t.to_lowercase()).collect() } else { vec![] };
+    let mut rows: Vec<Row> = hits
+        .iter()
+        .map(|h| match h.kind.as_str() {
+            "session" | "memory" if o.kind == "recall" => crate::recall::row(c, h, &terms),
+            _ => Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) },
+        })
+        .collect();
     if hits.is_empty() {
-        let none = format!("no matches for {q:?}");
+        let none = if o.kind == "recall" { "no matches".to_string() } else { format!("no matches for {q:?}") };
         rows.push(Row { full: none.clone(), skeleton: none.clone(), id: none });
     }
     Ok(tiered(&rows, o.offset, o.budget, o.limit).0)
@@ -1345,7 +1356,7 @@ fn ranked(
     }
     {
         // The route: body text for words, names for an identifier or any other single token.
-        let field = if route == Route::Text { Field::Body } else { Field::Names };
+        let field = if route == Route::Text || o.kind == "recall" { Field::Body } else { Field::Names };
         let (t, sc, f, e) = (t.clone(), sc.clone(), f.clone(), engine.clone());
         arms.push((W_KEYWORD, Box::new(move |c: &Connection| e.keyword(c, &sc, &f, &t, field, ARM_K))));
     }

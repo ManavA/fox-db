@@ -99,7 +99,7 @@ can search the checked-out files. A separately registered worktree has its own
 
 ```
 fox --version
-fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
+fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
 fox check [--project P] [--no-fresh] [--json] [--strict]
 fox context "<prompt>" [--budget TOKENS]
@@ -749,10 +749,34 @@ project's index; `fox vectors build` rebuilds a damaged one. To stop using it, s
 (`~/.claude/projects/*/*.jsonl`, including `subagents/`) and Codex rollouts
 (`~/.codex/sessions/**/rollout-*.jsonl` and `.jsonl.zst`) read-only. Each transcript becomes one
 redacted digest (first real prompt, last answer, up to 15 file anchors, turn count, dates, parent
-session for subagents), searchable with `fox find --kind memory` or `fox_memory recall`, and
-readable with `fox_read x:<id>`. Raw transcripts are never copied. Unchanged files are skipped by
-size and mtime; a first run over a large history is best bounded with `--since-days`.
-Roots: `FOXDB_CLAUDE_PROJECTS`, `FOXDB_CODEX_SESSIONS`.
+session for subagents, and up to 10 decision rows), searchable with `fox find --kind memory` or
+`fox_memory recall`, and readable with `fox_read x:<id>`. Raw transcripts are never copied.
+Unchanged files are skipped by size and mtime; a first run over a large history is best bounded
+with `--since-days`. Roots: `FOXDB_CLAUDE_PROJECTS`, `FOXDB_CODEX_SESSIONS`.
+
+Decision rows are sentences from the answers that read as a decision ("decided", "instead of",
+"never"), a failure ("root cause", "failed", "regression") or a finding ("found", "because",
+"verified"), the final answer's first sentence (`outcome`), and cue sentences of the prompts
+(`asked`). Word cues alone choose them: no model runs at ingest or query time. Code blocks,
+questions and narration ("Let me ...") are skipped, and the text is redacted first.
+`fox_memory recall` (CLI: `fox find --kind recall`) shows under each session the rows that share
+words with the question, with the handles they cite:
+
+```text
+x:2a session Fix the cache key
+  failure: Root cause: the cache key in src/lib.rs:3 ignored the generation.  [f:12 src/lib.rs:3, c:3f cache_key]
+```
+
+A cited path or backticked name gets a handle only when it resolves in the session's own project
+in the current index: a path to its file, a bare file name or a name to the one file or symbol
+that has it. A path outside the session's checkout gets no handle. In a session started below the
+checkout root, a relative path gets one only when exactly one of its two readings (from the
+working directory or from the root) is a file. A name that is also a file's stem (a test target) gets none
+either. Anything else stays plain text in the row. Line numbers are as the session wrote them.
+Recall hides transcript and note storage paths and masks local paths outside the checkout in the excerpts.
+`fox_read x:<id>` lists all of a session's rows,
+and a session keeps its `x:` handle when its transcript is digested again, unless it moves to
+another project.
 
 ## With headroom
 
