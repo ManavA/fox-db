@@ -2717,7 +2717,7 @@ pub struct Stats {
 enum Work {
     Touch(String, i64, i64),
     /// A file nested deeper than [`MAX_DEPTH`]: its old rows go, no new ones are written.
-    TooDeep(String),
+    TooDeep(String, i64, i64),
     Parse {
         path: String,
         lang: &'static str,
@@ -2800,6 +2800,23 @@ pub(crate) fn is_indexable(path: &str, size: u64) -> bool {
     lang::for_path(path).is_some() && size <= MAX_FILE && !crate::tiers::is_denied_path(path)
 }
 
+fn too_deep_key(pid: i64, path: &str) -> String {
+    format!("toodeep:{pid}:{path}")
+}
+
+/// The state a too-deep file was skipped in. It holds the schema version, so an upgrade, which may
+/// bring a new grammar, parses the file once more.
+fn too_deep_stamp(size: i64, mtime: i64) -> String {
+    format!("{}:{size}:{mtime}", db::LATEST)
+}
+
+/// Files skipped for their depth, which have no `ts_file` row to compare with, and their stamps.
+fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
+    let prefix = too_deep_key(pid, "");
+    let mut q = c.prepare_cached("SELECT substr(k, length(?1) + 1), v FROM meta WHERE k >= ?1 AND k < ?2")?;
+    Ok(q.query_map([&prefix, &format!("toodeep:{pid};")], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Incrementally (re)index the project's code files from the inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     index_project_with(c, p, None)
@@ -2870,8 +2887,18 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     // Files an upgrade asked to parse again (empty hash): when they are most of the project, the
     // rewrite leaves many full-text segments behind, merged once at the end.
     let forced = old.values().filter(|o| o.0.is_empty()).count();
-    let todo: Vec<&(String, i64, i64)> =
-        files.iter().filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.1 != *size || o.2 != *mtime)).collect();
+    let too_deep = too_deep_files(c, p.id)?;
+    let todo: Vec<&(String, i64, i64)> = files
+        .iter()
+        .filter(|(path, size, mtime)| {
+            reindex
+                || match old.get(path) {
+                    Some(o) => o.1 != *size || o.2 != *mtime,
+                    None => too_deep.get(path) != Some(&too_deep_stamp(*size, *mtime)),
+                }
+        })
+        .collect();
+    let todo_paths: HashSet<&str> = todo.iter().map(|f| f.0.as_str()).collect();
     let root = p.root.clone();
     let work: Vec<Work> = todo
         .par_iter()
@@ -2885,7 +2912,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
             }
             let parsed = extract(l, &bytes);
             if parsed.too_deep {
-                return Some(Work::TooDeep(path.clone()));
+                return Some(Work::TooDeep(path.clone(), *size, *mtime));
             }
             let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
             let words = file_words(&bytes);
@@ -2896,6 +2923,13 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         })
         .collect();
     trace("ts parse", t0);
+    let mut c_files: HashSet<String> = crate::ccalls::stored_files(c, p.id)?.into_keys().collect();
+    c_files.extend(files.iter().map(|f| f.0.clone()).filter(|path| crate::ccalls::applies(path)));
+    for path in &removed {
+        c_files.remove(path);
+    }
+    let evidence = crate::ccalls::Evidence::gather(&p.root, c_files);
+    trace("ts c calls", t0);
     let tx = c.transaction()?;
     let sink = Sink::open(&tx);
     let mut emitted: HashSet<i64> = HashSet::new();
@@ -2940,11 +2974,18 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, path])?;
         st.removed += 1;
     }
+    for path in too_deep.keys().filter(|path| todo_paths.contains(path.as_str()) || (only.is_none() && !now.contains(path.as_str()))) {
+        tx.execute("DELETE FROM meta WHERE k = ?1", [too_deep_key(p.id, path)])?;
+    }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
     let mut words_rows: Vec<(String, String)> = Vec::new();
     for w in work {
         match w {
-            Work::TooDeep(path) => {
+            Work::TooDeep(path, size, mtime) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)",
+                    params![too_deep_key(p.id, &path), too_deep_stamp(size, mtime)],
+                )?;
                 if old.contains_key(&path) {
                     if !full && !bulk && is_py(&path) {
                         py_old_classes(&tx, p.id, &path, &mut cchange)?;
@@ -3019,7 +3060,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let c_calls = crate::ccalls::has_files(&tx, p.id)?;
     let mut call_proofs_changed = false;
     if st.parsed > 0 || st.removed > 0 || rescore || c_calls {
-        let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange)?;
+        let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange, &evidence)?;
         (st.rescored, st.resolved) = (r.rescored, r.resolved);
         call_proofs_changed = r.call_proofs_changed;
     }
@@ -5005,7 +5046,8 @@ pub fn resolve(tx: &Connection, pid: i64) -> Result<Resolved> {
 /// those references, their files' imports and their names' candidates are read, so the cost
 /// follows the change, not the project. Scoring runs in parallel.
 pub fn resolve_scoped(tx: &Connection, pid: i64, scope: Option<(&HashSet<String>, &HashSet<String>)>) -> Result<Resolved> {
-    resolve_scoped_c(tx, pid, scope, &CChange::default())
+    let evidence = crate::ccalls::Evidence::stored(tx, pid)?;
+    resolve_scoped_c(tx, pid, scope, &CChange::default(), &evidence)
 }
 
 /// What changed in the C types of the files a run re-parsed or removed, so a scoped resolution
@@ -5235,8 +5277,9 @@ pub(crate) fn resolve_scoped_c(
     pid: i64,
     scope: Option<(&HashSet<String>, &HashSet<String>)>,
     c: &CChange,
+    evidence: &crate::ccalls::Evidence,
 ) -> Result<Resolved> {
-    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid)).transpose()?;
+    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid, evidence)).transpose()?;
     resolve_with_proofs(tx, pid, scope, c, call_proofs.as_ref())
 }
 

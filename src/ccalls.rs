@@ -59,38 +59,60 @@ pub(crate) fn proof_current(db: &Connection, pid: i64, root: &Path) -> bool {
 
 type SiteTargets = HashMap<u32, HashMap<String, i64>>;
 
+/// The proofs one pass may use and the files they were read from. Gathering replays clang, so it
+/// happens before the write transaction; [`CallProofs::load`] then checks it against the store.
+pub(crate) struct Evidence {
+    /// None when `compile_commands.json` could not be read.
+    fingerprint: Option<String>,
+    /// Content hash by path.
+    files: HashMap<String, String>,
+    proofs: Proofs,
+}
+
+impl Evidence {
+    pub(crate) fn gather(root: &Path, paths: impl IntoIterator<Item = String>) -> Self {
+        let database = compile_database(root).ok();
+        let fingerprint = database.as_ref().map(|d| compile_fingerprint(d.as_deref()));
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        let sources: Vec<(String, Vec<u8>)> =
+            paths.into_iter().filter_map(|path| std::fs::read(root.join(&path)).ok().map(|src| (path, src))).collect();
+        let files = sources.iter().map(|(path, src)| (path.clone(), tsindex::content_hash(src))).collect();
+        let proofs = match database {
+            None => Proofs::new(),
+            Some(_) if sources.is_empty() => Proofs::new(),
+            Some(Some(database)) => clang::proofs(root, &database, sources.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
+            Some(None) => fallback::proofs(&sources),
+        };
+        Self { fingerprint, files, proofs }
+    }
+
+    /// [`Evidence::gather`] over the project's stored C and C++ files.
+    pub(crate) fn stored(db: &Connection, pid: i64) -> anyhow::Result<Self> {
+        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        Ok(Self::gather(Path::new(&root), stored_files(db, pid)?.into_keys()))
+    }
+}
+
+/// The stored C and C++ files, with their content hashes.
+pub(crate) fn stored_files(db: &Connection, pid: i64) -> rusqlite::Result<HashMap<String, String>> {
+    let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
+    q.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
 pub(crate) struct CallProofs {
     targets: HashMap<String, SiteTargets>,
 }
 
 impl CallProofs {
-    pub(crate) fn load(db: &Connection, pid: i64) -> anyhow::Result<Self> {
+    pub(crate) fn load(db: &Connection, pid: i64, evidence: &Evidence) -> anyhow::Result<Self> {
         let mut targets = HashMap::<String, SiteTargets>::new();
-        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
-        let root = Path::new(&root);
-        let Ok(database) = compile_database(root) else {
+        let Some(fingerprint) = &evidence.fingerprint else {
             db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
             return Ok(Self { targets });
         };
-        db.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)",
-            params![pid, compile_fingerprint(database.as_deref())],
-        )?;
-        let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
-        let mut files = Vec::new();
-        for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (path, hash) = row?;
-            let Ok(src) = std::fs::read(root.join(&path)) else { return Ok(Self { targets }) };
-            if tsindex::content_hash(&src) != hash {
-                return Ok(Self { targets });
-            }
-            files.push((path, src));
-        }
-        let proofs = match database {
-            Some(database) => clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
-            None => fallback::proofs(&files),
-        };
-        if proofs.is_empty() {
+        db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)", params![pid, fingerprint])?;
+        if evidence.proofs.is_empty() || stored_files(db, pid)? != evidence.files {
             return Ok(Self { targets });
         }
         let mut sites = db.prepare_cached(
@@ -102,8 +124,8 @@ impl CallProofs {
              AND json_extract(meta, '$.k') IN ('function', 'method') LIMIT 2",
         )?;
         let mut ids = HashMap::new();
-        for ((path, line, name), (def_path, def_line)) in proofs {
-            let key = (def_path, def_line, name);
+        for ((path, line, name), (def_path, def_line)) in &evidence.proofs {
+            let key = (def_path.clone(), *def_line, name.clone());
             let id = match ids.entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -115,7 +137,7 @@ impl CallProofs {
             if let Some(id) = id
                 && sites.query_row(params![pid, path, line, key.2], |r| r.get::<_, i64>(0))? == 1
             {
-                targets.entry(path).or_default().entry(line).or_default().insert(key.2, id);
+                targets.entry(path.clone()).or_default().entry(*line).or_default().insert(key.2, id);
             }
         }
         Ok(Self { targets })

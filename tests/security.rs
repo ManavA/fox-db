@@ -657,3 +657,57 @@ fn git_does_not_run_hooks_defined_in_config() {
     assert!(foxdb::gitsnap::snapshot(&r.root).is_some());
     assert!(!marker.exists(), "a hook from the repo's config ran");
 }
+
+#[cfg(unix)]
+#[test]
+fn clang_replay_does_not_hold_the_write_lock() {
+    let r = Repo::new();
+    std::fs::write(r.root.join("a.c"), "int plain(void) { return 1; }\nint run(void) { return plain(); }\n").unwrap();
+    r.index();
+    let (bin, started, release) = (r.outside.join("bin"), r.outside.join("started"), r.outside.join("release"));
+    std::fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("clang"),
+        &format!(
+            "[ \"$1\" = --version ] && exit 0\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 1",
+            started.display(),
+            release.display()
+        ),
+    );
+    let entry = json!([{"directory": r.root, "file": "a.c", "arguments": ["clang", "-c", "a.c"]}]);
+    std::fs::write(r.root.join("compile_commands.json"), entry.to_string()).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let mut index = r.fox().arg("index").env("PATH", path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let t0 = std::time::Instant::now();
+    while !started.exists() && t0.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let compiling = started.exists();
+    let c = rusqlite::Connection::open(r.home.join("store/fox.db")).unwrap();
+    c.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let write = c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;");
+    std::fs::write(&release, "").unwrap();
+    assert!(index.wait().unwrap().success());
+    assert!(compiling, "the replay never started");
+    write.expect("the store is locked while clang runs");
+}
+
+/// An unchanged file (same size and mtime) is not read again, a too-deep one included.
+#[test]
+fn unchanged_too_deep_file_is_not_parsed_again() {
+    let r = Repo::new();
+    let path = r.root.join("src/deep.js");
+    let deep = format!("function deep_holder() {{}}\nvar x = {};\n", nested("[", "]", 8_000));
+    std::fs::write(&path, &deep).unwrap();
+    r.index();
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let shallow = format!("{:<width$}", "function deep_holder() {}\n", width = deep.len());
+    let rewrite = |at: std::time::SystemTime| {
+        std::fs::write(&path, &shallow).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        r.index();
+        r.call("fox_find", json!({"q": "deep_holder", "kind": "symbol"})).1.contains("src/deep.js:1")
+    };
+    assert!(!rewrite(mtime), "the skipped file was parsed again");
+    assert!(rewrite(mtime + std::time::Duration::from_secs(2)), "a changed file must be parsed");
+}
