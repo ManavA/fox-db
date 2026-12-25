@@ -91,6 +91,13 @@ pub struct Ref {
     pos: usize,
 }
 
+impl Ref {
+    /// The byte offset of the referenced name.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Parsed {
     pub defs: Vec<Def>,
@@ -1504,6 +1511,10 @@ fn declares(x: tree_sitter::Node, anc: &[tree_sitter::Node], src: &[u8]) -> bool
 }
 
 impl Def {
+    pub(crate) fn span(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+
     pub(crate) fn signature<'a>(&self, src: &'a str) -> Option<(&'a str, i64)> {
         let (range, line) = self.signature.as_ref()?;
         Some((src.get(range.clone())?.trim_end(), *line))

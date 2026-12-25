@@ -92,7 +92,7 @@ const GUESS_ROWS: usize = 10;
 type Hunks = HashMap<String, Vec<(i64, i64)>>;
 
 #[derive(Clone, Copy)]
-struct Hunk {
+pub(crate) struct Hunk {
     old: i64,
     old_len: i64,
     new: i64,
@@ -100,6 +100,19 @@ struct Hunk {
 }
 
 impl Hunk {
+    /// The ranges of a `@@ -1,2 +1,3 @@` header.
+    pub(crate) fn parse(header: &str) -> Result<Hunk> {
+        let range = |word: &str, sign| -> Result<(i64, i64)> {
+            let word = word.strip_prefix(sign).ok_or_else(|| anyhow::anyhow!("invalid git hunk"))?;
+            let (start, len) = word.split_once(',').unwrap_or((word, "1"));
+            Ok((start.parse()?, len.parse()?))
+        };
+        let mut words = header.trim_start_matches("@@ ").split_whitespace();
+        let (old, old_len) = range(words.next().unwrap_or(""), '-')?;
+        let (new, new_len) = range(words.next().unwrap_or(""), '+')?;
+        Ok(Hunk { old, old_len, new, new_len })
+    }
+
     fn working_line(self, old: i64) -> Option<i64> {
         let after = self.old + self.old_len + i64::from(self.old_len == 0);
         let new_after = self.new + self.new_len + i64::from(self.new_len == 0);
@@ -114,9 +127,9 @@ impl Hunk {
 }
 
 #[derive(Default)]
-struct FileDiff {
-    tracked: bool,
-    hunks: Vec<Hunk>,
+pub(crate) struct FileDiff {
+    pub(crate) tracked: bool,
+    pub(crate) hunks: Vec<Hunk>,
 }
 
 impl FileDiff {
@@ -128,7 +141,7 @@ impl FileDiff {
         self.hunks.iter().any(|h| if h.old_len == 0 { first <= h.old && h.old < last } else { h.old <= last && first < h.old + h.old_len })
     }
 
-    fn touches_new(&self, first: i64, last: i64) -> bool {
+    pub(crate) fn touches_new(&self, first: i64, last: i64) -> bool {
         !self.tracked
             || self
                 .hunks
@@ -179,18 +192,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
             path,
         ]))?;
         let patch = String::from_utf8_lossy(&patch);
-        let mut hunks = Vec::new();
-        for line in patch.lines().filter_map(|line| line.strip_prefix("@@ ")) {
-            let range = |word: &str, sign| -> Result<(i64, i64)> {
-                let word = word.strip_prefix(sign).ok_or_else(|| anyhow::anyhow!("invalid git hunk"))?;
-                let (start, len) = word.split_once(',').unwrap_or((word, "1"));
-                Ok((start.parse()?, len.parse()?))
-            };
-            let mut words = line.split_whitespace();
-            let (old, old_len) = range(words.next().unwrap_or(""), '-')?;
-            let (new, new_len) = range(words.next().unwrap_or(""), '+')?;
-            hunks.push(Hunk { old, old_len, new, new_len });
-        }
+        let hunks = patch.lines().filter(|line| line.starts_with("@@ ")).map(Hunk::parse).collect::<Result<_>>()?;
         files.insert(path.to_string(), FileDiff { tracked: status != b"A", hunks });
     }
     let untracked = git_output(Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
@@ -404,6 +406,20 @@ fn save_head_cache(c: &Connection, path: &Path, key: &str, id: i64) -> Result<()
     Ok(())
 }
 
+/// The files of `commit` in `dir/tree`, written through a private index.
+pub(crate) fn checkout_tree(root: &Path, commit: &str, dir: &Path) -> Result<PathBuf> {
+    let tree = dir.join("tree");
+    std::fs::create_dir(&tree)?;
+    let git = || {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(root).env("GIT_INDEX_FILE", dir.join("index")).env("GIT_LFS_SKIP_SMUDGE", "1");
+        c
+    };
+    git_output(git().args(["read-tree", commit]))?;
+    git_output(git().arg("--work-tree").arg(&tree).args(["checkout-index", "--all", "--prefix", &format!("{}/", tree.display())]))?;
+    Ok(tree)
+}
+
 // Use the ordinary resolver on HEAD so a rename or deletion has the same evidence on later runs.
 fn historical_sites(
     p: &Project,
@@ -412,12 +428,7 @@ fn historical_sites(
     removed: &[(String, String, i64)],
 ) -> Result<(Connection, i64, Sites)> {
     let dir = tempfile::tempdir()?;
-    let tree = dir.path().join("tree");
-    std::fs::create_dir(&tree)?;
-    let mut git = Command::new("git");
-    git.arg("-C").arg(&p.root).args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
-    git_output(Command::new("git").arg("-C").arg(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
-    git_output(git.args(["checkout-index", "--all", "--prefix", &format!("{}/", tree.display())]))?;
+    let tree = checkout_tree(&p.root, head, dir.path())?;
 
     let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));
     let mut files = crate::inventory::walk(&tree, &overrides, None).entries;

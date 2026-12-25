@@ -4,6 +4,7 @@ pub mod agents;
 pub mod bg;
 mod ccalls;
 pub mod check;
+pub mod checkouts;
 pub mod cli;
 pub mod codanna;
 pub mod code;
