@@ -63,7 +63,7 @@ Certain does not mean that the compiler will reject the merge. A new optional pa
 - A side's own forgotten callers are the job of [`fox check`](usage.md).
 - It compares at most 12 checkouts, and 200 changed code files in each, newest first. It does not read vendored or generated files, or files with secret-like names. A project with more than 20,000 code files is not indexed, so its calls are guesses.
 - The text form shows the first 30 certain conflicts, 10 guessed conflicts and 10 risks. `--json` lists up to 200 rows.
-- The first run in a project without an index parses every code file, once for each checkout whose calls need proof. That can take minutes. `fox index` makes later runs cheaper.
+- Proof needs an index of each checkout whose calls are in question. Building those is the slow part of a run, and nothing is kept for the next one.
 - When Fox leaves something out or lists a guess, a note says so and `coverage.complete` is false.
 
 Radar writes nothing into the repository: no commit, object, ref or index change. It asks Git for the merge with a temporary object directory. If the project is indexed (`fox index`), radar starts from those rows and parses only the files that differ.
