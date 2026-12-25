@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 const TITLE_MAX: usize = 160;
 const LAST_MAX: usize = 1_200;
 const ANCHORS_MAX: usize = 15;
+/// Bumped when a harness's digest reads more than before, so stored sessions are read again.
+/// Sessions stored before digests had a version count as 1.
+const CLAUDE_DIGEST: i64 = 1;
+const CODEX_DIGEST: i64 = 2;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -183,6 +187,29 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
     (d.turns > 0 || !d.last.is_empty()).then_some(d)
 }
 
+fn user_turn(d: &mut Digest, t: &str) {
+    if is_noise_prompt(t) {
+        return;
+    }
+    d.turns += 1;
+    if d.title.is_empty() {
+        d.title = clip_redacted(t, TITLE_MAX);
+    }
+}
+
+fn agent_text(d: &mut Digest, anchors: &mut Anchors, t: &str) {
+    if !t.trim().is_empty() {
+        d.last = t.to_string();
+        anchors.scan(t);
+    }
+}
+
+/// The text blocks of a Codex message item, without injected context blocks.
+fn item_text(item: &Value) -> String {
+    let blocks = item["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str());
+    blocks.filter(|t| !is_noise_prompt(t)).collect::<Vec<_>>().join("\n")
+}
+
 pub fn digest_codex(path: &Path) -> Option<Digest> {
     let mut d = Digest { harness: "codex", ..Default::default() };
     let mut anchors = Anchors { cwd: None, v: vec![] };
@@ -195,7 +222,12 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
         }
         let p = &v["payload"];
         match (v["type"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or("")) {
-            ("session_meta", _) => {
+            // A forked thread's file goes on with its parent's own `session_meta` and history.
+            ("session_meta", _) if d.sid.is_empty() => {
+                let sub = &p["source"]["subagent"];
+                if sub["other"] == "guardian" {
+                    return None;
+                }
                 if let Some(id) = p["id"].as_str() {
                     d.sid = id.to_string();
                 }
@@ -203,26 +235,19 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
                     d.cwd = Some(c.to_string());
                     anchors.cwd = Some(c.to_string());
                 }
-                if let Some(parent) = p["parent_thread_id"].as_str().or_else(|| p["source"]["subagent"]["parent_thread_id"].as_str()) {
+                if let Some(parent) = [p, sub, &sub["thread_spawn"]].into_iter().find_map(|v| v["parent_thread_id"].as_str()) {
                     d.parent = Some(parent.to_string());
                 }
             }
-            ("event_msg", "user_message") => {
-                if let Some(t) = p["message"].as_str()
-                    && !is_noise_prompt(t)
-                {
-                    d.turns += 1;
-                    if d.title.is_empty() {
-                        d.title = clip_redacted(t, TITLE_MAX);
-                    }
-                }
-            }
-            ("event_msg", "agent_message") => {
-                if let Some(t) = p["message"].as_str().filter(|t| !t.trim().is_empty()) {
-                    d.last = t.to_string();
-                    anchors.scan(t);
-                }
-            }
+            // Codex before 0.147 wrote `user_message` and `agent_message`; later ones write each
+            // finished item of the turn.
+            ("event_msg", "user_message") => user_turn(&mut d, p["message"].as_str().unwrap_or("")),
+            ("event_msg", "agent_message") => agent_text(&mut d, &mut anchors, p["message"].as_str().unwrap_or("")),
+            ("event_msg", "item_completed") => match p["item"]["type"].as_str() {
+                Some("UserMessage") => user_turn(&mut d, &item_text(&p["item"])),
+                Some("AgentMessage") => agent_text(&mut d, &mut anchors, &item_text(&p["item"])),
+                _ => {}
+            },
             ("event_msg", "task_complete") => {
                 if let Some(t) = p["last_agent_message"].as_str().filter(|t| !t.trim().is_empty()) {
                     d.last = t.to_string();
@@ -332,6 +357,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     let mut project_of: HashMap<String, i64> = HashMap::new();
     let tx = c.transaction()?;
     let sink = crate::outbox::Sink::open(&tx);
+    let mut removed = false;
     for (harness, path) in files {
         st.files += 1;
         let Ok(md) = std::fs::metadata(&path) else { continue };
@@ -341,17 +367,20 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
             continue;
         }
         let shown = display(&path);
-        let prev: Option<(i64, i64, i64)> = tx
-            .query_row("SELECT id, size, mtime FROM node WHERE key = ?1", [format!("sess:{shown}")], |r| {
-                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(-1), r.get::<_, Option<i64>>(2)?.unwrap_or(-1)))
-            })
+        let version = if harness == "claude" { CLAUDE_DIGEST } else { CODEX_DIGEST };
+        let prev: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT id, size IS ?2 AND mtime IS ?3 AND COALESCE(json_extract(meta, '$.digest'), 1) = ?4 FROM node WHERE key = ?1",
+                params![format!("sess:{shown}"), size, mtime, version],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        if prev.is_some_and(|p| p.1 == size && p.2 == mtime) {
+        if prev.is_some_and(|(_, unchanged)| unchanged) {
             st.skipped += 1;
             continue;
         }
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
-        if let Some((id, _, _)) = prev {
+        if let Some((id, _)) = prev {
             if let Ok(old_pid) = tx.query_row("SELECT project_id FROM node WHERE id = ?1", [id], |r| r.get::<_, i64>(0)) {
                 sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
                 sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
@@ -359,6 +388,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
             tx.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;
             tx.execute("DELETE FROM fts_trigram WHERE rowid = ?1", [id])?;
             tx.execute("DELETE FROM node WHERE id = ?1", [id])?;
+            removed = true;
         }
         let Some(d) = d else { continue };
         let pid = match &d.cwd {
@@ -375,7 +405,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
         });
         let title = if d.title.is_empty() { "(no prompt)".to_string() } else { d.title.clone() };
         let meta = serde_json::json!({"harness": d.harness, "sid": d.sid, "cwd": d.cwd, "started": d.started, "ended": d.ended,
-            "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last});
+            "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last, "digest": version});
         tx.execute(
             "INSERT OR REPLACE INTO node(project_id, kind, key, name, path, line, tier, size, mtime, source, meta, updated_at)
              VALUES (?1,'session',?2,?3,?4,1,2,?5,?6,?7,?8,?9)",
@@ -392,7 +422,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
         sink.put(&tx, pid, crate::outbox::TBL_TRI, id, &[&shown, &title])?;
         st.sessions += 1;
     }
-    if st.sessions > 0 {
+    if st.sessions > 0 || removed {
         db::bump_generation(&tx)?;
     }
     tx.commit()?;

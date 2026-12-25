@@ -183,6 +183,45 @@ fn transcripts_are_ingested_read_only_with_redaction_including_zst() {
     assert!(d.contains("src/search.rs") && d.contains("Added the trigram arm"), "{d}");
 }
 
+const CODEX_ITEMS_JSONL: &str = r##"{"timestamp":"2026-12-02T09:00:00Z","type":"session_meta","payload":{"id":"x-20","cwd":"CWD","source":{"subagent":{"thread_spawn":{"parent_thread_id":"x-1","depth":1}}}}}
+{"timestamp":"2026-12-02T09:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"i1","content":[{"type":"text","text":"<environment_context>linux</environment_context>"},{"type":"text","text":"Make the parser skip blank lines"}]}}}
+{"timestamp":"2026-12-02T09:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"i2","phase":"commentary","content":[{"type":"Text","text":"Reading src/parse.rs:7 first."}]}}}
+{"timestamp":"2026-12-02T09:00:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"i3","command":"ls"}}}
+{"timestamp":"2026-12-02T09:00:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"i4","content":[{"type":"text","text":"Add a test too"}]}}}
+{"timestamp":"2026-12-02T09:00:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"i5","phase":"final_answer","content":[{"type":"Text","text":"Blank lines are skipped now."}]}}}
+{"timestamp":"2026-12-02T09:00:06Z","type":"session_meta","payload":{"id":"x-1","cwd":"CWD","source":"exec"}}
+"##;
+
+const GUARDIAN_JSONL: &str = r#"{"timestamp":"2026-12-02T09:00:00Z","type":"session_meta","payload":{"id":"x-21","cwd":"CWD","source":{"subagent":{"other":"guardian"}}}}
+{"timestamp":"2026-12-02T09:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"i1","content":[{"type":"text","text":"Judge this command"}]}}}
+{"timestamp":"2026-12-02T09:00:02Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"allow"}}
+"#;
+
+/// Codex from 0.147 on records each message as an `item_completed` event. Its approval reviewer
+/// ("guardian") threads are no one's work.
+#[test]
+fn codex_item_events_are_digested_and_guardian_threads_are_left_out() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, mut c, _p) = setup();
+    let cwd = repo.path().to_string_lossy().to_string();
+    let codex = tempfile::tempdir().unwrap();
+    let items = "2026/12/02/rollout-2026-12-02T09-00-00-x-20.jsonl";
+    write(codex.path(), items, &CODEX_ITEMS_JSONL.replace("CWD", &cwd));
+    write(codex.path(), "2026/12/02/rollout-2026-12-02T09-00-00-x-21.jsonl", &GUARDIAN_JSONL.replace("CWD", &cwd));
+    assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 1);
+    let d = sessions::digest_by_key(&c, "codex", "x-20").unwrap();
+    assert!(d.contains("turns:2") && d.contains("prompt: Make the parser skip blank lines\n"), "{d}");
+    assert!(d.contains("last answer: Blank lines are skipped now.") && d.contains("src/parse.rs:7"), "{d}");
+    assert!(d.contains("parent: x-1\n"), "{d}");
+    assert_eq!(sessions::digest_by_key(&c, "codex", "x-21"), None);
+
+    // A session stored by the digest before this one is read again though its file is unchanged.
+    c.execute("UPDATE node SET name = '(no prompt)', meta = json_remove(meta, '$.digest') WHERE kind = 'session'", []).unwrap();
+    assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 1);
+    assert!(sessions::digest_by_key(&c, "codex", "x-20").unwrap().contains("Make the parser skip blank lines"));
+    assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 0);
+}
+
 fn walk(dir: &Path) -> Vec<(String, u64)> {
     let mut v = vec![];
     for e in fs::read_dir(dir).unwrap().flatten() {
