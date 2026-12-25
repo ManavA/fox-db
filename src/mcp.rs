@@ -727,6 +727,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                     writer: a.get("writer").and_then(Value::as_bool).unwrap_or(false),
                     label: arg_s(a, "label"),
                     model: arg_s(a, "model"),
+                    effort: None,
                     packet: arg_s(a, "packet"),
                     parent: me.as_deref(),
                     reviewer: a.get("reviewer").and_then(Value::as_bool).unwrap_or(false),

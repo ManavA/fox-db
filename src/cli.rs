@@ -34,7 +34,7 @@ pub const USAGE: &str = "usage:
   fox ingest sessions [--since-days N] [--claude DIR] [--codex DIR]   (read-only transcript digests)
   fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact|post-tool-use|user-prompt-submit [--harness claude|codex]   (hook JSON on stdin)
 multi-agent:
-  fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--packet h:ID]
+  fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E] [--packet h:ID]
   fox wait <agent|h:ID>... [--any|--all] [--timeout SECS]       exit 3 still running at the timeout, 4 stale/failed
   fox agents [--tree] [--all]      fox status --agents      fox lease list|take|release [--repo DIR] [--agent A] [--pid N]
   fox agent register [--id ID] [--harness H] [--role R] [--parent P] [--model M] [--pid N] [--transcript PATH] [--session S]
@@ -118,8 +118,8 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
-            | "--repo" | "--label" | "--model" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role" | "--pid"
-            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" => {
+            | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
+            | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
@@ -416,6 +416,7 @@ pub fn dispatch(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         writer: a.flags.contains("writer"),
         label: opt(a, "label"),
         model: opt(a, "model"),
+        effort: opt(a, "effort"),
         packet: opt(a, "packet"),
         parent: parent.as_deref(),
         reviewer: a.flags.contains("reviewer"),

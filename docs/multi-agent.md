@@ -15,7 +15,7 @@ and post attribution all use this id, unless a call names itself with `agent=` (
 [Swarm protocol](#swarm-protocol)). Set `FOXDB_AGENT` for an id that survives restarts.
 
 ```
-fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M]
+fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E]
 fox wait <agent|h:ID>... [--any|--all] [--timeout SECS]     # exit 3 still running, 4 stale/failed/no report
 fox agents [--tree]        fox status --agents        fox lease list|take|release
 fox handoff create [--goal G] [--next N] [--question Q] [--transcript PATH]   # -> packet h:ID
@@ -151,8 +151,23 @@ Flags used, checked against `codex exec --help` (codex-cli 0.169.0) and `claude 
 
 | Harness | Command |
 |---|---|
-| Codex | `codex exec --json -o <agents/ID/last.txt> --output-schema <agents/ID/report.schema.json> -C <repo> -s read-only\|workspace-write [--skip-git-repo-check outside git] -c mcp_servers.foxdb.command="<fox>" -c 'mcp_servers.foxdb.args=["mcp"]' -c 'mcp_servers.foxdb.env_vars=["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION"]' [-m M] -` |
-| Claude | `claude -p --output-format json --json-schema <schema> --session-id <uuid> --mcp-config '<json>' --allowedTools 'mcp__foxdb__*' --exclude-dynamic-system-prompt-sections [--permission-mode acceptEdits for writers] [--model M]` |
+| Codex | `codex exec --json -o <agents/ID/last.txt> --output-schema <agents/ID/report.schema.json> -C <repo> -s read-only\|workspace-write [--skip-git-repo-check outside git] -c mcp_servers.foxdb.command="<fox>" -c 'mcp_servers.foxdb.args=["mcp"]' -c 'mcp_servers.foxdb.env_vars=["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION"]' [-m M] [the 0.180 flags below] -` |
+| Claude | `claude -p --output-format json --json-schema <schema> --session-id <uuid> --mcp-config '<json>' --allowedTools 'mcp__foxdb__*' --exclude-dynamic-system-prompt-sections [--permission-mode acceptEdits for writers] [--model M] [--effort E]` |
+
+`--effort E` sets the worker's reasoning effort, in the harness's own words (`low`, `high`, ...).
+Codex got `codex exec` flags for this and for three role defaults in 0.180, so dispatch asks
+`codex --version` first when a worker needs one of them:
+
+| Worker | Codex 0.180 and later | Older Codex |
+|---|---|---|
+| any, with `--effort E` | `--effort E` | `-c model_reasoning_effort="E"` |
+| writer | `--approvals-reviewer user` | nothing |
+| reviewer | `--no-read-memories --no-subagents` | nothing |
+
+Since 0.180 an eligible `workspace-write` run sends what the sandbox refuses to a second model for
+approval. `user` keeps the earlier behaviour: `codex exec` has no one to ask, so it refuses. It
+also overrides an `approvals_reviewer` in your `config.toml`. The reviewer flags keep a fresh
+reviewer fresh: no saved memories, no helpers of its own.
 
 The Codex thread id comes from the `thread.started` event, so `codex exec resume <id>` works
 later; the Claude session id is assigned before launch, so `claude -p --resume <uuid>` does.

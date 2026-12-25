@@ -14,8 +14,10 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const FOX: &str = env!("CARGO_BIN_EXE_fox");
 
 /// Default stub report: a valid fixed-format report. `STUB_REPORT` replaces it (raw text),
-/// `STUB_WRITE` makes the worker create that file, `STUB_RAN` logs a command execution event.
+/// `STUB_WRITE` makes the worker create that file, `STUB_RAN` logs a command execution event and
+/// `STUB_VERSION` is what `codex --version` prints.
 const STUB_CODEX: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo "codex-cli ${STUB_VERSION:-0.180.0}"; exit 0; }
 out=""; schema=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; [ "$prev" = "--output-schema" ] && schema="$a"; prev="$a"; done
 printf '%s\n' "$@" > "$STUB_LOG/codex-args-$FOXDB_AGENT"
@@ -234,6 +236,42 @@ fn writer_lease_refuses_a_second_writer_and_frees_on_exit() {
     assert!(code != 0 && err.contains("held by ctl"), "{err}");
     ok(&e, &["lease", "release"], &[]);
     assert!(!ok(&e, &["lease", "list"], &[]).contains("ctl"));
+}
+
+/// Codex got flags for effort, approvals, memories and subagents in 0.180. An older one is asked
+/// for nothing it does not know.
+#[test]
+fn effort_and_role_flags_follow_the_codex_version() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    let args = |harness: &str, flags: &[&str], version: &str| -> Vec<String> {
+        let mut v = vec!["dispatch", "--harness", harness, "--task", "Look"];
+        v.extend(flags);
+        let id = first_word(&ok(&e, &v, &[("STUB_VERSION", version), ("STUB_WRITE", "src/w.rs")]));
+        fox(&e, &["wait", &id, "--timeout", "30"], e.repo.path(), &[]);
+        log(&e, &format!("{harness}-args-{id}")).lines().map(String::from).collect()
+    };
+    let has = |a: &[String], want: &[&str]| a.windows(want.len()).any(|w| w == want);
+    let new_flags = ["--effort", "--approvals-reviewer", "--no-read-memories", "--no-subagents"];
+
+    let w = args("codex", &["--writer", "--effort", "high"], "0.180.0");
+    assert!(has(&w, &["--effort", "high"]) && has(&w, &["--approvals-reviewer", "user"]), "{w:?}");
+    assert!(!has(&w, &["--no-subagents"]) && w.last().unwrap() == "-", "{w:?}");
+    let r = args("codex", &["--reviewer"], "0.181.2");
+    assert!(has(&r, &["--no-read-memories"]) && has(&r, &["--no-subagents"]) && !has(&r, &["--approvals-reviewer"]), "{r:?}");
+    for old in ["0.172.0", "0.180.0-alpha.2"] {
+        for flags in [["--writer", "--effort", "high"], ["--reviewer", "--effort", "high"]] {
+            let a = args("codex", &flags, old);
+            assert!(!a.iter().any(|x| new_flags.contains(&x.as_str())), "{old}: {a:?}");
+            assert!(has(&a, &["-c", "model_reasoning_effort=\"high\""]), "{old}: {a:?}");
+        }
+    }
+    let plain = args("codex", &[], "0.180.0");
+    assert!(!plain.iter().any(|x| new_flags.contains(&x.as_str()) || x.starts_with("model_reasoning_effort")), "{plain:?}");
+    let c = args("claude", &["--effort", "low"], "");
+    assert!(has(&c, &["--effort", "low"]), "{c:?}");
+    let (code, _, err) = fox(&e, &["dispatch", "--harness", "claude", "--task", "x", "--effort", "--writer"], e.repo.path(), &[]);
+    assert!(code != 0 && err.contains("--effort"), "{err}");
 }
 
 #[test]

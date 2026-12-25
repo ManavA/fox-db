@@ -114,6 +114,8 @@ pub struct Dispatch<'a> {
     pub writer: bool,
     pub label: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// Reasoning effort, in the harness's own words (`low`, `high`, ...).
+    pub effort: Option<&'a str>,
     /// The parent's packet; default: the parent's board snapshot.
     pub packet: Option<&'a str>,
     /// The dispatching agent (`FOXDB_AGENT`), if any.
@@ -173,6 +175,11 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     }
     if d.task.trim().is_empty() {
         bail!("--task is empty");
+    }
+    if let Some(e) = d.effort
+        && !e.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        bail!("--effort takes one level, such as low or high");
     }
     let repo = std::fs::canonicalize(d.repo).with_context(|| format!("repo {}", d.repo.display()))?;
     let w = db::open_rw()?;
@@ -251,6 +258,9 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("prompt.txt"), &prompt)?;
     std::fs::write(dir.join("report.schema.json"), report::SCHEMA)?;
+    if let Some(e) = d.effort {
+        std::fs::write(dir.join("effort"), e)?;
+    }
     let log = std::fs::File::create(dir.join("supervise.log"))?;
     let mut cmd = Command::new(fox_exe());
     cmd.args(["_supervise", &id]).current_dir(&repo).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -285,10 +295,22 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     Ok(Started { id, line, child })
 }
 
+/// Does this Codex have the 0.180 `codex exec` flags (`--effort`, `--approvals-reviewer`,
+/// `--no-read-memories`, `--no-subagents`)? An older one ends with a usage error on them.
+fn codex_has_exec_flags(bin: &str) -> bool {
+    let Ok(o) = Command::new(bin).arg("--version").stdin(Stdio::null()).output() else { return false };
+    let out = String::from_utf8_lossy(&o.stdout);
+    let version = out.split_whitespace().last().unwrap_or_default();
+    let (release, pre) = version.split_once('-').map_or((version, false), |(r, _)| (r, true));
+    let n: Vec<u32> = release.split('.').map_while(|p| p.parse().ok()).collect();
+    n.as_slice() > &[0, 180, 0] || (n == [0, 180, 0] && !pre)
+}
+
 /// The child command for a dispatched worker.
 fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
     let fox = fox_exe();
     let repo = a.cwd.clone().unwrap_or_else(|| ".".into());
+    let effort = std::fs::read_to_string(dir.join("effort")).ok();
     if a.harness == "codex" {
         let mut v: Vec<String> = vec!["exec".into(), "--json".into(), "-o".into(), dir.join("last.txt").to_string_lossy().into_owned()];
         v.extend(["--output-schema".into(), dir.join("report.schema.json").to_string_lossy().into_owned()]);
@@ -301,8 +323,25 @@ fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
         if let Some(m) = &a.model {
             v.extend(["-m".into(), m.clone()]);
         }
+        let bin = harness_bin("codex");
+        let reviewer = a.role.as_deref() == Some("reviewer");
+        if (a.writer || reviewer || effort.is_some()) && codex_has_exec_flags(&bin) {
+            if let Some(e) = &effort {
+                v.extend(["--effort".into(), e.clone()]);
+            }
+            if a.writer {
+                // Since 0.180 a workspace-write run asks a second model to approve what the
+                // sandbox refuses. `user` keeps refusing it: no one is there to ask.
+                v.extend(["--approvals-reviewer".into(), "user".into()]);
+            }
+            if reviewer {
+                v.extend(["--no-read-memories".into(), "--no-subagents".into()]);
+            }
+        } else if let Some(e) = &effort {
+            v.extend(["-c".into(), format!("model_reasoning_effort={}", toml_str(e))]);
+        }
         v.push("-".into());
-        (harness_bin("codex"), v)
+        (bin, v)
     } else {
         let mut env: Vec<(&str, &str)> = vec![("FOXDB_AGENT", &a.id), ("FOXDB_SESSION", &a.id)];
         if let Some(p) = &a.parent {
@@ -323,6 +362,9 @@ fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
         }
         if let Some(m) = &a.model {
             v.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(e) = effort {
+            v.extend(["--effort".into(), e]);
         }
         (harness_bin("claude"), v)
     }

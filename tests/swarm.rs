@@ -11,6 +11,7 @@ const FOX: &str = env!("CARGO_BIN_EXE_fox");
 /// `STUB_SLEEP` (`STUB_SLEEP_CLAUDE` instead, when set and run as `claude`), fails (no report) when its prompt contains `STUB_FAIL`, and reports
 /// `blocked` when its prompt contains `STUB_REJECT`.
 const STUB: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo "codex-cli 0.180.0"; exit 0; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 prompt=$(cat)

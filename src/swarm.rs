@@ -347,6 +347,7 @@ impl Run<'_> {
             writer: t.writer,
             label: Some(&lbl),
             model: t.model.as_deref(),
+            effort: None,
             packet: None,
             parent: Some(&self.parent),
             reviewer: t.reviewer,
