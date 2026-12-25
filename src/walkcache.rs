@@ -401,9 +401,8 @@ fn fast(root: &Path, ov: &Arc<Overrides>, r: &Record, outside_now: &[(PathBuf, O
         .par_iter()
         .map(|(d, f)| {
             let rel = if d.is_empty() { f.to_string() } else { format!("{d}/{f}") };
-            let abs = root.join(&rel);
-            let md = std::fs::symlink_metadata(&abs).ok().filter(|m| m.is_file())?;
-            Some(Entry { rel, abs, size: md.len(), mtime: mtime_ms(&md) })
+            let md = std::fs::symlink_metadata(root.join(&rel)).ok().filter(|m| m.is_file())?;
+            Some(Entry { rel, size: md.len(), mtime: mtime_ms(&md) })
         })
         .collect();
     if stats.iter().any(Option::is_none) {

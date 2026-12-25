@@ -83,6 +83,7 @@ const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"
 fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
     let mut out = vec![];
     let mem = crate::inventory::claude_projects_root().join(claude_dir_name(&p.root)).join("memory");
+    let mem = mem.canonicalize().unwrap_or(mem);
     if let Ok(rd) = std::fs::read_dir(&mem) {
         let mut files: Vec<PathBuf> = rd
             .flatten()
@@ -96,7 +97,7 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
         files.sort();
         for f in files {
             let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            if let Some(text) = crate::guard::read_text(&f, &name, 1 << 20, false) {
+            if let Some(text) = crate::guard::read_text(&mem, &name, 1 << 20, false) {
                 out.push(Source { label: format!("memory/{name}"), text, own: None, base: None });
             }
         }
@@ -117,7 +118,7 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
     }
     for rel in rels {
         let abs = p.root.join(&rel);
-        if let Some(text) = crate::guard::read_text(&abs, &rel, 1 << 20, false) {
+        if let Some(text) = crate::guard::read_text(&p.root, &rel, 1 << 20, false) {
             let base = abs.parent().map(Path::to_path_buf);
             out.push(Source { label: rel.clone(), text, own: Some(rel), base });
         }
@@ -136,7 +137,7 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
 /// The project's own command names: Cargo `[package]` and `[[bin]]` names, `package.json` name.
 fn own_bins(root: &Path) -> HashSet<String> {
     let mut v = HashSet::new();
-    if let Ok(t) = std::fs::read_to_string(root.join("Cargo.toml")) {
+    if let Some(t) = crate::guard::read_text(root, "Cargo.toml", 1 << 20, false) {
         let mut sec = String::new();
         for l in t.lines().map(str::trim) {
             if l.starts_with('[') {
@@ -148,7 +149,7 @@ fn own_bins(root: &Path) -> HashSet<String> {
             }
         }
     }
-    if let Ok(t) = std::fs::read_to_string(root.join("package.json"))
+    if let Some(t) = crate::guard::read_text(root, "package.json", 1 << 20, false)
         && let Ok(j) = serde_json::from_str::<serde_json::Value>(&t)
     {
         if let Some(n) = j["name"].as_str() {
@@ -589,7 +590,7 @@ fn scan(pr: &Code, needles: &Needles, skip: &HashSet<String>) -> (Found, bool) {
             return (found, true);
         }
         total += md.len() as usize;
-        let Some(text) = crate::guard::read_text(&abs, f, SCAN_FILE_MAX as usize, false) else { continue };
+        let Some(text) = crate::guard::read_text(&pr.p.root, f, SCAN_FILE_MAX as usize, false) else { continue };
         scan_text(&text, needles, &mut found);
     }
     (found, false)

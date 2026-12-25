@@ -17,12 +17,33 @@ pub(crate) fn has_files(db: &Connection, pid: i64) -> rusqlite::Result<bool> {
     db.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp') LIMIT 1")?.exists([pid])
 }
 
+/// The largest `compile_commands.json` read. A bigger one, or one that is not a regular file
+/// (a committed link to `/dev/zero` or a FIFO), gives no proofs.
+const MAX_DATABASE: u64 = 64 << 20;
+
+/// The project's `compile_commands.json`. It may be a link (CMake users link the one in their
+/// build directory), so it is followed, but only to a regular file, opened without blocking and
+/// read up to [`MAX_DATABASE`].
 fn compile_database(root: &Path) -> io::Result<Option<Vec<u8>>> {
-    match std::fs::read(root.join("compile_commands.json")) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = match open.open(root.join("compile_commands.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("compile_commands.json is not a regular file"));
     }
+    let mut bytes = Vec::new();
+    file.take(MAX_DATABASE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DATABASE {
+        return Err(io::Error::other("compile_commands.json is too large"));
+    }
+    Ok(Some(bytes))
 }
 
 fn compile_fingerprint(database: Option<&[u8]>) -> String {

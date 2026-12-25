@@ -10,9 +10,65 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+/// `git -C root` with the repo-configured programs git would start on its own turned off:
+/// fox runs git in repos it did not create, without the user asking. Callers that print a patch
+/// add `--no-ext-diff --no-textconv`. Filter drivers the repo's own config defines are emptied
+/// (git 2.31 or newer reads the override); ones from the user's global config, such as Git LFS,
+/// still run.
+pub(crate) fn command(root: &Path) -> Command {
+    let mut c = bare(root);
+    let keys: Vec<String> = repo_filters(root)
+        .iter()
+        .flat_map(|name| ["clean", "smudge", "process", "required"].map(|k| format!("filter.{name}.{k}")))
+        .collect();
+    if !keys.is_empty() {
+        c.env("GIT_CONFIG_COUNT", keys.len().to_string());
+        for (i, k) in keys.iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), k);
+            c.env(format!("GIT_CONFIG_VALUE_{i}"), if k.ends_with(".required") { "false" } else { "" });
+        }
+    }
+    c
+}
+
+fn bare(root: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .arg("-C")
+        .arg(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    c
+}
+
+/// The filter drivers named in the repo's own config (`.git/config`, its worktree config and what
+/// they include). Reading config runs nothing.
+fn repo_filters(root: &Path) -> Vec<String> {
+    let Ok(o) =
+        bare(root).args(["config", "--show-scope", "-z", "--name-only", "--get-regexp", r"^filter\."]).stderr(Stdio::null()).output()
+    else {
+        return vec![];
+    };
+    let mut names: Vec<String> = vec![];
+    let mut it = o.stdout.split(|&b| b == 0);
+    while let (Some(scope), Some(key)) = (it.next(), it.next()) {
+        if !matches!(scope, b"local" | b"worktree") {
+            continue;
+        }
+        let key = String::from_utf8_lossy(key);
+        if let Some((name, _)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut c = command(repo);
+    c.args(args).stderr(Stdio::null());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -69,6 +125,6 @@ pub fn changed(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
     if base == head {
         return Some(vec![]);
     }
-    let out = git(repo, None, &["diff", "--name-only", "--no-renames", base, head])?;
+    let out = git(repo, None, &["diff", "--name-only", "--no-renames", "--no-ext-diff", base, head])?;
     Some(out.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }

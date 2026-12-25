@@ -157,7 +157,7 @@ fn rust_file_candidates(c: &Connection, project: &Project, name: &str, question:
 }
 
 fn cargo_crate_name(project: &Project, path: &str) -> Option<String> {
-    let text = crate::guard::read_text(&project.root.join(path), path, 1 << 20, false)?;
+    let text = crate::guard::read_text(&project.root, path, 1 << 20, false)?;
     let manifest = toml::from_str::<toml::Value>(&text).ok()?;
     let target = |section: &str| manifest.get(section)?.get("name")?.as_str();
     Some(target("lib").or_else(|| target("package"))?.replace('-', "_"))
@@ -646,7 +646,7 @@ fn answer(c: &Connection, p: &Project, question: &str, budget: usize, graph_only
         let src = if graph_only {
             None
         } else {
-            crate::guard::read_text(&p.root.join(&t.path), &t.path, 16 << 20, false)
+            crate::guard::read_text(&p.root, &t.path, 16 << 20, false)
                 .and_then(|s| s.lines().nth((t.line as usize).saturating_sub(1)).map(|l| clip(l.trim(), 160)))
         };
         lines.push(note(format!("== {name}")));

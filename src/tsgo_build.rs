@@ -223,7 +223,12 @@ fn configured_toolchain(project: &Path, path: &str) -> Option<(u32, u32)> {
         if !metadata.is_file() || metadata.len() > cap {
             return None;
         }
-        let text = crate::guard::read_text(&manifest, relative.to_str()?, cap as usize, false)?;
+        // A go.work above the project is read from its own directory, by its fixed name.
+        let (base, rel) = match manifest.strip_prefix(project) {
+            Ok(_) => (project, relative.to_str()?),
+            Err(_) => (manifest.parent()?, "go.work"),
+        };
+        let text = crate::guard::read_text(base, rel, cap as usize, false)?;
         return toolchain_directive(&text);
     }
     None

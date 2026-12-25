@@ -309,6 +309,12 @@ user service; fox-db never starts it for you.
   are deterministic, so siblings share a cached prefix. See
   [usage.md](usage.md#claude-code-setup) for the hook rules.
 
+## Security
+
+Repository content, session text and other local users are untrusted. Reads are confined to the
+indexed roots without following symlinks out of them, quoted text is cleaned and labelled in output, parsing
+is bounded, and the daemon socket is private to the user. See [security.md](security.md).
+
 ## Decisions
 
 - [ADR 0001: backend](adr/0001-backend.md)

@@ -146,13 +146,14 @@ fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git_output(Command::new("git").arg("-C").arg(root).args(args))?)?)
+    Ok(String::from_utf8(git_output(crate::gitsnap::command(root).args(args))?)?)
 }
 
 /// The changed files, and how many changed source paths were left out for not being UTF-8.
 fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
     let mut unreadable = 0;
-    let names = git_output(Command::new("git").arg("-C").arg(root).args(["diff", "--name-status", "-z", "--no-renames", head, "--"]))?;
+    let names =
+        git_output(crate::gitsnap::command(root).args(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--"]))?;
     let mut files = BTreeMap::new();
     let mut entries = names.split(|b| *b == 0).filter(|s| !s.is_empty());
     while let Some(status) = entries.next() {
@@ -165,7 +166,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
             continue;
         }
         // Git selects the literal path, so patch headers need no filename decoding.
-        let patch = git_output(Command::new("git").arg("-C").arg(root).args([
+        let patch = git_output(crate::gitsnap::command(root).args([
             "--literal-pathspecs",
             "diff",
             "-U0",
@@ -193,7 +194,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
         }
         files.insert(path.to_string(), FileDiff { tracked: status != b"A", hunks });
     }
-    let untracked = git_output(Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    let untracked = git_output(crate::gitsnap::command(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
     for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         match std::str::from_utf8(path) {
             Ok(path) => {
@@ -414,9 +415,9 @@ fn historical_sites(
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     std::fs::create_dir(&tree)?;
-    let mut git = Command::new("git");
-    git.arg("-C").arg(&p.root).args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
-    git_output(Command::new("git").arg("-C").arg(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
+    let mut git = crate::gitsnap::command(&p.root);
+    git.args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
+    git_output(crate::gitsnap::command(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
     git_output(git.args(["checkout-index", "--all", "--prefix", &format!("{}/", tree.display())]))?;
 
     let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));

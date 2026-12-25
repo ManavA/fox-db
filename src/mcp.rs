@@ -398,11 +398,13 @@ fn target_project(ro: Option<Connection>, target: &str) -> Result<(Connection, p
 }
 
 fn file_lines(root: &std::path::Path, rel: &str, from: usize, to: usize, a: &Value, header: String) -> Result<String> {
-    let Some(text) = crate::guard::read_text(&root.join(rel), rel, 16 << 20, false) else { bail!("cannot read {rel} (denied or binary)") };
+    let Some(text) = crate::guard::read_text(root, rel, 16 << 20, false) else {
+        bail!("cannot read {} (denied or binary)", query::one_line(rel))
+    };
     let all: Vec<&str> = text.lines().collect();
     let from = from.max(1);
     let to = to.min(all.len()).max(from);
-    let mut lines = vec![format!("{header} {rel}:{from}-{to} of {}", all.len())];
+    let mut lines = vec![query::one_line(&format!("{header} {rel}:{from}-{to} of {}", all.len())).into_owned()];
     for (i, l) in all.iter().enumerate().take(to).skip(from - 1) {
         lines.push(format!("{}\t{}", i + 1, query::clip(l, 240)));
     }
@@ -526,25 +528,26 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                         if rel.starts_with("~note") {
                             Ok(format!("{}\n", n.name))
                         } else {
-                            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join(".claude/projects");
+                            let home = crate::inventory::claude_projects_root();
+                            let home = home.canonicalize().unwrap_or(home);
                             file_lines(&home, &rel, f, e, a, "memory".into())
                         }
                     }
-                    k => Ok(format!("{t}: {k} {} {}:{}\n", n.name, rel, n.line)),
+                    k => Ok(format!("{}\n", query::one_line(&format!("{t}: {k} {} {}:{}", n.name, rel, n.line)))),
                 };
             }
             let (c, p) = match current {
                 Some(p) => (c, p),
                 None => target_project(Some(c), t)?,
             };
-            if p.root.join(t).is_file()
+            if crate::guard::is_source_file(&p.root, t)
                 && !mode.eq("outline")
                 && let Some((f, e)) = range
             {
                 return file_lines(&p.root, t, f, e, a, "file".into());
             }
             // No mode: a path's declarations, a symbol's body.
-            let is_path = t.contains('/') && crate::lang::for_path(t).is_some() || p.root.join(t).is_file();
+            let is_path = t.contains('/') && crate::lang::for_path(t).is_some() || crate::guard::is_source_file(&p.root, t);
             let rel = match mode {
                 "" if is_path => "outline",
                 "" => "src",
@@ -842,6 +845,7 @@ pub fn handle(msg: &Value) -> Option<Value> {
                 Ok(Err(e)) => (format!("fox: {e:#}"), true),
                 Err(_) => ("fox: internal error".to_string(), true),
             };
+            let text = query::strip_controls(&text);
             // Text only, never `structuredContent` (see `tools`).
             reply(json!({"content": [{"type": "text", "text": text}], "isError": is_err}))
         }

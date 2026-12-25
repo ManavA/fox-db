@@ -60,11 +60,11 @@ pub fn tiered(rows: &[Row], offset: usize, budget_tokens: usize, max_rows: usize
     let mut out = String::new();
     let mut shown = 0;
     for r in window.iter().take(top) {
-        let l = pick(r);
+        let l = crate::query::strip_controls(pick(r));
         if shown > 0 && out.len() + l.len() + 1 > room {
             break;
         }
-        out.push_str(l);
+        out.push_str(&l);
         out.push('\n');
         shown += 1;
     }

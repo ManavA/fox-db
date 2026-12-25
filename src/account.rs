@@ -504,7 +504,7 @@ fn doc_lines(c: &Connection, p: &Project, name: &str) -> Result<(usize, bool, Ve
             capped = true;
             break;
         }
-        let Some(text) = crate::guard::read_text(&p.root.join(&f), &f, 4 << 20, false) else { continue };
+        let Some(text) = crate::guard::read_text(&p.root, &f, 4 << 20, false) else { continue };
         n += text.lines().filter(|l| word_at(l, name).is_some()).count();
         read.push(f);
     }

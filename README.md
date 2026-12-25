@@ -311,6 +311,7 @@ workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
 - [docs/architecture.md](docs/architecture.md): storage, search pipeline, daemon, caching, and why not Postgres, a graph database or Qdrant yet
 - [docs/search-quality.md](docs/search-quality.md): the search backend seam and the retrieval eval
 - [docs/benchmarks.md](docs/benchmarks.md): measured numbers and open targets
+- [docs/security.md](docs/security.md): threat model, what fox protects and what it does not
 - [fox-db and GitNexus retrieval comparison](docs/compare-gitnexus.md)
 - [docs/roadmap.md](docs/roadmap.md) and [docs/adr/](docs/adr/): where it is going and why
 - [CHANGELOG.md](CHANGELOG.md)
