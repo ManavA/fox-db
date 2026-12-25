@@ -213,7 +213,7 @@ Each is a command hook that prints nothing and exits 0 on any error or after 1.5
 | `SubagentStart` | A ~1,500-character brief for the helper and a pointer to the parent's board snapshot; skipped for agents matching `skip_agents` | The snapshot is frozen per parent session, so sibling subagents get byte-identical text |
 | `PreToolUse` on `StructuredOutput`, `PostToolUse` on `SubagentHandback` | Claude Code only: saves a report the helper delivers through one of those tools; prints nothing | Injects nothing |
 | `SubagentStop` | Saves the helper's final message as a report on the board; prints nothing | Injects nothing |
-| `PreCompact` | Saves a handoff packet before compaction; for Claude Code, prints four lines asking the compaction summary to keep the working set's `path:line` anchors, the symbols being edited, ruled-out leads and the packet handle | Injects no context: Claude Code hands the lines to the summariser as instructions; the following session start adds one line |
+| `PreCompact` | Saves a handoff packet before compaction; for Claude Code, prints a few lines asking the compaction summary to keep each file's exact path with what was done or decided there, the symbols being edited, ruled-out leads and the packet handle | Injects no context: Claude Code hands the lines to the summariser as instructions; the following session start adds one line |
 
 By default fox-db never injects from `PreToolUse`, `PostToolUse` or `UserPromptSubmit`, which
 would rewrite the cached history or grow every turn; a test enforces this. The opt-in tool hooks

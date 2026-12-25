@@ -144,7 +144,8 @@ fn owner_of(input: &Value) -> Option<String> {
 pub fn compact_instructions(handle: &str) -> String {
     format!(
         "foxdb: keep these in the summary:\n\
-         - the path:line anchors of files being read or edited, and the symbols being changed\n\
+         - every file read or edited: its path exactly as written, with path:line where it matters, and what was done or decided there\n\
+         - the symbols being changed\n\
          - leads already ruled out, and why\n\
          - handoff packet {handle} (fox_read target={handle} restores the working set)\n"
     )

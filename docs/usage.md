@@ -425,10 +425,10 @@ JSON form and have a 1.5 s deadline. Stop and report hooks have a 25 s deadline.
   kept, not replaced by the closing text. Claude Code's own helpers (prompt suggestions, `/btw`),
   which stop with an empty agent type, are skipped. Only the optional stop gate can print a decision.
 - `pre-compact`: saves a handoff packet from the transcript and clears the CLI's "already sent"
-  set for `FOXDB_SESSION`. With `--harness claude` it prints four plain lines, which Claude Code
-  passes to the compaction summariser as instructions (not as context): keep the `path:line`
-  anchors of files being read or edited, the symbols being changed, leads already ruled out, and
-  the packet handle `h:…`. The text depends only on the handle. With `--harness codex` it prints
+  set for `FOXDB_SESSION`. With `--harness claude` it prints a few plain lines, which Claude Code
+  passes to the compaction summariser as instructions (not as context): keep each file read or
+  edited by its exact path with what was done or decided there, the symbols being changed, leads
+  already ruled out, and the packet handle `h:…`. The text depends only on the handle. With `--harness codex` it prints
   nothing. The `session-start` that follows a compaction (`source: compact`) adds one
   `pre-compact packet h:…` line.
 - A brief cut at its budget or cap ends with `+N lines (brief cut short; fox_memory op=brief budget=2000)`; that call returns up to 2,000 tokens, so it gives back the cut lines. The hook budgets (400 tokens at SessionStart, 250 at SubagentStart) are in `context-budget.json`.

@@ -213,7 +213,7 @@ fn pre_compact_asks_the_summary_to_keep_the_working_set() {
     let id: i64 = c.query_row("SELECT MAX(id) FROM handoff WHERE kind = 'packet' AND scope = 'compact'", [], |r| r.get(0)).unwrap();
     let h = foxdb::handoff::handle(id);
     assert_eq!(out, hook::compact_instructions(&h), "{out}");
-    for want in ["path:line", "symbols", "ruled out", &format!("fox_read target={h}")] {
+    for want in ["path exactly as written", "what was done or decided", "path:line", "symbols", "ruled out", &format!("fox_read target={h}")] {
         assert!(out.contains(want), "missing {want:?}:\n{out}");
     }
     assert!(out.lines().count() <= 6 && out.len() < 500, "{out}");
