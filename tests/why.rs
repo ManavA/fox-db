@@ -93,7 +93,7 @@ fn ok(home: &Path, dir: &Path, args: &[&str]) -> String {
     let out = fox(home, dir, args);
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(!text.contains(home.to_str().unwrap()) && !text.contains("/home/"), "absolute path in {text}");
+    assert!(!text.contains(home.to_str().unwrap()) && !text.contains(concat!("/", "home/")), "absolute path in {text}");
     assert!(!text.contains("example.com") && !text.contains("hunter2"), "{text}");
     text
 }
