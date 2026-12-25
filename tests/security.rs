@@ -539,6 +539,12 @@ fn long_js_chains_keep_their_symbols() {
 
 #[test]
 fn upgrade_reparses_javascript_indexed_before_the_depth_cap() {
+    for version in [43, 44] {
+        reparses_javascript_from(version);
+    }
+}
+
+fn reparses_javascript_from(version: i64) {
     let deep = format!("export function target_fn() {{}}\nvar x = {};\n", nested("[", "]", 30_000));
     let a = Repo::new();
     std::fs::write(a.root.join("src/deep.js"), "export function target_fn() {}\n").unwrap();
@@ -549,7 +555,7 @@ fn upgrade_reparses_javascript_indexed_before_the_depth_cap() {
         // An older fox indexed the deep file in full: its stored hash is the deep content's.
         let c = rusqlite::Connection::open(a.home.join("store/fox.db")).unwrap();
         c.execute("UPDATE ts_file SET hash = ?1 WHERE path = 'src/deep.js'", [foxdb::tsindex::content_hash(deep.as_bytes())]).unwrap();
-        c.execute_batch("PRAGMA user_version = 43;").unwrap();
+        c.pragma_update(None, "user_version", version).unwrap();
     }
     a.index();
     let (_, out) = a.call("fox_find", json!({"q": "target_fn", "kind": "symbol"}));

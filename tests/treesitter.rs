@@ -5129,3 +5129,28 @@ fn go_generic_receivers_keep_their_type() {
     ]);
     assert_eq!(callers_of(&p, "store/box.go", "Put"), ["svc/x.go:6", "svc/x.go:7", "svc/x.go:9"]);
 }
+
+/// Schema 44 stores hold no receiver types: the upgrade parses their unchanged Go files again.
+#[test]
+fn a_schema_44_store_gets_go_receiver_types() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = go_methods_project();
+    let mut c = db::open_rw().unwrap();
+    let rows = |c: &rusqlite::Connection| -> Vec<(String, i64, String, Option<String>, i64)> {
+        c.prepare("SELECT path, line, name, rtype, amb FROM ts_ref WHERE kind = 'call' ORDER BY 1, 2, 3")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let full = rows(&c);
+    assert!(full.iter().any(|r| r.3.as_deref() == Some("gt:store.Store")), "{full:?}");
+    c.execute_batch("UPDATE ts_ref SET rtype = NULL, amb = 0; PRAGMA user_version = 44;").unwrap();
+    drop(c);
+    c = db::open_rw().unwrap();
+    let certain: i64 = c.query_row("SELECT COUNT(*) FROM ts_ref WHERE kind = 'call' AND dst != 0 AND amb <= 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(certain, 0, "old rows must not stay certain until the files are parsed");
+    tsindex::index_project(&mut c, &p).unwrap();
+    assert_eq!(rows(&c), full);
+}

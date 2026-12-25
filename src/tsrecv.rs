@@ -738,14 +738,16 @@ pub(super) fn rescope(tx: &Connection, pid: i64, paths: &HashSet<String>, names:
     Ok(out)
 }
 
+/// An import: its path, the name the file uses for it, and whether that name is an alias. Without
+/// one it is the path's last segment, which the package need not be called.
+type GoImport = (String, String, bool);
+
 /// Go module files read for call proofs, by directory: the nearest `go.mod` directory
 /// and its module path; and each file's imports and each target's path, as read once.
 #[derive(Default)]
 pub(crate) struct GoMods {
     near: HashMap<(std::path::PathBuf, String), Option<(String, String)>>,
-    /// By importing file: import path, the name the file uses for it, and whether that name is an
-    /// alias. Without one it is the path's last segment, which the package need not be called.
-    imports: HashMap<(i64, String), Vec<(String, String, bool)>>,
+    imports: HashMap<(i64, String), Vec<GoImport>>,
     paths: HashMap<i64, Option<String>>,
     packages: HashMap<(i64, String), Option<String>>,
     factories: HashMap<(i64, String, String), Option<String>>,
@@ -821,7 +823,7 @@ impl GoMods {
     }
 
     /// The imports file `path` may call `qualifier`.
-    fn imports_named(&mut self, db: &Connection, pid: i64, path: &str, qualifier: &str) -> Vec<(String, String, bool)> {
+    fn imports_named(&mut self, db: &Connection, pid: i64, path: &str, qualifier: &str) -> Vec<GoImport> {
         let imports = self.imports.entry((pid, path.to_string())).or_insert_with(|| {
             db.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
                 .and_then(|mut s| {
