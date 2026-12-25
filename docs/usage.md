@@ -456,7 +456,8 @@ Opt-in tool hooks (off by default; AGENTS-SETUP.md step 6 has the settings entri
   count and handle (at most 5 rows). Plain words and names with several definitions add nothing.
 - `stop` and `subagent-stop` with `[hooks] stop_check = true`: the stop gate. When certain
   callers of a changed signature are not in the diff, it blocks the stop once with their
-  `path:line` rows as the reason ([Edit-completeness gate](#edit-completeness-gate-fox-check)).
+  `path:line` rows as the reason. A `Stop` with background tasks still running is a pause and is
+  never blocked ([Edit-completeness gate](#edit-completeness-gate-fox-check)).
 
 Prompt-cache safety. By default fox-db adds context only at SessionStart and SubagentStart, never from
 PreToolUse, PostToolUse or UserPromptSubmit (`subagent-report` prints nothing; the opt-in tool hooks above are the exception): Claude Code rewrites the cached history when a tool

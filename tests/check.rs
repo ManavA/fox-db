@@ -196,6 +196,14 @@ fn stop_hook_blocks_once_with_the_missed_sites() {
     }
     // Claude Code is already continuing because of a stop hook: never block twice in a row.
     assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), true), hook::Harness::Claude), "");
+    // Paused for background work, not done.
+    let with_tasks = |tasks: Value| {
+        let mut v: Value = serde_json::from_str(&stop_input(repo.path(), false)).unwrap();
+        v["background_tasks"] = tasks;
+        hook::run_with(&on, "stop", &v.to_string(), hook::Harness::Claude)
+    };
+    assert_eq!(with_tasks(json!([{"id": "t1", "type": "subagent", "status": "running"}])), "");
+    assert!(with_tasks(json!([])).contains("\"decision\":\"block\""));
     // Off by default.
     assert_eq!(hook::run_with(&config::Config::default(), "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }

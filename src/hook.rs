@@ -632,6 +632,9 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         "session-start" => session_start(&input, h),
         "subagent-start" => subagent_start(cfg, &input, h),
         // Opt-in (`[hooks] stop_check`): off, Stop prints nothing and SubagentStop only saves.
+        // With background work in flight the stop is a pause. (SubagentStop carries the parent
+        // session's list, which says nothing about the subagent.)
+        "stop" if input["background_tasks"].as_array().is_some_and(|t| !t.is_empty()) => Ok(String::new()),
         "stop" => Ok(stop_check(cfg, &input).unwrap_or_default()),
         "subagent-stop" => subagent_stop(cfg, &input, h),
         "subagent-report" => subagent_report(&input, h),

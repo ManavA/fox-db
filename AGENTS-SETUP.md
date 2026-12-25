@@ -286,7 +286,8 @@ With `stop_check = true` under `[hooks]`, the `Stop` and `SubagentStop` hooks ru
 check. When they find a missed certain caller, they return `"decision": "block"` with the
 check report as the reason. Run the hooks in the indexed checkout. A linked worktree
 whose project resolves to the main checkout cannot run this check.
-If the input has `stop_hook_active: true`, the hooks let the agent stop. With the gate off,
+If the input has `stop_hook_active: true`, the hooks let the agent stop. `Stop` also passes while
+`background_tasks` lists running work: the session is paused, not done. With the gate off,
 `Stop` prints nothing and `SubagentStop` only saves the report. The hooks allow 25 s internally
 and use a 30 s harness timeout. SubagentStop saves its report before checking and updates the
 same report on retry.
