@@ -649,6 +649,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 44;",
         )?;
     }
+    if v < 45 {
+        // Newer C#, PHP and Scala grammars parse syntax the stored rows were read without.
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('csharp', 'php', 'scala');
+             INSERT OR REPLACE INTO meta(k, v)
+             SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('csharp', 'php', 'scala');
+             PRAGMA user_version = 45;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -950,7 +959,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 44;
+pub const LATEST: i64 = 45;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
@@ -1131,7 +1140,7 @@ fn lockless_applies(e: &rusqlite::Error) -> bool {
     const READONLY_CANTINIT: i32 = 1288;
     const READONLY_DIRECTORY: i32 = 1544;
     let cant_open = matches!(e, rusqlite::Error::SqliteFailure(f, _)
-        if f.code == rusqlite::ErrorCode::CannotOpen || matches!(f.extended_code, READONLY_CANTINIT | READONLY_DIRECTORY));
+        if f.code == rusqlite::ErrorCode::CannotOpen || matches!(f.extended_code.get(), READONLY_CANTINIT | READONLY_DIRECTORY));
     let wal = std::fs::metadata(home().join("fox.db-wal")).map(|m| m.len()).unwrap_or(0);
     LOCKLESS_OK.load(std::sync::atomic::Ordering::SeqCst) && cant_open && wal == 0 && !dir_writable(&home())
 }

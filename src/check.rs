@@ -398,7 +398,7 @@ fn save_head_cache(c: &Connection, path: &Path, key: &str, id: i64) -> Result<()
     let file = tempfile::NamedTempFile::new_in(dir)?;
     c.execute_batch("CREATE TABLE check_head_cache(key TEXT PRIMARY KEY, project_id INTEGER NOT NULL)")?;
     c.execute("INSERT INTO check_head_cache VALUES (?1, ?2)", rusqlite::params![key, id])?;
-    c.backup(rusqlite::MAIN_DB, file.path(), None)?;
+    c.backup(rusqlite::MAIN_DB, file.path(), None::<fn(rusqlite::backup::Progress)>)?;
     // Readers see a complete database even when checks for different commits overlap.
     file.persist(path)?;
     Ok(())
