@@ -30,7 +30,7 @@ echo '{"type":"thread.started","thread_id":"th-'"$FOXDB_AGENT"'"}'
 [ -n "$STUB_RAN" ] && echo '{"type":"item.completed","item":{"type":"command_execution","command":"'"$STUB_RAN"'","exit_code":0}}'
 echo '{"type":"turn.completed"}'
 if [ -n "$STUB_REPORT" ]; then printf '%s\n' "$STUB_REPORT" > "$out"; else
-printf '{"status":"done","summary":"codex finished %s token=abcdefghijklmnop1234","files":[],"tests":{"ran":[],"passed":false},"decisions":[],"next":[]}\n' "$FOXDB_AGENT" > "$out"; fi
+printf '{"status":"done","summary":"codex finished %s token=abcdefghijklmnop1234","files":[],"tests":{"ran":[],"passed":null},"decisions":[],"next":[]}\n' "$FOXDB_AGENT" > "$out"; fi
 "#;
 
 const STUB_CLAUDE: &str = r#"#!/bin/sh
@@ -40,7 +40,7 @@ printf '%s\n' "$@" > "$STUB_LOG/claude-args-$FOXDB_AGENT"
 cat > "$STUB_LOG/claude-prompt-$FOXDB_AGENT"
 [ -n "$STUB_SLEEP" ] && sleep "$STUB_SLEEP"
 [ -n "$STUB_WRITE" ] && mkdir -p "$(dirname "$STUB_WRITE")" && echo "written by $FOXDB_AGENT" > "$STUB_WRITE"
-r=${STUB_REPORT:-'{"status":"done","summary":"claude finished '"$FOXDB_AGENT"'","files":[],"tests":{"ran":[],"passed":false},"decisions":[],"next":[]}'}
+r=${STUB_REPORT:-'{"status":"done","summary":"claude finished '"$FOXDB_AGENT"'","files":[],"tests":{"ran":[],"passed":null},"decisions":[],"next":[]}'}
 case "$r" in "{"*) so="$r";; *) so=null;; esac
 printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":%s,"session_id":"%s"}\n' "$so" "$sid"
 "#;
@@ -1088,7 +1088,7 @@ fn reports_are_schema_checked_and_malformed_ones_fail() {
     for bad in [
         "just prose, no JSON",
         r#"{"status":"done","summary":"x"}"#,
-        r#"{"status":"maybe","summary":"x","files":[],"tests":{"ran":[],"passed":false},"decisions":[],"next":[]}"#,
+        r#"{"status":"maybe","summary":"x","files":[],"tests":{"ran":[],"passed":null},"decisions":[],"next":[]}"#,
     ] {
         let id = first_word(&ok(&e, &["dispatch", "--harness", "codex", "--task", "Bad"], &[("STUB_REPORT", bad)]));
         let (code, out, _) = fox(&e, &["wait", &id, "--timeout", "30"], e.repo.path(), &[]);
@@ -1191,7 +1191,7 @@ fn blocked_partial_and_flagged_reports_fail_the_wait() {
     let e = setup();
     let rep = |status: &str| {
         format!(
-            r#"{{"status":"{status}","summary":"could not build","files":[],"tests":{{"ran":[],"passed":false}},"decisions":[],"next":[]}}"#
+            r#"{{"status":"{status}","summary":"could not build","files":[],"tests":{{"ran":[],"passed":null}},"decisions":[],"next":[]}}"#
         )
     };
     for st in ["blocked", "partial"] {

@@ -103,7 +103,7 @@ pub fn dispatch_brief(packet: &str) -> String {
          - parent packet {packet} - read it with fox_read target={packet} (or `fox handoff render {packet}`)\n\
          - live board: fox_memory op=read since=me before each new lead; post kind=fact|failed (approach, why)|question, evidence=handles, not content\n\
          Your final answer is your report for the parent, in the JSON format the harness enforces: \
-         status, summary, files (path:line), tests (exact commands run, passed), decisions, next.\n\n--- task ---\n"
+         status, summary, files (path:line), tests (exact commands run, passed; null if none ran), decisions, next.\n\n--- task ---\n"
     )
 }
 

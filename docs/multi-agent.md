@@ -202,7 +202,7 @@ Every worker's handoff points at an exact change and has one format.
   agent's packet and `fox agents` (`base..head`) cite `git diff <base> <head>`; the controller's
   own uncommitted edits sit in the base, not in the worker's change.
 - **Fixed format.** The final answer must be one JSON object: `status` (done/partial/blocked),
-  `summary`, `files` (path or path:line), `tests` (`ran`: exact commands, `passed`), `decisions`,
+  `summary`, `files` (path or path:line), `tests` (`ran`: exact commands, `passed`: true, false, or null when none ran), `decisions`,
   `next`. Codex gets the schema as `--output-schema`, Claude as `--json-schema` (its validated
   object arrives as `structured_output`), and the supervisor parses it again. A malformed answer
   marks the worker `failed` with `malformed report: <why>` and the raw text; it is never guessed

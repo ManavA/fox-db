@@ -11,7 +11,7 @@ use std::fmt::Write;
 /// The report schema. Strict-mode compatible (every property required, no extra properties),
 /// which Codex's structured output needs. It sits in every worker's request, so it is part of
 /// the context budget (`context-budget.json`).
-pub const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["status","summary","files","tests","decisions","next"],"properties":{"status":{"type":"string","enum":["done","partial","blocked"]},"summary":{"type":"string","description":"what changed or was found, and why"},"files":{"type":"array","items":{"type":"string","description":"path or path:line touched"}},"tests":{"type":"object","additionalProperties":false,"required":["ran","passed"],"properties":{"ran":{"type":"array","items":{"type":"string","description":"exact command run"}},"passed":{"type":"boolean"}}},"decisions":{"type":"array","items":{"type":"string"}},"next":{"type":"array","items":{"type":"string"}}}}"#;
+pub const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["status","summary","files","tests","decisions","next"],"properties":{"status":{"type":"string","enum":["done","partial","blocked"]},"summary":{"type":"string","description":"what changed or was found, and why"},"files":{"type":"array","items":{"type":"string","description":"path or path:line touched"}},"tests":{"type":"object","additionalProperties":false,"required":["ran","passed"],"properties":{"ran":{"type":"array","items":{"type":"string","description":"exact command run"}},"passed":{"type":["boolean","null"],"description":"null when no tests ran"}}},"decisions":{"type":"array","items":{"type":"string"}},"next":{"type":"array","items":{"type":"string"}}}}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -19,7 +19,8 @@ pub struct Report {
     pub summary: String,
     pub files: Vec<String>,
     pub tests_ran: Vec<String>,
-    pub tests_passed: bool,
+    /// None when no tests ran.
+    pub tests_passed: Option<bool>,
     pub decisions: Vec<String>,
     pub next: Vec<String>,
 }
@@ -64,7 +65,10 @@ pub fn parse(text: &str) -> Result<Report, String> {
         summary,
         files: strings(&v, "files")?,
         tests_ran: strings(&o["tests"], "ran")?,
-        tests_passed: tests["passed"].as_bool().ok_or("tests.passed must be a boolean")?,
+        tests_passed: match &tests["passed"] {
+            serde_json::Value::Null => None,
+            v => Some(v.as_bool().ok_or("tests.passed must be true, false or null")?),
+        },
         decisions: strings(&v, "decisions")?,
         next: strings(&v, "next")?,
     })
@@ -92,7 +96,7 @@ pub fn checks(r: &Report, cx: &Ctx) -> Vec<String> {
     if cx.writer && cx.changed.is_some_and(|c| c.is_empty()) {
         out.push("writer changed nothing (base = head)".to_string());
     }
-    if r.tests_passed && r.tests_ran.is_empty() {
+    if r.tests_passed == Some(true) && r.tests_ran.is_empty() {
         out.push("claims tests pass but ran none".to_string());
     }
     if let Some(events) = cx.events {
@@ -124,11 +128,15 @@ pub fn render(r: &Report, change: Option<(&str, &str)>, checks: &[String]) -> St
         let _ = writeln!(s, "files: {}", r.files.join(", "));
     }
     let ran: Vec<String> = r.tests_ran.iter().map(|c| format!("`{c}`")).collect();
-    match (ran.is_empty(), r.tests_passed) {
-        (true, _) => s.push_str("tests: none run\n"),
-        (false, p) => {
-            let _ = writeln!(s, "tests: {} {}", ran.join(", "), if p { "passed" } else { "failed" });
-        }
+    if ran.is_empty() {
+        s.push_str("tests: none run\n");
+    } else {
+        let result = match r.tests_passed {
+            Some(true) => "passed",
+            Some(false) => "failed",
+            None => "(result not reported)",
+        };
+        let _ = writeln!(s, "tests: {} {result}", ran.join(", "));
     }
     for d in &r.decisions {
         let _ = writeln!(s, "decision: {d}");
@@ -167,6 +175,11 @@ mod tests {
         assert_eq!(r.status, "done");
         assert_eq!(r.tests_ran, vec!["cargo test"]);
         assert_eq!(parse(&format!("```json\n{OK}\n```")).unwrap(), r);
+        let untested = parse(&OK.replace("[\"cargo test\"],\"passed\":true", "[],\"passed\":null")).unwrap();
+        assert_eq!(untested.tests_passed, None);
+        assert!(checks(&untested, &Ctx::default()).is_empty() && render(&untested, None, &[]).contains("tests: none run\n"));
+        let unsaid = parse(&OK.replace("\"passed\":true", "\"passed\":null")).unwrap();
+        assert!(render(&unsaid, None, &[]).contains("tests: `cargo test` (result not reported)\n"));
         for bad in [
             "All done, tests pass.",
             r#"{"status":"done","summary":"x"}"#,
