@@ -196,6 +196,26 @@ fn a_report_delivered_by_a_tool_call_outlives_the_closing_text() {
     assert_eq!(bodies("report").len(), 2, "{:?}", bodies("report"));
 }
 
+/// DeepSeek Harness runs Claude Code hooks through a bridge that leaves some fields empty: the
+/// subagent's own id is its session, and SubagentStop carries no closing text.
+#[test]
+fn dsh_hooks_register_agents_as_deepseek() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, c, _p) = setup();
+    let dsh = hook::Harness::parse("dsh");
+    let run = |event: &str, v: serde_json::Value| hook::run(event, &v.to_string(), dsh);
+    let start = run("session-start", json!({"session_id": "session-1", "cwd": repo.path(), "transcript_path": ""}));
+    assert!(start.contains("additionalContext"), "{start}");
+    let sub =
+        json!({"session_id": "child-1", "agent_id": "child-1", "agent_type": "general-purpose", "cwd": repo.path(), "transcript_path": ""});
+    assert!(run("subagent-start", sub.clone()).contains("Your report"));
+    assert_eq!(run("subagent-stop", sub), "");
+    let s = foxdb::agents::get(&c, "session-1").unwrap();
+    assert_eq!((s.harness.as_str(), s.transcript), ("deepseek", None));
+    let a = foxdb::agents::get(&c, "child-1").unwrap();
+    assert_eq!((a.harness.as_str(), a.status.as_str(), a.parent), ("deepseek", "done", None));
+}
+
 const CLAUDE_JSONL: &str = r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"},"sessionId":"c-1","cwd":"CWD","timestamp":"2026-11-01T10:00:00Z"}
 {"type":"user","message":{"role":"user","content":"Find why the brief changes every session"},"sessionId":"c-1","cwd":"CWD","timestamp":"2026-11-01T10:00:01Z"}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"CWD/src/query.rs"}}]},"sessionId":"c-1","timestamp":"2026-11-01T10:00:02Z"}

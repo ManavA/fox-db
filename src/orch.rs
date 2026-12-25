@@ -43,8 +43,12 @@ pub fn fox_exe() -> String {
 }
 
 pub fn harness_bin(h: &str) -> String {
-    let var = if h == "codex" { "FOXDB_CODEX_BIN" } else { "FOXDB_CLAUDE_BIN" };
-    std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| h.to_string())
+    let (var, bin) = match h {
+        "codex" => ("FOXDB_CODEX_BIN", "codex"),
+        "deepseek" => ("FOXDB_DSH_BIN", "dsh"),
+        _ => ("FOXDB_CLAUDE_BIN", "claude"),
+    };
+    std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| bin.to_string())
 }
 
 fn toml_str(s: &str) -> String {
@@ -63,6 +67,17 @@ pub fn codex_mcp_flags(fox: &str) -> Vec<String> {
         "-c".into(),
         format!("mcp_servers.foxdb.env_vars=[{}]", names.join(",")),
     ]
+}
+
+/// A dsh patch that adds the foxdb MCP server to one run. dsh's MCP client passes the
+/// environment on (all but `DSH_*` and credential-like names), so the identity needs no entry.
+/// JSON strings are YAML strings.
+fn dsh_mcp_patch(fox: &str) -> String {
+    format!(
+        "- insert:\n    - id: foxdb-dispatch\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        \
+         serverName: foxdb\n        transport: stdio\n        command: {}\n        args: [mcp]\n        cwd: !!js process.cwd()\n",
+        toml_str(fox)
+    )
 }
 
 /// Claude `--mcp-config` JSON string for the foxdb server, with the identity env set explicitly.
@@ -175,8 +190,15 @@ fn guard(w: &Connection, parent: &str, writer: bool) -> Result<()> {
 
 /// Register a worker, take the writer lease if asked, write its prompt and start its supervisor.
 pub fn dispatch(d: &Dispatch) -> Result<Started> {
-    if !matches!(d.harness, "codex" | "claude") {
-        bail!("--harness must be codex or claude");
+    let harness = if d.harness == "dsh" { "deepseek" } else { d.harness };
+    let prefix = match harness {
+        "codex" => "cx",
+        "claude" => "cl",
+        "deepseek" => "ds",
+        _ => bail!("--harness must be codex, claude or dsh"),
+    };
+    if harness == "deepseek" && (d.model.is_some() || d.effort.is_some()) {
+        bail!("dsh has no model or effort flag: set them in its headless profile");
     }
     if d.task.trim().is_empty() {
         bail!("--task is empty");
@@ -193,7 +215,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     }
     let loc = project::locate(&repo);
     let p = project::ensure(&w, &loc)?;
-    let id = agents::next_id(&w, if d.harness == "codex" { "cx" } else { "cl" })?;
+    let id = agents::next_id(&w, prefix)?;
     let reviewer = d.reviewer || hook::skip_agent_with(crate::config::get(), d.label.unwrap_or(""), &id, Some(&repo));
     if reviewer && d.writer {
         bail!("a reviewer cannot hold the writer lease");
@@ -222,7 +244,15 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
         };
         format!("{}{task_text}\n", dispatch_brief(&pk, crate::config::get().hooks.swarm_board))
     };
-    let session = (d.harness == "claude").then(uuid4);
+    let prompt = if harness == "deepseek" {
+        format!(
+            "{prompt}\n--- report format ---\nYour final answer must be one JSON object and nothing else, valid for this JSON Schema:\n{}\n",
+            report::SCHEMA
+        )
+    } else {
+        prompt
+    };
+    let session = (harness == "claude").then(uuid4);
     let role = if reviewer {
         "reviewer"
     } else if d.writer {
@@ -235,7 +265,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
         &w,
         &agents::Reg {
             id: &id,
-            harness: d.harness,
+            harness,
             model: d.model,
             role: Some(role),
             label: d.label,
@@ -263,6 +293,9 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("prompt.txt"), &prompt)?;
     std::fs::write(dir.join("report.schema.json"), report::SCHEMA)?;
+    if harness == "deepseek" {
+        std::fs::write(dir.join("foxdb.cordis.yml"), dsh_mcp_patch(&fox_exe()))?;
+    }
     if let Some(e) = d.effort {
         std::fs::write(dir.join("effort"), e)?;
     }
@@ -347,6 +380,12 @@ fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
         }
         v.push("-".into());
         (bin, v)
+    } else if a.harness == "deepseek" {
+        let mode = if a.writer { "workspace-write" } else { "read-only" };
+        let patch = dir.join("foxdb.cordis.yml").to_string_lossy().into_owned();
+        // `never` refuses what would need approval: no one is there to ask.
+        let v = ["--profile", "headless", "--patch", &patch, "--json", "--permission-mode", mode, "--approval-policy", "never", "-"];
+        (harness_bin("deepseek"), v.map(String::from).to_vec())
     } else {
         let mut env: Vec<(&str, &str)> = vec![("FOXDB_AGENT", &a.id), ("FOXDB_SESSION", &a.id)];
         if let Some(p) = &a.parent {
@@ -495,7 +534,7 @@ fn finish_report(a: &agents::Agent, dir: &Path, r: &report::Report) -> (String, 
     (report::render(r, change, &found), !found.is_empty())
 }
 
-/// Final message, Codex thread id, Claude session id, and whether the harness flagged an error.
+/// Final message, Codex thread id, Claude or dsh session id, and whether the harness flagged an error.
 fn collect(harness: &str, dir: &Path) -> (String, Option<String>, Option<String>, bool) {
     let lines: Vec<Value> = std::fs::File::open(dir.join("out.jsonl"))
         .map(|f| std::io::BufReader::new(f).lines().map_while(|l| l.ok()).filter_map(|l| serde_json::from_str(&l).ok()).collect())
@@ -505,6 +544,11 @@ fn collect(harness: &str, dir: &Path) -> (String, Option<String>, Option<String>
         let text = std::fs::read_to_string(dir.join("last.txt")).unwrap_or_default();
         let failed = lines.iter().any(|v| v["type"] == "turn.failed");
         (text.trim().to_string(), thread, None, failed)
+    } else if harness == "deepseek" {
+        let sid = lines.iter().find(|v| v["type"] == "session").and_then(|v| v["sessionId"].as_str()).map(String::from);
+        let r = lines.iter().rev().find(|v| v["type"] == "final");
+        let text = r.and_then(|v| v["text"].as_str()).unwrap_or_default().trim().to_string();
+        (text, None, sid, r.is_none_or(|v| v["reason"]["kind"] != "completed"))
     } else {
         let r = lines.iter().rev().find(|v| v["type"] == "result");
         // With `--json-schema` the validated object is `structured_output`; else the text.
@@ -657,8 +701,8 @@ pub fn codex_thread(id: &str) -> Option<String> {
         .and_then(|v| v["thread_id"].as_str().map(String::from))
 }
 
-/// A dispatched worker's last message so far: Codex's `-o` file, else its last agent message or
-/// Claude's result in the event log.
+/// A dispatched worker's last message so far: Codex's `-o` file, else its last agent message, dsh's
+/// last text or Claude's result in the event log.
 pub fn last_output(id: &str) -> Option<String> {
     let dir = agents_dir().join(id);
     if let Ok(t) = std::fs::read_to_string(dir.join("last.txt"))
@@ -672,7 +716,13 @@ pub fn last_output(id: &str) -> Option<String> {
     let f = std::fs::File::open(dir.join("out.jsonl")).ok()?;
     let mut last = None;
     for v in std::io::BufReader::new(f).lines().map_while(|l| l.ok()).filter_map(|l| serde_json::from_str::<Value>(&l).ok()) {
-        let t = if v["item"]["type"] == "agent_message" { v["item"]["text"].as_str() } else { v["result"].as_str() };
+        let t = if v["item"]["type"] == "agent_message" {
+            v["item"]["text"].as_str()
+        } else if v["type"] == "text" || v["type"] == "final" {
+            v["text"].as_str()
+        } else {
+            v["result"].as_str()
+        };
         if let Some(t) = t.filter(|t| !t.trim().is_empty()) {
             last = Some(t.trim().to_string());
         }
@@ -691,9 +741,9 @@ pub struct Switch<'a> {
     pub cwd: &'a Path,
     /// The command will be exec'd by this process: register the new session under its pid.
     pub exec: bool,
-    /// `--for t3`: print the message to paste into a T3 Code thread (T3 starts the provider and
-    /// carries the conversation), with the packet capped for T3, instead of a harness command.
-    pub for_t3: bool,
+    /// `--for t3` or `--for dsh`: print the message to paste into a session the user starts
+    /// there, with the packet capped for it, instead of a harness command.
+    pub paste: Option<&'a str>,
 }
 
 /// The command that continues the work, as argv plus env, and the printable text.
@@ -707,7 +757,7 @@ pub struct SwitchCmd {
 /// starts the other harness with the foxdb MCP and the packet referenced (or `--inline`). The
 /// new session gets its own `FOXDB_AGENT`, with the source as `FOXDB_PARENT`.
 pub fn switch(s: &Switch) -> Result<SwitchCmd> {
-    if !s.for_t3 && !matches!(s.to, "codex" | "claude") {
+    if s.paste.is_none() && !matches!(s.to, "codex" | "claude") {
         bail!("--to must be codex or claude");
     }
     let w = db::open_rw()?;
@@ -720,7 +770,7 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
         .or_else(|| agent.as_ref().map(|a| harness_of(a).to_string()))
         .or_else(|| std::env::var("FOXDB_HARNESS").ok().filter(|x| !x.is_empty()))
         .or_else(|| digest.as_ref().map(|d| d.harness.to_string()));
-    if !s.for_t3 && from.as_deref() == Some(s.to) && s.handoff.is_none() && s.transcript.is_none() {
+    if s.paste.is_none() && from.as_deref() == Some(s.to) && s.handoff.is_none() && s.transcript.is_none() {
         let sid = s.session.map(String::from).or_else(|| {
             agent.as_ref().and_then(|a| {
                 a.thread.clone().or_else(|| if a.harness == "codex" { codex_thread(&a.id) } else { None }).or(a.session.clone())
@@ -755,9 +805,9 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
         }
     };
     let hs = handoff::handle(h);
-    if s.for_t3 {
+    if let Some(target) = s.paste {
         let body = if s.inline {
-            format!("{}\nContinue this task from where it stopped.", packet::render(&w, h, packet::T3_CAP_CHARS)?)
+            format!("{}\nContinue this task from where it stopped.", packet::render(&w, h, packet::cap_for(Some(target), None))?)
         } else {
             format!(
                 "Continue the task in foxdb handoff {hs}: take it with fox_memory op=take id={hs}, read it with fox_read target={hs}, then carry on."
@@ -767,7 +817,12 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
         if created {
             let _ = writeln!(text, "# packet {hs} (~{} tokens)", packet::render(&w, h, usize::MAX)?.len().div_ceil(4));
         }
-        let _ = writeln!(text, "# paste into a T3 Code thread (any provider with foxdb registered; see docs/t3code.md):");
+        let place = if target == "t3" {
+            "a T3 Code thread (any provider with foxdb registered; see docs/t3code.md)"
+        } else {
+            "a dsh session (with foxdb registered; see AGENTS-SETUP.md)"
+        };
+        let _ = writeln!(text, "# paste into {place}:");
         let _ = writeln!(text, "{body}");
         return Ok(SwitchCmd { env: vec![], argv: vec![], text });
     }

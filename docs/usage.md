@@ -113,13 +113,13 @@ fox index [PATH] [--quiet] [--no-global]
 fox index optimize
 fox index rebuild [PATH] [--backend tantivy|fts5]
 fox eval retrieval --set bench/eval/SET.json [--repo DIR] [--limit K] [--json] [--gate BASELINE.json]
-fox mem brief [--budget TOKENS] [--harness claude|codex]
+fox mem brief [--budget TOKENS] [--harness claude|codex|dsh]
 fox mem post <text> [--kind finding|claim|request|decision|report] [--title T] [--evidence E]
 fox mem read [query|h:ID] [--kind K]
 fox mem pickup h:ID [--by NAME]
 fox mem check
 fox mem stale
-fox hook session-start|subagent-start|subagent-stop|stop|pre-compact [--harness claude|codex]
+fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact [--harness claude|codex|dsh]
 fox drift [doc.md]
 fox pack <doc.md> [--budget TOKENS]
 fox scip import <index.scip> [--project P] [--trust-mtime]

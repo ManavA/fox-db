@@ -71,6 +71,19 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
+/// A fake DeepSeek Harness, from its documented `--profile headless --json` stream.
+const STUB_DSH: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$STUB_LOG/dsh-args-$FOXDB_AGENT"
+env | grep '^FOXDB' | sort > "$STUB_LOG/dsh-env-$FOXDB_AGENT"
+cat > "$STUB_LOG/dsh-prompt-$FOXDB_AGENT"
+while [ $# -gt 0 ]; do [ "$1" = --patch ] && cp "$2" "$STUB_LOG/dsh-patch-$FOXDB_AGENT"; shift; done
+[ -n "$STUB_WRITE" ] && echo work >> "$STUB_WRITE"
+printf '{"type":"session","sessionId":"session-%s","cwd":"."}\n' "$FOXDB_AGENT"
+printf '{"type":"text","text":"Looking at the file."}\n'
+[ -n "$STUB_FAIL" ] && { printf '{"type":"error","message":"no route"}\n'; echo 'dsh: no route' >&2; exit 1; }
+printf '{"type":"final","sessionId":"session-%s","reason":{"kind":"%s"},"text":"{\\"status\\":\\"done\\",\\"summary\\":\\"dsh finished\\",\\"files\\":[],\\"tests\\":{\\"ran\\":[],\\"passed\\":null},\\"decisions\\":[],\\"next\\":[]}"}\n' "$FOXDB_AGENT" "${STUB_REASON:-completed}"
+"#;
+
 fn setup() -> Env {
     let e = Env {
         home: tempfile::tempdir().unwrap(),
@@ -78,7 +91,7 @@ fn setup() -> Env {
         stubs: tempfile::tempdir().unwrap(),
         log: tempfile::tempdir().unwrap(),
     };
-    for (n, body) in [("codex", STUB_CODEX), ("claude", STUB_CLAUDE)] {
+    for (n, body) in [("codex", STUB_CODEX), ("claude", STUB_CLAUDE), ("dsh", STUB_DSH)] {
         let p = e.stubs.path().join(n);
         fs::write(&p, body).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -1226,6 +1239,66 @@ fn a_failed_writer_still_records_its_head_commit() {
     assert!(base.len() == 40 && head.len() == 40, "base {base} head {head}");
     assert_eq!(git_out(e.repo.path(), &["diff", "--name-only", &base, &head]), "src/z.rs");
     assert!(report_of(&e, &id).contains(&format!("change: git diff {base} {head}")), "{}", report_of(&e, &id));
+}
+
+/// DeepSeek Harness workers: one headless run with the brief on stdin, the fox-db MCP server in a
+/// patch file of the worker's own, and the report format in the prompt, since dsh has no flag
+/// that enforces a schema.
+#[test]
+fn dispatch_runs_dsh_headless_and_reads_its_event_stream() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    let id = first_word(&ok(&e, &["dispatch", "--harness", "dsh", "--task", "Look at alpha"], &[]));
+    assert!(id.starts_with("ds-"), "{id}");
+    let out = ok(&e, &["wait", &id, "--timeout", "30"], &[]);
+    assert!(out.contains(&format!("{id} done report h:")) && out.contains("dsh finished"), "{out}");
+    let args = log(&e, &format!("dsh-args-{id}"));
+    assert!(args.starts_with("--profile\nheadless\n--patch\n"), "{args}");
+    assert!(args.ends_with("--json\n--permission-mode\nread-only\n--approval-policy\nnever\n-\n"), "{args}");
+    let patch = log(&e, &format!("dsh-patch-{id}"));
+    for want in [
+        "@deepseek-ai/dsh-mcp-client",
+        "\n      config:\n        serverName: foxdb\n        transport: stdio\n        command: \"",
+        "\n        args: [mcp]\n",
+    ] {
+        assert!(patch.contains(want), "missing {want}: {patch}");
+    }
+    let prompt = log(&e, &format!("dsh-prompt-{id}"));
+    assert!(prompt.contains("parent packet h:") && prompt.contains("\nLook at alpha\n"), "{prompt}");
+    assert!(prompt.trim_end().ends_with(foxdb::report::SCHEMA), "{prompt}");
+    assert!(log(&e, &format!("dsh-env-{id}")).contains(&format!("FOXDB_AGENT={id}\n")));
+    let shown = ok(&e, &["agents", "--all"], &[]);
+    assert!(shown.contains("deepseek"), "{shown}");
+
+    let w = first_word(&ok(&e, &["dispatch", "--harness", "deepseek", "--task", "Edit", "--writer"], &[("STUB_WRITE", "src/w.rs")]));
+    let out = ok(&e, &["wait", &w, "--timeout", "30"], &[]);
+    assert!(out.contains(&format!("{w} done")), "{out}");
+    assert!(log(&e, &format!("dsh-args-{w}")).contains("--permission-mode\nworkspace-write\n"));
+
+    let status = |env: &[(&str, &str)]| {
+        let id = first_word(&ok(&e, &["dispatch", "--harness", "dsh", "--task", "x"], env));
+        fox(&e, &["wait", &id, "--timeout", "30"], e.repo.path(), &[]).1
+    };
+    let aborted = status(&[("STUB_REASON", "aborted")]);
+    assert!(aborted.contains(" failed report"), "{aborted}");
+    let broken = status(&[("STUB_FAIL", "1")]);
+    assert!(broken.contains(" failed report") && broken.contains("no route"), "{broken}");
+    for flag in ["--model", "--effort"] {
+        let (code, _, err) = fox(&e, &["dispatch", "--harness", "dsh", "--task", "x", flag, "high"], e.repo.path(), &[]);
+        assert!(code != 0 && err.contains("dsh has no"), "{err}");
+    }
+}
+
+#[test]
+fn switch_for_dsh_prints_a_message_to_paste() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    let pk = handle_in(&ok(&e, &["mem", "post", "Ship the trigram arm", "--kind", "finding"], &[]));
+    let sw = ok(&e, &["switch", "--for", "dsh", "--handoff", &pk], &[]);
+    assert!(sw.contains("paste into a dsh session") && sw.contains(&format!("fox_read target={pk}")), "{sw}");
+    assert!(!sw.contains("T3") && !sw.contains("--mcp-config"), "{sw}");
+    let inline = ok(&e, &["switch", "--for", "dsh", "--handoff", &pk, "--inline"], &[]);
+    assert!(inline.contains("Ship the trigram arm"), "{inline}");
 }
 
 /// `--for t3` only picks a cap: the same packet, short enough to sit beside T3 Code's own

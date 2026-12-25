@@ -196,6 +196,65 @@ each harness as above is enough; each T3 thread then shares the same index and b
 app-server look like one fox-db agent unless `FOXDB_AGENT` is set per thread) and for
 `fox switch --for t3`.
 
+### DeepSeek Harness
+
+This section was written from the dsh 0.4.0-alpha.1 docs and has not been run against a live dsh
+yet. Check each step with `dsh --profile <name> --dump-config`.
+
+dsh reads extra plugins from a patch file: `~/.dsh/cordis.patch.yml` for every profile, or
+`~/.dsh/profiles/<name>/cordis.patch.yml` for one (`$DSH_HOME` replaces `~/.dsh`). Back the file
+up if it exists and add this row to it. Replace `/path/to/home` with the user's home:
+
+```yaml
+- insert:
+    - id: mcp-foxdb
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: foxdb
+        transport: stdio
+        command: /path/to/home/.foxdb/bin/fox
+        args: [mcp]
+        cwd: !!js process.cwd()
+```
+
+The tools are then named `mcp__foxdb__fox_find` and so on. dsh passes its environment on to the
+server, except `DSH_*` and names that look like credentials, so `FOXDB_HOME` and the agent
+identity need no entry.
+
+Skill: dsh reads skills from `~/.dsh/skills`.
+
+```sh
+mkdir -p ~/.dsh/skills/foxdb && cp ~/.foxdb/skill/SKILL.md ~/.dsh/skills/foxdb/
+```
+
+Hooks are optional, and dsh marks its bridge for Claude Code hooks as experimental. Ask first.
+Save this as `~/.dsh/foxdb-hooks.json`:
+
+```json
+{"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "timeout": 5, "command": "/path/to/home/.foxdb/bin/fox hook session-start --harness dsh"}]}],
+  "SubagentStart": [{"hooks": [{"type": "command", "timeout": 5, "command": "/path/to/home/.foxdb/bin/fox hook subagent-start --harness dsh"}]}],
+  "SubagentStop": [{"hooks": [{"type": "command", "timeout": 30, "command": "/path/to/home/.foxdb/bin/fox hook subagent-stop --harness dsh"}]}]
+}}
+```
+
+Then add a second row under the same `insert`:
+
+```yaml
+    - id: hooks-foxdb
+      name: '@deepseek-ai/dsh-hooks-claude-code'
+      config:
+        configPath: /path/to/home/.dsh/foxdb-hooks.json
+```
+
+The hooks give each session and subagent the project brief and register them as `deepseek` agents.
+Per its docs the bridge does not pass a subagent's closing text, so no report is saved from
+`SubagentStop`; have subagents post with `fox_memory op=post`. It has no PreCompact, and fox-db's
+stop gate stays off there because dsh never says that a stop hook already ran.
+
+`fox dispatch --harness dsh` runs a dsh worker, and `fox switch --for dsh` prints a message to
+paste into a dsh session: see [docs/multi-agent.md](docs/multi-agent.md).
+
 ### Other harnesses
 
 Any MCP client that can launch a stdio server: command `/path/to/home/.foxdb/bin/fox`, argument
@@ -381,7 +440,7 @@ Claude Code: removes the server, the skill and the fox-db hooks (any hook whose 
 
 ```sh runnable needs=claude
 claude mcp remove --scope user foxdb
-rm -rf ~/.claude/skills/foxdb
+rm -rf ~/.claude/skills/foxdb ~/.dsh/skills/foxdb
 f=~/.claude/settings.json
 if [ -f "$f" ] && command -v jq >/dev/null; then
   jq 'if .hooks then .hooks |= (with_entries(.value |= map(select(all(.hooks[]?; (.command // "") | contains(".foxdb/bin/fox") | not))))
@@ -442,5 +501,5 @@ with `cursor=K`; narrow the query before raising the budget.
 - Hand work over: `fox_memory op=packet text=<goal> next=<steps>` returns `packet h:N`; the next agent runs `op=take id=h:N`, then `fox_read target=h:N`.
 - One writer, several readers: `fox dispatch --harness codex --task "…" --writer`, then `fox dispatch … --label scan` for readers (a second `--writer` is refused), then `fox wait <ids> --timeout 1800` (exit 0 done, 3 still running, 4 failed or stale) and `fox mem read --kind report`.
 - A whole plan: write a `plan.toml` with tasks, dependencies and an optional review panel, then `fox swarm run plan.toml`.
-- Switch harness mid-task: `fox switch --to codex --transcript <session.jsonl>` prints the command that continues in Codex from a packet; `fox switch --for t3` prints a message to paste into a T3 Code thread.
+- Switch harness mid-task: `fox switch --to codex --transcript <session.jsonl>` prints the command that continues in Codex from a packet; `fox switch --for t3` (or `--for dsh`) prints a message to paste into a T3 Code thread.
 - Reviewers stay zero-context: dispatch with `--reviewer`, or name them to match `skip_agents`.

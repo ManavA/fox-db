@@ -313,7 +313,7 @@ pub const T3_CAP_CHARS: usize = 2_000;
 /// The character cap for `--for` and `--budget` (tokens).
 pub fn cap_for(harness: Option<&str>, budget: Option<usize>) -> usize {
     let h = match harness {
-        Some("claude") => hook::Harness::Claude.cap_chars(),
+        Some("claude" | "dsh" | "deepseek") => hook::Harness::Claude.cap_chars(),
         Some("codex") => hook::Harness::Codex.cap_chars(),
         Some("t3") => T3_CAP_CHARS,
         _ => 4_000,

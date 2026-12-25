@@ -22,7 +22,7 @@ pub const USAGE: &str = "usage:
   fox index [PATH] [--quiet] [--no-global]      fox index optimize   (merge the full-text tables now)
   fox index rebuild [PATH] [--backend tantivy|fts5]   build (or drop) a big project's tantivy index
   fox eval retrieval --set bench/eval/SET.json [--repo DIR] [--limit K] [--json] [--gate BASELINE.json]
-  fox mem brief [--budget TOKENS] [--harness claude|codex]
+  fox mem brief [--budget TOKENS] [--harness claude|codex|dsh]
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
   fox mem read [query] [--kind K]          fox mem pickup h:ID [--by NAME]
   fox mem check                            memory lines citing symbols, paths or flags that are gone
@@ -32,19 +32,19 @@ pub const USAGE: &str = "usage:
   fox scip import <index.scip> [--project P] [--trust-mtime]   precise tier from a SCIP index your own build produced
   fox vectors setup [--yes] | build [--project P] | status   the opt-in vector arm (builds with --features vectors)
   fox ingest sessions [--since-days N] [--claude DIR] [--codex DIR]   (read-only transcript digests)
-  fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact|post-tool-use|user-prompt-submit [--harness claude|codex]   (hook JSON on stdin)
+  fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact|post-tool-use|user-prompt-submit [--harness claude|codex|dsh]   (hook JSON on stdin)
 multi-agent:
-  fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E] [--packet h:ID]
+  fox dispatch --harness codex|claude|dsh --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E] [--packet h:ID]
   fox wait <agent|h:ID>... [--any|--all] [--timeout SECS]       exit 3 still running at the timeout, 4 stale/failed
   fox agents [--tree] [--all]      fox status --agents      fox lease list|take|release [--repo DIR] [--agent A] [--pid N]
   fox agent register [--id ID] [--harness H] [--role R] [--parent P] [--model M] [--pid N] [--transcript PATH] [--session S]
   fox agent heartbeat|done [ID] [--status failed] [--report h:ID]          (ID defaults to $FOXDB_AGENT)
   fox handoff create [--goal G] [--state S] [--next N] [--question Q] [--parent h:ID] [--agent A] [--transcript PATH]
-  fox handoff render h:ID [--for claude|codex|t3|plain] [--budget TOKENS]     fox handoff take h:ID [--by A] [--lease SECS]
+  fox handoff render h:ID [--for claude|codex|t3|dsh|plain] [--budget TOKENS]     fox handoff take h:ID [--by A] [--lease SECS]
   fox swarm run <plan.toml> [--no-wait] [--timeout SECS]    fox swarm status <swarm>
   fox crew up <plan.toml|N> [--harness claude|codex] [--backend herdr|tmux] [--model M]   native sessions in worktrees and panes
   fox crew ls | attach <name> | down [<name>] [--prune]
-  fox switch --to codex|claude|--for t3 [--from H] [--handoff h:ID] [--agent A] [--session ID] [--transcript PATH] [--inline] [--exec]
+  fox switch --to codex|claude|--for t3|dsh [--from H] [--handoff h:ID] [--agent A] [--session ID] [--transcript PATH] [--inline] [--exec]
   fox mem post <text> [--topic T]          fox mem read --since me|h:ID [--topic T]   (me: new to $FOXDB_AGENT)";
 
 /// Default answer budget (tokens) for `find` and `code`: small, page with `--cursor`.
@@ -404,7 +404,7 @@ pub fn lease(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 /// `fox dispatch`.
 pub fn dispatch(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     if !a.harness_set {
-        anyhow::bail!("dispatch needs --harness codex|claude");
+        anyhow::bail!("dispatch needs --harness codex|claude|dsh");
     }
     let task = opt(a, "task").map(String::from).unwrap_or_else(|| a.pos.get(1..).map(|v| v.join(" ")).unwrap_or_default());
     let repo = opt(a, "repo").map(std::path::PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
@@ -433,11 +433,11 @@ pub fn wait(a: &Args) -> anyhow::Result<crate::orch::Waited> {
 
 /// `fox switch`.
 pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
-    let for_t3 = opt(a, "for") == Some("t3");
+    let paste = opt(a, "for").filter(|f| matches!(*f, "t3" | "dsh"));
     let to = match opt(a, "to") {
         Some(t) => t,
-        None if for_t3 => "t3",
-        None => anyhow::bail!("switch needs --to codex|claude (or --for t3)"),
+        None if paste.is_some() => "",
+        None => anyhow::bail!("switch needs --to codex|claude (or --for t3|dsh)"),
     };
     let tx = opt(a, "transcript").map(std::path::PathBuf::from);
     crate::orch::switch(&crate::orch::Switch {
@@ -449,8 +449,8 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
         transcript: tx.as_deref(),
         inline: a.flags.contains("inline"),
         cwd,
-        exec: a.flags.contains("exec") && !for_t3,
-        for_t3,
+        exec: a.flags.contains("exec") && paste.is_none(),
+        paste,
     })
 }
 

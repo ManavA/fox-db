@@ -18,15 +18,21 @@ pub enum Harness {
     Claude,
     /// Codex: hook output over 2,500 tokens is spilled; we estimate 4 chars per token with margin.
     Codex,
+    /// DeepSeek Harness, through its bridge for Claude Code hooks. It documents no context cap.
+    Dsh,
 }
 
 impl Harness {
     pub fn parse(s: &str) -> Harness {
-        if s.eq_ignore_ascii_case("codex") { Harness::Codex } else { Harness::Claude }
+        match s.to_ascii_lowercase().as_str() {
+            "codex" => Harness::Codex,
+            "dsh" | "deepseek" => Harness::Dsh,
+            _ => Harness::Claude,
+        }
     }
     pub fn cap_chars(self) -> usize {
         match self {
-            Harness::Claude => 9_500,
+            Harness::Claude | Harness::Dsh => 9_500,
             Harness::Codex => 2_200 * 4,
         }
     }
@@ -34,6 +40,7 @@ impl Harness {
         match self {
             Harness::Claude => "claude",
             Harness::Codex => "codex",
+            Harness::Dsh => "deepseek",
         }
     }
 }
@@ -510,7 +517,9 @@ fn subagent_stop(cfg: &crate::config::Config, input: &Value, h: Harness) -> Resu
     let agent_id = input["agent_id"].as_str().filter(|s| !s.is_empty());
     // Commit the report before the check can spend the rest of the hook deadline.
     let saved = save_subagent_report(input, h, agent_id, input["last_assistant_message"].as_str(), false);
-    if let Some(block) = stop_check(cfg, input) {
+    if h != Harness::Dsh
+        && let Some(block) = stop_check(cfg, input)
+    {
         return Ok(block);
     }
     let report = saved?;
@@ -584,7 +593,7 @@ fn register(event: &str, input: &Value, h: Harness) {
                     project_id: pid,
                     cwd: Some(&cwd_s),
                     session: sid,
-                    transcript: input["transcript_path"].as_str(),
+                    transcript: input["transcript_path"].as_str().filter(|t| !t.is_empty()),
                     pid: hpid,
                     ..Default::default()
                 },
@@ -592,7 +601,8 @@ fn register(event: &str, input: &Value, h: Harness) {
         }
         "subagent-start" => {
             let Some(id) = input["agent_id"].as_str().filter(|s| !s.is_empty()) else { return };
-            let parent = env_agent.as_deref().or(sid);
+            // dsh gives the subagent's own id as its session.
+            let parent = env_agent.as_deref().or(sid).filter(|p| *p != id);
             // A new run: whatever it answers replaces the report its last run delivered.
             let _ = w.execute(
                 "UPDATE handoff SET scope = ?2 WHERE project_id = ?3 AND scope = ?1",
@@ -637,6 +647,8 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         // With background work in flight the stop is a pause. (SubagentStop carries the parent
         // session's list, which says nothing about the subagent.)
         "stop" if input["background_tasks"].as_array().is_some_and(|t| !t.is_empty()) => Ok(String::new()),
+        // dsh never sets `stop_hook_active`, so a block would repeat for as long as the turn runs.
+        "stop" if h == Harness::Dsh => Ok(String::new()),
         "stop" => Ok(stop_check(cfg, &input).unwrap_or_default()),
         "subagent-stop" => subagent_stop(cfg, &input, h),
         "subagent-report" => subagent_report(&input, h),

@@ -15,13 +15,13 @@ and post attribution all use this id, unless a call names itself with `agent=` (
 [Swarm protocol](#swarm-protocol)). Set `FOXDB_AGENT` for an id that survives restarts.
 
 ```
-fox dispatch --harness codex|claude --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E]
+fox dispatch --harness codex|claude|dsh --task <text|h:ID> [--repo DIR] [--writer|--reviewer] [--label L] [--model M] [--effort E]
 fox wait <agent|h:ID>... [--any|--all] [--timeout SECS]     # exit 3 still running, 4 stale/failed/no report
 fox agents [--tree]        fox status --agents        fox lease list|take|release
 fox handoff create [--goal G] [--next N] [--question Q] [--transcript PATH]   # -> packet h:ID
-fox handoff render h:ID [--for claude|codex|t3] [--budget N]     fox handoff take h:ID
+fox handoff render h:ID [--for claude|codex|t3|dsh] [--budget N]     fox handoff take h:ID
 fox switch --to codex|claude [--handoff h:ID | --transcript PATH] [--inline] [--exec]
-fox switch --for t3 [--handoff h:ID] [--inline]       # a message to paste into a T3 Code thread
+fox switch --for t3|dsh [--handoff h:ID] [--inline]   # a message to paste into a T3 Code thread or dsh session
 fox swarm run <plan.toml> [--no-wait]     fox swarm status <swarm>     # see docs/swarm.md
 fox mem post <text> --topic T [--kind fact|failed|question]     fox mem read --since me [--topic T]
 ```
@@ -156,6 +156,15 @@ Flags used, checked against `codex exec --help` (codex-cli 0.169.0) and `claude 
 |---|---|
 | Codex | `codex exec --json -o <agents/ID/last.txt> --output-schema <agents/ID/report.schema.json> -C <repo> -s read-only\|workspace-write [--skip-git-repo-check outside git] -c mcp_servers.foxdb.command="<fox>" -c 'mcp_servers.foxdb.args=["mcp"]' -c 'mcp_servers.foxdb.env_vars=["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION"]' [-m M] [the 0.180 flags below] -` |
 | Claude | `claude -p --output-format json --json-schema <schema> --session-id <uuid> --mcp-config '<json>' --allowedTools 'mcp__foxdb__*' --exclude-dynamic-system-prompt-sections [--permission-mode acceptEdits for writers] [--model M] [--effort E]` |
+| dsh | `dsh --profile headless --patch <agents/ID/foxdb.cordis.yml> --json --permission-mode read-only\|workspace-write --approval-policy never -` |
+
+The dsh row was written from the dsh 0.4.0-alpha.1 docs and tested against a fake `dsh`; it has
+not run against a live one yet. dsh has no flag for a model, an effort or an output schema, so
+`--model` and `--effort` are refused (set them in its headless profile), and the report format
+goes at the end of the prompt. The patch file adds the fox-db MCP server to that one run. dsh
+workers have ids like `ds-4` and are listed as `deepseek`; `--harness deepseek` works too. A run
+counts as finished only when its last event says `completed`. Swarm plans, crews and
+`fox_memory op=dispatch` take Codex and Claude only.
 
 `--effort E` sets the worker's reasoning effort, in the harness's own words (`low`, `high`, ...).
 Codex got `codex exec` flags for this and for three role defaults in 0.180, so dispatch asks
@@ -174,8 +183,8 @@ reviewer fresh: no saved memories, no helpers of its own.
 
 The Codex thread id comes from the `thread.started` event, so `codex exec resume <id>` works
 later; the Claude session id is assigned before launch, so `claude -p --resume <uuid>` does.
-Neither `--ephemeral` nor `--no-session-persistence` is ever passed. `FOXDB_CODEX_BIN` and
-`FOXDB_CLAUDE_BIN` override the executables.
+Neither `--ephemeral` nor `--no-session-persistence` is ever passed. `FOXDB_CODEX_BIN`,
+`FOXDB_CLAUDE_BIN` and `FOXDB_DSH_BIN` override the executables.
 
 Codex sandbox: in `read-only` and `workspace-write` the child's own shell may be unable to write
 `$FOXDB_HOME` or reach the `foxd` socket, so the brief tells it to use the fox-db MCP tools, whose
@@ -322,9 +331,10 @@ opencode (`opencode.json`; MCP tools sit behind its Code Mode by default):
 {"mcp": {"foxdb": {"type": "local", "command": ["/path/to/home/.foxdb/bin/fox", "mcp"]}}}
 ```
 
-DeepSeek harness (DSH): add fox-db as a stdio MCP overlay (`$DSH_HOME/cordis.patch.yml`, same shape
-as its memory-server overlays); its bridge strips credential-like and `DSH_*` variables, so set
-`FOXDB_HOME` explicitly if you use a non-default store.
+DeepSeek Harness (dsh): a row for its MCP client in `~/.dsh/cordis.patch.yml`, optional hooks through
+its bridge for Claude Code hooks, and the skill in `~/.dsh/skills`. The snippets are in
+[AGENTS-SETUP.md](../AGENTS-SETUP.md#deepseek-harness). dsh removes `DSH_*` and credential-like
+variables from an MCP server's environment and passes the rest, `FOXDB_HOME` included.
 
 `AGENTS.md` pointer line, for any of them:
 

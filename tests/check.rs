@@ -204,6 +204,8 @@ fn stop_hook_blocks_once_with_the_missed_sites() {
     };
     assert_eq!(with_tasks(json!([{"id": "t1", "type": "subagent", "status": "running"}])), "");
     assert!(with_tasks(json!([])).contains("\"decision\":\"block\""));
+    // DeepSeek Harness never says a stop hook is already active: a block would repeat.
+    assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Dsh), "");
     // Off by default.
     assert_eq!(hook::run_with(&config::Config::default(), "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }

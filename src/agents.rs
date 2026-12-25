@@ -137,7 +137,11 @@ pub fn register(w: &Connection, r: &Reg) -> Result<()> {
     if r.id.trim().is_empty() {
         bail!("agent id is empty");
     }
-    let harness = if HARNESSES.contains(&r.harness) { r.harness } else { "other" };
+    let harness = match r.harness {
+        "dsh" => "deepseek",
+        h if HARNESSES.contains(&h) => h,
+        _ => "other",
+    };
     let now = db::now();
     let start = r.pid.and_then(proc_start);
     w.execute(
