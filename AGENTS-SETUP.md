@@ -130,7 +130,7 @@ background and poll.
 ### Plugin (Claude Code and Codex)
 
 For Claude Code and Codex, the fox-db plugin in this repository does steps 5 to 7 in one go,
-without editing any settings file: it brings the MCP server, the four hooks of step 6 and the
+without editing any settings file: it brings the MCP server, the hooks of step 6 and the
 skill of step 7, and in Claude Code it also puts `fox` on the agent's PATH. It runs the `fox`
 installed in step 2 (`~/.foxdb/bin/fox`, or `$FOXDB_HOME/bin/fox`); without one, the tools fail and
 the session-start hook says how to install it. Ask the user whether they want the plugin or the
@@ -211,6 +211,7 @@ Each is a command hook that prints nothing and exits 0 on any error or after 1.5
 |---|---|---|
 | `SessionStart` | Project brief (current gate, open milestones, board), capped at 9,500 characters | Runs once per session, before the first prompt, so it is part of the cached prefix |
 | `SubagentStart` | A ~1,500-character brief for the helper and a pointer to the parent's board snapshot; skipped for agents matching `skip_agents` | The snapshot is frozen per parent session, so sibling subagents get byte-identical text |
+| `PreToolUse` on `StructuredOutput`, `PostToolUse` on `SubagentHandback` | Claude Code only: saves a report the helper delivers through one of those tools; prints nothing | Injects nothing |
 | `SubagentStop` | Saves the helper's final message as a report on the board; prints nothing | Injects nothing |
 | `PreCompact` | Saves a handoff packet before compaction; for Claude Code, prints four lines asking the compaction summary to keep the working set's `path:line` anchors, the symbols being edited, ruled-out leads and the packet handle | Injects no context: Claude Code hands the lines to the summariser as instructions; the following session start adds one line |
 
@@ -221,24 +222,25 @@ below are the only exceptions, and they are off unless the user turns them on.
 ### Claude Code hooks
 
 This backs up `~/.claude/settings.json` (once: a second run keeps the first, pre-fox-db backup),
-then adds the four hooks, replacing any earlier fox-db entries and keeping everything else:
+then adds the hooks above, replacing any earlier fox-db entries and keeping everything else:
 
 ```sh runnable needs=jq
 mkdir -p ~/.claude && f=~/.claude/settings.json && { [ -f "$f" ] || echo '{}' > "$f"; }
 [ -f "$f.foxdb-backup" ] || cp "$f" "$f.foxdb-backup"
 jq '
-  def foxhook(ev): {hooks: [{type: "command", timeout: (if ev == "subagent-stop" then 30 else 2 end),
+  def foxhook(ev): {hooks: [{type: "command", timeout: (if ev == "subagent-stop" or ev == "subagent-report" then 30 else 2 end),
     command: ("H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook " + ev + " --harness claude; exit 0")}]};
-  def notfox: all(.hooks[]?; (.command // "") | contains(".foxdb/bin/fox") | not);
+  def notfox(m): all(.hooks[]?; (.command // "") | contains(if m then "hook subagent-report" else ".foxdb/bin/fox" end) | not);
   .hooks //= {}
   | reduce (["SessionStart","session-start"], ["SubagentStart","subagent-start"],
-            ["SubagentStop","subagent-stop"], ["PreCompact","pre-compact"]) as [$e, $v]
-      (.; .hooks[$e] = ([(.hooks[$e] // [])[] | select(notfox)] + [foxhook($v)]))
+            ["PreToolUse","subagent-report","StructuredOutput"], ["PostToolUse","subagent-report","SubagentHandback"],
+            ["SubagentStop","subagent-stop"], ["PreCompact","pre-compact"]) as [$e, $v, $m]
+      (.; .hooks[$e] = ([(.hooks[$e] // [])[] | select(notfox($m))] + [(if $m then {matcher: $m} else {} end) + foxhook($v)]))
 ' "$f" > "$f.foxdb-new" && mv "$f.foxdb-new" "$f"
 jq -r '.hooks | keys[]' "$f"
 ```
 
-Expected output: `PreCompact`, `SessionStart`, `SubagentStart`, `SubagentStop` (plus any events
+Expected output: `PostToolUse`, `PreCompact`, `PreToolUse`, `SessionStart`, `SubagentStart`, `SubagentStop` (plus any events
 the user already had).
 
 ### Tool hooks (opt-in)
@@ -253,7 +255,7 @@ Each hook can add context to the turn, which costs prompt-cache reuse on that tu
 | `UserPromptSubmit` | `task_context = true` | Skip ordinary startup briefs and only attach evidence for repository questions. Overrides prompt_context. |
 | `UserPromptSubmit` | `prompt_context = true` | When the prompt names a code-shaped identifier (`snake_case`, `camelCase`, `Type.member`, a backticked name) or a source path that resolves to exactly one indexed definition or file: its location, caller count and handle, at most 5 rows. Silent otherwise |
 
-The Claude Code entries (add them to `~/.claude/settings.json` next to the four above; the `if`
+The Claude Code entries (add them to `~/.claude/settings.json` next to the ones above; the `if`
 fields keep the PostToolUse hook from starting for any other Bash command):
 
 ```json

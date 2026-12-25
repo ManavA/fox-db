@@ -97,7 +97,7 @@ that row clipped and moves past it.
 ```
 parent packet h:30 - open decisions/requests (fox_read target=h:30)
 parent read (fox_read a handle, lines=a-b for a slice): f:1c src/search.rs, f:9 src/query.rs
-Final answer: findings and handles (path:line, s:/f:), not file contents; it is saved for the parent.
+Your report, however you deliver it: findings and handles (path:line, s:/f:), not file contents. fox saves it for the parent.
 ```
 
 With `swarm_board = true` under `[hooks]` in `config.toml` (`$FOXDB_HOME`, default `~/.foxdb`),
@@ -118,9 +118,11 @@ as many as fit the 1,500-character brief cap; it names files, never their conten
 subagents get no such line: Codex reads files through the shell, which the transcript does not
 record as reads.
 
-**SubagentStop** saves the final answer as a `report`, as before, and posts a `summary` entry
+**SubagentStop** saves the final answer as a `report` and posts a `summary` entry
 that holds its opening (up to 600 characters), the report's handle, and the paths and handles it
-cites, as handles. Siblings reading the board get the gist without the report.
+cites, as handles. Siblings reading the board get the gist without the report. A subagent that reports through a tool
+call (`SubagentHandback` in auto mode, `StructuredOutput` with an output schema) is saved from that
+call by the `subagent-report` hook, and SubagentStop then keeps that report.
 
 ## Dispatch
 

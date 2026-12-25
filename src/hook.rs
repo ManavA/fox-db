@@ -251,7 +251,8 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
             ));
         }
     }
-    const LAST: &str = "Final answer: findings and handles (path:line, s:/f:), not file contents; it is saved for the parent.\n";
+    const LAST: &str =
+        "Your report, however you deliver it: findings and handles (path:line, s:/f:), not file contents. fox saves it for the parent.\n";
     let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
     // Files the parent already read, as handles that fit in what the cap leaves.
     if let Some(t) = input["transcript_path"].as_str().filter(|_| h == Harness::Claude) {
@@ -361,11 +362,22 @@ fn parent_read_line(c: &Connection, p: &project::Project, transcript: &Path, roo
     if line.len() == HEAD.len() { String::new() } else { line + "\n" }
 }
 
-fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>) -> Result<Option<(Connection, i64)>> {
-    let Some(msg) = input["last_assistant_message"].as_str().filter(|m| !m.trim().is_empty()) else { return Ok(None) };
+/// Board scopes of a subagent's report, keyed by agent id. A report the agent delivered through a
+/// tool call outranks the closing text SubagentStop carries, until the agent starts again.
+const DELIVERED: &str = "subagent-report:id:";
+const STOPPED: &str = "subagent-stop:id:";
+
+/// Save a subagent's report and its board summary: `delivered` when it came through a tool call,
+/// else the `text` SubagentStop carries.
+fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>, text: Option<&str>, delivered: bool) -> Result<Option<i64>> {
+    let text = text.filter(|m| !m.trim().is_empty());
+    if text.is_none() && agent_id.is_none() {
+        return Ok(None);
+    }
     let transcript = input["agent_transcript_path"].as_str().filter(|s| !s.is_empty());
+    let keep = agent_id.map(|id| format!("{DELIVERED}{id}"));
     let scope = agent_id
-        .map(|id| format!("subagent-stop:id:{id}"))
+        .map(|id| format!("{}{id}", if delivered { DELIVERED } else { STOPPED }))
         .or_else(|| transcript.map(|path| format!("subagent-stop:transcript:{}", crate::redact::redact(path))));
     if input["stop_hook_active"] == true && scope.is_none() {
         return Ok(None);
@@ -375,16 +387,29 @@ fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>) -> Re
     let session = input["session_id"].as_str();
     let agent = input["agent_type"].as_str().filter(|s| !s.is_empty()).or(agent_id);
     let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = if let Some(scope) = scope.as_deref() {
-        tx.query_row(
-            "SELECT id FROM handoff WHERE project_id = ?1 AND kind = 'report' AND scope = ?2 AND harness = ?3 AND session IS ?4
-             ORDER BY id DESC LIMIT 1",
-            rusqlite::params![p.id, scope, h.name(), session],
-            |r| r.get(0),
-        )
-        .optional()?
-    } else {
-        None
+    let find = |scope: Option<&str>| -> Result<Option<i64>> {
+        let Some(scope) = scope else { return Ok(None) };
+        Ok(tx
+            .query_row(
+                "SELECT id FROM handoff WHERE project_id = ?1 AND kind = 'report' AND scope = ?2 AND harness = ?3 AND session IS ?4
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![p.id, scope, h.name(), session],
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    let kept = find(keep.as_deref())?;
+    if let Some(report) = kept.filter(|_| !delivered) {
+        if let Some(t) = transcript {
+            tx.execute("UPDATE handoff SET evidence = ?2 WHERE id = ?1", rusqlite::params![report, crate::redact::redact(t)])?;
+        }
+        tx.commit()?;
+        return Ok(Some(report));
+    }
+    let Some(msg) = text else { return Ok(None) };
+    let existing = match kept {
+        Some(id) => Some(id),
+        None => find(agent_id.map(|id| format!("{STOPPED}{id}")).as_deref().or(scope.as_deref()))?,
     };
     if existing.is_none()
         && input["stop_hook_active"] == true
@@ -407,6 +432,9 @@ fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>) -> Re
         },
         existing,
     )?;
+    if delivered {
+        tx.execute("UPDATE handoff SET scope = ?2 WHERE id = ?1", rusqlite::params![report, scope])?;
+    }
     // Keep the board summary linked to the same report when an agent retries.
     let summary = existing.and_then(|id| {
         tx.query_row("SELECT id FROM handoff WHERE kind = 'summary' AND parent_id = ?1 ORDER BY id LIMIT 1", [id], |r| r.get(0)).ok()
@@ -429,18 +457,45 @@ fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>) -> Re
         summary,
     );
     tx.commit()?;
-    Ok(Some((w, report)))
+    Ok(Some(report))
+}
+
+/// A structured answer as board text: one `field: value` line each, `summary` first since the
+/// first line is the report's title.
+fn structured_text(v: &Value) -> String {
+    let Some(o) = v.as_object() else { return String::new() };
+    let mut fields: Vec<(&String, &Value)> = o.iter().collect();
+    fields.sort_by_key(|(k, _)| *k != "summary");
+    fields.iter().map(|(k, v)| format!("{k}: {}\n", v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect()
+}
+
+/// A subagent's report on its way through a tool call: `SubagentHandback` (auto mode) or
+/// `StructuredOutput` (agents with an output schema). The main conversation has no `agent_id`.
+fn subagent_report(input: &Value, h: Harness) -> Result<String> {
+    let Some(id) = input["agent_id"].as_str().filter(|s| !s.is_empty() && db::db_path().exists()) else { return Ok(String::new()) };
+    let text = match input["tool_name"].as_str() {
+        Some("SubagentHandback") => input["tool_input"]["message"].as_str().unwrap_or("").to_string(),
+        Some("StructuredOutput") => structured_text(&input["tool_input"]),
+        _ => return Ok(String::new()),
+    };
+    save_subagent_report(input, h, Some(id), Some(&text), true)?;
+    Ok(String::new())
 }
 
 fn subagent_stop(cfg: &crate::config::Config, input: &Value, h: Harness) -> Result<String> {
+    // Claude Code's own helpers (prompt suggestions, side questions) stop with an empty type.
+    if h == Harness::Claude && input["agent_type"] == "" {
+        return Ok(String::new());
+    }
     let agent_id = input["agent_id"].as_str().filter(|s| !s.is_empty());
     // Commit the report before the check can spend the rest of the hook deadline.
-    let saved = save_subagent_report(input, h, agent_id);
+    let saved = save_subagent_report(input, h, agent_id, input["last_assistant_message"].as_str(), false);
     if let Some(block) = stop_check(cfg, input) {
         return Ok(block);
     }
-    if let (Some((w, report)), Some(id)) = (saved?, agent_id) {
-        crate::agents::finish(&w, id, "done", Some(report))?;
+    let report = saved?;
+    if let Some(id) = agent_id {
+        crate::agents::finish(&db::open_rw()?, id, "done", report)?;
     }
     Ok(String::new())
 }
@@ -518,6 +573,11 @@ fn register(event: &str, input: &Value, h: Harness) {
         "subagent-start" => {
             let Some(id) = input["agent_id"].as_str().filter(|s| !s.is_empty()) else { return };
             let parent = env_agent.as_deref().or(sid);
+            // A new run: whatever it answers replaces the report its last run delivered.
+            let _ = w.execute(
+                "UPDATE handoff SET scope = ?2 WHERE project_id = ?3 AND scope = ?1",
+                rusqlite::params![format!("{DELIVERED}{id}"), format!("{STOPPED}{id}"), pid],
+            );
             crate::agents::register(
                 &w,
                 &crate::agents::Reg {
@@ -556,6 +616,7 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         // Opt-in (`[hooks] stop_check`): off, Stop prints nothing and SubagentStop only saves.
         "stop" => Ok(stop_check(cfg, &input).unwrap_or_default()),
         "subagent-stop" => subagent_stop(cfg, &input, h),
+        "subagent-report" => subagent_report(&input, h),
         "pre-compact" => pre_compact(&input, h),
         // Opt-in hooks only add context when they have a result.
         "pre-tool-use" if cfg.hooks.fact_gate => crate::toolhook::fact_gate(&input).map(|t| context("PreToolUse", t)),

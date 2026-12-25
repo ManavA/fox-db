@@ -389,7 +389,7 @@ claude mcp add --scope user foxdb -- "$HOME/.foxdb/bin/fox" mcp
 Hooks. fox-db does not install these; add them to `~/.claude/settings.json` yourself
 (`scripts/install_hook.py` adds the SessionStart one). Every hook is a command hook, fails open
 (prints nothing and exits 0 on errors or timeouts). Context hooks use the `hookSpecificOutput`
-JSON form and have a 1.5 s deadline. Stop hooks have a 25 s deadline.
+JSON form and have a 1.5 s deadline. Stop and report hooks have a 25 s deadline.
 
 ```json
 {"hooks": {
@@ -397,6 +397,10 @@ JSON form and have a 1.5 s deadline. Stop hooks have a 25 s deadline.
     "command": "H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook session-start --harness claude; exit 0"}]}],
   "SubagentStart": [{"hooks": [{"type": "command", "timeout": 2,
     "command": "H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook subagent-start --harness claude; exit 0"}]}],
+  "PreToolUse": [{"matcher": "StructuredOutput", "hooks": [{"type": "command", "timeout": 30,
+    "command": "H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook subagent-report --harness claude; exit 0"}]}],
+  "PostToolUse": [{"matcher": "SubagentHandback", "hooks": [{"type": "command", "timeout": 30,
+    "command": "H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook subagent-report --harness claude; exit 0"}]}],
   "SubagentStop": [{"hooks": [{"type": "command", "timeout": 30,
     "command": "H=\"$HOME/.foxdb/bin/fox\"; [ -x \"$H\" ] && \"$H\" hook subagent-stop --harness claude; exit 0"}]}],
   "PreCompact": [{"hooks": [{"type": "command", "timeout": 2,
@@ -410,8 +414,14 @@ JSON form and have a 1.5 s deadline. Stop hooks have a 25 s deadline.
   pointer to the parent session's board snapshot (`parent packet h:…`), not the board itself. The
   snapshot is taken once per parent session, so siblings started before and after a board post
   still get byte-identical text and share a cached prefix. The helper is registered as an agent.
+- `subagent-report`: saves a report the helper delivers through a tool call instead of its final
+  message. In auto mode most subagents report through `SubagentHandback`, and agents with an output
+  schema (workflow `agent()` calls) answer through `StructuredOutput`. It runs for those two tools
+  only, prints nothing and never blocks the call.
 - `subagent-stop`: saves the helper's final message as a redacted `report` handoff row and marks
-  the agent done once the stop is accepted. Only the optional stop gate can print a decision.
+  the agent done once the stop is accepted. A report saved by `subagent-report` in the same run is
+  kept, not replaced by the closing text. Claude Code's own helpers (prompt suggestions, `/btw`),
+  which stop with an empty agent type, are skipped. Only the optional stop gate can print a decision.
 - `pre-compact`: saves a handoff packet from the transcript and clears the CLI's "already sent"
   set for `FOXDB_SESSION`. With `--harness claude` it prints four plain lines, which Claude Code
   passes to the compaction summariser as instructions (not as context): keep the `path:line`
@@ -447,7 +457,7 @@ Opt-in tool hooks (off by default; AGENTS-SETUP.md step 6 has the settings entri
   `path:line` rows as the reason ([Edit-completeness gate](#edit-completeness-gate-fox-check)).
 
 Prompt-cache safety. By default fox-db adds context only at SessionStart and SubagentStart, never from
-PreToolUse, PostToolUse or UserPromptSubmit (the opt-in tool hooks above are the exception): Claude Code rewrites the cached history when a tool
+PreToolUse, PostToolUse or UserPromptSubmit (`subagent-report` prints nothing; the opt-in tool hooks above are the exception): Claude Code rewrites the cached history when a tool
 hook returns context (anthropics/claude-code#83913), and per-prompt context grows every turn. A
 test runs every hook event and fails if any other one injects. The PreCompact lines are
 summariser instructions, plain text rather than `additionalContext`, and the same test checks

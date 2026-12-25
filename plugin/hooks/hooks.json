@@ -7,6 +7,12 @@
     "SubagentStart": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-start", "timeout": 5}]}
     ],
+    "PreToolUse": [
+      {"matcher": "StructuredOutput", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-report", "timeout": 30}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "SubagentHandback", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-report", "timeout": 30}]}
+    ],
     "SubagentStop": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-stop", "timeout": 30}]}
     ],

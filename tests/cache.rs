@@ -132,6 +132,7 @@ fn context_is_injected_only_at_session_and_subagent_start() {
     let events = [
         ("session-start", "SessionStart"),
         ("subagent-start", "SubagentStart"),
+        ("subagent-report", "PostToolUse"),
         ("subagent-stop", "SubagentStop"),
         ("pre-compact", "PreCompact"),
         ("pre-tool-use", "PreToolUse"),

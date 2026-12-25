@@ -136,6 +136,59 @@ fn subagent_stop_captures_the_final_report() {
     assert!(!list.contains("hunter2"), "{list}");
 }
 
+/// In auto mode a subagent reports through the `SubagentHandback` tool, and an agent with an
+/// output schema through `StructuredOutput`; SubagentStop then carries only closing text.
+#[test]
+fn a_report_delivered_by_a_tool_call_outlives_the_closing_text() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, c, _p) = setup();
+    let ev = |event: &str, id: &str, extra: serde_json::Value| {
+        let mut v = json!({"session_id": "s1", "cwd": repo.path(), "agent_id": id, "agent_type": "worker"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        hook::run(event, &v.to_string(), hook::Harness::Claude)
+    };
+    let bodies = |kind: &str| -> Vec<String> {
+        let mut s = c.prepare("SELECT body FROM handoff WHERE kind = ?1 ORDER BY id").unwrap();
+        s.query_map([kind], |r| r.get(0)).unwrap().flatten().collect()
+    };
+    let handback = |text: &str| json!({"tool_name": "SubagentHandback", "tool_input": {"message": text}});
+    let stop = |text: &str| json!({"last_assistant_message": text, "agent_transcript_path": "/tmp/t/agent-a1.jsonl"});
+
+    ev("subagent-start", "a1", json!({}));
+    ev("subagent-report", "a1", handback("The lease leaks in src/lib.rs:1"));
+    ev("subagent-stop", "a1", stop("I have handed back my report."));
+    assert_eq!(bodies("report"), ["The lease leaks in src/lib.rs:1"]);
+    assert!(bodies("summary").len() == 1 && bodies("summary")[0].starts_with("The lease leaks"), "{:?}", bodies("summary"));
+    let a = foxdb::agents::get(&c, "a1").unwrap();
+    let (id, ev_path): (i64, String) =
+        c.query_row("SELECT id, evidence FROM handoff WHERE kind = 'report'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((a.status.as_str(), a.report), ("done", Some(id)));
+    assert_eq!(ev_path, "/tmp/t/agent-a1.jsonl");
+    // Stopped again without a new start (another stop hook sent it back): still the report.
+    ev("subagent-stop", "a1", stop("Nothing to add."));
+    assert_eq!(bodies("report"), ["The lease leaks in src/lib.rs:1"]);
+    // Resumed, it answers in plain text this time.
+    ev("subagent-start", "a1", json!({}));
+    ev("subagent-stop", "a1", stop("Second look: no leak."));
+    assert_eq!(bodies("report"), ["Second look: no leak."]);
+
+    // A structured answer, retried once, and no closing text at all.
+    ev("subagent-report", "a2", json!({"tool_name": "StructuredOutput", "tool_input": {"files": ["x"], "summary": "first"}}));
+    ev(
+        "subagent-report",
+        "a2",
+        json!({"tool_name": "StructuredOutput", "tool_input": {"files": ["src/lib.rs"], "summary": "Two callers"}}),
+    );
+    ev("subagent-stop", "a2", json!({"last_assistant_message": ""}));
+    assert_eq!(bodies("report")[1..], ["summary: Two callers\nfiles: [\"src/lib.rs\"]"]);
+
+    // Not a subagent, not a report, and Claude Code's own helper agents.
+    ev("subagent-report", "", json!({"tool_name": "StructuredOutput", "tool_input": {"summary": "main thread"}}));
+    ev("subagent-report", "a3", json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}));
+    ev("subagent-stop", "a4", json!({"agent_type": "", "last_assistant_message": "try asking about tests"}));
+    assert_eq!(bodies("report").len(), 2, "{:?}", bodies("report"));
+}
+
 const CLAUDE_JSONL: &str = r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"},"sessionId":"c-1","cwd":"CWD","timestamp":"2026-11-01T10:00:00Z"}
 {"type":"user","message":{"role":"user","content":"Find why the brief changes every session"},"sessionId":"c-1","cwd":"CWD","timestamp":"2026-11-01T10:00:01Z"}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"CWD/src/query.rs"}}]},"sessionId":"c-1","timestamp":"2026-11-01T10:00:02Z"}

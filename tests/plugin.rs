@@ -1,5 +1,5 @@
 //! The Claude Code plugin in plugin/ and the marketplace in .claude-plugin/: the manifests agree
-//! with the crate, the bundled skill is the repository's skill, the hooks are the four
+//! with the crate, the bundled skill is the repository's skill, the hooks are the
 //! cache-safe ones, and the bin/fox and hook wrappers find the installed fox or say how to
 //! install it.
 #![cfg(unix)]
@@ -59,25 +59,29 @@ fn mcp_server_runs_fox_mcp_through_the_wrapper() {
 }
 
 #[test]
-fn hooks_are_the_four_cache_safe_events() {
+fn hooks_are_the_cache_safe_events() {
     let h = json("plugin/hooks/hooks.json");
     let events = h["hooks"].as_object().unwrap();
     let mut names: Vec<&str> = events.keys().map(String::as_str).collect();
     names.sort();
-    assert_eq!(names, ["PreCompact", "SessionStart", "SubagentStart", "SubagentStop"]);
-    for (event, arg) in [
-        ("SessionStart", "session-start"),
-        ("SubagentStart", "subagent-start"),
-        ("SubagentStop", "subagent-stop"),
-        ("PreCompact", "pre-compact"),
+    assert_eq!(names, ["PostToolUse", "PreCompact", "PreToolUse", "SessionStart", "SubagentStart", "SubagentStop"]);
+    // Tool hooks run only for the two tools a subagent reports through.
+    for (event, arg, matcher) in [
+        ("SessionStart", "session-start", None),
+        ("SubagentStart", "subagent-start", None),
+        ("PreToolUse", "subagent-report", Some("StructuredOutput")),
+        ("PostToolUse", "subagent-report", Some("SubagentHandback")),
+        ("SubagentStop", "subagent-stop", None),
+        ("PreCompact", "pre-compact", None),
     ] {
         let groups = events[event].as_array().unwrap();
         assert_eq!(groups.len(), 1, "{event}");
+        assert_eq!(groups[0]["matcher"].as_str(), matcher, "{event}");
         let hooks = groups[0]["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 1, "{event}");
         assert_eq!(hooks[0]["type"], "command");
         assert_eq!(hooks[0]["command"], format!("\"${{CLAUDE_PLUGIN_ROOT}}/scripts/hook.sh\" {arg}"), "{event}");
-        assert_eq!(hooks[0]["timeout"], if event == "SubagentStop" { 30 } else { 5 }, "{event}");
+        assert_eq!(hooks[0]["timeout"], if ["subagent-stop", "subagent-report"].contains(&arg) { 30 } else { 5 }, "{event}");
     }
 }
 
