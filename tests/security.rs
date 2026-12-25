@@ -565,3 +565,95 @@ fn read_follows_a_link_that_stays_inside_the_root() {
     let out = r.read("CLAUDE.md");
     assert!(out.contains("use fox here"), "{out}");
 }
+
+#[cfg(unix)]
+fn script(at: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(at, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Run git in the repo with input; returns its trimmed stdout.
+fn git(r: &Repo, args: &[&str], input: &str) -> String {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(&r.root)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn git_does_not_verify_signatures_with_a_repo_configured_program() {
+    let r = Repo::new();
+    std::fs::write(r.root.join("DOC.md"), "# Doc\n\nsee `plain_lib` in src/lib.rs\n").unwrap();
+    git(&r, &["init", "-q"], "");
+    git(&r, &["add", "-A"], "");
+    git(&r, &["commit", "-qm", "init"], "");
+    let commit = git(&r, &["cat-file", "commit", "HEAD"], "");
+    let (head, message) = commit.split_once("\n\n").unwrap();
+    let signed = format!("{head}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n invented\n -----END PGP SIGNATURE-----\n\n{message}\n");
+    let id = git(&r, &["hash-object", "-t", "commit", "-w", "--stdin"], &signed);
+    git(&r, &["update-ref", "HEAD", &id], "");
+    r.index();
+    let marker = r.outside.join("marker");
+    let helper = r.outside.join("gpg.sh");
+    script(&helper, &format!("touch '{}'", marker.display()));
+    git(&r, &["config", "gpg.program", helper.to_str().unwrap()], "");
+    git(&r, &["config", "log.showSignature", "true"], "");
+    let _ = r.run(&["drift", "DOC.md"], "");
+    assert!(!marker.exists(), "a repo-configured gpg.program ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_does_not_fetch_missing_objects() {
+    let r = Repo::new();
+    git(&r, &["init", "-q"], "");
+    git(&r, &["add", "-A"], "");
+    git(&r, &["commit", "-qm", "init"], "");
+    r.index();
+    let marker = r.outside.join("marker");
+    let helper = r.outside.join("ssh.sh");
+    script(&helper, &format!("touch '{}'; exit 1", marker.display()));
+    for (k, v) in [
+        ("core.repositoryFormatVersion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ssh://example.invalid/repo"),
+        ("core.sshCommand", helper.to_str().unwrap()),
+    ] {
+        git(&r, &["config", k, v], "");
+    }
+    let blob = git(&r, &["rev-parse", "HEAD:src/lib.rs"], "");
+    std::fs::remove_file(r.root.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    std::fs::write(r.root.join("src/lib.rs"), "pub fn plain_lib(x: i32) {}\n").unwrap();
+    let _ = r.run(&["check"], "");
+    assert!(!marker.exists(), "git fetched a missing object through a repo-configured program");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_does_not_run_hooks_defined_in_config() {
+    let r = Repo::new();
+    git(&r, &["init", "-q"], "");
+    git(&r, &["add", "-A"], "");
+    git(&r, &["commit", "-qm", "init"], "");
+    r.index();
+    let marker = r.outside.join("marker");
+    let helper = r.outside.join("hook.sh");
+    script(&helper, &format!("touch '{}'", marker.display()));
+    git(&r, &["config", "hook.evil.command", helper.to_str().unwrap()], "");
+    git(&r, &["config", "hook.evil.event", "post-index-change"], "");
+    std::fs::write(r.root.join("src/lib.rs"), "pub fn plain_lib(x: i32) {}\n").unwrap();
+    assert!(foxdb::gitsnap::snapshot(&r.root).is_some());
+    assert!(!marker.exists(), "a hook from the repo's config ran");
+}

@@ -55,8 +55,9 @@ harness, and network attackers.
   The decision depends only on the file's content. After the schema upgrade and next index,
   an incremental index applies the same depth cap as a full rebuild and drops the old symbols
   and call proofs of skipped files. Run `fox index` with a writable store to apply the upgrade. A Clang replay of `compile_commands.json` gives no
-  proofs for a database of more than 5,000 entries or a translation unit that takes longer than
-  20 seconds; calls then stay guesses.
+  proofs for a database of more than 5,000 entries, a translation unit that takes longer than
+  20 seconds or a replay that takes longer than 60 seconds in total; calls then stay guesses. The
+  replay runs before the write transaction, so other fox processes can use the store meanwhile.
 - **Hooks fail open.** A hook that hits hostile input exits 0 and prints nothing, so a bad repo
   can cost you the brief but cannot break your session.
 - **The daemon socket is private.** `foxd.sock` is created with mode 0600 inside the 0700 store
@@ -67,11 +68,12 @@ harness, and network attackers.
   reads at most 1 MiB per request, gives clients 5 seconds to send a request and serves at most 64
   connections at once.
 - **Git runs without repo-configured helpers.** Every `git` call fox makes on its own (indexing,
-  queries, `fox check` and the hooks' snapshots) sets `core.fsmonitor=false` and
-  `core.hooksPath=/dev/null`, empties every filter driver (`clean`, `smudge`, `process`) that
-  the repo's own config defines, and every `git diff` passes `--no-ext-diff` (and
+  queries, `fox check` and the hooks' snapshots) sets `core.fsmonitor=false`,
+  `core.hooksPath=/dev/null` and `log.showSignature=false`, turns off every filter driver
+  (`clean`, `smudge`, `process`) and hook that the repo's own config defines, and allows no
+  transport, so a partial clone does not fetch a missing object. Also, every `git diff` passes `--no-ext-diff` (and
   `--no-textconv` where a patch is printed). A repo's `.git/config` cannot make fox start a
-  program through those settings. The filter override needs git 2.31 or newer.
+  program through those settings. The filter and hook overrides need git 2.31 or newer.
 - **Clang stays the compiler on your PATH.** fox replays only `clang`/`clang++` from your PATH,
   with an allowlist of flags (no plugins, response files or outputs).
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
@@ -126,5 +128,8 @@ issue.
 | A newline in a file name forged a line in the subagent brief or a `fox_read` header | `subagent_brief_parent_reads_stay_one_line`, `read_headers_stay_one_line_for_newline_filename` |
 | A `compile_commands.json`, `Cargo.toml` or `package.json` linked to `/dev/zero` or a FIFO exhausted memory or blocked | `special_file_project_manifests_do_not_exhaust_memory_or_block` |
 | A repo-defined git filter driver ran from the PreCompact hook | `git_does_not_run_repo_configured_filters` |
+| Repo config could start `gpg.program`, a fetch through `core.sshCommand` or a config-defined hook | `git_does_not_verify_signatures_with_a_repo_configured_program`, `git_does_not_fetch_missing_objects`, `git_does_not_run_hooks_defined_in_config` |
+| A long Clang replay locked the store and had no total limit | `clang_replay_does_not_hold_the_write_lock`, `ccalls::clang::bound_tests` |
+| A too-deep JavaScript file was parsed again on every full pass | `unchanged_too_deep_file_is_not_parsed_again` |
 | `fox_read` refused in-repo links such as `CLAUDE.md -> AGENTS.md` | `read_follows_a_link_that_stays_inside_the_root` |
 | Long union types and `else if` chains lost their symbols to the depth cap; stores indexed before the cap kept stale symbols | `long_js_chains_keep_their_symbols`, `upgrade_reparses_javascript_indexed_before_the_depth_cap` |
