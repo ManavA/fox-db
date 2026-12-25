@@ -763,6 +763,53 @@ fn stop_hook_does_not_block_on_guessed_callers() {
     assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
 }
 
+#[test]
+fn strict_json_says_why_it_blocks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let (code, v) = check_json(home.path(), repo.path(), &["--strict"]);
+    assert_eq!((code, &v["untouched"]), (Some(3), &json!([])), "{v}");
+    assert_eq!(v["strict"], json!({"blocked_by": ["guessed_callers"], "unchecked": 0}), "{v}");
+    edit(repo.path(), "src/shapes.rs", "s.area(1)", "s.area(1) + 0");
+    let (code, v) = check_json(home.path(), repo.path(), &["--strict"]);
+    assert_eq!((code, &v["strict"]), (Some(0), &json!({"blocked_by": [], "unchecked": 0})), "{v}");
+    assert!(check_json(home.path(), repo.path(), &[]).1.get("strict").is_none());
+}
+
+#[test]
+fn strict_blocks_on_a_call_left_out_because_its_file_changed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    fix_two_of_three(repo.path());
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3, 0)");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+    edit(repo.path(), "src/lib.rs", "compute(3, 0)", "compute(3, 9)");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict", "--no-fresh"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(!text.contains("ok;") && text.contains("could not be checked"), "{text}");
+    let (_, v) = check_json(home.path(), repo.path(), &["--strict", "--no-fresh"]);
+    assert_eq!(v["strict"]["blocked_by"], json!(["unchecked_calls"]), "{v}");
+}
+
+#[test]
+fn strict_blocks_on_calls_to_a_removed_definition_that_share_a_line() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[
+        ("src/lib.rs", "pub mod user;\n\npub fn compute(a: i32) -> i32 {\n    a\n}\n"),
+        ("src/user.rs", "use crate::compute;\n\npub fn both() -> i32 {\n    compute(1) + compute(2)\n}\n"),
+    ]);
+    edit(repo.path(), "src/lib.rs", "compute(", "calculate(");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(!text.contains("ok;") && text.contains("could not be checked"), "{text}");
+    edit(repo.path(), "src/user.rs", "compute(1) + compute(2)", "calculate(1) + calculate(2)");
+    edit(repo.path(), "src/user.rs", "crate::compute", "crate::calculate");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
 const SHAPES_LIB: &str = "pub mod user;\n\npub struct Square;\npub struct Circle;\n\nimpl Square {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n\nimpl Circle {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n";
 const SHAPES_USER: &str =
     "use crate::Square;\n\npub fn make() -> Square {\n    Square\n}\n\npub fn total() -> i32 {\n    let s = make();\n    s.area_of(1)\n}\n";

@@ -101,7 +101,7 @@ can search the checked-out files. A separately registered worktree has its own
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh] [--json]
+fox check [--project P] [--no-fresh] [--json] [--strict]
 fox context "<prompt>" [--budget TOKENS]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
@@ -489,7 +489,7 @@ For session history, use `fox mem brief`, `fox mem read` / `fox mem post <findin
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh] [--json]` compares parsed signatures against HEAD, including
+`fox check [--project P] [--no-fresh] [--json] [--strict]` compares parsed signatures against HEAD, including
 signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
@@ -512,7 +512,12 @@ error. With `--strict`, an untouched guessed caller blocks too: the check exits 
 header reads `guessed callers not in the diff (blocking with --strict):`, and when no certain
 caller is missed the head line reads `fox check: strict; N guessed callers of the changed
 definitions are not in the diff`. That includes a guessed caller of a renamed or deleted
-definition whose call now resolves to another definition of the same name. The Stop gate
+definition whose call now resolves to another definition of the same name. `--strict` also exits 3
+when the check found a call it could not judge: a call left out because its file changed since it
+was indexed (`--no-fresh`), or a call at HEAD to a renamed or deleted definition whose file changed
+its imports or other definitions, or whose line holds several such calls. An `unchecked` line gives
+the count. A typed Go or TypeScript call to an interface method is a guessed caller of the
+implementations the index can identify, with and without `--strict`. The Stop gate
 runs with the default certainty requirement. The check reads the tree-sitter index and runs
 in the checkout the project indexes. For a renamed or deleted definition, it checks HEAD
 for calls that still exist and lack a certain target in the working tree. That historical index is
@@ -555,8 +560,8 @@ On an error it prints the message to stderr and no JSON. For the edit above:
 - `changed` lists the definitions whose signature changed, then those the diff removed or
   renamed (a rename lists the new name and the old one). Lines are one-based.
 - `certain_callers` counts the certain call sites of the changed definitions, touched or not.
-- `untouched` lists every certain call site the diff leaves alone; it is non-empty exactly when
-  the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
+- `untouched` lists every certain call site the diff leaves alone. Without `--strict` it is
+  non-empty exactly when the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
   has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
   name. Certain rows omit the `candidates` key.
 - `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
@@ -574,6 +579,9 @@ On an error it prints the message to stderr and no JSON. For the edit above:
   used).
 - `stale` is true when indexed source used for the answer is out of date, for example
   `--no-fresh` with changed files the index has not seen. A stale answer is never complete.
+- `strict` is present only with `--strict`: `{"blocked_by": ["guessed_callers"], "unchecked": 0}`.
+  `blocked_by` holds `certain_callers`, `guessed_callers` and `unchecked_calls` as they apply and is
+  empty when the exit code is 0. `unchecked` counts the calls the check could not judge.
 
 The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.md step 6) runs
 the same check from `fox hook stop` and `fox hook subagent-stop`, and blocks the stop once with
@@ -771,7 +779,7 @@ a test checks the tool list, instructions, briefs, answers and the report schema
 
 - Swift symbols need an Xcode index store (a build must have run); unbuilt targets only show `~` tree-sitter rows. On Linux Swift needs `FOXDB_INDEXSTORE_LIB`. Existing records without reliable build timestamps stay guessed after a database upgrade until the index store supplies replacement records.
 - Non-Swift callers use tree-sitter and may use a fresh SCIP import (see [Precise tier](#precise-tier-scip)). Treat `callers` and `impact` as a lower bound. Outside C, C++, Go, JS/TS and Python, a call through a receiver resolves by its last name: certainly when the receiver is named like the type (`inputs.render()` reaches `Inputs.render`), as a guess when the name has several words and at most three members share it, and not at all for one-word names (`push`, `get`) with no scope signal, so calls on interfaces, generics and library types are often missed. Guessed rows are marked `guess 1 of N` (or `guess by name` for a lone candidate) and counted in the header (`12 call sites in 4 files, 5 guessed by name`).
-- Go and TypeScript calls through a receiver whose type its declaration states resolve by that type: a parameter, a `var` with a type, a local set from a composite literal (`a := store.Audit{}`, `&T{}`) or from a project function's result (`st := store.New()`), and in TypeScript also an annotated local, a `const` set from `new Name()`, `new Name()` itself, and an annotated or readonly `new`-initialized field or a constructor parameter property read through `this` in a method of the class. A name declared twice in one function, through a type switch, `range` or receive, or used before its declaration gets no type. A Go call is certain when the type is the only one of its name in its package directory, the method is declared once on it (or promoted from its single unqualified embedded type), and for a type from another package the import path equals the `module` path of the nearest `go.mod` joined with the type's directory (a `go.mod` above the indexed root counts, with the root's path inside that module); without a matching `go.mod` the call is a guess. A call through a function-typed struct field reaches no method, and a package-qualified call (`util.Parse()`) reaches only that package's functions. TypeScript typed calls are always guesses: a subclass may override the method and types are structural. A class imported from a bare specifier (a package or a path alias) keeps the name-based resolution. In both languages, calls through a typed interface receiver also appear as guesses for implementations the index can identify. Field chains (`s.store.Put()`), `new(T)`, inherited TypeScript methods and namespace imports keep the name-based resolution.
+- Go and TypeScript calls through a receiver whose type its declaration states resolve by that type: a parameter, a `var` with a type, a local set from a composite literal (`a := store.Audit{}`, `&T{}`) or from a project function's result (`st := store.New()`), and in TypeScript also an annotated local, a `const` set from `new Name()`, `new Name()` itself, and an annotated or readonly `new`-initialized field or a constructor parameter property read through `this` in a method of the class. A name declared twice in one function, through a type switch, `range` or receive, or used before its declaration gets no type. A Go call is certain when the type is the only one of its name in its package directory, the method is declared once on it (or promoted from its single unqualified embedded type), and for a type from another package the import path equals the `module` path of the nearest `go.mod` joined with the type's directory (a `go.mod` above the indexed root counts, with the root's path inside that module). A package imported without an alias must also declare the name the call uses. Without a matching `go.mod` the call is a guess. A call through a function-typed struct field reaches no method, and a package-qualified call (`util.Parse()`) reaches only that package's functions, and is a guess when the imported directory declares another package name. TypeScript typed calls are always guesses: a subclass may override the method and types are structural. A class imported from a bare specifier (a package or a path alias) keeps the name-based resolution. In both languages, calls through a typed interface receiver also appear as guesses for implementations the index can identify. Field chains (`s.store.Put()`), `new(T)`, inherited TypeScript methods and namespace imports keep the name-based resolution.
 - For C and C++, supported Clang commands in a root `compile_commands.json` can resolve direct calls, including namespace and overload selection. The proof applies to the recorded compiler invocations. With no compilation database, the source-only resolver can prove a limited set of calls with visible compatible declarations and a unique definition. It checks for conflicting bindings such as macros and function-pointer aliases. A C/C++ source file the database does not list keeps the other files' proofs only when it has no preprocessor directives, `asm` or `_Pragma`; calls to a function whose source or linker name that file spells as an identifier stay guesses. Clang sees headers through inclusion. When the database is present, calls without a replayed compiler proof remain guesses. Adding, removing, or changing the compilation database makes stored C/C++ call proofs stale until reindexing.
 - TypeScript and JavaScript caller answers say `certain` when every reported call has a lexical proof and the index accounts for all indexed lines naming the symbol. Proofs cover unambiguous local const functions and exported declarations, named and default bindings through relative ES imports and explicit re-exports, and directly constructed receivers or single-use local `const` receivers with a class private to their module or block and whose methods cannot access the instance. Overloaded imports link to the implementation. Cyclic relative dependencies, unsupported compiler resolution settings, dynamic dispatch and SCIP line/name matches remain likely.
 - Python caller certainty covers bare-name calls to stable, undecorated module-level functions. A call inside a function body can reach a function defined later in the module, unless the name could fall back to a builtin before that definition runs or an indexed file uses `runpy`, which can start a module with names already in its globals. A module-level `from module import name` can also earn certainty when it resolves to an unambiguous indexed module under the project root. Shadowing, including by a package or module skipped by the index, can prevent a proof. Reassignment, star imports and detected namespace mutation can also prevent a proof. Method and other dynamically resolved calls are guesses. Certainty also requires a fresh check of the indexed Python files, bounded at 4,096 files and 32 MiB.

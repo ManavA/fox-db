@@ -80,11 +80,30 @@ struct Evidence {
     targets: Vec<(i64, String)>,
     accepted: std::collections::HashSet<(i64, String, i64)>,
     dropped: usize,
+    /// Calls to a removed definition in the HEAD index that could not be matched to the working tree.
+    unread: usize,
 }
 
 impl Report {
     pub fn blocks(&self) -> bool {
-        !self.missed.is_empty() || self.strict && !self.guesses.is_empty()
+        !self.blocked_by().is_empty()
+    }
+
+    /// Calls the check found but could not judge.
+    fn unchecked(&self) -> usize {
+        self.evidence.dropped + self.evidence.unread
+    }
+
+    /// Why the check exits 3.
+    fn blocked_by(&self) -> Vec<&'static str> {
+        [
+            (!self.missed.is_empty(), "certain_callers"),
+            (self.strict && !self.guesses.is_empty(), "guessed_callers"),
+            (self.strict && self.unchecked() > 0, "unchecked_calls"),
+        ]
+        .into_iter()
+        .filter_map(|(blocks, why)| blocks.then_some(why))
+        .collect()
     }
 }
 
@@ -552,6 +571,8 @@ struct Sites {
     accepted: std::collections::HashSet<(i64, String, i64)>,
     /// Indexed call rows left out because their file changed since it was indexed.
     dropped: usize,
+    /// HEAD call rows left out because their line holds several calls to the name.
+    unread: usize,
     /// Changed definitions the index has no symbol for.
     unmatched: usize,
 }
@@ -655,12 +676,13 @@ fn collect_sites(
         let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect) = row?;
         let amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
         let target = targets[&target_id];
-        if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
-            continue;
-        }
         let file = files.get(&path);
         let indexed_line = line;
         let (start, end) = (start.unwrap_or(line), end.unwrap_or(line));
+        if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
+            sites.unread += usize::from(!file.is_some_and(|f| f.touches_old(start, end)));
+            continue;
+        }
         let working_hash = hashes
             .entry((false, path.clone()))
             .or_insert_with(|| std::fs::read(root.join(&path)).ok().map(|bytes| crate::tsindex::content_hash(&bytes)));
@@ -773,12 +795,14 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
                 }
             }
         }
+        evidence.unread = old_sites.unread;
         let mut hashes = HashMap::new();
         let mut unchanged_context = HashMap::new();
         for (key, (site, hit)) in old_sites.certain {
             if files.contains_key(&site.path)
                 && !*unchanged_context.entry(site.path.clone()).or_insert_with(|| caller_context_matches(&p.root, head, &site.path))
             {
+                evidence.unread += usize::from(!hit);
                 continue;
             }
             let hash = hashes
@@ -865,8 +889,15 @@ fn rows(out: &mut String, v: &[Site], cap: usize) {
 pub fn render(r: &Report) -> String {
     let mut out = if r.changed.is_empty() {
         "fox check: ok; the diff changes no function signature\n".to_string()
-    } else if r.strict && r.missed.is_empty() && !r.guesses.is_empty() {
-        format!("fox check: strict; {} guessed callers of the changed definitions are not in the diff\n", r.guesses.len())
+    } else if r.missed.is_empty() && r.blocks() {
+        let mut why = Vec::new();
+        if !r.guesses.is_empty() {
+            why.push(format!("{} guessed callers of the changed definitions are not in the diff", r.guesses.len()));
+        }
+        if r.unchecked() > 0 {
+            why.push(format!("{} calls to the changed definitions could not be checked", r.unchecked()));
+        }
+        format!("fox check: strict; {}\n", why.join("; "))
     } else if r.certain == 0 {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
@@ -885,6 +916,18 @@ pub fn render(r: &Report) -> String {
     } else if !r.guesses.is_empty() {
         out.push_str("guessed callers not in the diff (not blocking; confirm the ones that matter):\n");
         rows(&mut out, &r.guesses, GUESS_ROWS);
+    }
+    if r.strict && r.evidence.dropped > 0 {
+        out.push_str(&format!(
+            "unchecked (blocking with --strict): {} calls in files that changed since they were indexed; run fox check without --no-fresh\n",
+            r.evidence.dropped
+        ));
+    }
+    if r.strict && r.evidence.unread > 0 {
+        out.push_str(&format!(
+            "unchecked (blocking with --strict): {} calls at HEAD to a renamed or deleted definition, in files whose imports or definitions changed or on a line with several such calls\n",
+            r.evidence.unread
+        ));
     }
     out
 }
@@ -938,6 +981,11 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
             e.dropped,
             "indexed call was left out because its file changed since it was indexed.",
             "indexed calls were left out because their files changed since they were indexed.",
+        );
+        count(
+            e.unread,
+            "call at HEAD to a renamed or deleted definition could not be matched to the working tree.",
+            "calls at HEAD to renamed or deleted definitions could not be matched to the working tree.",
         );
         count(
             behind,
@@ -1040,6 +1088,14 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         guessed: Vec<Row<'a>>,
         coverage: &'a Coverage,
         stale: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strict: Option<Strict>,
+    }
+    /// Only with `--strict`.
+    #[derive(Serialize)]
+    struct Strict {
+        blocked_by: Vec<&'static str>,
+        unchecked: usize,
     }
     fn row(s: &Site, guessed: bool) -> Row<'_> {
         Row {
@@ -1060,6 +1116,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         guessed: r.guesses.iter().map(|s| row(s, true)).collect(),
         coverage: &r.coverage,
         stale: r.stale,
+        strict: r.strict.then(|| Strict { blocked_by: r.blocked_by(), unchecked: r.unchecked() }),
     })
 }
 
