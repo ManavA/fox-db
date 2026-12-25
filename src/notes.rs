@@ -225,8 +225,7 @@ impl Notes {
             }
         }
         list.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut keys: [HashMap<String, Vec<usize>>; 4] = Default::default();
-        for (i, n) in list.iter_mut().enumerate() {
+        for n in &mut list {
             let mut hs = sections.remove(&n.path).unwrap_or_default();
             hs.sort_by_key(|h| h.line);
             hs.dedup_by_key(|h| h.line);
@@ -234,8 +233,19 @@ impl Notes {
                 hs[k].end = hs[k + 1..].iter().find(|x| x.level <= hs[k].level).map_or(usize::MAX, |x| x.line - 1);
             }
             n.heads = hs;
+        }
+        Ok(Notes::of(list))
+    }
+
+    fn of(list: Vec<Note>) -> Notes {
+        let dirs = dirs();
+        let mut keys: [HashMap<String, Vec<usize>>; 4] = Default::default();
+        for (i, n) in list.iter().enumerate() {
             let no_ext = |p: &str| p.rsplit_once('.').map_or(p, |x| x.0).to_lowercase();
             let mut add = |k: usize, key: String| {
+                if key.is_empty() {
+                    return;
+                }
                 let v = keys[k].entry(key).or_default();
                 if !v.contains(&i) {
                     v.push(i);
@@ -250,7 +260,7 @@ impl Notes {
             add(3, slug(stem(&n.path)));
             add(3, slug(&n.title));
         }
-        Ok(Notes { list, keys })
+        Notes { list, keys }
     }
 
     fn index(&self, rel: &str) -> Option<usize> {
@@ -277,7 +287,7 @@ impl Notes {
         if h.starts_with('^') {
             return Res::Block(n);
         }
-        match self.list[n].heads.iter().position(|x| x.title.eq_ignore_ascii_case(h) || slug(&x.title) == slug(h)) {
+        match self.list[n].heads.iter().position(|x| x.title.eq_ignore_ascii_case(h) || !slug(h).is_empty() && slug(&x.title) == slug(h)) {
             Some(s) => Res::Section(n, s),
             None => Res::NoHeading(n),
         }
@@ -381,9 +391,27 @@ type Hunk = (usize, usize, usize, usize);
 /// A definition's name and the last segment of its container.
 type NameIn = (String, Option<String>);
 
+/// What one run may read from git history and from notes. Past it, anchors are unknown.
+#[derive(Clone, Copy)]
+struct Limits {
+    files: usize,
+    bytes: u64,
+    /// `git grep` runs over a whole tree.
+    searches: usize,
+}
+
+const LIMITS: Limits = Limits { files: 5_000, bytes: 128 << 20, searches: 200 };
+/// Most files mentioning a name at a commit that are parsed to find its definitions.
+const MENTIONS: usize = 64;
+/// Blob contents held in memory at once.
+const CHUNK: u64 = 16 << 20;
+
 /// git answers for one note's anchors, asked once each.
 struct Git<'a> {
     root: &'a Path,
+    left: Limits,
+    /// A read was refused because it passed [`LIMITS`].
+    limited: bool,
     exists: HashMap<(String, String), bool>,
     diffs: HashMap<(String, String), Option<Vec<Hunk>>>,
     renames: HashMap<String, HashMap<String, String>>,
@@ -400,8 +428,14 @@ struct Git<'a> {
 
 impl<'a> Git<'a> {
     fn new(root: &'a Path) -> Self {
+        Self::within(root, LIMITS)
+    }
+
+    fn within(root: &'a Path, left: Limits) -> Self {
         Git {
             root,
+            left,
+            limited: false,
             exists: HashMap::new(),
             diffs: HashMap::new(),
             renames: HashMap::new(),
@@ -412,6 +446,59 @@ impl<'a> Git<'a> {
             shas: HashMap::new(),
             blames: HashMap::new(),
         }
+    }
+
+    /// Charge a read to the run's limits; false when it does not fit.
+    fn charge(&mut self, files: usize, bytes: u64) -> bool {
+        if files > self.left.files || bytes > self.left.bytes {
+            self.limited = true;
+            return false;
+        }
+        self.left.files -= files;
+        self.left.bytes -= bytes;
+        true
+    }
+
+    /// Count a whole-tree search; false when the run has none left.
+    fn search(&mut self) -> bool {
+        let ok = self.left.searches > 0;
+        self.limited |= !ok;
+        self.left.searches = self.left.searches.saturating_sub(1);
+        ok
+    }
+
+    /// Hand `each` the blob id and contents of `files` at `base`, in order, about [`CHUNK`] at a
+    /// time. A file the indexer would skip for its size is left out. False when git failed or the
+    /// files do not fit the limits; then nothing may be concluded from them.
+    fn read(&mut self, base: &str, files: &[String], mut each: impl FnMut(Vec<(&String, String, Vec<u8>)>)) -> bool {
+        // The list itself is bounded before git is asked for sizes.
+        if files.len() > self.left.files {
+            self.limited = true;
+            return false;
+        }
+        let Some(sizes) = blob_sizes(self.root, base, files) else { return false };
+        let picked: Vec<(&String, u64)> = files.iter().zip(sizes).filter(|(_, size)| *size <= crate::tsindex::MAX_FILE).collect();
+        if !self.charge(picked.len(), picked.iter().map(|x| x.1).sum()) {
+            return false;
+        }
+        let mut rest = &picked[..];
+        while !rest.is_empty() {
+            let mut held = 0;
+            let n = rest
+                .iter()
+                .take_while(|x| {
+                    let before = held;
+                    held += x.1;
+                    before < CHUNK
+                })
+                .count();
+            let (now, later) = rest.split_at(n);
+            let names: Vec<&String> = now.iter().map(|x| x.0).collect();
+            let Some(blobs) = cat_batch(self.root, base, &names) else { return false };
+            each(names.into_iter().zip(blobs).map(|(f, (sha, bytes))| (f, sha, bytes)).collect());
+            rest = later;
+        }
+        true
     }
 
     /// The commit that last wrote each line of the note. Lines not committed have none, and
@@ -503,14 +590,11 @@ impl<'a> Git<'a> {
             Some(v) => v.clone()?,
             None => self.grep(base, &[name])?,
         };
-        if files.len() > 64 {
+        if files.len() > MENTIONS {
             return None;
         }
         let mut out = BTreeSet::new();
         for f in &files {
-            if crate::lang::for_path(f).is_none() {
-                continue;
-            }
             let defs = self.defs_at(base, f)?;
             if defs.iter().any(|(n, c)| n == name && parent.is_none_or(|want| c.as_deref() == Some(want))) {
                 out.insert(f.to_string());
@@ -519,10 +603,13 @@ impl<'a> Git<'a> {
         Some(out)
     }
 
-    /// Files at `base` (Markdown excluded) where any of `names` occurs as a whole word.
-    fn grep(&self, base: &str, names: &[&str]) -> Option<Vec<String>> {
+    /// Code files at `base` where any of `names` occurs as a whole word.
+    fn grep(&mut self, base: &str, names: &[&str]) -> Option<Vec<String>> {
+        if !self.search() {
+            return None;
+        }
         let mut cmd = crate::gitsnap::command(self.root);
-        cmd.args(["grep", "-l", "-w", "-F"]);
+        cmd.args(["grep", "--threads=2", "-l", "-z", "-w", "-F"]);
         for n in names {
             cmd.args(["-e", n]);
         }
@@ -533,7 +620,10 @@ impl<'a> Git<'a> {
             Some(1) => String::new(),
             _ => return None,
         };
-        Some(listed.lines().filter_map(|l| Some(l.strip_prefix(base)?.strip_prefix(':')?.to_string())).collect())
+        let files = listed.split_terminator('\0').filter_map(|l| l.strip_prefix(base)?.strip_prefix(':'));
+        // `git cat-file` takes one name per line.
+        let files: Vec<String> = files.filter(|f| crate::lang::for_path(f).is_some()).map(str::to_string).collect();
+        (!files.iter().any(|f| f.contains('\n'))).then_some(files)
     }
 
     /// Learn which files mention each of `names` at `base` with one `git grep` and one
@@ -551,74 +641,78 @@ impl<'a> Git<'a> {
             return;
         }
         let Some(files) = self.grep(base, &todo) else { return };
-        if files.iter().any(|f| f.starts_with('"')) {
-            return;
-        }
-        let Some(blobs) = cat_batch(self.root, base, &files) else { return };
         let want: std::collections::HashSet<&[u8]> = todo.iter().map(|n| n.as_bytes()).collect();
         let mut hit: HashMap<&[u8], Vec<String>> = HashMap::new();
-        for (f, (_, bytes)) in files.iter().zip(&blobs) {
-            let mut seen = std::collections::HashSet::new();
-            for w in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
-                if let Some(&name) = want.get(w)
-                    && seen.insert(name)
-                {
-                    hit.entry(name).or_default().push(f.clone());
+        let whole = self.read(base, &files, |blobs| {
+            for (f, _, bytes) in blobs {
+                let mut seen = std::collections::HashSet::new();
+                for w in bytes.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+                    if let Some(&name) = want.get(w)
+                        && seen.insert(name)
+                    {
+                        hit.entry(name).or_default().push(f.clone());
+                    }
                 }
             }
+        });
+        if !whole {
+            if self.limited {
+                self.mentions.extend(todo.iter().map(|n| ((base.to_string(), n.to_string()), None)));
+            }
+            return;
         }
         for n in &todo {
             self.mentions.insert((base.to_string(), n.to_string()), Some(hit.get(n.as_bytes()).cloned().unwrap_or_default()));
         }
         // Parse, in parallel, the files the lookups will read: those of names few enough files mention.
-        let needed: std::collections::HashSet<&String> = hit.values().filter(|v| v.len() <= 64).flatten().collect();
-        let mut jobs = vec![];
-        let mut queued = std::collections::HashSet::new();
-        for (f, (sha, bytes)) in files.iter().zip(blobs) {
-            let Some(lang) = crate::lang::for_path(f) else { continue };
-            self.shas.insert((base.to_string(), f.clone()), sha.clone());
-            let key = (sha, lang.name);
-            if needed.contains(f) && !self.parsed.contains_key(&key) && queued.insert(key.clone()) {
-                jobs.push((key.0, lang, bytes));
+        let needed: BTreeSet<String> = hit.into_values().filter(|v| v.len() <= MENTIONS).flatten().collect();
+        let (mut shas, mut parsed) = (vec![], std::mem::take(&mut self.parsed));
+        self.read(base, &needed.into_iter().collect::<Vec<_>>(), |blobs| {
+            let mut jobs = HashMap::new();
+            for (f, sha, bytes) in blobs {
+                let Some(lang) = crate::lang::for_path(f) else { continue };
+                shas.push((f.clone(), sha.clone()));
+                if !parsed.contains_key(&(sha.clone(), lang.name)) {
+                    jobs.insert((sha, lang.name), (lang, bytes));
+                }
             }
-        }
-        use rayon::prelude::*;
-        let done: Vec<_> = jobs
-            .into_par_iter()
-            .map(|(sha, lang, bytes)| {
-                let d = blob_defs(&sha, lang, &bytes);
-                ((sha, lang.name), d)
-            })
-            .collect();
-        self.parsed.extend(done);
+            use rayon::prelude::*;
+            let done: Vec<_> = crate::account::pool().install(|| {
+                jobs.into_par_iter()
+                    .map(|(key, (lang, bytes))| {
+                        let d = blob_defs(&key.0, lang, &bytes);
+                        (key, d)
+                    })
+                    .collect()
+            });
+            parsed.extend(done);
+        });
+        self.parsed = parsed;
+        self.shas.extend(shas.into_iter().map(|(f, sha)| ((base.to_string(), f), sha)));
     }
 
     /// Each definition's name and the last segment of its container in `f` at `base`, parsed once.
+    /// None are found in a file the indexer would skip for its size.
     fn defs_at(&mut self, base: &str, f: &str) -> Option<&[NameIn]> {
         let lang = crate::lang::for_path(f)?;
         let key = (base.to_string(), f.to_string());
-        let mut bytes = None;
-        let sha = match self.shas.get(&key) {
-            Some(sha) => sha.clone(),
-            None => {
-                let (sha, data) = cat_batch(self.root, base, &[f.to_string()])?.pop()?;
-                self.shas.insert(key, sha.clone());
-                bytes = Some(data);
-                sha
+        if self.shas.get(&key).is_none_or(|sha| !self.parsed.contains_key(&(sha.clone(), lang.name))) {
+            let mut blob = None;
+            if !self.read(base, &[f.to_string()], |mut blobs| blob = blobs.pop().map(|(_, sha, bytes)| (sha, bytes))) {
+                return None;
             }
-        };
-        let pk = (sha, lang.name);
-        if !self.parsed.contains_key(&pk) {
-            let bytes = match bytes {
-                Some(data) => data,
-                None => cat_batch(self.root, base, &[f.to_string()])?.pop()?.1,
-            };
-            self.parsed.insert(pk.clone(), blob_defs(&pk.0, lang, &bytes));
+            let Some((sha, bytes)) = blob else { return Some(&[]) };
+            self.parsed.entry((sha.clone(), lang.name)).or_insert_with(|| blob_defs(&sha, lang, &bytes));
+            self.shas.insert(key.clone(), sha);
         }
-        self.parsed.get(&pk).map(Vec::as_slice)
+        self.parsed.get(&(self.shas.get(&key)?.clone(), lang.name)).map(Vec::as_slice)
     }
 
-    fn lines_at(&self, base: &str, rel: &str) -> Option<usize> {
+    fn lines_at(&mut self, base: &str, rel: &str) -> Option<usize> {
+        let size = blob_sizes(self.root, base, &[rel.to_string()])?.pop()?;
+        if !self.charge(1, size) {
+            return None;
+        }
         docref::git(self.root, &["cat-file", "-p", &format!("{base}:{rel}")]).map(|t| t.lines().count())
     }
 
@@ -640,9 +734,13 @@ impl<'a> Git<'a> {
     /// Does the word occur in the project's non-Markdown files, at `base` or (None) in the
     /// working tree? A failed search counts as found, so it can never prove an absence.
     fn word(&mut self, base: Option<&str>, w: &str) -> bool {
+        let key = (base.map(str::to_string), w.to_string());
+        if !self.words.contains_key(&key) && !self.search() {
+            return true;
+        }
         let root = self.root;
-        *self.words.entry((base.map(str::to_string), w.into())).or_insert_with(|| {
-            let mut args = vec!["grep", "-q", "-w", "-F", "-e", w];
+        *self.words.entry(key).or_insert_with(|| {
+            let mut args = vec!["grep", "--threads=2", "-q", "-w", "-F", "-e", w];
             match base {
                 Some(b) => args.push(b),
                 None => args.push("--untracked"),
@@ -700,37 +798,51 @@ fn parse_defs(lang: &crate::lang::Lang, bytes: &[u8]) -> Vec<NameIn> {
         .collect()
 }
 
-/// The blob id and contents of `files` at `base`, in order, from one `git cat-file --batch`;
-/// `None` unless every one came back.
-fn cat_batch(root: &Path, base: &str, files: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
+/// Run `git cat-file <mode>` over `files` at `base` and return its output.
+fn cat_file(root: &Path, mode: &str, base: &str, files: &[impl AsRef<str>]) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
     let mut child = crate::gitsnap::command(root)
-        .args(["cat-file", "--batch"])
+        .args(["cat-file", mode])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let input: String = files.iter().map(|f| format!("{base}:{f}\n")).collect();
+    let input: String = files.iter().map(|f| format!("{base}:{}\n", f.as_ref())).collect();
     let mut stdin = child.stdin.take()?;
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let mut out = vec![];
     child.stdout.take()?.read_to_end(&mut out).ok()?;
-    let ok = writer.join().ok()?.is_ok() & child.wait().ok()?.success();
+    (writer.join().ok()?.is_ok() & child.wait().ok()?.success()).then_some(out)
+}
+
+/// The blob id and size in a `git cat-file` header line; `None` for anything but a blob.
+fn blob_head(line: &[u8]) -> Option<(String, u64)> {
+    let mut it = std::str::from_utf8(line).ok()?.split(' ');
+    let (sha, kind, size) = (it.next()?, it.next()?, it.next()?.parse().ok()?);
+    (kind == "blob").then(|| (sha.to_string(), size))
+}
+
+/// The sizes of `files` at `base`, in order; `None` unless every one is a blob there.
+fn blob_sizes(root: &Path, base: &str, files: &[impl AsRef<str>]) -> Option<Vec<u64>> {
+    let out = cat_file(root, "--batch-check", base, files)?;
+    let sizes: Vec<u64> = out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| Some(blob_head(l)?.1)).collect::<Option<_>>()?;
+    (sizes.len() == files.len()).then_some(sizes)
+}
+
+/// The blob id and contents of `files` at `base`, in order; `None` unless every one came back.
+fn cat_batch(root: &Path, base: &str, files: &[impl AsRef<str>]) -> Option<Vec<(String, Vec<u8>)>> {
+    let out = cat_file(root, "--batch", base, files)?;
     let mut blobs = Vec::with_capacity(files.len());
     let mut rest = &out[..];
     for _ in files {
         let nl = rest.iter().position(|&b| b == b'\n')?;
-        let head = std::str::from_utf8(&rest[..nl]).ok()?;
-        let mut it = head.split(' ');
-        let (sha, kind, size) = (it.next()?, it.next()?, it.next()?.parse::<usize>().ok()?);
-        if kind != "blob" || rest.len() < nl + 1 + size + 1 {
-            return None;
-        }
-        blobs.push((sha.to_string(), rest[nl + 1..nl + 1 + size].to_vec()));
-        rest = &rest[nl + 1 + size + 1..];
+        let (sha, size) = blob_head(&rest[..nl])?;
+        let end = nl + 1 + usize::try_from(size).ok()?;
+        blobs.push((sha, rest.get(nl + 1..end)?.to_vec()));
+        rest = rest.get(end + 1..)?;
     }
-    (ok && rest.is_empty()).then_some(blobs)
+    rest.is_empty().then_some(blobs)
 }
 
 struct Def {
@@ -1060,6 +1172,10 @@ pub fn list(c: &Connection, p: &Project) -> Result<String> {
 
 /// Anchor states of every note (or one): a summary, then the stale and unknown rows.
 pub fn check(c: &Connection, p: &Project, note: Option<&str>) -> Result<String> {
+    check_within(c, p, note, LIMITS)
+}
+
+fn check_within(c: &Connection, p: &Project, note: Option<&str>, limits: Limits) -> Result<String> {
     let notes = Notes::load(c, p)?;
     let picked: Vec<usize> = match note {
         Some(rel) => vec![locate(&notes, rel, None)?.0],
@@ -1067,9 +1183,16 @@ pub fn check(c: &Connection, p: &Project, note: Option<&str>) -> Result<String> 
     };
     let mut all = vec![];
     let mut rows = vec![];
-    let mut g = Git::new(&p.root);
-    let texts: Vec<(&str, String)> =
-        picked.iter().map(|&n| Ok((notes.list[n].path.as_str(), read_note(p, &notes.list[n].path)?))).collect::<Result<_>>()?;
+    let mut g = Git::within(&p.root, limits);
+    let mut texts: Vec<(&str, String)> = vec![];
+    for &n in &picked {
+        let rel = notes.list[n].path.as_str();
+        let text = read_note(p, rel)?;
+        if !g.charge(1, text.len() as u64) {
+            break;
+        }
+        texts.push((rel, text));
+    }
     prefetch(&mut g, &texts.iter().map(|(r, t)| (*r, t.as_str(), (1, usize::MAX))).collect::<Vec<_>>());
     for (rel, text) in &texts {
         for a in judge_all(c, p, &mut g, rel, text, (1, usize::MAX))? {
@@ -1079,7 +1202,21 @@ pub fn check(c: &Connection, p: &Project, note: Option<&str>) -> Result<String> 
             all.push(a);
         }
     }
-    Ok(format!("{}: {}\n{}", folders(), counts(&all), rows.iter().map(|r| format!("{r}\n")).collect::<String>()))
+    let mut out = format!("{}: {}\n", folders(), counts(&all));
+    if g.limited {
+        out.push_str(&format!(
+            "incomplete: a run reads at most {} files and {} MiB and searches {} trees; {} notes were not checked and names it could not look up are unknown. Check one note: fox notes check <note>\n",
+            limits.files,
+            limits.bytes >> 20,
+            limits.searches,
+            picked.len() - texts.len()
+        ));
+    }
+    for r in rows {
+        out.push_str(&r);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// fox_read on a note: `None` when `target` is not a note path or `[[link]]`. Modes: none, body
@@ -1152,6 +1289,62 @@ fn render(c: &Connection, p: &Project, notes: &Notes, n: usize, s: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let at = t.path().join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, body).unwrap();
+        }
+        for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "init"]] {
+            let done = crate::gitsnap::command(t.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .status();
+            assert!(done.unwrap().success());
+        }
+        t
+    }
+
+    #[test]
+    fn history_reads_stop_at_the_limits() {
+        let t = repo(&[
+            ("a.rs", "pub fn alpha() {}\n"),
+            ("b.rs", "pub fn beta() { alpha(); }\n"),
+            ("big.json", &format!("\"{}alpha\"", "x ".repeat(4096))),
+        ]);
+        let names = BTreeSet::from(["alpha", "beta"]);
+        let look = |limits: Limits| {
+            let mut g = Git::within(t.path(), limits);
+            g.prefetch("HEAD", &names);
+            let found = g.defined_at("HEAD", "alpha", None).map(|v| v.into_iter().collect::<Vec<_>>());
+            (found, g.limited, g.left)
+        };
+        let (found, limited, left) = look(LIMITS);
+        assert_eq!((found, limited), (Some(vec!["a.rs".to_string()]), false));
+        assert!(LIMITS.bytes - left.bytes < 200, "only code files are read: {}", LIMITS.bytes - left.bytes);
+        assert_eq!((look(Limits { files: 1, ..LIMITS }).0, look(Limits { files: 1, ..LIMITS }).1), (None, true));
+        assert_eq!((look(Limits { searches: 0, ..LIMITS }).0, look(Limits { searches: 0, ..LIMITS }).1), (None, true));
+        assert_eq!((look(Limits { bytes: 20, ..LIMITS }).0, look(Limits { bytes: 20, ..LIMITS }).1), (None, true));
+    }
+
+    #[test]
+    fn an_empty_slug_matches_nothing() {
+        let note = |path: &str, title: &str| Note {
+            path: path.into(),
+            title: title.into(),
+            links: vec![],
+            heads: vec![Head { title: "???".into(), level: 1, line: 1, end: usize::MAX }],
+        };
+        let notes = Notes::of(vec![note("notes/a.md", "!!!"), note("notes/b.md", "B")]);
+        let to = |raw: &str| notes.resolve(Some(1), &links(raw)[0]);
+        assert_eq!(to("[[...]]"), Res::Missing);
+        assert_eq!(to("[[!!!]]"), Res::Note(0));
+        assert_eq!(to("[[a#...]]"), Res::NoHeading(0));
+        assert_eq!(to("[[a#???]]"), Res::Section(0, 0));
+    }
+
     #[test]
     fn slugs_and_handles() {
         assert_eq!(slug("Auth  Flow_v2"), "auth-flow-v2");

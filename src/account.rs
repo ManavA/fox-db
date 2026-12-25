@@ -142,8 +142,8 @@ type Key = (String, i64, i64, String, i64, Mode);
 static CACHE: Mutex<Vec<(Key, Arc<Ledger>)>> = Mutex::new(Vec::new());
 const CACHE_MAX: usize = 32;
 
-/// The scan's own threads: a few, so an answer never takes every core.
-fn pool() -> &'static rayon::ThreadPool {
+/// The threads for scans behind an answer: a few, so an answer never takes every core.
+pub(crate) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let n = std::thread::available_parallelism().map_or(1, |n| n.get());

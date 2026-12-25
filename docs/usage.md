@@ -636,7 +636,8 @@ write and edit them; fox indexes and reads them but never writes them.
   `[[Note#Heading]]`, `[[#Heading]]` (same note) and `![[Note]]` link notes. Links inside fenced
   blocks and inline code are ignored. A link resolves by the note's path below the notes folder,
   then its file name, then its title (frontmatter `title:`, else the first `# ` heading), then
-  a slug of either (lowercase, spaces to `-`), ignoring case. If two notes match at the first
+  a slug of either (lowercase, spaces to `-`), ignoring case. A name with no letter or digit has no
+  slug. If two notes match at the first
   rule that matches, the link is reported as ambiguous and fox does not pick one. A heading that
   does not exist leaves the link unresolved. `^block` ids are not checked. The index stores
   each file's title and raw links, and links resolve when you read them. Creating, renaming or
@@ -668,6 +669,9 @@ write and edit them; fox indexes and reads them but never writes them.
   - To learn what a commit defined, fox parses each file version once and keeps the result by
     blob id under `$FOXDB_HOME/cache/blob-defs-*`, so a repeated check reads it back. Deleting
     that folder is safe; it fills again. Nothing evicts old entries.
+  - One run reads at most 5,000 files and 128 MiB of notes and code history, searches at most 200
+    trees and parses on at most 4 threads. Past a limit `fox notes check` prints an `incomplete:`
+    line and the anchors it could not look up are unknown.
   - Known limits: the baseline moves when a note line is rewritten (reflowing a paragraph
     re-dates its anchors), nested brackets such as `[[a [[b]] c]]` are not parsed as links, and
     on Git versions that cannot detect shallow clones, boundary lines are unknown.
