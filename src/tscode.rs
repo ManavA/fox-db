@@ -243,7 +243,7 @@ impl<'a> CallProofFreshness<'a> {
         Self { db, root, current: HashMap::new(), modules: HashMap::new(), compile_commands: HashMap::new(), stale: BTreeSet::new() }
     }
 
-    fn file_stale(&mut self, pid: i64, path: &str) -> bool {
+    pub(crate) fn file_stale(&mut self, pid: i64, path: &str) -> bool {
         let current =
             *self.current.entry((pid, path.to_owned())).or_insert_with(|| crate::tsjs::source_unchanged(self.db, self.root, pid, path));
         if !current {
@@ -613,7 +613,7 @@ impl FileImportNames {
 
 /// A guess among more than [`WEAK_GUESS`] candidates with no receiver named like the target's
 /// type (`router.match()` for `Router.match` is informative; `response.close()` is not).
-fn is_weak(amb: i64, recv: bool, via: Option<&str>, target_parent: Option<&str>) -> bool {
+pub(crate) fn is_weak(amb: i64, recv: bool, via: Option<&str>, target_parent: Option<&str>) -> bool {
     if amb <= WEAK_GUESS {
         return false;
     }
@@ -1609,14 +1609,14 @@ fn impact(
 /// classes) are followed both ways. A Go type implements an interface when it has every method
 /// of it (embedded interfaces included) and the link has evidence: the same directory, or a
 /// file of the type's package that imports the interface's package and names the interface.
-struct Dispatch {
-    up: Vec<TSym>,
-    down: Vec<TSym>,
+pub(crate) struct Dispatch {
+    pub up: Vec<TSym>,
+    pub down: Vec<TSym>,
     /// Of `up` and `down`, those linked only by a guess (C: a function stored in a member whose
     /// struct is not certain).
     guessed: HashSet<i64>,
     /// `partial at d1:` when a candidate list was capped.
-    capped: Option<String>,
+    pub capped: Option<String>,
 }
 
 /// Most same-name Go methods checked against an interface by method set.
@@ -1626,7 +1626,7 @@ const DISPATCH_SAME_MAX: usize = 2000;
 
 const SYM_PID: &str = "COALESCE(json_extract(n.meta, '$.pid'), 0)";
 
-fn dispatch(c: &Connection, p: &Project, top: &TSym) -> Result<Dispatch> {
+pub(crate) fn dispatch(c: &Connection, p: &Project, top: &TSym) -> Result<Dispatch> {
     let pid = p.id;
     if crate::lang::for_path(&top.path).is_some_and(|l| l.name == "c") {
         return c_dispatch(c, top);
