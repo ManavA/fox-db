@@ -5086,3 +5086,46 @@ fn go_stale_factory_cannot_prove_a_call_to_its_old_result_type() {
     let rows = callers_of(&p, "store.go", "Run");
     assert!(rows.contains(&"use.go:3 guess".to_string()), "{rows:?}");
 }
+
+/// `import "example.com/fx/bar"` may declare any package name. Here `bar` is the package in `foo`.
+#[test]
+fn go_qualifier_must_be_the_package_the_import_declares() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let package =
+        |name: &str| format!("package {name}\n\ntype T struct{{}}\n\nfunc (t *T) Put(k string) {{}}\n\nfunc Make() *T {{ return nil }}\n");
+    let svc = |imports: &str| {
+        format!(
+            "package svc\n\nimport (\n{imports})\n\nfunc F(t *bar.T) {{\n\tt.Put(\"a\")\n\tm := bar.Make()\n\tm.Put(\"b\")\n}}\n\nvar _ = baz.T{{}}\n"
+        )
+    };
+    let (baz, bar) = (package("baz"), package("bar"));
+    let unaliased = svc("\t\"example.com/fx/bar\"\n\t\"example.com/fx/foo\"\n");
+    let (_h, _r, p) = inline_project(&[GO_MOD, ("bar/bar.go", &baz), ("foo/foo.go", &bar), ("svc/x.go", &unaliased)]);
+    let certain = |p: &project::Project, path: &str, name: &str| {
+        callers_of(p, path, name).into_iter().filter(|s| s.starts_with("svc/") && !s.ends_with(" guess")).collect::<Vec<_>>()
+    };
+    assert!(certain(&p, "bar/bar.go", "Put").is_empty(), "{:?}", certain(&p, "bar/bar.go", "Put"));
+    assert!(certain(&p, "bar/bar.go", "Make").is_empty(), "{:?}", certain(&p, "bar/bar.go", "Make"));
+
+    let aliased = svc("\tbaz \"example.com/fx/bar\"\n\tbar \"example.com/fx/foo\"\n");
+    let (_h, _r, p) = inline_project(&[GO_MOD, ("bar/bar.go", &baz), ("foo/foo.go", &bar), ("svc/x.go", &aliased)]);
+    assert_eq!(certain(&p, "foo/foo.go", "Put"), ["svc/x.go:9", "svc/x.go:11"]);
+    assert_eq!(certain(&p, "foo/foo.go", "Make"), ["svc/x.go:10"]);
+}
+
+#[test]
+fn go_generic_receivers_keep_their_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, _r, p) = inline_project(&[
+        GO_MOD,
+        (
+            "store/box.go",
+            "package store\n\ntype Box[K any] struct{}\n\nfunc (b *Box[K]) Put(k K) {}\n\ntype Set[K any] struct{}\n\nfunc (s *Set[K]) Put(k K) {}\n\nfunc Ints() *Box[int] { return nil }\n\ntype Wrap struct {\n\t*Box[string]\n}\n",
+        ),
+        (
+            "svc/x.go",
+            "package svc\n\nimport \"example.com/fx/store\"\n\nfunc F(b *store.Box[string], w store.Wrap) {\n\tb.Put(\"a\")\n\tw.Put(\"b\")\n\ti := store.Ints()\n\ti.Put(1)\n\ts := &store.Set[int]{}\n\ts.Put(1)\n}\n",
+        ),
+    ]);
+    assert_eq!(callers_of(&p, "store/box.go", "Put"), ["svc/x.go:6", "svc/x.go:7", "svc/x.go:9"]);
+}

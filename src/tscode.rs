@@ -266,7 +266,7 @@ impl<'a> CallProofFreshness<'a> {
         }
         let Some(lang) = crate::lang::for_path(path) else { return amb };
         if lang.name == "go" {
-            return i64::from(!self.go_mods.typed_call_proven(self.db, self.root, pid, path, dst, rtype));
+            return i64::from(!self.go_mods.call_proven(self.db, self.root, pid, path, dst, via, rtype));
         }
         if matches!(lang.name, "c" | "cpp") {
             let current = self.compile_commands.entry(pid).or_insert_with(|| crate::ccalls::proof_current(self.db, pid, self.root));
@@ -293,11 +293,6 @@ impl<'a> CallProofFreshness<'a> {
     }
 }
 
-/// Call or reference sites of `targets`, grouped by file: `path (n)` then `  :line Caller c:h`.
-/// A site whose target was guessed by name among several same-name definitions ends in
-/// `guess 1 of N`; one guessed among more than [`WEAK_GUESS`] is only counted. A site of a
-/// target in `macros` (a C macro that stands for the first target) is labelled `via macro M`;
-/// the call in M's own body is no site.
 /// Interface calls are possible calls to an implementation, even when the
 /// reference itself binds unambiguously to the interface method.
 pub(crate) fn caller_interfaces(c: &Connection, p: &Project, top: &TSym) -> Result<Vec<i64>> {
@@ -316,6 +311,11 @@ pub(crate) fn caller_interfaces(c: &Connection, p: &Project, top: &TSym) -> Resu
 
 pub(crate) const TYPED_INTERFACE_CALL: &str = "(r.rtype GLOB 'gt:*' OR r.rtype GLOB 'gr:*' OR r.rtype GLOB 'jt:*')";
 
+/// Call or reference sites of `targets`, grouped by file: `path (n)` then `  :line Caller c:h`.
+/// A site whose target was guessed by name among several same-name definitions ends in
+/// `guess 1 of N`; one guessed among more than [`WEAK_GUESS`] is only counted. A site of a
+/// target in `macros` (a C macro that stands for the first target) is labelled `via macro M`;
+/// the call in M's own body is no site.
 fn sites(
     proofs: &mut CallProofFreshness<'_>,
     project: &Project,

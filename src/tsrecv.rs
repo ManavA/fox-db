@@ -286,6 +286,7 @@ fn go_type_name(t: Node, src: &[u8]) -> Option<String> {
         "qualified_type" => {
             Some(format!("{}.{}", text(t.child_by_field_name("package")?, src)?, text(t.child_by_field_name("name")?, src)?))
         }
+        "generic_type" => go_type_name(t.child_by_field_name("type")?, src),
         _ => None,
     }
 }
@@ -737,19 +738,23 @@ pub(super) fn rescope(tx: &Connection, pid: i64, paths: &HashSet<String>, names:
     Ok(out)
 }
 
-/// Go module files read for typed-call proofs, by directory: the nearest `go.mod` directory
+/// Go module files read for call proofs, by directory: the nearest `go.mod` directory
 /// and its module path; and each file's imports and each target's path, as read once.
 #[derive(Default)]
 pub(crate) struct GoMods {
     near: HashMap<(std::path::PathBuf, String), Option<(String, String)>>,
-    imports: HashMap<(i64, String), Vec<(String, String)>>,
+    /// By importing file: import path, the name the file uses for it, and whether that name is an
+    /// alias. Without one it is the path's last segment, which the package need not be called.
+    imports: HashMap<(i64, String), Vec<(String, String, bool)>>,
     paths: HashMap<i64, Option<String>>,
     packages: HashMap<(i64, String), Option<String>>,
     factories: HashMap<(i64, String, String), Option<String>>,
 }
 
-fn module_path(go_mod: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(go_mod).ok()?;
+/// The module path of the `go.mod` in `root`'s directory `dir`.
+fn module_path(root: &std::path::Path, dir: &str) -> Option<String> {
+    let rel = if dir.is_empty() { "go.mod".to_string() } else { format!("{dir}/go.mod") };
+    let text = crate::guard::read_text(root, &rel, 1 << 20, false)?;
     text.lines()
         .find_map(|l| l.trim().strip_prefix("module").filter(|r| r.starts_with([' ', '\t'])))
         .map(|m| m.split("//").next().unwrap_or("").trim().trim_matches('"').to_string())
@@ -766,12 +771,12 @@ impl GoMods {
         }
         let file = root.join(dir).join("go.mod");
         let found = if file.exists() {
-            module_path(&file).map(|m| (dir.to_string(), m))
+            module_path(root, dir).map(|m| (dir.to_string(), m))
         } else if !dir.is_empty() {
             self.nearest(root, dir_of(dir))
         } else {
             root.ancestors().skip(1).find(|a| a.join("go.mod").exists()).and_then(|a| {
-                let m = module_path(&a.join("go.mod"))?;
+                let m = module_path(a, "")?;
                 let rel = root.strip_prefix(a).ok()?.to_str()?.replace('\\', "/");
                 Some((String::new(), format!("{m}/{rel}")))
             })
@@ -815,23 +820,63 @@ impl GoMods {
             .clone()
     }
 
-    /// Check the live files behind a typed Go call. An imported receiver also needs a
+    /// The imports file `path` may call `qualifier`.
+    fn imports_named(&mut self, db: &Connection, pid: i64, path: &str, qualifier: &str) -> Vec<(String, String, bool)> {
+        let imports = self.imports.entry((pid, path.to_string())).or_insert_with(|| {
+            db.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
+                .and_then(|mut s| {
+                    s.query_map(params![pid, path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect()
+                })
+                .unwrap_or_else(|_| vec![])
+                .into_iter()
+                .map(|(name, via)| {
+                    let i = super::Import::parse(&name);
+                    let alias = via.filter(|a| !a.is_empty() && a != "_" && a != ".");
+                    let aliased = alias.is_some();
+                    (i.raw, alias.unwrap_or(i.last), aliased)
+                })
+                .collect()
+        });
+        imports.iter().filter(|(_, name, _)| name == qualifier).cloned().collect()
+    }
+
+    /// The path of definition `id`.
+    fn path_of(&mut self, db: &Connection, id: i64) -> Option<String> {
+        self.paths.entry(id).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [id], |r| r.get(0)).ok()).clone()
+    }
+
+    /// Check a package-qualified Go call (`util.Parse()`): when the file imports `qualifier`
+    /// without an alias, the target's package must be called that.
+    fn package_call_proven(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, dst: i64, qualifier: &str) -> bool {
+        let imports = self.imports_named(db, pid, path, qualifier);
+        if imports.iter().all(|(_, _, aliased)| *aliased) {
+            return true;
+        }
+        self.path_of(db, dst).and_then(|target| self.package(db, root, pid, &target)).as_deref() == Some(qualifier)
+    }
+
+    /// Check the live files behind a Go call. An imported receiver also needs a
     /// module path that matches its import.
-    pub(crate) fn typed_call_proven(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_proven(
         &mut self,
         db: &Connection,
         root: &std::path::Path,
         pid: i64,
         path: &str,
         dst: i64,
+        via: Option<&str>,
         rtype: Option<&str>,
     ) -> bool {
+        if rtype == Some(GO_PKG)
+            && let Some(qualifier) = via
+        {
+            return self.package_call_proven(db, root, pid, path, dst, qualifier);
+        }
         let Some(spec) = rtype.and_then(|t| t.strip_prefix("gt:").or_else(|| t.strip_prefix("gr:"))) else { return true };
         let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
         let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
-        let dpath =
-            self.paths.entry(dst).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [dst], |r| r.get(0)).ok()).clone();
-        let Some(target) = dpath else { return false };
+        let Some(target) = self.path_of(db, dst) else { return false };
         let Some(target_package) = self.package(db, root, pid, &target) else { return false };
         let Some(caller_package) = self.package(db, root, pid, path) else { return false };
         if qualifier.is_none() && (caller_package != target_package || dir_of(path) != dir_of(&target)) {
@@ -844,21 +889,11 @@ impl GoMods {
             }
         }
         let Some(q) = qualifier else { return true };
-        let imports = self.imports.entry((pid, path.to_string())).or_insert_with(|| {
-            db.prepare_cached("SELECT name, via FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND kind = 'import'")
-                .and_then(|mut s| {
-                    s.query_map(params![pid, path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect()
-                })
-                .unwrap_or_else(|_| vec![])
-                .into_iter()
-                .map(|(name, via)| {
-                    let i = super::Import::parse(&name);
-                    (i.raw, via.filter(|a| !a.is_empty() && a != "_" && a != ".").unwrap_or(i.last))
-                })
-                .collect()
-        });
-        let raws: Vec<String> = imports.iter().filter(|(_, qual)| qual == q).map(|(raw, _)| raw.clone()).collect();
-        let [raw] = &raws[..] else { return false };
+        let imports = self.imports_named(db, pid, path, q);
+        let [(raw, _, aliased)] = &imports[..] else { return false };
+        if !aliased && target_package != q {
+            return false;
+        }
         let dir = dir_of(&target);
         let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, dir)) else { return false };
         if g != dg {
