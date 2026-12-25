@@ -64,6 +64,12 @@ pub fn snapshot(repo: &Path) -> Option<String> {
     r.filter(|s| !s.is_empty())
 }
 
+/// The Git tree id of the worktree of `repo`, the same before and after its changes are committed.
+pub fn tree_id(repo: &Path) -> Option<String> {
+    let commit = snapshot(repo)?;
+    git(repo, None, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")]).filter(|s| !s.is_empty())
+}
+
 /// Paths that differ between two commits.
 pub fn changed(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
     if base == head {
