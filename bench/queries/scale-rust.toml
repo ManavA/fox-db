@@ -1,0 +1,453 @@
+# Scale pass query set: built by bench/scale.py queries --seed 7.
+name = "rust"
+
+[[q]]
+cat = "find"
+q = "cast_fn_to_self"
+[[q]]
+cat = "find"
+q = "is_real_file"
+[[q]]
+cat = "find"
+q = "infer_trait_method_multiple_mutable_reference"
+[[q]]
+cat = "find"
+q = "add_interfaces"
+[[q]]
+cat = "find"
+q = "ThreadData"
+[[q]]
+cat = "find"
+q = "next"
+[[q]]
+cat = "find"
+q = "Hidden"
+[[q]]
+cat = "find"
+q = "null"
+[[q]]
+cat = "find"
+q = "fat_ptr_constant"
+[[q]]
+cat = "find"
+q = "main"
+[[q]]
+cat = "find"
+q = "kind"
+[[q]]
+cat = "find"
+q = "exchange"
+[[q]]
+cat = "find"
+q = "test_get_many_mut_single_last"
+[[q]]
+cat = "find"
+q = "in_ty"
+[[q]]
+cat = "find"
+q = "into_tokens"
+[[q]]
+cat = "find"
+q = "take_text"
+[[q]]
+cat = "find"
+q = "attr_on_macro_def"
+[[q]]
+cat = "find"
+q = "mode"
+[[q]]
+cat = "find"
+q = "read_buf"
+[[q]]
+cat = "find"
+q = "opt_ident_span"
+[[q]]
+cat = "find"
+q = "main"
+[[q]]
+cat = "find"
+q = "record field"
+[[q]]
+cat = "find"
+q = "defaultness span"
+[[q]]
+cat = "find"
+q = "fail"
+[[q]]
+cat = "find"
+q = "expected else"
+[[q]]
+cat = "find"
+q = "into"
+[[q]]
+cat = "find"
+q = "log max"
+[[q]]
+cat = "find"
+q = "box"
+[[q]]
+cat = "find"
+q = "impl copy"
+[[q]]
+cat = "find"
+q = "visit generic"
+[[q]]
+cat = "find"
+q = "yes_vecdeque_p"
+[[q]]
+cat = "find"
+q = "if_l"
+[[q]]
+cat = "find"
+q = "DebugC"
+[[q]]
+cat = "find"
+q = "AnnotateSni"
+[[q]]
+cat = "find"
+q = "JoinPat"
+[[q]]
+cat = "find"
+q = "query_p"
+[[q]]
+cat = "find"
+q = "frob"
+[[q]]
+cat = "find"
+q = "UnnecessaryPart"
+[[q]]
+cat = "find"
+q = "name"
+[[q]]
+cat = "find"
+q = "completes_reexported_i"
+[[q]]
+cat = "find"
+q = "inconsistent_struct_constructor.rs"
+[[q]]
+cat = "find"
+q = "reject_non_structural.rs"
+[[q]]
+cat = "find"
+q = "unneeded_field_pattern.rs"
+[[q]]
+cat = "find"
+q = "issue-2735-3.rs"
+[[q]]
+cat = "find"
+q = "noalias-refcell.rs"
+[[q]]
+cat = "find"
+q = "method-call-priority.rs"
+[[q]]
+cat = "find"
+q = "attr-cfg.rs"
+[[q]]
+cat = "find"
+q = "issue-4972.rs"
+[[q]]
+cat = "find"
+q = "panic_abort3.rs"
+[[q]]
+cat = "find"
+q = "tests.rs"
+[[q]]
+cat = "callers"
+q = "flat_map"
+[[q]]
+cat = "callers"
+q = "shrink_to_lo"
+[[q]]
+cat = "callers"
+q = "collect"
+[[q]]
+cat = "callers"
+q = "dcx"
+[[q]]
+cat = "callers"
+q = "skip_binder"
+[[q]]
+cat = "callers"
+q = "upcast"
+[[q]]
+cat = "callers"
+q = "check_assist"
+[[q]]
+cat = "callers"
+q = "clone"
+[[q]]
+cat = "callers"
+q = "insert"
+[[q]]
+cat = "callers"
+q = "as_ptr"
+[[q]]
+cat = "callers"
+q = "splat"
+[[q]]
+cat = "callers"
+q = "align"
+[[q]]
+cat = "callers"
+q = "push_rewrite"
+[[q]]
+cat = "callers"
+q = "cat_expr"
+[[q]]
+cat = "callers"
+q = "lower_block"
+[[q]]
+cat = "callers"
+q = "go_once"
+[[q]]
+cat = "callers"
+q = "data_offset_align"
+[[q]]
+cat = "callers"
+q = "report_overflow_error"
+[[q]]
+cat = "callers"
+q = "check_generic_args"
+[[q]]
+cat = "callers"
+q = "is_vxworks_pure_static"
+[[q]]
+cat = "callers"
+q = "spec_next_back"
+[[q]]
+cat = "callers"
+q = "CustomInt"
+[[q]]
+cat = "callers"
+q = "choose_separator_tactic"
+[[q]]
+cat = "callers"
+q = "direction"
+[[q]]
+cat = "callers"
+q = "insert_use"
+[[q]]
+cat = "callers"
+q = "lower_defaultness"
+[[q]]
+cat = "callers"
+q = "report_unused_deps"
+[[q]]
+cat = "callers"
+q = "restart"
+[[q]]
+cat = "callers"
+q = "D_Child"
+[[q]]
+cat = "callers"
+q = "OnlyFooIfStaticRef"
+[[q]]
+cat = "callers"
+q = "as_request"
+[[q]]
+cat = "callers"
+q = "bytes_from"
+[[q]]
+cat = "callers"
+q = "check_subtraction"
+[[q]]
+cat = "callers"
+q = "consider_candidates"
+[[q]]
+cat = "callers"
+q = "emit_loan_kills"
+[[q]]
+cat = "callers"
+q = "epoll_wait"
+[[q]]
+cat = "callers"
+q = "from_scope_def"
+[[q]]
+cat = "callers"
+q = "get_dylib_metadata"
+[[q]]
+cat = "callers"
+q = "hide_hash_comments"
+[[q]]
+cat = "callers"
+q = "is_child_of_cast"
+[[q]]
+cat = "callers"
+q = "lower_expr_assign"
+[[q]]
+cat = "callers"
+q = "needs_drop_raw"
+[[q]]
+cat = "callers"
+q = "other_casts"
+[[q]]
+cat = "callers"
+q = "pick_by_value_method"
+[[q]]
+cat = "callers"
+q = "resolve_fully_qualified_call"
+[[q]]
+cat = "callers"
+q = "rewrite_guard"
+[[q]]
+cat = "callers"
+q = "str_to_cdata"
+[[q]]
+cat = "callers"
+q = "test_mixed_access"
+[[q]]
+cat = "callers"
+q = "unreachable_no_cleanup_block"
+[[q]]
+cat = "callers"
+q = "usually_needs_space_between_keyword_and_open_delim"
+[[q]]
+cat = "impact"
+q = "span"
+[[q]]
+cat = "impact"
+q = "cmp"
+[[q]]
+cat = "impact"
+q = "shrink_to_lo"
+[[q]]
+cat = "impact"
+q = "tcx"
+[[q]]
+cat = "impact"
+q = "insert"
+[[q]]
+cat = "impact"
+q = "into_iter"
+[[q]]
+cat = "impact"
+q = "stable"
+[[q]]
+cat = "impact"
+q = "new"
+[[q]]
+cat = "impact"
+q = "as_deref"
+[[q]]
+cat = "impact"
+q = "lang_items"
+[[q]]
+cat = "impact"
+q = "require"
+[[q]]
+cat = "impact"
+q = "type_vector"
+[[q]]
+cat = "impact"
+q = "seek_before_primary_effect"
+[[q]]
+cat = "impact"
+q = "hint_dynamic"
+[[q]]
+cat = "impact"
+q = "is_comment_js"
+[[q]]
+cat = "impact"
+q = "manifest_component_name"
+[[q]]
+cat = "impact"
+q = "gen"
+[[q]]
+cat = "impact"
+q = "invocation_parent"
+[[q]]
+cat = "impact"
+q = "exec_fn_with_args"
+[[q]]
+cat = "impact"
+q = "is_attr_macro"
+[[q]]
+cat = "impact"
+q = "pretty_print_region_elements"
+[[q]]
+cat = "impact"
+q = "assert_output"
+[[q]]
+cat = "impact"
+q = "closure_def"
+[[q]]
+cat = "impact"
+q = "from_filename_and_stable_crate_id"
+[[q]]
+cat = "impact"
+q = "inherent_impls_in_block"
+[[q]]
+cat = "impact"
+q = "lint_ty_kind_usage"
+[[q]]
+cat = "impact"
+q = "parse_remap_path_prefix"
+[[q]]
+cat = "impact"
+q = "setup_tracing"
+[[q]]
+cat = "impact"
+q = "try_report_cannot_return_reference_to_local"
+[[q]]
+cat = "impact"
+q = "InterpErrorInfo"
+[[q]]
+cat = "impact"
+q = "addition"
+[[q]]
+cat = "impact"
+q = "can_be_subdiag"
+[[q]]
+cat = "impact"
+q = "chirp"
+[[q]]
+cat = "impact"
+q = "collect_lang_features"
+[[q]]
+cat = "impact"
+q = "emulate_x86_gfni_intrinsic"
+[[q]]
+cat = "impact"
+q = "fat_pointer_on_32_bit"
+[[q]]
+cat = "impact"
+q = "foo_multi_same"
+[[q]]
+cat = "impact"
+q = "has_lang_attr"
+[[q]]
+cat = "impact"
+q = "invert_special_case"
+[[q]]
+cat = "impact"
+q = "is_default_equivalent_from"
+[[q]]
+cat = "impact"
+q = "local_outlives_body"
+[[q]]
+cat = "impact"
+q = "mergesort"
+[[q]]
+cat = "impact"
+q = "parse_ordered_li"
+[[q]]
+cat = "impact"
+q = "precedes_in_backward_order"
+[[q]]
+cat = "impact"
+q = "resolved_at"
+[[q]]
+cat = "impact"
+q = "slice_error_fail_ct"
+[[q]]
+cat = "impact"
+q = "substituteVSCodeVariableInString"
+[[q]]
+cat = "impact"
+q = "test_canonicalize_too_long"
+[[q]]
+cat = "impact"
+q = "update_and_private_dep"
+[[q]]
+cat = "impact"
+q = "visit_freeze_sensitive"

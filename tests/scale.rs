@@ -553,3 +553,48 @@ fn warm_search_never_waits_for_a_graph_rebuild() {
     let out = search::find_warm(&mut warm, &c, Some(&pa), "beta", &o).unwrap();
     assert_eq!(out, search::find(&c, Some(&pa), "beta", &o).unwrap());
 }
+
+/// Every symbol's id, key and meta, every reference and every edge of the store under `home`.
+fn store_rows(home: &Path) -> Vec<String> {
+    let c = Connection::open(home.join("fox.db")).unwrap();
+    let mut out: Vec<String> = c
+        .prepare("SELECT id, key, meta FROM node WHERE kind = 'symbol' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok(format!("{}\t{}\t{}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .unwrap()
+        .flatten()
+        .collect();
+    out.extend(refs_by_location(&c).into_iter().map(|r| format!("{r:?}")));
+    out.extend(edges_by_location(&c).into_iter().map(|e| format!("{e:?}")));
+    out
+}
+
+#[test]
+fn trace_off_run_matches_trace_on_run() {
+    let repo = tempfile::tempdir().unwrap();
+    go_repo(repo.path());
+    write(repo.path(), "c/a.c", "struct s { int x; };\nstatic int f(void) { return 0; }\nint g(void) { return f(); }\n");
+    let run = |trace: bool| {
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_fox"));
+        cmd.args(["index", repo.path().to_str().unwrap(), "--no-global"])
+            .env("HOME", home.path())
+            .env("FOXDB_HOME", home.path().join("fh"))
+            .env("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"))
+            .env("FOXDB_NO_DAEMON", "1")
+            .env_remove("FOXDB_TRACE");
+        if trace {
+            cmd.env("FOXDB_TRACE", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let rows = store_rows(&home.path().join("fh"));
+        (rows, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (off, off_err) = run(false);
+    let (on, on_err) = run(true);
+    assert!(!off.is_empty());
+    assert_eq!(off, on);
+    assert!(!off_err.contains("total: store"), "{off_err}");
+    assert!(on_err.contains("total: store node insert"), "{on_err}");
+}
