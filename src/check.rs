@@ -52,6 +52,8 @@ pub struct Report {
     pub certain: usize,
     pub missed: Vec<Site>,
     pub guesses: Vec<Site>,
+    /// `--strict`: an untouched guessed caller blocks too.
+    pub strict: bool,
     /// Filled by [`prove`]; complete stays false until then.
     pub coverage: Coverage,
     pub stale: bool,
@@ -82,7 +84,7 @@ struct Evidence {
 
 impl Report {
     pub fn blocks(&self) -> bool {
-        !self.missed.is_empty()
+        !self.missed.is_empty() || self.strict && !self.guesses.is_empty()
     }
 }
 
@@ -369,7 +371,7 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
 }
 
 // Bump the cache version when a change can alter the historical resolver's output.
-const HEAD_INDEX_VERSION: &str = concat!("1:", env!("CARGO_PKG_VERSION"));
+const HEAD_INDEX_VERSION: &str = concat!("2:", env!("CARGO_PKG_VERSION"));
 
 fn head_cache_key(head: &str, tree: &Path, files: &[crate::inventory::Entry]) -> std::io::Result<String> {
     let mut hash = Sha256::new();
@@ -438,7 +440,7 @@ fn historical_sites(
     let cache_path = crate::db::home().join("check-head").join(format!("{}.db", p.id));
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, id, &p.root, diff, removed, Some(&tree), head)
+        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, Some(&tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -462,7 +464,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, at_head.id, &p.root, diff, removed, Some(&tree), head)?;
+    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, Some(&tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -573,13 +575,13 @@ impl Sites {
 
 fn collect_sites(
     c: &Connection,
-    project_id: i64,
-    root: &Path,
+    p: &Project,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
     baseline: Option<&Path>,
     head: &str,
 ) -> Result<Sites> {
+    let (project_id, root) = (p.id, p.root.as_path());
     let historical = baseline.is_some();
     let mut sites = Sites::default();
     let mut targets = HashMap::new();
@@ -607,12 +609,25 @@ fn collect_sites(
     if targets.is_empty() {
         return Ok(sites);
     }
-    let list = targets.keys().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut bindings = Vec::new();
+    let indexed_project = Project { root: baseline.unwrap_or(root).to_path_buf(), ..p.clone() };
+    for id in targets.keys() {
+        bindings.push(format!("({id}, {id}, 0)"));
+        if let Some(method) = crate::tscode::by_id(c, *id) {
+            for interface in crate::tscode::caller_interfaces(c, &indexed_project, &method)? {
+                bindings.push(format!("({interface}, {id}, 1)"));
+            }
+        }
+    }
+    let bindings = bindings.join(",");
+    let typed = crate::tscode::TYPED_INTERFACE_CALL;
     let mut q = c.prepare(&format!(
-        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via
+        "WITH binding(dst, target, indirect) AS (VALUES {bindings})
+         SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via, r.rtype, b.target, b.indirect
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
-         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst IN ({list}) ORDER BY r.path, r.line"
+         JOIN binding b ON b.dst = r.dst
+         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect = 0 OR {typed}) ORDER BY r.path, r.line"
     ))?;
     let mut hashes = HashMap::new();
     let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));
@@ -631,12 +646,15 @@ fn collect_sites(
             r.get::<_, i64>(8)?,
             r.get::<_, String>(9)?,
             r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, bool>(13)?,
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via) = row?;
-        let amb = proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
-        let target = targets[&dst];
+        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect) = row?;
+        let amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        let target = targets[&target_id];
         if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
             continue;
         }
@@ -673,7 +691,7 @@ fn collect_sites(
             }
             file.is_some_and(|f| f.touches_old(start, end))
         };
-        sites.accepted.insert((dst, path.clone(), indexed_line));
+        sites.accepted.insert((target_id, path.clone(), indexed_line));
         let caller = name.map(|n| match parent {
             Some(p) if !p.is_empty() => format!("{p}.{n}"),
             _ => n,
@@ -717,7 +735,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
     if fresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p.id, &p.root, &files, &defs.current, None, head)?;
+    let mut sites = collect_sites(c, p, &files, &defs.current, None, head)?;
     evidence.targets = std::mem::take(&mut sites.targets);
     evidence.accepted = std::mem::take(&mut sites.accepted);
     evidence.dropped = sites.dropped;
@@ -817,6 +835,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         certain: sites.certain.len(),
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
+        strict: false,
         coverage: Default::default(),
         stale: false,
         evidence,
@@ -846,6 +865,8 @@ fn rows(out: &mut String, v: &[Site], cap: usize) {
 pub fn render(r: &Report) -> String {
     let mut out = if r.changed.is_empty() {
         "fox check: ok; the diff changes no function signature\n".to_string()
+    } else if r.strict && r.missed.is_empty() && !r.guesses.is_empty() {
+        format!("fox check: strict; {} guessed callers of the changed definitions are not in the diff\n", r.guesses.len())
     } else if r.certain == 0 {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
@@ -858,7 +879,10 @@ pub fn render(r: &Report) -> String {
         out.push_str(&format!("changed: {}\n", changed.join(", ")));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
-    if !r.guesses.is_empty() {
+    if r.strict && !r.guesses.is_empty() {
+        out.push_str("guessed callers not in the diff (blocking with --strict):\n");
+        rows(&mut out, &r.guesses, MISSED_ROWS);
+    } else if !r.guesses.is_empty() {
         out.push_str("guessed callers not in the diff (not blocking; confirm the ones that matter):\n");
         rows(&mut out, &r.guesses, GUESS_ROWS);
     }
@@ -1039,7 +1063,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
     })
 }
 
-/// `fox check [--project P] [--no-fresh] [--json]` (`--fresh`, the default, is accepted too).
+/// `fox check [--project P] [--no-fresh] [--json] [--strict]` (`--fresh`, the default, is accepted too).
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let mut c = crate::db::open_rw()?;
     let p = match a.opt.get("project") {
@@ -1049,6 +1073,7 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     };
     let at = if a.opt.contains_key("project") { p.root.clone() } else { cwd.to_path_buf() };
     let mut r = run(&mut c, &p, &at, !a.flags.contains("no-fresh"))?;
+    r.strict = a.flags.contains("strict");
     if a.flags.contains("json") {
         prove(&c, &p, &mut r)?;
     }

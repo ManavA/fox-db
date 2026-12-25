@@ -10,7 +10,7 @@ pub const USAGE: &str = "usage:
   fox --version
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
   fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
-  fox check [--project P] [--no-fresh] [--json]   certain callers of changed signatures the diff missed (exit 3)
+  fox check [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
   fox context <prompt> [--budget TOKENS]   selective, read-only retrieval; silent for simple prompts
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
   fox watch [PATH]
@@ -113,7 +113,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
             "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--no-wait"
-            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" => {
+            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
