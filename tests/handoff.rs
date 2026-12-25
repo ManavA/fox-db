@@ -111,6 +111,13 @@ fn subagent_start_brief_is_identical_for_siblings_and_skips_goldfish() {
     // Per-agent opt-out in the agent definition.
     write(repo.path(), ".claude/agents/quiet-helper.md", "---\nname: quiet-helper\nfoxdb: off\n---\nDo things.\n");
     assert_eq!(hook::run("subagent-start", &subagent_input(repo.path(), "quiet-helper", "q"), hook::Harness::Claude), "");
+    // Codex agents are TOML files known by their `name`, not their file name.
+    write(repo.path(), ".codex/agents/one.toml", "name = \"quiet-key\"\nfoxdb = \"off\"\ndeveloper_instructions = \"Do things.\"\n");
+    write(repo.path(), ".codex/agents/two.toml", "# foxdb: off\nname = \"quiet-comment\"\ndeveloper_instructions = \"Do things.\"\n");
+    write(repo.path(), ".codex/agents/loud.toml", "name = \"loud\"\ndeveloper_instructions = \"foxdb: off\"\n");
+    let codex = |t: &str| hook::run("subagent-start", &subagent_input(repo.path(), t, t), hook::Harness::Codex);
+    assert_eq!((codex("quiet-key"), codex("quiet-comment")), (String::new(), String::new()));
+    assert!(!codex("loud").is_empty() && !codex("two").is_empty());
     // config.toml patterns replace the defaults.
     fs::write(home.path().join("config.toml"), "[hooks]\nskip_agents = [\"hana-*\"]\n").unwrap();
     assert!(hook::skip_agent_with(&foxdb::config::parse("[hooks]\nskip_agents = [\"hana-*\"]\n"), "hana-impl", "a1", Some(repo.path())));

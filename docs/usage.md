@@ -471,9 +471,12 @@ growth is a reviewed edit to that file.
 
 Reviewers stay zero-context. Fresh-eyes review agents must not get a brief. `subagent-start` skips any agent whose name or type
 matches `[hooks] skip_agents` in `config.toml` (default `["egm-*", "*goldfish*", "*reviewer*"]`;
-setting it replaces the default) and any agent whose definition file
-(`.claude/agents/<type>.md`, `~/.claude/agents/<type>.md`, or the `.codex` equivalents) has a
-`foxdb: off` line.
+setting it replaces the default) and any agent whose own definition opts out, in the project or
+in your home directory:
+
+- Claude Code: `.claude/agents/<type>.md` with a `foxdb: off` line in its first 40 lines.
+- Codex: the `.codex/agents/*.toml` file whose `name` is the agent, with a `# foxdb: off` comment
+  or the key `foxdb = "off"`. The comment is the safe form: Codex does not define that key.
 
 Skill: copy `skill/` to `~/.claude/skills/foxdb/` so agents know when to reach for the tools.
 

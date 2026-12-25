@@ -177,25 +177,26 @@ fn glob_match(pat: &str, s: &str) -> bool {
     globset::GlobBuilder::new(pat).case_insensitive(true).build().map(|g| g.compile_matcher().is_match(s)).unwrap_or(false)
 }
 
-/// Agent definition files that opt out with a `foxdb: off` line.
+/// Does the agent's own definition opt out? A Claude Code agent is the file `<type>.md` with a
+/// `foxdb: off` line. A Codex agent is any TOML file whose `name` is the type, with
+/// `foxdb = "off"` or the same line as a comment.
 fn opted_out(agent_type: &str, cwd: Option<&Path>) -> bool {
     if agent_type.is_empty() || agent_type.contains(['/', '\\']) {
         return false;
     }
-    let file = format!("{agent_type}.md");
-    let mut dirs: Vec<PathBuf> = vec![];
-    if let Some(c) = cwd {
-        dirs.push(c.join(".claude/agents"));
-        dirs.push(c.join(".codex/agents"));
-    }
-    if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(&h).join(".claude/agents"));
-        dirs.push(PathBuf::from(&h).join(".codex/agents"));
-    }
-    dirs.iter().any(|d| {
-        std::fs::read_to_string(d.join(&file)).is_ok_and(|t| {
-            t.lines().take(40).any(|l| l.trim().eq_ignore_ascii_case("foxdb: off") || l.trim().eq_ignore_ascii_case("fox-brief: off"))
-        })
+    let off = |l: &str| l.eq_ignore_ascii_case("foxdb: off") || l.eq_ignore_ascii_case("fox-brief: off");
+    let codex_off = |p: PathBuf| {
+        let Ok(text) = std::fs::read_to_string(p) else { return false };
+        let Ok(t) = text.parse::<toml::Table>() else { return false };
+        let is = |k: &str, v: &str| t.get(k).and_then(|x| x.as_str()) == Some(v);
+        is("name", agent_type) && (is("foxdb", "off") || text.lines().any(|l| l.trim().strip_prefix('#').is_some_and(|c| off(c.trim()))))
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [cwd, home.as_deref()].into_iter().flatten().any(|d| {
+        std::fs::read_to_string(d.join(".claude/agents").join(format!("{agent_type}.md")))
+            .is_ok_and(|t| t.lines().take(40).any(|l| off(l.trim())))
+            || std::fs::read_dir(d.join(".codex/agents"))
+                .is_ok_and(|es| es.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).any(codex_off))
     })
 }
 
