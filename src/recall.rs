@@ -10,17 +10,43 @@ const FULL_ROWS: usize = 2;
 const FULL_TEXT: usize = 200;
 const SKELETON_TEXT: usize = 110;
 
-/// Local paths in free text, including quoted paths containing spaces. Checkout-relative
-/// citations can be displayed without exposing the checkout or transcript location.
+/// Mask the local paths in free text, quoted paths containing spaces included. An unquoted path
+/// ends at its first unescaped space. URLs, checkout-relative paths and routes stay (see
+/// [`is_route`]).
 pub(crate) fn hide_private_paths(text: &str) -> String {
     static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let path = PATH.get_or_init(|| {
-        regex::Regex::new(
-            r#"(^|[\s`"'(<\[={:@])(?:[`"'](?:~?|[A-Za-z]:)[/\\][^`"'\r\n]+[`"']|(?:~?|[A-Za-z]:)[/\\][^\s`"'<>\[\](){},;]+|(?:\.\.[/\\])+[^\s`"'<>\[\](){},;]+)"#,
-        )
+        let root = r"(?:(?:~[\w.\-]*)?/|[A-Za-z]:[/\\]|\\\\)";
+        let end = r#"\s`"'<>\[\](){},;|"#;
+        let body = format!(r"[^{end}*/\\](?:(?:\\ |[^{end}])*[^{end}*])?");
+        regex::Regex::new(&format!(
+            r#"(?P<file>\bfile://[^{end}]+)|\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s`"'<>]+|(?P<before>(?:^|[^\w./\\~\-%)}}])(?:--?[A-Za-z][A-Za-z\-]*)?)(?:[`"'](?P<quoted>{root}[^`"'\r\n]+)[`"']|(?P<bare>{root}{body}|(?:\.\.[/\\])+{body}))"#
+        ))
         .unwrap()
     });
-    path.replace_all(text, "${1}[path]").into_owned()
+    path.replace_all(text, |m: &regex::Captures| {
+        if m.name("file").is_some() {
+            return "[path]".to_string();
+        }
+        let (Some(before), Some(found)) = (m.name("before"), m.name("quoted").or(m.name("bare"))) else { return m[0].to_string() };
+        if is_route(&text[..found.start()], found.as_str()) { m[0].to_string() } else { format!("{}[path]", before.as_str()) }
+    })
+    .into_owned()
+}
+
+/// An HTTP route or a slash command, not a file: `/login`, a path after an HTTP method, or one below
+/// a root that names an API. Any other absolute path counts as private.
+fn is_route(before: &str, path: &str) -> bool {
+    const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    const ROOTS: [&str; 9] = ["api", "rest", "graphql", "rpc", "auth", "oauth", "oauth2", "webhooks", ".well-known"];
+    let Some(route) = path.strip_prefix('/') else { return false };
+    let Some((first, _)) = route.split_once('/') else { return !route.contains('.') };
+    if route.contains(char::is_whitespace) {
+        return false;
+    }
+    let version = first.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let word = before.split_whitespace().next_back().unwrap_or("").trim_matches(['`', '"', '\'', '(', '*']);
+    version || ROOTS.contains(&first) || METHODS.contains(&word)
 }
 
 fn safe_text(text: &str) -> String {
@@ -178,4 +204,46 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
     }
     let skeleton = format!("{id} {}: {}{}", safe_text(&best.kind), clip(&safe_text(&best.text), SKELETON_TEXT), safe_text(&ev[0]));
     Row { full, skeleton, id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hide_private_paths as hide;
+
+    #[test]
+    fn local_paths_are_masked_after_any_separator() {
+        for (text, shown) in [
+            ("a,/srv/u/x.rs", "a,[path]"),
+            ("a;/srv/u/x", "a;[path]"),
+            ("a|/srv/u/x|b", "a|[path]|b"),
+            ("**/srv/u/x**", "**[path]**"),
+            ("cc -I/srv/u/inc --dir=/srv/u/out -isystem/srv/u/sys", "cc -I[path] --dir=[path] -isystem[path]"),
+            ("x\u{2192}/srv/u/x", "x\u{2192}[path]"),
+            ("a->/srv/u/x", "a->[path]"),
+            ("read /srv/u/*/secret/x, then", "read [path], then"),
+            ("open /srv/my\\ files/x now", "open [path] now"),
+            ("see `/srv/private notes/x.txt`.", "see [path]."),
+            ("file:///srv/u/x and ~/notes/a.md", "[path] and [path]"),
+            ("host:/srv/u/x C:\\Users\\u\\x \\\\server\\share\\x", "host:[path] [path] [path]"),
+            ("/work/client/plan and /plan.md", "[path] and [path]"),
+            ("from ../other/x", "from [path]"),
+        ] {
+            assert_eq!(hide(text), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn urls_routes_and_relative_paths_stay() {
+        for text in [
+            "see https://example.com/srv/docs, or http://localhost:3000/a/b",
+            "/api/users returns 404",
+            "call `/api/v2/users/{id}` and /v1/items",
+            "GET /users/1/orders failed; `POST /carts/new` too",
+            "run /compact or /login",
+            "src/lib.rs:3 and/or tests/a.rs, 1/2/3",
+            "// a comment, </div>",
+        ] {
+            assert_eq!(hide(text), text);
+        }
+    }
 }

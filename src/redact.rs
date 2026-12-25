@@ -15,10 +15,10 @@ fn patterns() -> &'static [Regex] {
             r"\bgh[pousr]_[A-Za-z0-9]{20,}",
             r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",
             r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-            r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+",
+            r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}",
             // key = value, key: value, "key": "value". The key may carry a prefix or suffix
             // (DB_PASSWORD, OPENAI_API_KEY, SECRET_KEY, client_secret) or be camelCase (apiKey).
-            r#"(?i)\b(?:[a-z0-9]+[_-])*(pass(word|wd)?|secret|token|api[_-]?key|auth[_-]?key)(?:[_-][a-z0-9]+)*\b["'`]?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|`[^`\r\n]*`?|[^\s"'`]+)"#,
+            r#"(?i)\b(?:[a-z0-9]+[_-])*(pass(word|wd)?|secret|token|api[_-]?key|auth[_-]?key)(?:[_-][a-z0-9]+)*\b["'`]?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
         ]
         .iter()
         .map(|p| Regex::new(p).unwrap())
@@ -203,6 +203,30 @@ mod tests {
         // Words that merely contain a keyword are left alone.
         for s in ["tokenizer = unicode61", "the password reset flow", "passwordless login works"] {
             assert_eq!(redact(s), s);
+        }
+    }
+
+    /// A credential has a length: words after "bearer" or "token:" are prose.
+    #[test]
+    fn short_words_after_a_keyword_survive() {
+        for s in [
+            "the bearer of bad news",
+            "bearer tokens expire",
+            "token: x",
+            "the secret: it is slow",
+            r#"password: "no""#,
+            "`token`: none yet",
+        ] {
+            assert_eq!(redact(s), s);
+        }
+        for (s, secret) in [
+            ("password='tiny phrase'", "tiny"),
+            (r#"api_key: "two words""#, "words"),
+            ("`token`=`short-code`", "short-code"),
+            ("Bearer abc/def+ghi~jkl=mno", "def"),
+        ] {
+            let r = redact(s);
+            assert!(r.contains("[redacted]") && !r.contains(secret), "{s} -> {r}");
         }
     }
 

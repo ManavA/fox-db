@@ -773,7 +773,9 @@ that has it. A path outside the session's checkout gets no handle. In a session 
 checkout root, a relative path gets one only when exactly one of its two readings (from the
 working directory or from the root) is a file. A name that is also a file's stem (a test target) gets none
 either. Anything else stays plain text in the row. Line numbers are as the session wrote them.
-Recall hides transcript and note storage paths and masks local paths outside the checkout in the excerpts.
+Recall hides transcript and note storage paths and masks absolute, `~` and `../` paths in the excerpts
+as `[path]`. URLs stay, and so do routes: `/login`, a path after an HTTP method such as `GET`, and a
+path below `/api`, `/v1` or a similar root. An unquoted path is masked up to its first space.
 `fox_read x:<id>` lists all of a session's rows,
 and a session keeps its `x:` handle when its transcript is digested again, unless it moves to
 another project.
