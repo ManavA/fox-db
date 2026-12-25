@@ -13,6 +13,7 @@ pub const USAGE: &str = "usage:
   fox check [--project P] [--no-fresh] [--json]   certain callers of changed signatures the diff missed (exit 3)
   fox context <prompt> [--budget TOKENS]   selective, read-only retrieval; silent for simple prompts
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
+  fox map [--focus PATH|SYMBOL|diff] [--budget TOKENS] [--json]   modules by rank, the calls between them, their main symbols
   fox watch [PATH]
   fox mcp
   fox daemon status|stop        (run `foxd` to start the daemon)
@@ -119,7 +120,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role" | "--pid"
-            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" => {
+            | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace" | "--focus" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);

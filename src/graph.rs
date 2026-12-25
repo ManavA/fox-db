@@ -138,6 +138,55 @@ impl Graph {
         self.adj(&self.in_off, &self.inn, id)
     }
 
+    /// Personalised PageRank with a fixed number of rounds: rank flows from a caller to what it
+    /// uses, in proportion to `weight(src, dst)`; the part `damping` leaves over restarts at
+    /// `restart` (uniformly when that names no node). A node whose weights sum to less than 1 passes on only that part. A node's
+    /// edge to itself carries nothing. Ranks sum to 1, in id order; the
+    /// same ids, edges and weights give the same bits.
+    pub fn pagerank(&self, restart: &[(i64, f64)], damping: f64, weight: impl Fn(i64, i64) -> f64) -> Vec<(i64, f64)> {
+        const ROUNDS: usize = 40;
+        let n = self.ids.len();
+        let mut base = vec![0.0; n];
+        for &(id, w) in restart {
+            if let Ok(i) = self.ids.binary_search(&id) {
+                base[i] += w;
+            }
+        }
+        let total: f64 = base.iter().sum();
+        if total > 0.0 {
+            base.iter_mut().for_each(|b| *b /= total);
+        } else {
+            base.fill(1.0 / n as f64);
+        }
+        let span = |i: usize| self.out_off[i] as usize..self.out_off[i + 1] as usize;
+        let mut share = vec![0.0; self.out.len()];
+        // The part of each node's rank that no edge carries, handed back to the restart nodes.
+        let mut kept = vec![1.0; n];
+        for i in 0..n {
+            for k in span(i).filter(|&k| self.out[k] as usize != i) {
+                share[k] = weight(self.ids[i], self.ids[self.out[k] as usize]);
+            }
+            let sum: f64 = share[span(i)].iter().sum();
+            share[span(i)].iter_mut().for_each(|s| *s /= sum.max(1.0));
+            kept[i] = (1.0 - sum).max(0.0);
+        }
+        let mut rank = base.clone();
+        for _ in 0..ROUNDS {
+            let mut next = vec![0.0; n];
+            for (i, r) in rank.iter().enumerate() {
+                for k in span(i) {
+                    next[self.out[k] as usize] += r * share[k];
+                }
+            }
+            let idle: f64 = rank.iter().zip(&kept).map(|(r, k)| r * k).sum();
+            for i in 0..n {
+                next[i] = (1.0 - damping) * base[i] + damping * (next[i] + idle * base[i]);
+            }
+            rank = next;
+        }
+        self.ids.iter().copied().zip(rank).collect()
+    }
+
     /// Callers by level (BFS, up to `depth` hops), excluding the roots.
     pub fn caller_levels(&self, roots: &[i64], depth: usize) -> Vec<Vec<i64>> {
         let mut seen: std::collections::HashSet<i64> = roots.iter().copied().collect();

@@ -22,6 +22,7 @@ pub mod hook;
 pub mod indexstore;
 pub mod inventory;
 pub mod lang;
+pub mod map;
 pub mod markdown;
 pub mod mcp;
 pub mod memcheck;

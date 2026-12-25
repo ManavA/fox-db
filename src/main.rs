@@ -339,8 +339,10 @@ fn main() -> ExitCode {
         };
     }
     // Short read verbs may open the store lockless in a read-only sandbox (see db::open_ro).
-    let lockless = matches!(verb.first().copied(), Some("find" | "code" | "packet" | "context" | "status" | "stats" | "drift" | "pack"))
-        || matches!(&verb[..], ["mem", "check" | "stale"]);
+    let lockless = matches!(
+        verb.first().copied(),
+        Some("find" | "code" | "packet" | "context" | "status" | "stats" | "drift" | "pack" | "map")
+    ) || matches!(&verb[..], ["mem", "check" | "stale"]);
     if lockless {
         db::allow_lockless_reads();
     }
@@ -372,6 +374,7 @@ fn main() -> ExitCode {
             Some("code") => cmd_code(&a),
             Some("context") => foxdb::retrieve::context(&cwd(), &a.pos[1..].join(" "), a.budget.unwrap_or(400)),
             Some("packet") => cli::question_packet(&a, &cwd()),
+            Some("map") if a.pos.len() == 1 => foxdb::map::cli(&a, &cwd()),
             Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("post" | "read" | "pickup")) => cli::board(&a, &cwd()),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),
