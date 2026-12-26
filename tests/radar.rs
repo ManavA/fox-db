@@ -935,3 +935,72 @@ fn a_second_definition_of_the_same_kind_stays_certain() {
         assert_eq!(code, 3);
     }
 }
+
+/// A running `fox radar --watch` and the lines it prints.
+struct Watch {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Watch {
+    fn new(lab: &Lab, dir: &Path, args: &[&str]) -> Watch {
+        use std::io::BufRead;
+        let mut fox = lab.command(env!("CARGO_BIN_EXE_fox"), dir);
+        let mut child = fox.args(["radar", "--watch", "--interval", "15"]).args(args).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || out.lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
+        Watch { child, lines }
+    }
+
+    fn line(&self) -> String {
+        self.lines.recv_timeout(std::time::Duration::from_secs(90)).expect("no line")
+    }
+
+    /// Ctrl-C, and the lines left.
+    fn stop(mut self) -> (Option<i32>, Vec<String>) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
+        (self.child.wait().unwrap().code(), self.lines.iter().collect())
+    }
+}
+
+#[test]
+fn the_watch_tells_each_new_certain_conflict_once() {
+    let lab = Lab::new(RUST);
+    let (x, y) = (lab.worktree("x"), lab.worktree("y"));
+    edit(&x, "src/parser.rs", "parse(a: u8)", "parse(a: u8, b: u8)");
+    edit(&x, "src/run.rs", "parse(1)", "parse(1, 2)");
+    edit(&y, "src/lib.rs", "pub mod run;\n", "pub mod run;\npub mod jobs;\n");
+    write(&y, "src/jobs.rs", "use crate::parser::parse;\n\npub fn job() -> u8 {\n    parse(9)\n}\n");
+    let watch = Watch::new(&lab, &x, &["--json"]);
+    let first: Value = serde_json::from_str(&watch.line()).unwrap();
+    assert_eq!((&first["kind"], &first["definition"], &first["certainty"]), (&"stale_call".into(), &"parse".into(), &"certain".into()));
+
+    // The old conflict moves a line and a second one starts.
+    edit(&x, "src/parser.rs", "pub fn spare() -> u8 {\n    7", "pub fn spare() -> u8 {\n    8");
+    edit(&y, "src/parser.rs", "pub fn spare() -> u8 {\n    7", "pub fn spare() -> u8 {\n    9");
+    edit(&y, "src/jobs.rs", "use", "// a note\nuse");
+    let second: Value = serde_json::from_str(&watch.line()).unwrap();
+    assert_eq!((&second["kind"], &second["definition"]), (&"same_definition".into(), &"spare".into()));
+    assert_eq!(watch.stop(), (Some(0), vec![]));
+}
+
+#[test]
+fn the_watch_is_silent_without_a_conflict_and_ends_with_its_reader() {
+    let lab = Lab::new(RUST);
+    let x = lab.worktree("x");
+    edit(&x, "src/parser.rs", "    7", "    8");
+    let mut fox = lab.command(env!("CARGO_BIN_EXE_fox"), &x);
+    let mut child = fox.args(["radar", "--watch"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdout.take());
+    let since = std::time::Instant::now();
+    assert!(child.wait().unwrap().success() && since.elapsed().as_secs() < 30);
+
+    let out = lab.fox(&x, &["radar", "--watch", "--interval", "5"]);
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(1), 0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("15 seconds or more"));
+    assert_eq!(lab.fox(&x, &["radar", "y", "--watch"]).status.code(), Some(2));
+    assert_eq!(lab.fox(lab.home.path(), &["radar", "--watch"]).status.code(), Some(1));
+}

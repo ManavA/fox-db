@@ -358,7 +358,16 @@ fn main() -> ExitCode {
         };
     }
     // `fox radar` exits 3 when two checkouts certainly conflict.
-    if verb.first() == Some(&"radar") {
+    if verb == ["radar"] && a.flags.contains("watch") {
+        return match foxdb::radar::watch(&a, &cwd()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fox: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if verb.first() == Some(&"radar") && !a.flags.contains("watch") {
         let Some(found) = foxdb::radar::cli(&a, &cwd()) else {
             println!("{USAGE}");
             return ExitCode::from(2);

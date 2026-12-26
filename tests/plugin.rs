@@ -50,6 +50,16 @@ fn bundled_skill_is_the_repository_skill() {
 }
 
 #[test]
+fn the_radar_skill_starts_the_watch() {
+    let monitors = json("plugin/monitors/monitors.json");
+    assert_eq!(monitors.as_array().unwrap().len(), 1);
+    assert_eq!(monitors[0]["command"], "\"${CLAUDE_PLUGIN_ROOT}/bin/fox\" radar --watch");
+    assert_eq!(monitors[0]["when"], "on-skill-invoke:radar");
+    let skill = fs::read_to_string(repo().join("plugin/skills/radar/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: radar\ndescription: "));
+}
+
+#[test]
 fn mcp_server_runs_fox_mcp_through_the_wrapper() {
     let m = json("plugin/.mcp.json");
     let servers = m["mcpServers"].as_object().unwrap();

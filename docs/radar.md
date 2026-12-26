@@ -6,6 +6,7 @@ Git compares lines. When one agent changes a function's signature and another ad
 
 ```
 fox radar [REV...] [--mine] [--all] [--base REV] [--json]
+fox radar --watch [--interval SECS] [--all] [--base REV] [--json]
 ```
 
 - Without `REV`, it compares the current checkout, the main checkout and every linked worktree that has uncommitted changes or commits the main checkout lacks. Uncommitted and untracked files count.
@@ -67,6 +68,19 @@ Certain does not mean that the compiler will reject the merge. A new optional pa
 - When Fox leaves something out or lists a guess, a note says so and `coverage.complete` is false.
 
 Radar writes nothing into the repository: no commit, object, ref or index change. It asks Git for the merge with a temporary object directory. If the project is indexed (`fox index`), radar starts from those rows and parses only the files that differ.
+
+## Watch
+
+`fox radar --watch` stays open and prints one line for each new certain conflict between this checkout and another one.
+
+- The first look prints the certain conflicts that exist. After that, only a conflict the look before did not have gives a line. One that goes away and returns is told again.
+- Guesses, risks and resolved conflicts print nothing. Run `fox radar --mine` for the full picture.
+- It looks every 60 seconds. `--interval` takes 15 or more. It compares only when a commit or an uncommitted file of some checkout changed, so an idle repository costs one `git status` per checkout and look.
+- With `--json`, each line is one object: a row as in `rows` below.
+- Ctrl-C or SIGTERM ends it with exit code 0. It also ends when the reader of its output or the process that started it goes away.
+- If the first look fails, it says why and exits with 1. A later failure is tried again at the next look.
+
+In Claude Code, the plugin's `radar` skill starts this watch in the background the first time it runs, and Claude gets each line as a notification.
 
 ## Exit codes
 

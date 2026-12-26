@@ -1,0 +1,8 @@
+[
+  {
+    "name": "radar",
+    "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/fox\" radar --watch",
+    "description": "New conflicts between this checkout and another one",
+    "when": "on-skill-invoke:radar"
+  }
+]

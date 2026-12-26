@@ -7,6 +7,9 @@
 
 pub(crate) mod facts;
 mod index;
+mod watch;
+
+pub use watch::watch;
 
 use crate::check::{Coverage, FileDiff, Hunk};
 use crate::checkouts::{self, Checkout, Uncommitted, git, output};

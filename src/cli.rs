@@ -16,6 +16,7 @@ pub const USAGE: &str = "usage:
   fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
                                            run them under a CPU and memory cap (exit 4 failed, 5 nothing ran, 6 timed out)
   fox radar [REV...] [--mine] [--all] [--base REV] [--json]   work in parallel checkouts that will not fit together (exit 3)
+  fox radar --watch [--interval SECS] [--all] [--base REV] [--json]   print each new certain conflict of this checkout until Ctrl-C
   fox context <prompt> [--budget TOKENS]   selective, read-only retrieval; silent for simple prompts
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
   fox map [--focus PATH|SYMBOL|diff] [--budget TOKENS] [--json]   modules by rank, the calls between them, their main symbols
@@ -121,14 +122,14 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
             "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--no-wait"
-            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" | "--mine" => {
+            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" | "--mine" | "--watch" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
             | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace"
-            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" => {
+            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" | "--interval" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);

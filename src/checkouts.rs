@@ -253,6 +253,26 @@ fn uncommitted(root: &Path) -> Result<BTreeMap<String, Uncommitted>> {
         .collect())
 }
 
+/// A checkout, its commit, and the path, size and time of its uncommitted files.
+pub(crate) type State = (PathBuf, Option<String>, Vec<(String, u64, i64)>);
+
+/// The commit of every checkout of the repository around `cwd`, and the size and time of its
+/// uncommitted files: while it stays the same, so does what [`list`] finds.
+pub(crate) fn state(cwd: &Path) -> Result<Vec<State>> {
+    let trees = entries(&output(git(cwd).args(["worktree", "list", "--porcelain", "-z"]))?);
+    let mut out = Vec::new();
+    for tree in trees.into_iter().filter(|t| !t.prunable) {
+        let files = if tree.bare { BTreeMap::new() } else { uncommitted(&tree.root)? };
+        let files = files.into_keys().map(|path| {
+            let md = std::fs::symlink_metadata(tree.root.join(&path)).ok();
+            (path, md.as_ref().map_or(0, |m| m.len()), md.as_ref().map_or(0, crate::inventory::mtime_ms))
+        });
+        let files = files.collect();
+        out.push((tree.root, tree.head, files));
+    }
+    Ok(out)
+}
+
 fn mtime(path: &Path) -> i64 {
     std::fs::symlink_metadata(path).map_or(0, |md| crate::inventory::mtime_ms(&md) / 1000)
 }
