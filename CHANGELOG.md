@@ -2,9 +2,59 @@
 
 ## Unreleased
 
-- `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” The verb and its past form count as one clue.
-- `fox context` counts a verb and its inflected form once. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
-- `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.
+The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#, PHP and Scala files are parsed again once.
+
+### New commands
+
+- `fox radar` compares the work in parallel checkouts and reports what will not fit together, above all where Git merges it without a conflict: a new call to a signature another checkout changed, a definition both sides changed or added, and a changed function under a changed caller. A row is `certain` only with proof, and exit 3 means a certain conflict. It writes nothing into the repository. See [docs/radar.md](docs/radar.md).
+- `fox tests [diff | SYMBOL...]` lists the tests that reach a change, each `certain` or a guess, and names the changes that no test reaches, with the reason. It covers Rust, Go, pytest, and Vitest or Jest. See [docs/affected-tests.md](docs/affected-tests.md).
+- `fox tests --run` runs only those tests, one run at a time, under a CPU and time cap that covers the build, and a memory cap where systemd can enforce it. `--all` runs the project's full test commands under the same caps. Exit codes: 4 failed, 5 nothing ran, 6 timed out. A finished run is stored with the Git tree id of the working tree, so a commit keeps it and an edit voids it.
+- `fox map` prints a ranked outline of a repository: modules, the calls between them and the most central symbols. `--focus` moves the rank to a path, a symbol or the uncommitted diff. See [docs/map.md](docs/map.md).
+- `fox why <symbol | path[:line]>` lists the commits that changed a definition's lines, the likely agent session behind a commit, and the decisions, handoffs, notes and docs that name it. See [docs/why.md](docs/why.md).
+- `fox notes` lists, links, checks and reads project notes: Markdown files under `notes/` (`[notes] dirs` in config.toml) with `[[wikilinks]]`, backlinks and code anchors reported as fresh, stale or unknown. Ambiguous links are reported, not guessed. `fox_read` accepts a note path, `path.md#Heading` or `[[link]]`. One check reads at most 5,000 files and 128 MiB and says when it stopped early.
+- `fox check --strict` also exits 3 when a guessed caller of a changed definition is not in the diff, or when it found a call it could not judge, and says which.
+- `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof.
+- `fox mem read --json` prints the board as JSON, with the same filters, cursor and budget as the text form.
+
+### Agents and harnesses
+
+- `fox_memory op=recall` (CLI `fox find --kind recall`) shows, under each past session or memory note, the decision rows that share words with the question, with handles for the code they cite. `fox ingest sessions` keeps up to 10 such rows per transcript, chosen by word cues after redaction. No model runs.
+- `fox ingest sessions` reads Codex sessions written since 0.147 (turns, title, last answer, parent thread), leaves out Codex's approval reviewer threads, and reads Claude subagent reports handed back through a tool call. The first run digests every transcript in its window again and keeps each `x:` handle unless the session moves to another project; `--since-days` bounds it.
+- Subagent reports delivered through a tool call (`SubagentHandback`, `StructuredOutput`) are saved to the board by a new hook, `fox hook subagent-report`. The plugin registers it; a manual install needs the two new entries from AGENTS-SETUP.md. Claude Code's own internal agents no longer post reports.
+- A resumed subagent, or a teammate that gets a message, receives the brief it already has, byte for byte, and no new board snapshot.
+- The opt-in stop gate lets a session pause while background tasks run.
+- Codex agents can opt out of the subagent brief with a `# foxdb: off` comment or `foxdb = "off"` in their `.codex/agents/*.toml` file.
+- `fox dispatch --effort E` sets a worker's reasoning effort. On Codex 0.180 and later, writers run with `--approvals-reviewer user` and reviewers with `--no-read-memories --no-subagents`.
+- Writer leases belong to a checkout, not a repository: writers in different worktrees run side by side, and a crew plan can have several. Two writers in one checkout are still refused.
+- A worker report can say `tests.passed: null` when no tests ran. The dispatch brief names the live board only with `[hooks] swarm_board = true`.
+- The compaction instructions ask the summary to keep each file's exact path and what was done or decided there.
+- DeepSeek Harness: setup steps, hooks (`--harness dsh`), `fox dispatch --harness dsh` and `fox switch --for dsh`. Written from the dsh 0.4.0-alpha.1 docs and tested against a fake `dsh`, not a live one.
+- The multi-agent and crew docs say when Claude Code's own agents, workflows and background sessions are the better choice. The skill is shorter.
+
+### Accuracy
+
+- Go calls through a receiver whose declaration states its type (a parameter, a typed `var`, a composite literal or a project function's result) reach that type's method, or the method promoted from its single embedded type. They are certain only when the type and method are unique in the package directory and, for another package's type, the import path and package name match. A package-qualified call such as `util.Parse()` no longer resolves to a same-name method.
+- TypeScript and JavaScript calls through a typed parameter or local, `new Name()` or a typed `this` field are guessed callers of that class's method instead of a guess among every same-name method.
+- `fox check` also lists typed Go and TypeScript calls to an interface method as guessed callers of the implementations. Without `--strict`, guessed callers do not change its exit code.
+- `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” A verb and its inflected form count as one clue. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
+
+### Safety
+
+- `fox_read` and other reads through the path guard refuse absolute paths and `..`, and follow a symlink only when it resolves inside the project root to a name that is not denied.
+- `compile_commands.json`, `Cargo.toml` and `package.json` are read only from regular files and up to a size cap, so a link to `/dev/zero` or a FIFO no longer exhausts memory or blocks indexing.
+- Git runs with `core.fsmonitor`, hooks, signature checks and the repo's own filter and merge drivers disabled, without fetching objects a partial clone lacks, so a repo's `.git/config` cannot start a program through them.
+- Names, paths, titles and session fields are printed on one line without control characters or escape sequences. Text quoted from a repo or a session is labelled as quoted, and board posts name their poster.
+- Redaction of notes, handoffs and digests also covers quoted values with spaces, values in backticks and more bearer token characters. Recall masks absolute, `~` and `../` paths.
+- A JavaScript or TypeScript file nested deeper than 5,000 syntax levels is indexed without symbols instead of stalling the indexer.
+- Clang replay gives no proofs for more than 5,000 compile entries, a unit that takes over 20 seconds or a replay that takes over 60 seconds in total. It runs before the write transaction, so other fox processes can write to the store meanwhile.
+- `foxd` uses a fallback socket directory only when it is private to the user, checks the peer's user id on both ends, and bounds request size, request time and concurrent connections.
+- [docs/security.md](docs/security.md) describes the threat model and its limits.
+
+### Fixes
+
+- Multibyte text in a milestone heading or `.git/HEAD` no longer panics the session hook; hooks print nothing on a panic.
+- Paged answers reserve room for the longest footer line. At very small budgets the first row is still printed whole, so one long row plus the footer can exceed the budget.
+- `FOXDB_TRACE` also prints the time spent in each step of the store loop. `bench/scale.py` measures very large repositories.
 
 ## 0.3.0 (2026-11-30)
 

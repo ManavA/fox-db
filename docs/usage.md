@@ -103,6 +103,11 @@ fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
 fox check [--project P] [--no-fresh] [--json] [--strict]
+fox tests [diff | SYMBOL...] [--base REV] [--json]
+fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
+fox radar [REV...] [--mine] [--all] [--base REV] [--json]
+fox map [--focus PATH|SYMBOL|diff] [--budget TOKENS] [--json]
+fox why <symbol|path[:line]> [--limit N] [--budget TOKENS] [--cursor N] [--json]
 fox context "<prompt>" [--budget TOKENS]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
@@ -116,7 +121,7 @@ fox index rebuild [PATH] [--backend tantivy|fts5]
 fox eval retrieval --set bench/eval/SET.json [--repo DIR] [--limit K] [--json] [--gate BASELINE.json]
 fox mem brief [--budget TOKENS] [--harness claude|codex|dsh]
 fox mem post <text> [--kind finding|claim|request|decision|report] [--title T] [--evidence E]
-fox mem read [query|h:ID] [--kind K]
+fox mem read [query|h:ID] [--kind K] [--json]
 fox mem pickup h:ID [--by NAME]
 fox mem check
 fox mem stale
@@ -131,6 +136,9 @@ fox daemon status|stop
 foxd [--version]
 fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 ```
+
+Four commands have a page of their own: [`fox tests`](affected-tests.md),
+[`fox radar`](radar.md), [`fox map`](map.md) and [`fox why`](why.md).
 
 `fox status --workspace /absolute/path --read-only --json` inspects the nearest
 indexed ancestor of the resolved workspace path. A linked worktree needs an index

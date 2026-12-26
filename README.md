@@ -19,6 +19,10 @@
 - **Run `fox check` before stopping after a signature change.** The check lists
   untouched `certain` callers. The opt-in Stop hook gives the agent a chance to fix them.
   [Example and exit codes](docs/usage.md#edit-completeness-gate-fox-check)
+- **See whether parallel work fits together.** `fox radar` compares the checkouts of a repository
+  and reports calls and definitions that can break even where Git merges cleanly. `fox tests` lists
+  the tests that reach a change, and `--run` runs only those under a CPU and time cap.
+  [fox radar](docs/radar.md) · [fox tests](docs/affected-tests.md)
 - **Carry work across sessions.** Claude Code and Codex share project memory and
   handoffs in the local store. The fox-dev impact-first workflow lists call sites
   before editing a signature, then checks the diff with `fox check`.
@@ -160,6 +164,8 @@ fox code upload --rel impact --depth 3    # indexed dependents up to three hops 
 fox code s:1a2 --rel src                  # the source of one symbol, budgeted
 fox context "Who calls checkout_cart?"      # silent on routine prompts and unknown symbols
 fox packet 'who calls `upload`?'          # callers and 2-hop impact of each symbol a question names, in one answer
+fox map                                   # modules by rank, the calls between them, their main symbols
+fox why upload                            # commits, likely sessions, decisions and docs behind a definition
 ```
 
 Rust packets also show trait implementors for named traits and trait methods. For a Rust
@@ -305,6 +311,9 @@ workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
 - [AGENTS-SETUP.md](AGENTS-SETUP.md): full setup for every harness, verification, uninstall, and an agent cheat-sheet
 - [docs/local-models.md](docs/local-models.md): fox-db with Ollama or llama.cpp in OpenCode, Goose, Cline and Continue
 - [docs/usage.md](docs/usage.md): CLI and MCP reference, configuration, supported languages, hooks
+- [docs/radar.md](docs/radar.md): work in parallel checkouts that will not fit together
+- [docs/affected-tests.md](docs/affected-tests.md): the tests that reach a change, and running only those
+- [docs/map.md](docs/map.md) and [docs/why.md](docs/why.md): a ranked outline of a repository, and the history behind a definition
 - [docs/multi-agent.md](docs/multi-agent.md): board, packets, dispatch, wait, switching
 - [docs/swarm.md](docs/swarm.md): many workers from one plan, with a review panel
 - [docs/crew.md](docs/crew.md): native interactive Claude Code and Codex sessions, one per worktree, in herdr or tmux panes
