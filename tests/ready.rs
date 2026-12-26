@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 const CARGO: &str = r#"#!/bin/sh
 fake=$(dirname "$0")
-if [ "$1" = metadata ]; then nice > "$fake/nice"; sed "s|ROOT|$(pwd -P)|g" "$fake/metadata.json"; exit 0; fi
+if [ "$1" = metadata ]; then ps -o ni= -p $$ > "$fake/nice"; sed "s|ROOT|$(pwd -P)|g" "$fake/metadata.json"; exit 0; fi
 if [ -f "$fake/fail" ]; then echo "test result: FAILED. 0 passed; 1 failed; 0 ignored"; exit 101; fi
 n=0; seen=
 for a in "$@"; do [ -n "$seen" ] && n=$((n + 1)); [ "$a" = --exact ] && seen=1; done
