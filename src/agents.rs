@@ -220,19 +220,34 @@ fn child_alive(a: &Agent) -> bool {
     a.child_pid.is_some_and(|p| alive(p, a.child_start))
 }
 
+/// The last heartbeat or transcript write.
+pub(crate) fn last_seen(a: &Agent) -> i64 {
+    let written = a.transcript.as_ref().and_then(|t| std::fs::metadata(t).and_then(|m| m.modified()).ok());
+    let written = written.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+    a.heartbeat_at.max(written)
+}
+
 /// Is a `running` agent still there? An unreachable crew backend leaves it unverified.
 fn liveness(a: &Agent, now: i64) -> Option<bool> {
     if let Some(pid) = a.pid {
         return if alive(pid, a.pid_start) || child_alive(a) { Some(true) } else { crate::crew::pane_liveness(a.label.as_deref(), &a.id) };
     }
-    let mut last = a.heartbeat_at;
-    if let Some(t) = &a.transcript
-        && let Ok(m) = std::fs::metadata(t).and_then(|m| m.modified())
-        && let Ok(d) = m.duration_since(std::time::UNIX_EPOCH)
-    {
-        last = last.max(d.as_secs() as i64);
-    }
-    if now - last <= stale_secs() { Some(true) } else { crate::crew::pane_liveness(a.label.as_deref(), &a.id) }
+    if now - last_seen(a) <= stale_secs() { Some(true) } else { crate::crew::pane_liveness(a.label.as_deref(), &a.id) }
+}
+
+/// Agents marked `running` whose process or last heartbeat still says so. Starts no probe and
+/// writes nothing, so a crew pane that outlived its heartbeat is left out.
+pub fn running(c: &Connection) -> Result<Vec<Agent>> {
+    let now = db::now();
+    let mut s = c.prepare_cached(&format!("SELECT {COLS} FROM agent WHERE status = 'running' ORDER BY started_at, id"))?;
+    let all = s.query_map([], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(all
+        .into_iter()
+        .filter(|a| match a.pid {
+            Some(pid) => alive(pid, a.pid_start) || child_alive(a),
+            None => now - last_seen(a) <= stale_secs(),
+        })
+        .collect())
 }
 
 /// How many `running` children of `parent` are alive: a session with live

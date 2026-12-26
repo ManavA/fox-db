@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 /// `git -C root` with the repo-configured programs git would start on its own turned off:
 /// fox runs git in repos it did not create, without the user asking. Callers that print a patch
-/// add `--no-ext-diff --no-textconv`. Filter drivers and hooks the repo's own config defines are
+/// add `--no-ext-diff --no-textconv`. Filter drivers, merge drivers and hooks the repo's own config defines are
 /// turned off (git 2.31 or newer reads the override); ones from the user's global config, such as
 /// Git LFS, still run.
 pub(crate) fn command(root: &Path) -> Command {
@@ -42,14 +42,18 @@ fn bare(root: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .stdin(Stdio::null());
+    // A Git hook that runs fox names its own repository in the environment.
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+        c.env_remove(key);
+    }
     c
 }
 
-/// Settings that turn off the filter drivers and hooks named in the repo's own config
+/// Settings that turn off the filter drivers, merge drivers and hooks named in the repo's own config
 /// (`.git/config`, its worktree config and what they include). Reading config runs nothing.
 fn repo_programs(root: &Path) -> Vec<(OsString, &'static str)> {
     let Ok(o) = bare(root)
-        .args(["config", "--show-scope", "-z", "--name-only", "--get-regexp", r"^(filter|hook)\."])
+        .args(["config", "--show-scope", "-z", "--name-only", "--get-regexp", r"^(filter|hook)\.|^merge\..*\.driver$"])
         .stderr(Stdio::null())
         .output()
     else {
@@ -68,6 +72,9 @@ fn repo_programs(root: &Path) -> Vec<(OsString, &'static str)> {
     for name in names {
         let keys: &[(&str, &str)] = if name.starts_with(b"hook.") {
             &[("enabled", "false")]
+        } else if name.starts_with(b"merge.") {
+            // The driver Git uses when a file names none.
+            &[("driver", "git merge-file --marker-size=%L %A %O %B")]
         } else {
             &[("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")]
         };

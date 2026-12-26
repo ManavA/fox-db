@@ -342,6 +342,26 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `fox radar` exits 3 when two checkouts certainly conflict.
+    if verb.first() == Some(&"radar") {
+        let Some(found) = foxdb::radar::cli(&a, &cwd()) else {
+            println!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        let printed = found.and_then(|r| {
+            let text = if a.flags.contains("json") { serde_json::to_string(&r)? + "\n" } else { foxdb::radar::render(&r) };
+            print!("{text}");
+            Ok(r.blocks())
+        });
+        return match printed {
+            Ok(true) => ExitCode::from(3),
+            Ok(false) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fox: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if verb.first() == Some(&"switch") {
         return match cli::switch(&a, &cwd()) {
             Ok(sw) if a.flags.contains("exec") && !sw.argv.is_empty() => {

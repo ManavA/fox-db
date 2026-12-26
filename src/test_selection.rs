@@ -1283,13 +1283,7 @@ fn changed_paths(root: &Path, base: &str) -> Result<(BTreeMap<String, bool>, usi
 
 /// The full id of the commit `rev` names in the checkout at `root`.
 pub fn base_commit(root: &Path, rev: &str) -> Result<String> {
-    let out = crate::gitsnap::command(root)
-        .args(["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{rev}^{{commit}}")])
-        .output()?;
-    if !out.status.success() {
-        bail!("cannot resolve the diff base {rev:?}");
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    crate::checkouts::commit_of(root, rev).map_err(|_| anyhow::anyhow!("cannot resolve the diff base {rev:?}"))
 }
 
 /// The tests that reach the difference between commit `base` and the working tree. The index must

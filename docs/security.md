@@ -70,10 +70,10 @@ harness, and network attackers.
 - **Git runs without repo-configured helpers.** Every `git` call fox makes on its own (indexing,
   queries, `fox check` and the hooks' snapshots) sets `core.fsmonitor=false`,
   `core.hooksPath=/dev/null` and `log.showSignature=false`, turns off every filter driver
-  (`clean`, `smudge`, `process`) and hook that the repo's own config defines, and allows no
+  (`clean`, `smudge`, `process`), merge driver and hook that the repo's own config defines, and allows no
   transport, so a partial clone does not fetch a missing object. Also, every `git diff` passes `--no-ext-diff` (and
   `--no-textconv` where a patch is printed). A repo's `.git/config` cannot make fox start a
-  program through those settings. The filter and hook overrides need git 2.31 or newer.
+  program through those settings. The filter, merge driver and hook overrides need git 2.31 or newer.
 - **Clang stays the compiler on your PATH.** fox replays only `clang`/`clang++` from your PATH,
   with an allowlist of flags (no plugins, response files or outputs).
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
@@ -128,6 +128,7 @@ issue.
 | A newline in a file name forged a line in the subagent brief or a `fox_read` header | `subagent_brief_parent_reads_stay_one_line`, `read_headers_stay_one_line_for_newline_filename` |
 | A `compile_commands.json`, `Cargo.toml` or `package.json` linked to `/dev/zero` or a FIFO exhausted memory or blocked | `special_file_project_manifests_do_not_exhaust_memory_or_block` |
 | A repo-defined git filter driver ran from the PreCompact hook | `git_does_not_run_repo_configured_filters` |
+| A merge driver from repo config could run when `fox radar` asked Git for a merge | `tests/radar.rs`: `a_merge_driver_of_the_repository_does_not_run` |
 | Repo config could start `gpg.program`, a fetch through `core.sshCommand` or a config-defined hook | `git_does_not_verify_signatures_with_a_repo_configured_program`, `git_does_not_fetch_missing_objects`, `git_does_not_run_hooks_defined_in_config` |
 | A long Clang replay locked the store and had no total limit | `clang_replay_does_not_hold_the_write_lock`, `ccalls::clang::bound_tests` |
 | A too-deep JavaScript file was parsed again on every full pass | `unchanged_too_deep_file_is_not_parsed_again` |
