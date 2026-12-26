@@ -41,15 +41,15 @@ compared:
 
 The most important rows come first: certain before guessed, and what Git does not report before what it does.
 
-Changes in formatting and comments alone do not count. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature.
+Changes in formatting and comments alone do not count. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature. A renamed parameter counts as a change of the body in Rust, Go, C, C++, Java, JavaScript and TypeScript, where a call cannot name it.
 
 ## What certain means
 
 A row is `certain` only with proof. Every other row carries the word `guess`.
 
-- `stale_call`: Fox indexes the calling side in memory, and the index resolves that call to that definition with no guess and nothing stale. The definition's name is unique in its file. For a removed definition, nothing else in the project may answer to the name, on either side.
+- `stale_call`: Fox indexes the calling side in memory, and the index resolves that call to that definition with no guess and nothing stale. The definition's name is unique in its file. For a removed definition, nothing else may answer to the name: no other definition in the project on either side, no glob import or macro in the two files, no built-in function, and no base class. A removed Rust or Go method is always a guess, because a trait or an embedded type can offer it, and so is a removal in a language other than Rust, Go, Python, JavaScript and TypeScript.
 - `same_definition`: it is a function or method whose name is unique in the file, before and after, on both sides. Edits to the same type or constant are guesses, because two added members can both be right. A removal is certain when Git reports a conflict in that file.
-- `duplicate_definition`: both are in the same file and container, in a language where one name has one definition there. If both sides added the same text, Fox lists it only when Git's merge keeps both copies.
+- `duplicate_definition`: both are in the same file and container, of the same kind, in a language where one name has one definition there. Legal pairs are guesses: a getter and a setter, a static and an instance method, two TypeScript interfaces, a macro and a function, and definitions under a `cfg`, an `#ifdef` or an `if`. If both sides added the same text, Fox lists it only when Git's merge keeps both copies.
 - `changed_callee`: the index resolves the call as above. The row is still a risk: both changes may be right together.
 
 Certain does not mean that the compiler will reject the merge. A new optional parameter also changes a signature, and an old call to it may still work. Read both places.

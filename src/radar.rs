@@ -13,7 +13,7 @@ use crate::checkouts::{self, Checkout, Uncommitted, git, output};
 use crate::tiers::Tier;
 use crate::{db, lang, project, search, tsindex};
 use anyhow::{Context, Result, bail};
-use facts::{Class, DefAt, Facts, one_line};
+use facts::{Class, DefAt, Facts, built_in, one_line};
 use index::{Answer, Ask, Index};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -359,11 +359,15 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
                     } else if a.signature.is_none() || b.signature.is_none() || a.signature == b.signature {
                         What::Body
                     } else {
-                        let ((was, a_core), (now, b_core)) = (visibility(path, a), visibility(path, b));
-                        if a_core != b_core {
+                        let ((was, a_core), (now, b_core)) = (visibility(path, &a.signature), visibility(path, &b.signature));
+                        let renamed = a_core != b_core && was == now;
+                        if visibility(path, &a.shape).1 != visibility(path, &b.shape).1 {
                             What::Signature
+                        } else if renamed {
+                            // Only parameter names differ, and no call can spell those.
+                            What::Body
                         } else if now == "pub" || was.is_empty() {
-                            if a.body == b.body {
+                            if a.body == b.body && a_core == b_core {
                                 return;
                             }
                             What::Body
@@ -406,8 +410,8 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
 }
 
 /// A Rust signature split into its visibility and the rest; other languages keep it whole.
-fn visibility<'a>(path: &str, def: &'a DefAt) -> (&'a str, &'a str) {
-    let text = def.signature.as_deref().unwrap_or("");
+fn visibility<'a>(path: &str, signature: &'a Option<String>) -> (&'a str, &'a str) {
+    let text = signature.as_deref().unwrap_or("");
     let Some(rest) = text.strip_prefix("pub\u{1f}").filter(|_| path.ends_with(".rs")) else { return ("", text) };
     match rest.strip_prefix("(\u{1f}").and_then(|r| r.split_once(")\u{1f}")) {
         Some((_, core)) => (text.strip_suffix(core).unwrap_or(text), core),
@@ -798,6 +802,8 @@ impl<'a> Radar<'a> {
                     let proven = x.unique
                         && y.unique
                         && new.scope == other.scope
+                        && new.slot.is_some()
+                        && new.slot == other.slot
                         && new.class != Class::Value
                         && other.class != Class::Value
                         && no_overloads(&x.path);
@@ -905,7 +911,7 @@ impl<'a> Radar<'a> {
                 if moved.is_some_and(|to| to.path.ends_with(".go") && tsindex::dir_of(&to.path) == tsindex::dir_of(&c.path)) {
                     continue;
                 }
-                proven = proven && self.gone(a.1, c, f.def, index.as_deref())?;
+                proven = proven && self.gone(a.1, c, f.def, f.facts, index.as_deref())?;
             }
             let caller = f.facts.caller(f.r);
             let row = Row {
@@ -948,12 +954,40 @@ impl<'a> Radar<'a> {
         Ok(())
     }
 
-    /// Does nothing answer to the name any more on the side that removed it?
-    fn gone(&self, side: &Side, c: &Change, def: &DefAt, index: Option<&Index>) -> Result<bool> {
-        let left = side.files.get(&c.path).and_then(|f| f.side.as_deref()).is_some_and(|facts| facts.names(&def.name));
-        let imported = side.files.values().filter_map(|f| f.side.as_deref()).any(|facts| facts.imports(&def.name));
-        if left || imported || side.added(&def.name).next().is_some() {
+    /// Does nothing answer to the name any more on the side that removed it, for a call in `caller`?
+    fn gone(&self, side: &Side, c: &Change, def: &DefAt, caller: &Facts, index: Option<&Index>) -> Result<bool> {
+        let now = side.files.get(&c.path).and_then(|f| f.side.as_deref());
+        let mut changed = side.files.values().filter_map(|f| f.side.as_deref());
+        if now.is_some_and(|facts| facts.names(&def.name))
+            || changed.clone().any(|facts| facts.imports(&def.name))
+            || side.added(&def.name).next().is_some()
+        {
             return Ok(false);
+        }
+        // In other languages a name can come from an included file, a mixin or an extension.
+        let family = def.facts.family();
+        if !matches!(family, "rust" | "python" | "js" | "go")
+            || built_in(family, &def.name)
+            || caller.open()
+            || now.is_some_and(|facts| facts.open() || facts.names("__getattr__"))
+        {
+            return Ok(false);
+        }
+        // Another module can take the place of a removed file.
+        let stem = c.path.rsplit('/').next().and_then(|file| file.split('.').next()).unwrap_or("");
+        if now.is_none() && family == "rust" && changed.any(|facts| facts.names(stem)) {
+            return Ok(false);
+        }
+        if def.kind == "method" || def.scope.is_some() {
+            // A trait, a dereferenced or an embedded type can offer the method instead.
+            if matches!(family, "rust" | "go") {
+                return Ok(false);
+            }
+            let Some((container, _)) = def.qname.rsplit_once('.') else { return Ok(false) };
+            let holds = |facts: &Facts| facts.defs.iter().find(|d| d.qname == container).map(|d| d.bases);
+            if holds(&def.facts) != Some(false) || now.and_then(holds) == Some(true) {
+                return Ok(false);
+            }
         }
         Ok(match index {
             Some(index) => !index.defined_elsewhere(&def.name, &c.path, &def.qname)?,

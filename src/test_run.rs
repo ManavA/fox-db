@@ -246,8 +246,31 @@ impl Target {
     }
 }
 
+/// A file of a crate.
+pub(crate) struct ModuleFile {
+    pub modules: Vec<String>,
+    /// A `cfg` decides whether its module, or one around it, is this file.
+    pub conditional: bool,
+    /// The same for `#[cfg(test)]`, which holds in unit tests and not for other crates.
+    pub test_only: bool,
+}
+
+/// Whether a Rust attribute is `#[cfg(test)]`, and whether it is any other `cfg` or `cfg_attr`.
+pub(crate) fn cfg_of(attribute: &str) -> (bool, bool) {
+    let body: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = body.trim_start_matches('#').trim_start_matches('!').trim_start_matches('[');
+    let test = body.starts_with("cfg(test)");
+    // A file's own `#![cfg_attr(..)]` turns on lints and features, not the file.
+    let other = body.starts_with("cfg(") || body.starts_with("cfg_attr(") && !attribute.starts_with("#!");
+    (test, other && !test)
+}
+
+fn either(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
+    (a.0 || b.0, a.1 || b.1)
+}
+
 /// The files of one crate with their module paths, following `mod` declarations from its root.
-pub(crate) fn module_files(project: &Path, root: &Path) -> HashMap<PathBuf, Vec<String>> {
+pub(crate) fn module_files(project: &Path, root: &Path) -> HashMap<PathBuf, ModuleFile> {
     let mut files = HashMap::new();
     let Some(lang) = crate::lang::by_name("rust") else { return files };
     let mut parser = tree_sitter::Parser::new();
@@ -255,8 +278,8 @@ pub(crate) fn module_files(project: &Path, root: &Path) -> HashMap<PathBuf, Vec<
         return files;
     }
     let dir = root.parent().unwrap_or(root).to_path_buf();
-    let mut todo = vec![(root.to_path_buf(), dir, Vec::<String>::new())];
-    while let Some((file, dir, modules)) = todo.pop() {
+    let mut todo = vec![(root.to_path_buf(), dir, Vec::<String>::new(), (false, false))];
+    while let Some((file, dir, modules, held)) = todo.pop() {
         if files.contains_key(&file) || files.len() > 5000 {
             continue;
         }
@@ -272,36 +295,49 @@ pub(crate) fn module_files(project: &Path, root: &Path) -> HashMap<PathBuf, Vec<
             continue;
         };
         let text = text.into_bytes();
-        files.insert(file.clone(), modules.clone());
-        let Some(tree) = parser.parse(&text, None) else { continue };
-        let mut scopes = vec![(tree.root_node(), dir, modules)];
-        while let Some((scope, dir, modules)) = scopes.pop() {
+        let tree = parser.parse(&text, None);
+        let held = tree.as_ref().map_or(held, |tree| {
+            let root = tree.root_node();
+            let mut cursor = root.walk();
+            let own = root.named_children(&mut cursor).filter(|n| n.kind() == "inner_attribute_item");
+            own.map(|n| cfg_of(n.utf8_text(&text).unwrap_or(""))).fold(held, either)
+        });
+        files.insert(file.clone(), ModuleFile { modules: modules.clone(), conditional: held.1, test_only: held.0 });
+        let Some(tree) = tree else { continue };
+        let mut scopes = vec![(tree.root_node(), dir, modules, held)];
+        while let Some((scope, dir, modules, held)) = scopes.pop() {
             let mut at: Option<String> = None;
+            let mut chosen = held;
             let mut cursor = scope.walk();
             for node in scope.named_children(&mut cursor) {
                 let spelled = node.utf8_text(&text).unwrap_or("");
                 if node.kind() == "attribute_item" {
                     let body = spelled.trim_start_matches("#[").trim_start();
+                    chosen = either(chosen, cfg_of(spelled));
                     if let Some(value) = body.strip_prefix("path").map(str::trim_start).and_then(|v| v.strip_prefix('=')) {
                         at = value.split('"').nth(1).map(str::to_string);
                     }
                     continue;
                 }
+                if node.kind().ends_with("_comment") {
+                    continue;
+                }
                 let path = at.take();
+                let chosen = std::mem::replace(&mut chosen, held);
                 let Some(name) = (node.kind() == "mod_item").then(|| node.child_by_field_name("name")).flatten() else { continue };
                 let name = name.utf8_text(&text).unwrap_or("").trim_start_matches("r#").to_string();
                 let mut inner = modules.clone();
                 inner.push(name.clone());
                 if let Some(body) = node.child_by_field_name("body") {
-                    scopes.push((body, dir.join(path.as_deref().unwrap_or(&name)), inner));
+                    scopes.push((body, dir.join(path.as_deref().unwrap_or(&name)), inner, chosen));
                 } else if let Some(path) = path {
                     let file = file.parent().unwrap_or(&dir).join(path);
                     let below = file.parent().unwrap_or(&dir).to_path_buf();
-                    todo.push((file, below, inner));
+                    todo.push((file, below, inner, chosen));
                 } else {
                     let flat = dir.join(format!("{name}.rs"));
                     let file = if flat.is_file() { flat } else { dir.join(&name).join("mod.rs") };
-                    todo.push((file, dir.join(&name), inner));
+                    todo.push((file, dir.join(&name), inner, chosen));
                 }
             }
         }
@@ -322,7 +358,7 @@ struct Planner<'a> {
     root: PathBuf,
     tests: &'a [Test],
     metadata: Vec<(String, Metadata)>,
-    crates: HashMap<PathBuf, HashMap<PathBuf, Vec<String>>>,
+    crates: HashMap<PathBuf, HashMap<PathBuf, ModuleFile>>,
     homes: HashMap<String, Option<RustHome>>,
     js: HashMap<String, Option<JsHome>>,
     /// Tests that no command can run, by reason.
@@ -448,7 +484,7 @@ impl<'a> Planner<'a> {
         targets.sort_by_key(|(t, args)| (t.src_path != file, args[0] != "--lib"));
         for (target, selector) in targets {
             let files = self.crates.entry(target.src_path.clone()).or_insert_with(|| module_files(&self.root, &target.src_path));
-            if let Some(modules) = files.get(&file) {
+            if let Some(ModuleFile { modules, .. }) = files.get(&file) {
                 let mut args = Vec::new();
                 if metadata.packages.len() > 1 {
                     args.extend(["-p".to_string(), package.name.clone()]);

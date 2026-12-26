@@ -48,8 +48,15 @@ pub(super) struct Def {
     pub body: String,
     /// Rust: the header of the `impl` around it, which tells `Display::fmt` from `Debug::fmt`.
     pub scope: Option<String>,
-    /// Rust: compiled only under a `cfg`.
+    /// Compiled or run only under a condition: a Rust `cfg`, an `#ifdef`, an `if` around it.
     pub conditional: bool,
+    /// Two definitions of one name with the same slot exclude each other. None when a second one is legal.
+    pub slot: Option<String>,
+    /// The signature without parameter names, where a call cannot name them.
+    pub shape: Option<String>,
+    /// A type with a base, whose members can answer for its own.
+    pub bases: bool,
+    pub kind: String,
     pub nested: bool,
     /// Index in `Parsed::defs`.
     pub at: usize,
@@ -128,6 +135,7 @@ impl Facts {
             skip.extend(signature.clone());
             skip.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
             skip.dedup_by(|inner, outer| inner.end <= outer.end);
+            let node = self.node(&span);
             let scope = (self.lang.name == "rust").then(|| self.rust_impl(span.start)).flatten();
             out.push(Def {
                 name: def.name.clone(),
@@ -135,10 +143,14 @@ impl Facts {
                 class,
                 line: i64::from(def.line),
                 shown: signature.clone().map(|s| one_line(&self.text[s], 160)),
+                shape: signature.clone().map(|s| self.join(s.clone(), &self.parameter_names(node, &s))),
                 signature: signature.map(|s| self.join(s, &[])),
                 body: self.join(span.clone(), &skip),
                 scope,
-                conditional: self.lang.name == "rust" && self.rust_cfg(span.start),
+                conditional: if self.lang.name == "rust" { self.rust_cfg(span.start) } else { self.under_condition(node) },
+                slot: self.slot(def, node),
+                bases: class == Class::Type && has_bases(node),
+                kind: def.kind.clone(),
                 nested: self.parsed.container_of(at).is_some(),
                 at,
                 span,
@@ -196,19 +208,184 @@ impl Facts {
     }
 
     fn rust_cfg(&self, start: usize) -> bool {
-        let mut node = self.rust_item(start);
+        let own = self.rust_item(start);
+        let mut node = own;
         while let Some(item) = node {
             let mut before = item.prev_named_sibling();
             while let Some(attribute) = before.filter(|n| matches!(n.kind(), "attribute_item" | "line_comment" | "block_comment")) {
-                if attribute.kind() == "attribute_item" && self.text[attribute.byte_range()].contains("cfg") {
-                    return true;
+                if attribute.kind() == "attribute_item" {
+                    let (test, other) = crate::test_run::cfg_of(&self.text[attribute.byte_range()]);
+                    // Both sides share a test module; on the item itself `cfg(test)` can pick a variant.
+                    if other || test && node == own {
+                        return true;
+                    }
                 }
                 before = attribute.prev_named_sibling();
             }
-            // A `cfg` on the module holds for every variant; one on the `impl` does not.
-            node = item.parent().and_then(|list| list.parent()).filter(|n| n.kind() == "impl_item");
+            node = item.parent();
         }
         false
+    }
+
+    /// The definition at `span`, without an `export` or decorators around it.
+    fn node(&self, span: &Range<usize>) -> Option<Node<'_>> {
+        let mut node = self.tree.root_node().descendant_for_byte_range(span.start, span.end)?;
+        while matches!(node.kind(), "export_statement" | "decorated_definition") {
+            node = node.child_by_field_name("declaration").or_else(|| node.child_by_field_name("definition"))?;
+        }
+        Some(node)
+    }
+
+    fn under_condition(&self, node: Option<Node<'_>>) -> bool {
+        const WORDS: &[&str] = &[
+            "if",
+            "ifdef",
+            "elif",
+            "elifdef",
+            "else",
+            "unless",
+            "try",
+            "except",
+            "catch",
+            "rescue",
+            "match",
+            "case",
+            "when",
+            "switch",
+            "conditional",
+            "while",
+            "for",
+            "loop",
+        ];
+        above(node).any(|n| {
+            let kind = n.kind();
+            let declares = ["_definition", "_declaration", "_item"].iter().any(|end| kind.ends_with(end));
+            !declares && kind.split('_').any(|word| WORDS.contains(&word)) && !self.include_guard(n)
+        })
+    }
+
+    /// `#ifndef NAME` right before `#define NAME`.
+    fn include_guard(&self, node: Node<'_>) -> bool {
+        let name = |n: Node<'_>| n.child_by_field_name("name").map(|n| &self.text[n.byte_range()]);
+        node.kind() == "preproc_ifdef"
+            && node.named_child(1).is_some_and(|define| define.kind() == "preproc_def" && name(define) == name(node))
+    }
+
+    fn slot(&self, def: &tsindex::Def, node: Option<Node<'_>>) -> Option<String> {
+        const REPLACES: &[&str] = &[
+            "staticmethod",
+            "classmethod",
+            "property",
+            "abstractmethod",
+            "cached_property",
+            "cache",
+            "lru_cache",
+            "contextmanager",
+            "fixture",
+        ];
+        let at = node?;
+        let family = self.lang.family;
+        let kind = def.kind.as_str();
+        let local = family != "python"
+            && above(node).any(|n| {
+                matches!(n.kind(), "block" | "statement_block" | "do_statement")
+                    || ["function", "method", "lambda", "closure"].iter().any(|word| n.kind().contains(word))
+            });
+        let repeats = match family {
+            "js" => matches!(kind, "interface" | "enum" | "module" | "object"),
+            "rust" => kind == "macro",
+            "ruby" => !tsindex::is_callable_kind(kind),
+            "python" => {
+                let mut cursor = at.walk();
+                let decorated = at.parent().filter(|p| p.kind() == "decorated_definition");
+                decorated.is_some_and(|p| {
+                    p.children(&mut cursor).filter(|n| n.kind() == "decorator").any(|d| {
+                        let name = self.text[d.byte_range()].trim_start_matches('@');
+                        let name = name.split('(').next().unwrap_or(name).trim();
+                        !REPLACES.contains(&name.rsplit('.').next().unwrap_or(name))
+                    })
+                })
+            }
+            _ => self.lang.name == "c" && kind == "type",
+        };
+        if local || repeats || def.name == "_" {
+            return None;
+        }
+        let mut slot = format!("{kind} {}", at.kind());
+        let mut cursor = at.walk();
+        for word in at.children(&mut cursor).map(|n| n.kind()).filter(|k| matches!(*k, "static" | "get" | "set")) {
+            slot.push(' ');
+            slot.push_str(word);
+        }
+        if above(node).any(|n| n.kind() == "singleton_class") {
+            slot.push_str(" singleton");
+        }
+        Some(slot)
+    }
+
+    /// The names of the parameters inside `signature`, in languages without named arguments.
+    fn parameter_names(&self, node: Option<Node<'_>>, signature: &Range<usize>) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        if !(matches!(self.lang.family, "rust" | "go" | "js") || matches!(self.lang.name, "c" | "cpp" | "java")) {
+            return out;
+        }
+        let mut todo: Vec<Node<'_>> = node.into_iter().collect();
+        while let Some(node) = todo.pop() {
+            if node.start_byte() >= signature.end || node.end_byte() <= signature.start {
+                continue;
+            }
+            let mut cursor = node.walk();
+            let names: Vec<Node<'_>> = match node.kind() {
+                "parameter" | "required_parameter" | "optional_parameter" => node.child_by_field_name("pattern").into_iter().collect(),
+                "formal_parameter" => node.child_by_field_name("name").into_iter().collect(),
+                "variadic_parameter_declaration" => node.children_by_field_name("name", &mut cursor).collect(),
+                "parameter_declaration" if self.lang.family == "go" => node.children_by_field_name("name", &mut cursor).collect(),
+                "parameter_declaration" => {
+                    let mut at = node.child_by_field_name("declarator");
+                    while let Some(inner) = at.and_then(|n| n.child_by_field_name("declarator")) {
+                        at = Some(inner);
+                    }
+                    at.into_iter().collect()
+                }
+                "formal_parameters" => node.named_children(&mut cursor).collect(),
+                _ => Vec::new(),
+            };
+            out.extend(names.iter().filter(|n| n.kind() == "identifier").map(|n| n.byte_range()));
+            todo.extend(node.children(&mut node.walk()));
+        }
+        out.retain(|at| signature.start <= at.start && at.end <= signature.end);
+        out.sort_by_key(|at| at.start);
+        out.dedup();
+        out
+    }
+
+    /// Can names enter this file that it does not spell: a glob import, or items from a macro?
+    pub(super) fn open(&self) -> bool {
+        let mut todo = vec![self.tree.root_node()];
+        while let Some(node) = todo.pop() {
+            let within = |kind: &str| above(Some(node)).any(|n| n.kind() == kind);
+            let mut cursor = node.walk();
+            let found = match (self.lang.family, node.kind()) {
+                // A test module takes the names of its own file.
+                ("rust", "use_wildcard") => !(self.text[node.byte_range()] == *"super::*" && within("mod_item")),
+                ("rust", "macro_invocation") => {
+                    !within("function_item") && !within("macro_definition") && !within("const_item") && !within("static_item")
+                }
+                ("python", "wildcard_import") => true,
+                ("js", "export_statement") => node.children(&mut cursor).any(|n| n.kind() == "*"),
+                ("go", "import_spec") => node.child_by_field_name("name").is_some_and(|n| n.kind() == "dot"),
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+            todo.extend(node.children(&mut node.walk()));
+        }
+        false
+    }
+
+    pub(super) fn family(&self) -> &'static str {
+        self.lang.family
     }
 
     /// Is `name` written as a name anywhere in the code?
@@ -278,6 +455,181 @@ impl Facts {
         lines.push((from, row(call.end_position()).max(from)));
         (one_line(&self.text[call.byte_range()], 120), lines)
     }
+}
+
+/// The nodes around `node`, nearest first.
+fn above(node: Option<Node<'_>>) -> impl Iterator<Item = Node<'_>> {
+    std::iter::successors(node.and_then(|n| n.parent()), |n| n.parent())
+}
+
+fn has_bases(node: Option<Node<'_>>) -> bool {
+    node.is_none_or(|node| {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).any(|n| {
+            let kind = n.kind();
+            kind.contains("heritage") || kind.contains("superclass") || kind == "argument_list" && n.named_child_count() > 0
+        })
+    })
+}
+
+/// Names every file of the language has: once a definition of one is gone, a call reaches the
+/// built-in one.
+pub(super) fn built_in(family: &str, name: &str) -> bool {
+    let names: &[&str] = match family {
+        "rust" => &["drop", "clone", "into", "from", "size_of", "size_of_val", "align_of", "align_of_val"],
+        "go" => &[
+            "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print",
+            "println", "real", "recover",
+        ],
+        "python" => &[
+            "abs",
+            "aiter",
+            "all",
+            "anext",
+            "any",
+            "ascii",
+            "bin",
+            "bool",
+            "breakpoint",
+            "bytearray",
+            "bytes",
+            "callable",
+            "chr",
+            "classmethod",
+            "compile",
+            "complex",
+            "copyright",
+            "credits",
+            "delattr",
+            "dict",
+            "dir",
+            "divmod",
+            "enumerate",
+            "eval",
+            "exec",
+            "exit",
+            "filter",
+            "float",
+            "format",
+            "frozenset",
+            "getattr",
+            "globals",
+            "hasattr",
+            "hash",
+            "help",
+            "hex",
+            "id",
+            "input",
+            "int",
+            "isinstance",
+            "issubclass",
+            "iter",
+            "len",
+            "license",
+            "list",
+            "locals",
+            "map",
+            "max",
+            "memoryview",
+            "min",
+            "next",
+            "object",
+            "oct",
+            "open",
+            "ord",
+            "pow",
+            "print",
+            "property",
+            "quit",
+            "range",
+            "repr",
+            "reversed",
+            "round",
+            "set",
+            "setattr",
+            "slice",
+            "sorted",
+            "staticmethod",
+            "str",
+            "sum",
+            "super",
+            "tuple",
+            "type",
+            "vars",
+            "zip",
+        ],
+        "js" => &[
+            "addEventListener",
+            "alert",
+            "atob",
+            "blur",
+            "btoa",
+            "cancelAnimationFrame",
+            "clearImmediate",
+            "clearInterval",
+            "clearTimeout",
+            "close",
+            "confirm",
+            "createImageBitmap",
+            "decodeURI",
+            "decodeURIComponent",
+            "dispatchEvent",
+            "encodeURI",
+            "encodeURIComponent",
+            "escape",
+            "eval",
+            "fetch",
+            "find",
+            "focus",
+            "getComputedStyle",
+            "getSelection",
+            "isFinite",
+            "isNaN",
+            "matchMedia",
+            "moveBy",
+            "moveTo",
+            "open",
+            "parseFloat",
+            "parseInt",
+            "postMessage",
+            "print",
+            "prompt",
+            "queueMicrotask",
+            "removeEventListener",
+            "reportError",
+            "requestAnimationFrame",
+            "requestIdleCallback",
+            "require",
+            "resizeBy",
+            "resizeTo",
+            "scroll",
+            "scrollBy",
+            "scrollTo",
+            "setImmediate",
+            "setInterval",
+            "setTimeout",
+            "stop",
+            "structuredClone",
+            "unescape",
+            "hasOwnProperty",
+            "isPrototypeOf",
+            "propertyIsEnumerable",
+            "toLocaleString",
+            "toString",
+            "valueOf",
+            "constructor",
+            "describe",
+            "it",
+            "test",
+            "expect",
+            "beforeEach",
+            "afterEach",
+            "beforeAll",
+            "afterAll",
+        ],
+        _ => &[],
+    };
+    names.contains(&name) || family == "python" && name.starts_with("__") || family == "js" && name.starts_with(char::is_uppercase)
 }
 
 fn tokens(root: Node, text: &str, python: bool) -> Vec<Token> {

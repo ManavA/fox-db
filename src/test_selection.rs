@@ -6,6 +6,7 @@
 
 use crate::check::{self, FileDiff};
 use crate::project::Project;
+use crate::test_run::{ModuleFile, module_files};
 use crate::{lang, tscode, tsindex};
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -114,6 +115,16 @@ struct Source {
     uses: HashMap<(i64, String), Vec<Use>>,
     /// Lines of pytest fixture functions.
     fixtures: HashSet<i64>,
+    /// Lines of functions that a runner calls, or may call, in a form listed nowhere else.
+    unrecognized: HashSet<i64>,
+    /// Rust: lines of functions under a `cfg` other than `#[cfg(test)]`, which may not be compiled.
+    guarded: HashSet<i64>,
+    /// Rust: lines of functions under `#[cfg(test)]`, which other crates cannot see.
+    test_only: HashSet<i64>,
+    /// Rust: names in the tokens of a macro that may not evaluate them.
+    tokens: HashSet<(i64, String)>,
+    /// Rust: names that a `cfg` import or a field pattern may bind to something else.
+    rebound: HashSet<String>,
 }
 
 impl Source {
@@ -165,7 +176,10 @@ fn scan(path: &str, text: &[u8]) -> Source {
     let Some(lang) = lang::for_path(path) else { return out };
     let Some(tree) = parse(lang, text) else { return out };
     match lang.family {
-        "rust" => rust_tests(tree.root_node(), text, &mut out),
+        "rust" => {
+            rust_tests(tree.root_node(), text, &mut out);
+            rust_doubts(tree.root_node(), text, &mut out);
+        }
         "go" => go_tests(tree.root_node(), text, &mut out),
         "python" => python_tests(tree.root_node(), text, is_test_file(path), &mut out),
         "js" => js_tests(&tree, text, &mut out),
@@ -213,6 +227,180 @@ fn rust_tests(root: Node<'_>, text: &[u8], out: &mut Source) {
     }
 }
 
+/// One name that a `use` declaration brings into scope.
+struct Import<'t> {
+    path: String,
+    /// `*` for a glob.
+    bound: String,
+    declaration: Node<'t>,
+    conditional: bool,
+}
+
+impl Import<'_> {
+    fn original(&self) -> &str {
+        self.path.rsplit("::").next().unwrap_or(&self.path)
+    }
+}
+
+fn rust_imports<'t>(declaration: Node<'t>, conditional: bool, text: &[u8], out: &mut Vec<Import<'t>>) {
+    let mut todo: Vec<(Node<'t>, String)> =
+        declaration.child_by_field_name("argument").map(|argument| (argument, String::new())).into_iter().collect();
+    while let Some((node, prefix)) = todo.pop() {
+        let below = |node: Option<Node<'_>>| {
+            let path: String = node.map_or("", |n| text_of(n, text)).chars().filter(|c| !c.is_whitespace()).collect();
+            let path = path.trim_start_matches("::");
+            match (prefix.is_empty(), path) {
+                (_, "self") if !prefix.is_empty() => prefix.clone(),
+                (true, path) => path.to_string(),
+                (false, "") => prefix.clone(),
+                (false, path) => format!("{prefix}::{path}"),
+            }
+        };
+        let (path, bound) = match node.kind() {
+            "scoped_use_list" | "use_list" => {
+                let list = if node.kind() == "use_list" { Some(node) } else { node.child_by_field_name("list") };
+                let path = if node.kind() == "use_list" { prefix.clone() } else { below(node.child_by_field_name("path")) };
+                if let Some(list) = list {
+                    let mut cursor = list.walk();
+                    todo.extend(list.named_children(&mut cursor).filter(|n| !n.kind().ends_with("_comment")).map(|n| (n, path.clone())));
+                }
+                continue;
+            }
+            "use_as_clause" => {
+                let alias = node.child_by_field_name("alias").map_or("", |n| text_of(n, text));
+                (below(node.child_by_field_name("path")), alias.to_string())
+            }
+            "use_wildcard" => (below(node.named_child(0)), "*".to_string()),
+            _ => {
+                let path = below(Some(node));
+                let last = path.rsplit("::").next().unwrap_or(&path).to_string();
+                (path, last)
+            }
+        };
+        out.push(Import { path, bound, declaration, conditional });
+    }
+}
+
+/// Macros that evaluate every argument once, or stop the test before that.
+const EVALUATES: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "format",
+    "write",
+    "writeln",
+    "vec",
+    "dbg",
+    "panic",
+    "matches",
+];
+
+/// What makes a Rust call or function less than certain although its name resolves.
+fn rust_doubts(root: Node<'_>, text: &[u8], out: &mut Source) {
+    let mut imports = Vec::new();
+    let mut macros = Vec::new();
+    let mut own: HashSet<&str> = HashSet::new();
+    let mut todo = vec![(root, (false, false))];
+    while let Some((scope, mut held)) = todo.pop() {
+        let mut chosen = (false, false);
+        let mut runner = false;
+        let mut cursor = scope.walk();
+        for node in scope.named_children(&mut cursor) {
+            let (test_only, guarded) = (held.0 || chosen.0, held.1 || chosen.1);
+            match node.kind() {
+                "inner_attribute_item" => {
+                    let (test, other) = crate::test_run::cfg_of(text_of(node, text));
+                    held = (held.0 || test, held.1 || other);
+                    continue;
+                }
+                "attribute_item" => {
+                    let spelled = text_of(node, text);
+                    let (test, other) = crate::test_run::cfg_of(spelled);
+                    chosen = (chosen.0 || test, chosen.1 || other);
+                    let path = node.named_child(0).and_then(|a| a.named_child(0)).map_or("", |p| text_of(p, text));
+                    let says = if path == "cfg_attr" { spelled } else { path };
+                    runner |= ["test", "check", "bench"].iter().any(|word| says.contains(word));
+                    continue;
+                }
+                "line_comment" | "block_comment" => continue,
+                "use_declaration" => rust_imports(node, guarded, text, &mut imports),
+                "macro_definition" => {
+                    own.extend(node.child_by_field_name("name").map(|n| text_of(n, text)));
+                    macros.push(node);
+                }
+                "macro_invocation" => macros.push(node),
+                "function_item" => {
+                    let line = first_line(node.child_by_field_name("name").unwrap_or(node));
+                    if guarded {
+                        out.guarded.insert(line);
+                    }
+                    if test_only {
+                        out.test_only.insert(line);
+                    }
+                    if runner {
+                        out.unrecognized.insert(line);
+                    }
+                }
+                "shorthand_field_identifier" if scope.kind() == "field_pattern" => {
+                    out.rebound.insert(text_of(node, text).to_string());
+                }
+                _ => {}
+            }
+            todo.push((node, (test_only, guarded)));
+            (chosen, runner) = ((false, false), false);
+        }
+    }
+    for block in &out.blocks {
+        out.unrecognized.remove(&block.line);
+    }
+    for import in &imports {
+        if import.conditional {
+            out.rebound.insert(import.bound.clone());
+        }
+    }
+    let renamed: Vec<(&str, &str)> =
+        imports.iter().filter(|i| i.bound != "*" && i.bound != i.original()).map(|i| (i.bound.as_str(), i.original())).collect();
+    for (bound, original) in &renamed {
+        if out.rebound.contains(*bound) {
+            out.rebound.insert(original.to_string());
+        }
+    }
+    let evaluates = |path: &str| {
+        let name = path.rsplit("::").next().unwrap_or(path);
+        let std = |path: &str| matches!(path.split("::").next(), Some("std" | "core" | "alloc" | "pretty_assertions"));
+        EVALUATES.contains(&name)
+            && !own.contains(name)
+            && (path == name || std(path))
+            && imports.iter().all(|i| i.bound != name || std(&i.path))
+    };
+    let mut todo: Vec<(Node<'_>, bool)> = macros
+        .iter()
+        .map(|m| (*m, m.kind() == "macro_invocation" && m.child_by_field_name("macro").is_some_and(|name| evaluates(text_of(name, text)))))
+        .collect();
+    while let Some((node, evaluated)) = todo.pop() {
+        if node.kind() == "identifier" && !evaluated {
+            let name = text_of(node, text);
+            out.tokens.insert((first_line(node), name.to_string()));
+            for (_, original) in renamed.iter().filter(|(bound, _)| *bound == name) {
+                out.tokens.insert((first_line(node), original.to_string()));
+            }
+        }
+        for i in 0..node.child_count() {
+            let Some(child) = node.child(i) else { continue };
+            let inner = child.kind() == "token_tree" && i > 0 && node.child(i - 1).is_some_and(|n| text_of(n, text) == "!");
+            let name = if inner && i > 1 { node.child(i - 2).filter(|n| n.kind() == "identifier") } else { None };
+            todo.push((child, evaluated && name.is_none_or(|name| evaluates(text_of(name, text)))));
+        }
+    }
+}
+
 fn go_tests(root: Node<'_>, text: &[u8], out: &mut Source) {
     let mut testing = Vec::new();
     let mut cursor = root.walk();
@@ -231,10 +419,23 @@ fn go_tests(root: Node<'_>, text: &[u8], out: &mut Source) {
             "function_declaration" => {
                 if let Some(name) = go_test(node, text, &testing) {
                     out.blocks.push(function(node, vec![name], false));
+                } else {
+                    go_unrecognized(node, text, out);
                 }
             }
+            "method_declaration" => go_unrecognized(node, text, out),
             _ => {}
         }
+    }
+}
+
+/// Fuzz targets, examples, `TestMain`, suite methods and `init`: `go test` or a suite runs them.
+fn go_unrecognized(node: Node<'_>, text: &[u8], out: &mut Source) {
+    let Some(name) = node.child_by_field_name("name") else { return };
+    let spelled = text_of(name, text);
+    let runs = |prefix: &str| spelled.strip_prefix(prefix).is_some_and(|rest| !rest.chars().next().is_some_and(char::is_lowercase));
+    if spelled == "init" || ["Test", "Fuzz", "Example", "Setup", "SetUp", "TearDown", "Before", "After"].iter().any(|p| runs(p)) {
+        out.unrecognized.insert(first_line(name));
     }
 }
 
@@ -307,6 +508,11 @@ fn python_tests(root: Node<'_>, text: &[u8], collected: bool, out: &mut Source) 
                         let mut parts = classes.clone();
                         parts.push(spelled.to_string());
                         out.blocks.push(function(def, parts, false));
+                    } else if ["setup", "teardown", "asyncsetup", "asyncteardown", "load_tests", "pytest_"]
+                        .iter()
+                        .any(|start| spelled.to_ascii_lowercase().starts_with(start))
+                    {
+                        out.unrecognized.insert(first_line(name));
                     }
                 }
                 "class_definition" => {
@@ -510,18 +716,23 @@ struct Hop {
 /// The library target of a Cargo package.
 struct Library {
     dir: String,
+    root: PathBuf,
     /// As other crates spell it.
     name: String,
     /// Its files with their module paths; empty when its name is ambiguous.
-    files: HashMap<PathBuf, Vec<String>>,
+    files: HashMap<PathBuf, ModuleFile>,
+    /// Files that a test target of the package compiles on every platform.
+    compiled: HashSet<PathBuf>,
+    /// Files that a `cfg` can leave out of a target.
+    conditional: HashSet<PathBuf>,
 }
 
 impl Library {
     /// `demo::math` for `src/math.rs`, when only one file has that path.
     fn module_path(&self, file: &Path) -> Option<String> {
-        let modules = self.files.get(file)?;
-        let once = self.files.values().filter(|m| *m == modules).count() == 1;
-        once.then(|| std::iter::once(&self.name).chain(modules).cloned().collect::<Vec<_>>().join("::"))
+        let ModuleFile { modules, conditional, test_only } = self.files.get(file)?;
+        let once = self.files.values().filter(|m| m.modules == *modules).count() == 1;
+        (once && !conditional && !test_only).then(|| std::iter::once(&self.name).chain(modules).cloned().collect::<Vec<_>>().join("::"))
     }
 }
 
@@ -538,13 +749,21 @@ fn package_dir<'p>(root: &Path, path: &'p str) -> Option<&'p str> {
     }
 }
 
-/// Whether a Rust file uses `name` only in imports and calls, so that no local binding hides it.
+/// Whether a Rust file uses `name` only in calls and in the one import that brings it into scope for
+/// all of them, so that no local binding hides it.
 fn only_called(text: &[u8], name: &str) -> bool {
     let Some(tree) = lang::by_name("rust").and_then(|l| parse(l, text)) else { return false };
+    let (mut imports, mut calls) = (Vec::new(), Vec::new());
     let mut cursor = tree.walk();
     loop {
         let node = cursor.node();
         let import = node.kind() == "use_declaration";
+        if import {
+            rust_imports(node, false, text, &mut imports);
+        }
+        if node.kind() == "shorthand_field_identifier" && text_of(node, text) == name {
+            return false;
+        }
         if node.kind() == "identifier" && text_of(node, text) == name {
             let Some(parent) = node.parent() else { return false };
             let called = match parent.kind() {
@@ -557,16 +776,115 @@ fn only_called(text: &[u8], name: &str) -> bool {
             if !called {
                 return false;
             }
+            if parent.kind() != "scoped_identifier" {
+                calls.push(node);
+            }
         }
         if !import && cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return true;
+                return imported_once(&imports, &calls, name);
             }
         }
     }
+}
+
+/// One plain import of `name`, in a scope that holds every call, with no glob in a nearer block.
+fn imported_once(imports: &[Import<'_>], calls: &[Node<'_>], name: &str) -> bool {
+    let mut named = imports.iter().filter(|i| i.bound == name || i.original() == name);
+    let (Some(import), None) = (named.next(), named.next()) else { return false };
+    let Some(scope) = import.declaration.parent() else { return false };
+    let module = |mut node: Node<'_>| {
+        while let Some(parent) = node.parent() {
+            node = parent;
+            if node.kind() == "mod_item" {
+                break;
+            }
+        }
+        node.id()
+    };
+    let home = module(import.declaration);
+    import.bound == name
+        && import.original() == name
+        && imports.iter().all(|i| i.bound != "*" || i.declaration.parent().is_some_and(|p| p.kind() != "block"))
+        && calls.iter().all(|call| scope.start_byte() <= call.start_byte() && call.end_byte() <= scope.end_byte() && module(*call) == home)
+}
+
+/// The files Cargo starts a test target of this package from.
+fn test_roots(root: &Path, manifest: &toml::Table, library: &Path) -> Vec<PathBuf> {
+    let off = |target: &toml::Table| {
+        ["test", "harness"].iter().any(|key| target.get(*key).and_then(toml::Value::as_bool) == Some(false))
+            || target.get("required-features").and_then(toml::Value::as_array).is_some_and(|f| !f.is_empty())
+    };
+    let auto = |key: &str| manifest.get("package").and_then(|p| p.get(key)).and_then(toml::Value::as_bool) != Some(false);
+    let mut roots: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let lib_off = manifest.get("lib").and_then(toml::Value::as_table).is_some_and(off);
+    roots.insert(library.to_path_buf(), !lib_off);
+    let mut found = Vec::new();
+    for (dir, wanted) in [("tests", auto("autotests")), ("src/bin", auto("autobins"))] {
+        for entry in std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().filter(|_| wanted) {
+            let path = entry.path();
+            found.push(if path.is_dir() { path.join("main.rs") } else { path });
+        }
+    }
+    if auto("autobins") {
+        found.push(root.join("src/main.rs"));
+    }
+    roots.extend(found.into_iter().filter(|p| p.extension().is_some_and(|e| e == "rs") && p.is_file()).map(|p| (p, true)));
+    for (kind, dir) in [("test", "tests"), ("bin", "src/bin")] {
+        for target in manifest.get(kind).and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_table) {
+            let text = |key: &str| target.get(key).and_then(toml::Value::as_str);
+            let paths = match (text("path"), text("name")) {
+                (Some(path), _) => vec![root.join(path)],
+                (None, Some(name)) => vec![root.join(dir).join(format!("{name}.rs")), root.join(dir).join(name).join("main.rs")],
+                _ => continue,
+            };
+            roots.extend(paths.into_iter().filter(|p| p.is_file()).map(|p| (p, !off(target))));
+        }
+    }
+    roots.into_iter().filter(|(_, on)| *on).map(|(path, _)| path).collect()
+}
+
+/// Whether a doc comment of this Rust file has a doc test that names one of `names`.
+fn doc_test_names(text: &str, names: &BTreeSet<String>) -> bool {
+    let mut block = false;
+    let mut fence: Option<bool> = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        let doc = if block {
+            block = !line.contains("*/");
+            Some(line.strip_prefix('*').unwrap_or(line))
+        } else if let Some(rest) = line.strip_prefix("/**").or_else(|| line.strip_prefix("/*!")) {
+            block = !rest.contains("*/");
+            fence = None;
+            Some(rest)
+        } else {
+            line.strip_prefix("///").or_else(|| line.strip_prefix("//!"))
+        };
+        let Some(doc) = doc else {
+            // A file pulled in as documentation is not read here.
+            if line.starts_with("#") && line.contains("doc") && line.contains("include_str!") {
+                return true;
+            }
+            fence = None;
+            continue;
+        };
+        let code = doc.trim_start();
+        if let Some(info) = code.strip_prefix("```").or_else(|| code.strip_prefix("~~~")) {
+            let runs = info.split([',', ' ']).map(str::trim).all(|word| {
+                matches!(word, "" | "rust" | "should_panic" | "test_harness" | "standalone_crate") || word.starts_with("edition")
+            });
+            fence = if fence.is_some() { None } else { Some(runs) };
+            continue;
+        }
+        let indented = fence.is_none() && (doc.starts_with("     ") || doc.starts_with('\t'));
+        if (fence == Some(true) || indented) && doc.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| names.contains(word)) {
+            return true;
+        }
+    }
+    false
 }
 
 struct Walk<'a> {
@@ -585,6 +903,7 @@ struct Walk<'a> {
     notes: BTreeSet<String>,
     visited: BTreeSet<i64>,
     fixtures: BTreeSet<String>,
+    unrecognized: BTreeSet<String>,
     unknown_languages: BTreeSet<&'static str>,
     weak: usize,
     unfollowed: BTreeSet<(String, i64, String)>,
@@ -611,6 +930,7 @@ impl<'a> Walk<'a> {
             notes: BTreeSet::new(),
             visited: BTreeSet::new(),
             fixtures: BTreeSet::new(),
+            unrecognized: BTreeSet::new(),
             unknown_languages: BTreeSet::new(),
             weak: 0,
             unfollowed: BTreeSet::new(),
@@ -698,6 +1018,7 @@ impl<'a> Walk<'a> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let compiled = self.always_compiled(sym);
         let target_stale = !rows.is_empty() && self.proofs.file_stale(self.p.id, &sym.path);
         for (caller, path, line, name, kind, indexed, recv, via, rtype) in rows {
             if caller == sym.id {
@@ -719,7 +1040,12 @@ impl<'a> Walk<'a> {
                 let current = *self.python_current.get_or_insert_with(|| crate::account::python_proof_current(self.c, self.p));
                 amb = if current { amb } else { 1 };
             }
-            let doubt = if amb <= 0 && !stale {
+            let runs = compiled
+                && (!path.ends_with(".rs") || {
+                    let source = self.source(&path);
+                    !source.rebound.contains(&name) && !source.tokens.contains(&(line, name.clone()))
+                });
+            let doubt = if amb <= 0 && !stale && runs {
                 PROVEN
             } else if indexed <= 0 || via.as_deref().is_some_and(|v| names_place(v, sym)) {
                 LINKED
@@ -743,6 +1069,25 @@ impl<'a> Walk<'a> {
         let hops = Rc::new(hops);
         self.hops.insert(sym.id, hops.clone());
         Ok(hops)
+    }
+
+    /// False for a Rust definition that a `cfg` on it, on something around it or on its file can remove.
+    fn always_compiled(&mut self, sym: &tscode::TSym) -> bool {
+        if !sym.path.ends_with(".rs") {
+            return true;
+        }
+        let file = self.p.root.join(&sym.path);
+        !self.source(&sym.path).guarded.contains(&sym.line) && self.library(&sym.path).is_none_or(|l| !l.conditional.contains(&file))
+    }
+
+    /// Whether the runner is sure to build and collect a test: a Rust one needs a Cargo target.
+    fn collected(&mut self, sym: &tscode::TSym) -> bool {
+        if !sym.path.ends_with(".rs") {
+            return true;
+        }
+        let file = self.p.root.join(&sym.path);
+        self.always_compiled(sym)
+            && (package_dir(&self.p.root, &sym.path).is_none() || self.library(&sym.path).is_some_and(|l| l.compiled.contains(&file)))
     }
 
     /// The trait methods `sym` implements: a call to one may run it.
@@ -796,7 +1141,11 @@ impl<'a> Walk<'a> {
         let alone = sym.kind == "function"
             && sym.parent.as_deref().is_none_or(str::is_empty)
             && self.definitions(&sym.path)?.iter().filter(|d| d.name == sym.name).count() == 1
-            && !self.proofs.file_stale(self.p.id, &sym.path);
+            && !self.proofs.file_stale(self.p.id, &sym.path)
+            && {
+                let source = self.source(&sym.path);
+                !source.guarded.contains(&sym.line) && !source.test_only.contains(&sym.line)
+            };
         let mut hops = Vec::new();
         for (mut hop, via) in rows {
             let imported = via.strip_prefix("use:");
@@ -808,6 +1157,8 @@ impl<'a> Walk<'a> {
                 && public.as_deref() == Some(path)
                 && library.as_ref().is_some_and(|l| package_dir(&self.p.root, &hop.path) == Some(l.dir.as_str()))
                 && !self.proofs.file_stale(self.p.id, &hop.path)
+                && !self.source(&hop.path).rebound.contains(&hop.name)
+                && !self.source(&hop.path).tokens.contains(&(hop.line, hop.name.clone()))
                 && (imported.is_none()
                     || crate::guard::read_text(&self.p.root, &hop.path, tsindex::MAX_FILE as usize, false)
                         .is_some_and(|text| only_called(text.as_bytes(), &hop.name)))
@@ -850,8 +1201,19 @@ impl<'a> Walk<'a> {
                     |_| Ok(()),
                 )
                 .is_ok();
-        let files = if same_name { HashMap::new() } else { crate::test_run::module_files(&self.p.root, &file) };
-        Some(Library { dir: dir.to_string(), name, files })
+        let (mut compiled, mut conditional) = (HashSet::new(), HashSet::new());
+        for start in test_roots(&root, &manifest, &file) {
+            for (file, module) in module_files(&self.p.root, &start) {
+                if module.conditional {
+                    conditional.insert(file)
+                } else {
+                    compiled.insert(file)
+                };
+            }
+        }
+        let files = if same_name { HashMap::new() } else { module_files(&self.p.root, &file) };
+        conditional.extend(files.iter().filter(|(_, module)| module.conditional).map(|(file, _)| file.clone()));
+        Some(Library { dir: dir.to_string(), root: file, name, files, compiled, conditional })
     }
 
     /// Record every test that reaches one changed definition from `starts`. False when a cap stopped it.
@@ -878,8 +1240,11 @@ impl<'a> Walk<'a> {
             let Some(sym) = tscode::by_id(self.c, id) else { continue };
             let source = self.source(&sym.path);
             if let Some(block) = source.blocks.iter().find(|b| b.line == sym.line && b.parts.last() == Some(&sym.name)) {
-                self.record(&sym.path, block, doubt == PROVEN, Some(root));
+                let certain = doubt == PROVEN && self.collected(&sym);
+                self.record(&sym.path, block, certain, Some(root));
                 found = true;
+            } else if source.unrecognized.contains(&sym.line) {
+                self.unrecognized.insert(sym.name.clone());
             }
             if source.fixtures.contains(&sym.line) {
                 self.fixtures.insert(sym.name.clone());
@@ -1114,12 +1479,41 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    /// Whether a doc test of a library names one of the definitions `reached`.
+    fn doc_test_reaches(&mut self, reached: &BTreeSet<i64>) -> Result<bool> {
+        let names: BTreeSet<String> =
+            reached.iter().filter_map(|&id| tscode::by_id(self.c, id)).filter(|s| s.path.ends_with(".rs")).map(|s| s.name).collect();
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let mut q = self.c.prepare("SELECT path FROM ts_file WHERE project_id = ?1 AND path LIKE '%.rs' ORDER BY path")?;
+        let paths = q.query_map([self.p.id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        for path in paths {
+            let file = self.p.root.join(&path);
+            let documented = self.library(&path).is_some_and(|l| l.root.is_file() && (l.files.is_empty() || l.files.contains_key(&file)));
+            if documented
+                && crate::guard::read_text(&self.p.root, &path, tsindex::MAX_FILE as usize, false)
+                    .is_some_and(|text| doc_test_names(&text, &names))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn finish(mut self) -> Result<Selection> {
         if !self.fixtures.is_empty() {
             let names = self.fixtures.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
             self.notes
                 .insert(format!("The change reaches the pytest fixtures {names}; tests that take them as parameters are not listed."));
         }
+        if !self.unrecognized.is_empty() {
+            let names = self.unrecognized.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            self.notes.insert(format!(
+                "The change reaches {names}, which a test runner can start in a form Fox does not recognize, so a test can be missing."
+            ));
+        }
+        let reached = self.visited.clone();
         if self.weak > 0 {
             self.notes.insert(format!(
                 "{} not followed: each names more than {WEAK_GUESS} possible definitions.",
@@ -1165,6 +1559,9 @@ impl<'a> Walk<'a> {
         }
         if self.stale {
             self.notes.insert("Some files changed after they were indexed; calls in them are guesses.".into());
+        }
+        if self.notes.is_empty() && self.uncovered.is_empty() && self.doc_test_reaches(&reached)? {
+            self.notes.insert("A Rust doc test names a definition the change reaches; Fox does not list doc tests.".into());
         }
         let complete = self.notes.is_empty() && self.uncovered.is_empty();
         Ok(Selection {

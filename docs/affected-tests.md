@@ -39,6 +39,11 @@ value, a call through a trait, interface or base class, a call matched by name, 
 nested callback of a JavaScript test. Fox follows a method matched only by a one-word name, such as
 `create`, to a test that calls it, and no further. A note counts the calls it left out.
 
+In Rust these make a guess too, because another item can stand in the place of the change or the
+runner may not build the test: a function, module or import under a `cfg` other than
+`#[cfg(test)]`, a name that a pattern or a second import binds again, a call among the arguments of
+a macro that Fox does not know to evaluate them, and a test file that no Cargo target compiles.
+
 `certain` means that a chain of calls exists. It does not mean that the test runs the changed line.
 
 ## What no test covers
@@ -61,7 +66,9 @@ Changed comments and blank lines outside definitions are ignored.
 - Reflection, dynamic imports, registration by name, and code that macros generate.
 - pytest fixtures: a test that takes a fixture as a parameter is not linked to it. A note names the
   fixtures a change reaches.
-- Rust doc tests, Go examples, benchmarks and fuzz targets, and testify suites.
+- Rust doc tests, benchmarks and tests of other macros such as `#[quickcheck]`, Go examples, fuzz
+  targets and testify suites, and Python setup methods. When the change reaches one of these by a
+  call, or a doc test names a definition it reaches, a note says so and the list is not complete.
 - Tests in other languages. A note names the language.
 - Ignored files, such as a local `.env`.
 

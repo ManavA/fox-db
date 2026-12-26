@@ -701,3 +701,203 @@ fn a_fake_in_another_test_file_is_no_row() {
     assert_eq!((code, rows(&v)), (0, vec![]), "{v}");
     assert!(notes(&v).contains("1 new call shares a name with a changed definition"), "{v}");
 }
+
+/// Every pair merges cleanly into code that is legal or keeps working, so no row is certain.
+#[test]
+fn a_clean_merge_that_keeps_working_is_never_a_certain_conflict() {
+    let cases: Vec<(&str, &str, &str, &str, &str)> = vec![
+        (
+            "R1 getter/setter",
+            "src/a.ts",
+            "export class A {\n  v = 1;\n}\n",
+            "export class A {\n  v = 1;\n  get size() { return this.v; }\n}\n",
+            "export class A {\n  set size(n: number) { this.v = n; }\n  v = 1;\n}\n",
+        ),
+        (
+            "R2 interface merge",
+            "src/a.ts",
+            "export const a = 1;\n",
+            "export const a = 1;\nexport interface Opts { x: number }\n",
+            "export interface Opts { y: number }\nexport const a = 1;\n",
+        ),
+        (
+            "R3 cfg modules",
+            "src/lib.rs",
+            "pub fn a() {}\n",
+            "pub fn a() {}\n#[cfg(windows)]\npub mod sys { pub fn open_it() -> u8 { 1 } }\n",
+            "#[cfg(unix)]\npub mod sys { pub fn open_it() -> u8 { 2 } }\npub fn a() {}\n",
+        ),
+        (
+            "R4 python if/else",
+            "a.py",
+            "import sys\nX = 1\n",
+            "import sys\nX = 1\nif sys.platform == 'win32':\n    def open_it():\n        return 1\n",
+            "import sys\nif sys.platform != 'win32':\n    def open_it():\n        return 2\nX = 1\n",
+        ),
+        (
+            "R5 macro + fn",
+            "src/lib.rs",
+            "pub fn a() {}\n",
+            "pub fn a() {}\nmacro_rules! join_all { () => { 1 } }\n",
+            "pub fn join_all() -> u8 { 2 }\npub fn a() {}\n",
+        ),
+        (
+            "R6 trait override",
+            "src/lib.rs",
+            "pub struct S(u8);\nimpl Iterator for S {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { Some(self.0) }\n    fn nth(&mut self, n: usize) -> Option<u8> { let _ = n; Some(self.0) }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&mut self) -> u8 { 2 }\n}\n",
+            "pub struct S(u8);\nimpl Iterator for S {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { Some(self.0) }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&mut self) -> u8 { 2 }\n}\n",
+            "pub struct S(u8);\nimpl Iterator for S {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { Some(self.0) }\n    fn nth(&mut self, n: usize) -> Option<u8> { let _ = n; Some(self.0) }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&mut self) -> u8 { self.nth(2).unwrap() }\n}\n",
+        ),
+        (
+            "R7 python override",
+            "a.py",
+            "from http.server import BaseHTTPRequestHandler\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, fmt):\n        return None\n\n    def gap(self):\n        return 0\n\n    def two(self):\n        return 2\n",
+            "from http.server import BaseHTTPRequestHandler\n\nclass H(BaseHTTPRequestHandler):\n    def gap(self):\n        return 0\n\n    def two(self):\n        return 2\n",
+            "from http.server import BaseHTTPRequestHandler\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, fmt):\n        return None\n\n    def gap(self):\n        return 0\n\n    def two(self):\n        return self.log_message('x')\n",
+        ),
+        (
+            "R8 param rename",
+            "src/lib.rs",
+            "pub fn parse(a: u8) -> u8 { a }\n\npub fn gap() {}\n\npub fn run() -> u8 { 1 }\n",
+            "pub fn parse(b: u8) -> u8 { b }\n\npub fn gap() {}\n\npub fn run() -> u8 { 1 }\n",
+            "pub fn parse(a: u8) -> u8 { a }\n\npub fn gap() {}\n\npub fn run() -> u8 { parse(1) }\n",
+        ),
+        (
+            "R9 C tag + function",
+            "a.c",
+            "int a(void) { return 1; }\n",
+            "int a(void) { return 1; }\nstruct stat_it { int x; };\n",
+            "int stat_it(void) { return 2; }\nint a(void) { return 1; }\n",
+        ),
+        (
+            "R10 ruby self.x",
+            "a.rb",
+            "class A\n  X = 1\nend\n",
+            "class A\n  X = 1\n  def self.build_it\n    1\n  end\nend\n",
+            "class A\n  def build_it\n    2\n  end\n  X = 1\nend\n",
+        ),
+        (
+            "R11 js static",
+            "src/a.js",
+            "export class A {\n  v = 1;\n}\n",
+            "export class A {\n  v = 1;\n  static make() { return 1; }\n}\n",
+            "export class A {\n  make() { return 2; }\n  v = 1;\n}\n",
+        ),
+        (
+            "R12 js override",
+            "src/a.ts",
+            "import { Base } from 'lib';\nexport class A extends Base {\n  draw_it() { return 1; }\n\n  gap() { return 0; }\n\n  two() { return 2; }\n}\n",
+            "import { Base } from 'lib';\nexport class A extends Base {\n  gap() { return 0; }\n\n  two() { return 2; }\n}\n",
+            "import { Base } from 'lib';\nexport class A extends Base {\n  draw_it() { return 1; }\n\n  gap() { return 0; }\n\n  two() { return this.draw_it(); }\n}\n",
+        ),
+        (
+            "R13 rust braces struct + fn",
+            "src/lib.rs",
+            "pub fn a() {}\n",
+            "pub fn a() {}\npub struct conf { pub x: u8 }\n",
+            "pub fn conf() -> u8 { 2 }\npub fn a() {}\n",
+        ),
+        (
+            "rust trait or a dereferenced type",
+            "src/lib.rs",
+            "pub struct S(Vec<u8>);\nimpl std::ops::Deref for S {\n    type Target = Vec<u8>;\n    fn deref(&self) -> &Vec<u8> { &self.0 }\n}\nimpl S {\n    pub fn len(&self) -> usize { 7 }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&self) -> usize { 2 }\n}\n",
+            "pub struct S(Vec<u8>);\nimpl std::ops::Deref for S {\n    type Target = Vec<u8>;\n    fn deref(&self) -> &Vec<u8> { &self.0 }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&self) -> usize { 2 }\n}\n",
+            "pub struct S(Vec<u8>);\nimpl std::ops::Deref for S {\n    type Target = Vec<u8>;\n    fn deref(&self) -> &Vec<u8> { &self.0 }\n}\nimpl S {\n    pub fn len(&self) -> usize { 7 }\n}\n\npub fn gap() {}\n\nimpl S {\n    pub fn two(&self) -> usize { self.len() }\n}\n",
+        ),
+        (
+            "go built-in",
+            "a.go",
+            "package a\n\nfunc min(a, b int) int {\n\tif a < b {\n\t\treturn a\n\t}\n\treturn b\n}\n\nfunc gap() {}\n\nfunc Run() int {\n\treturn 1\n}\n",
+            "package a\n\nfunc gap() {}\n\nfunc Run() int {\n\treturn 1\n}\n",
+            "package a\n\nfunc min(a, b int) int {\n\tif a < b {\n\t\treturn a\n\t}\n\treturn b\n}\n\nfunc gap() {}\n\nfunc Run() int {\n\treturn min(1, 2)\n}\n",
+        ),
+        (
+            "go parameter name",
+            "a.go",
+            "package a\n\nfunc Parse(a int) int { return a }\n\nfunc gap() {}\n\nfunc Run() int { return 1 }\n",
+            "package a\n\nfunc Parse(b int) int { return b }\n\nfunc gap() {}\n\nfunc Run() int { return 1 }\n",
+            "package a\n\nfunc Parse(a int) int { return a }\n\nfunc gap() {}\n\nfunc Run() int { return Parse(1) }\n",
+        ),
+        (
+            "c ifdef",
+            "a.c",
+            "int a(void) { return 1; }\n",
+            "int a(void) { return 1; }\n#ifdef _WIN32\nint open_it(void) { return 1; }\n#endif\n",
+            "#ifndef _WIN32\nint open_it(void) { return 2; }\n#endif\nint a(void) { return 1; }\n",
+        ),
+        (
+            "python property setter",
+            "a.py",
+            "class A:\n    x = 1\n    y = 2\n",
+            "class A:\n    x = 1\n    y = 2\n\n    @property\n    def size(self):\n        return 1\n",
+            "class A:\n    @size.setter\n    def size(self, n):\n        pass\n\n    x = 1\n    y = 2\n",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, path, base, a, b) in cases {
+        let lab = Lab::new(&[(path, base)]);
+        let (x, y) = (lab.worktree("x"), lab.worktree("y"));
+        write(&x, path, a);
+        write(&y, path, b);
+        lab.commit(&x);
+        lab.commit(&y);
+        assert!(lab.merges_cleanly("x", "y"), "{name}");
+        let (code, v) = lab.radar(&x, &["y"]);
+        let conflict = v["rows"].as_array().unwrap().iter().any(|r| r["level"] == "conflict" && r["certainty"] == "certain");
+        if code != 0 || conflict || v["coverage"]["complete"] == true && v["conflicts"] != 0 {
+            wrong.push(format!("{name}: exit {code} {:?}", rows(&v)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The definition is gone, and a glob import brings another of the same name.
+#[test]
+fn a_removed_function_that_a_glob_import_can_replace_is_a_guess() {
+    let lab = Lab::new(&[
+        ("a.py", "X = 1\n\ndef split(s):\n    return s.split()\n"),
+        ("c.py", "from a import split\n\ndef run():\n    return 1\n"),
+    ]);
+    let (x, y) = (lab.worktree("x"), lab.worktree("y"));
+    write(&x, "a.py", "from shlex import *\nX = 1\n");
+    edit(&y, "c.py", "return 1", "return split('x y')");
+    let (code, v) = lab.radar(&x, &["y"]);
+    assert_eq!(rows(&v), ["stale_call guessed clean split x:a.py:3:removed y:c.py:4:call"], "{v}");
+    assert_eq!(code, 0);
+
+    let swap = "pub const X: u8 = 1;\n\npub fn swap(a: &mut u8, b: &mut u8) {\n    let t = *a;\n    *a = *b;\n    *b = t;\n}\n";
+    let lab = Lab::new(&[
+        ("src/lib.rs", "pub mod a;\npub mod c;\n"),
+        ("src/a.rs", swap),
+        ("src/c.rs", "use crate::a::swap;\npub fn run() -> u8 { 1 }\n"),
+    ]);
+    let (x, y) = (lab.worktree("x"), lab.worktree("y"));
+    write(&x, "src/a.rs", "pub use std::mem::*;\npub const X: u8 = 1;\n");
+    edit(&y, "src/c.rs", "{ 1 }", "{ let (mut p, mut q) = (1, 2); swap(&mut p, &mut q); p }");
+    let (code, v) = lab.radar(&x, &["y"]);
+    assert_eq!(rows(&v), ["stale_call guessed clean swap x:src/a.rs:3:removed y:src/c.rs:2:call"], "{v}");
+    assert_eq!(code, 0);
+
+    // Without the glob nothing answers to the name.
+    write(&x, "src/a.rs", "pub const X: u8 = 1;\n");
+    let (code, v) = lab.radar(&x, &["y"]);
+    assert_eq!(rows(&v), ["stale_call certain clean swap x:src/a.rs:3:removed y:src/c.rs:2:call"], "{v}");
+    assert_eq!(code, 3);
+}
+
+/// Two accessors, two static methods or two types of one kind in one place exclude each other.
+#[test]
+fn a_second_definition_of_the_same_kind_stays_certain() {
+    for (path, base, a, b, name) in [
+        ("src/a.ts", "export class A {\n  v = 1;\n}\n", "get size() { return 1; }", "get size() { return 2; }", "A.size"),
+        ("src/a.ts", "export class A {\n  v = 1;\n}\n", "static make() { return 1; }", "static make() { return 2; }", "A.make"),
+    ] {
+        let lab = Lab::new(&[(path, base)]);
+        let (x, y) = (lab.worktree("x"), lab.worktree("y"));
+        edit(&x, path, "  v = 1;\n", &format!("  v = 1;\n  {a}\n"));
+        edit(&y, path, "  v = 1;\n", &format!("  {b}\n  v = 1;\n"));
+        let (code, v) = lab.radar(&x, &["y"]);
+        assert_eq!(rows(&v), [format!("duplicate_definition certain clean {name} x:{path}:3:added y:{path}:2:added")], "{v}");
+        assert_eq!(code, 3);
+    }
+}

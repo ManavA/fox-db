@@ -401,3 +401,204 @@ fn a_go_test_that_calls_a_method_through_a_typed_receiver_is_certain() {
     repo.write("go.mod", "module example.com/other\n\ngo 1.21\n");
     assert!(!selected(&repo.tests(&["Cart.Total"])).iter().any(|row| row.ends_with(" certain")));
 }
+
+type Files<'a> = Vec<(&'a str, &'a str)>;
+
+const DEMO: (&str, &str) = ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n");
+
+/// Each test would not run the changed `math::add`, on this platform or on another.
+#[test]
+fn a_rust_test_is_certain_only_when_nothing_can_put_another_item_in_the_place_of_the_change() {
+    let lib = ("src/lib.rs", "pub mod math;\npub mod imp;\n");
+    let imp = ("src/imp.rs", "pub fn add() -> i32 { 1 }\n");
+    let math = ("src/math.rs", "pub fn add() -> i32 { panic!() }\n");
+    let it = "#[test]\nfn t() { assert_eq!(demo::math::add(), 1); }\n";
+    let other = "#[allow(unused_imports)]\nuse demo::math::add;\nfn other() -> i32 { 1 }\nstruct Fns { add: fn() -> i32 }\n";
+    let field = format!("{other}#[test]\nfn t() {{ let Fns {{ add }} = Fns {{ add: other }}; assert_eq!(add(), 1); }}\n");
+    let field_if =
+        format!("{other}#[test]\nfn t() {{ if let Some(Fns {{ add }}) = Some(Fns {{ add: other }}) {{ assert_eq!(add(), 1); }} }}\n");
+    let cases: Vec<(&str, Files, &[&str])> = vec![
+        ("control", vec![lib, imp, math, ("tests/it.rs", it)], &["tests/it.rs:2 t certain"]),
+        (
+            "an import and calls",
+            vec![lib, imp, math, ("tests/it.rs", "use demo::{imp, math::add};\n#[test]\nfn t() { imp::add(); assert_eq!(add(), 1); }\n")],
+            &["tests/it.rs:3 t certain"],
+        ),
+        ("a field pattern", vec![lib, imp, math, ("tests/it.rs", &field)], &["tests/it.rs:6 t guessed"]),
+        ("a field pattern in if let", vec![lib, imp, math, ("tests/it.rs", &field_if)], &["tests/it.rs:6 t guessed"]),
+        (
+            "a binding with the name of the alias",
+            vec![
+                lib,
+                imp,
+                math,
+                (
+                    "tests/it.rs",
+                    "use demo::math::add as plus;\nfn other() -> i32 { 1 }\n#[test]\nfn t() { if let Some(plus) = Some(other as fn() -> i32) { plus(); } }\n",
+                ),
+            ],
+            &["tests/it.rs:4 t guessed"],
+        ),
+        (
+            "a function under cfg",
+            vec![
+                lib,
+                imp,
+                ("src/math.rs", "#[cfg(windows)]\npub fn add() -> i32 { panic!() }\n#[cfg(not(windows))]\npub use crate::imp::add;\n"),
+                ("tests/it.rs", it),
+            ],
+            &["tests/it.rs:2 t guessed"],
+        ),
+        (
+            "an inline module instead of the file",
+            vec![
+                ("src/lib.rs", "#[cfg(windows)]\npub mod math;\n#[cfg(not(windows))]\npub mod math { pub fn add() -> i32 { 1 } }\n"),
+                math,
+                ("tests/it.rs", it),
+            ],
+            &["tests/it.rs:2 t guessed"],
+        ),
+        (
+            "a module alias instead of the file",
+            vec![
+                (
+                    "src/lib.rs",
+                    "#[cfg(windows)]\npub mod math;\n#[cfg(not(windows))]\nmod imp;\n#[cfg(not(windows))]\npub use imp as math;\n",
+                ),
+                imp,
+                math,
+                ("tests/it.rs", it),
+            ],
+            &["tests/it.rs:2 t guessed"],
+        ),
+        (
+            "another path for the module",
+            vec![("src/lib.rs", "#[cfg_attr(unix, path = \"imp.rs\")]\npub mod math;\n"), imp, math, ("tests/it.rs", it)],
+            &["tests/it.rs:2 t guessed"],
+        ),
+        (
+            "two imports under cfg",
+            vec![
+                lib,
+                imp,
+                math,
+                (
+                    "tests/it.rs",
+                    "#[cfg(not(windows))]\nuse demo::imp::add;\n#[cfg(windows)]\nuse demo::math::add;\n#[test]\nfn t() { assert_eq!(add(), 1); }\n",
+                ),
+            ],
+            &["tests/it.rs:6 t guessed"],
+        ),
+        (
+            "a glob in a nearer block",
+            vec![
+                lib,
+                imp,
+                math,
+                (
+                    "tests/it.rs",
+                    "#[allow(unused_imports)]\nuse demo::math::add;\n#[test]\nfn t() { use demo::imp::*; assert_eq!(add(), 1); }\n",
+                ),
+            ],
+            &[],
+        ),
+        ("a file no target compiles", vec![lib, imp, math, ("tests/data/it.rs", it)], &["tests/data/it.rs:2 t guessed"]),
+        (
+            "tokens of a macro",
+            vec![lib, imp, math, ("tests/it.rs", "#[test]\nfn t() { let _ = stringify!(demo::math::add()); }\n")],
+            &["tests/it.rs:2 t guessed"],
+        ),
+        (
+            "a unit test under cfg, and tokens of a macro",
+            vec![
+                lib,
+                imp,
+                (
+                    "src/math.rs",
+                    "pub fn add() -> i32 { panic!() }\n#[cfg(test)]\nmod tests {\n    use super::add;\n    #[test]\n    fn plain() { add(); }\n    #[cfg(windows)]\n    #[test]\n    fn windows() { add(); }\n    #[test]\n    fn tokens() { stringify!(add()); }\n}\n",
+                ),
+            ],
+            &["src/math.rs:6 tests::plain certain", "src/math.rs:9 tests::windows guessed", "src/math.rs:11 tests::tokens guessed"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, mut files, want) in cases {
+        files.push(DEMO);
+        let repo = Repo::new(&files);
+        repo.edit("src/math.rs", "panic!()", "panic!(\"x\")");
+        let got = selected(&repo.tests(&["diff"]));
+        if got != want {
+            wrong.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Neither a nested function nor a local crate name reaches the change.
+    for (math, it) in [
+        ("pub fn outer() -> i32 {\n    fn add() -> i32 { panic!() }\n    add()\n}\npub use crate::imp::add;\n", it),
+        (math.1, "mod fake { pub mod math { pub fn add() -> i32 { 1 } } }\nuse fake as demo;\n#[test]\nfn t() { demo::math::add(); }\n"),
+    ] {
+        let repo = Repo::new(&[DEMO, lib, imp, ("src/math.rs", math), ("tests/it.rs", it)]);
+        repo.edit("src/math.rs", "panic!()", "panic!(\"x\")");
+        let got = selected(&repo.tests(&["diff"]));
+        assert!(!got.iter().any(|t| t.ends_with("certain")), "{got:?}");
+    }
+}
+
+#[test]
+fn a_selection_is_not_complete_when_a_test_in_another_form_reaches_the_change() {
+    let unit = "pub fn add() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit() { super::add(); }\n";
+    let with = |more: &str| format!("{unit}{more}}}\n");
+    let go = ("a.go", "package a\n\nfunc add() int { return 1 }\n");
+    let gomod = ("go.mod", "module a\n\ngo 1.21\n");
+    let go_unit = ("a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestUnit(t *testing.T) { add() }\n");
+    let plain = with("");
+    let quickcheck = with("    #[quickcheck]\n    fn prop(n: u8) -> bool { super::add() == 1 }\n");
+    let web = with("    #[wasm_bindgen_test]\n    fn web() { super::add(); }\n");
+    let attribute = with("    #[cfg_attr(unix, test)]\n    fn nix() { super::add(); }\n");
+    let own_doc = format!("/// ```\n/// assert_eq!(demo::add(), 1);\n/// ```\n{plain}");
+    let far_doc = format!("{plain}/// ```\n/// demo::add();\n/// ```\npub fn far() {{}}\n");
+    let text_doc = format!("/// ```text\n/// add\n/// ```\n/// Calls add.\n{plain}");
+    let cases: Vec<(&str, Files, bool)> = vec![
+        ("control", vec![("src/lib.rs", &plain)], true),
+        ("a doc comment without a doc test", vec![("src/lib.rs", &text_doc)], true),
+        ("quickcheck", vec![("src/lib.rs", &quickcheck)], false),
+        ("wasm_bindgen_test", vec![("src/lib.rs", &web)], false),
+        ("cfg_attr test", vec![("src/lib.rs", &attribute)], false),
+        ("its own doc test", vec![("src/lib.rs", &own_doc)], false),
+        ("a doc test elsewhere", vec![("src/lib.rs", &far_doc)], false),
+        ("go control", vec![gomod, go, go_unit], true),
+        (
+            "go fuzz target",
+            vec![gomod, go, go_unit, ("b_test.go", "package a\n\nimport \"testing\"\n\nfunc FuzzAdd(f *testing.F) { add() }\n")],
+            false,
+        ),
+        (
+            "go example",
+            vec![
+                gomod,
+                go,
+                go_unit,
+                ("b_test.go", "package a\n\nimport \"fmt\"\n\nfunc ExampleAdd() {\n\tfmt.Println(add())\n\t// Output: 1\n}\n"),
+            ],
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, mut files, complete) in cases {
+        files.push(DEMO);
+        let repo = Repo::new(&files);
+        if files.contains(&go) {
+            repo.edit("a.go", "return 1", "return 2");
+        } else {
+            repo.edit("src/lib.rs", "{ 1 }", "{ 2 }");
+        }
+        let v = repo.tests(&["diff"]);
+        let notes = v["coverage"]["notes"].as_array().unwrap().len();
+        if v["coverage"]["complete"] != json!(complete) || (notes == 0) != complete || !selected(&v).iter().any(|t| t.ends_with("certain"))
+        {
+            wrong.push(format!("{name}: {:?} {}", selected(&v), v["coverage"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
