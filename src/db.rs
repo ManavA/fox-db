@@ -1019,7 +1019,7 @@ fn open_ro_with_migration(migrate: bool) -> Option<Connection> {
     Some(c)
 }
 
-pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
+pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl Fn(&Connection) -> Result<T>) -> Result<Option<T>> {
     if !path.try_exists()? {
         anyhow::bail!("no store available; run `fox index`");
     }
@@ -1030,57 +1030,88 @@ pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl FnOnce(&Co
     })
 }
 
-/// Read the main file without opening or creating SQLite sidecars.
-/// A nonempty journal or a change to the main file invalidates the snapshot.
-pub(crate) fn read_stable_snapshot<T>(path: &std::path::Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
-    fn sidecar_empty(path: &std::path::Path) -> std::io::Result<bool> {
-        match std::fs::metadata(path) {
-            Ok(meta) => Ok(meta.len() == 0),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(err) => Err(err),
-        }
-    }
-
+/// Read one consistent snapshot of the store without changing its data. Beside a live writer this
+/// is an ordinary read transaction, which uses the `-wal` and `-shm` the writer made. Without them
+/// it reads the main file alone, creates nothing and reads again when that file changed meanwhile.
+/// None when the store kept changing, or a journal is left that only a writer can apply.
+pub(crate) fn read_stable_snapshot<T>(path: &std::path::Path, read: impl Fn(&Connection) -> Result<T>) -> Result<Option<T>> {
     // SQLite puts the journals beside the resolved database file when the path is a symlink.
     let path = path.canonicalize()?;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let wal = std::path::Path::new(&wal);
-    let mut journal = path.as_os_str().to_os_string();
-    journal.push("-journal");
-    let journal = std::path::Path::new(&journal);
-    let sidecars_empty = || Ok::<_, std::io::Error>(sidecar_empty(wal)? && sidecar_empty(journal)?);
-    let snap = file_snap(&path);
-    if snap.is_none() || !sidecars_empty()? {
-        return Ok(None);
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let (wal, shm, journal) = (beside("-wal"), beside("-shm"), beside("-journal"));
+    let empty = |path: &std::path::Path| match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len() == 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    };
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+        }
+        if !empty(&journal)? {
+            continue;
+        }
+        if wal.try_exists()? && shm.try_exists()? {
+            match read_beside_writer(&path, &read) {
+                Err(err) if err.downcast_ref::<rusqlite::Error>().is_some_and(is_busy) => continue,
+                result => return result.map(Some),
+            }
+        }
+        let snap = file_snap(&path);
+        if snap.is_none() || !empty(&wal)? {
+            continue;
+        }
+        let result = (|| {
+            let c = open_immutable(&path)?;
+            c.pragma_update(None, "temp_store", "MEMORY")?;
+            read(&c)
+        })();
+        if empty(&wal)? && empty(&journal)? && file_snap(&path) == snap {
+            return result.map(Some);
+        }
     }
-    let result = (|| {
-        let c = open_immutable(&path)?;
-        c.busy_timeout(std::time::Duration::ZERO)?;
-        c.pragma_update(None, "temp_store", "MEMORY")?;
-        read(&c)
-    })();
-    if sidecars_empty()? && file_snap(&path) == snap { result.map(Some) } else { Ok(None) }
+    Ok(None)
+}
+
+fn read_beside_writer<T>(path: &std::path::Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    let mut c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    c.busy_timeout(std::time::Duration::from_millis(500))?;
+    c.pragma_update(None, "temp_store", "MEMORY")?;
+    let snapshot = c.transaction()?;
+    read(&snapshot)
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
 }
 
 #[cfg(test)]
 #[test]
-fn read_checkpointed_discards_result_when_main_file_changes() {
+fn a_snapshot_without_a_writer_is_discarded_when_the_main_file_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fox.db");
-    let writer = Connection::open(&path).unwrap();
-    writer.pragma_update(None, "journal_mode", "wal").unwrap();
-    writer.pragma_update(None, "user_version", LATEST).unwrap();
-    writer.execute_batch("CREATE TABLE data (value); INSERT INTO data VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-    let result = read_checkpointed(&path, |reader| {
-        let value: i64 = reader.query_row("SELECT value FROM data", [], |row| row.get(0))?;
-        assert_eq!(value, 1);
-        writer.execute_batch("CREATE TABLE changes (value); PRAGMA wal_checkpoint(TRUNCATE);")?;
-        assert_eq!(std::fs::metadata(dir.path().join("fox.db-wal"))?.len(), 0);
-        Ok(value)
-    })
-    .unwrap();
-    assert_eq!(result, None);
+    let write = |sql: &str| Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    write("PRAGMA journal_mode = WAL; CREATE TABLE data (value); INSERT INTO data VALUES (1);");
+    write(&format!("PRAGMA user_version = {LATEST}"));
+    assert!(!dir.path().join("fox.db-wal").exists());
+    let reads = std::cell::Cell::new(0);
+    let read = |changes: i64| {
+        reads.set(0);
+        read_checkpointed(&path, |reader| {
+            reads.set(reads.get() + 1);
+            if reads.get() <= changes {
+                write("INSERT INTO data VALUES (1)");
+            }
+            Ok(reader.query_row("SELECT COUNT(*) FROM data", [], |row| row.get::<_, i64>(0))?)
+        })
+        .unwrap()
+    };
+    assert_eq!(read(1), Some(2));
+    assert_eq!(read(100), None);
 }
 
 static LOCKLESS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

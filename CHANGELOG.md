@@ -18,6 +18,7 @@ The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#,
 - `fox check --strict` also exits 3 when a guessed caller of a changed definition is not in the diff, or when it found a call it could not judge, and says which.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof.
 - `fox mem read --json` prints the board as JSON, with the same filters, cursor and budget as the text form.
+- `fox status --workspace PATH --read-only --json` and `fox mem stale` answer from one committed state while another process writes. Before, they failed as busy until the write-ahead log was empty.
 
 ### Agents and harnesses
 

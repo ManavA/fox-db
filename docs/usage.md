@@ -149,10 +149,11 @@ index root, the last index time in Unix seconds, the count of distinct paths
 marked stale in the index, and whether foxd answers its status probe.
 
 A missing store has a null schema and requires no migration. An unindexed workspace
-has null values for `root`, `last_indexed`, and `stale_files`. The command leaves
-the store and SQLite sidecars untouched. A nonempty WAL or rollback journal, or
-a store that changes during inspection, causes a `busy` error on stderr and exit
-status 1.
+has null values for `root`, `last_indexed`, and `stale_files`. The command changes
+no data and answers from one committed state, also while another process writes.
+Without a writer it creates no file beside the store. A journal that only a writer
+can apply, or a store that changes on every attempt, causes a `busy` error on
+stderr and exit status 1.
 
 For a Rust trait, run `fox code module::Trait --rel implementors` or call
 `fox_graph` with `rel=implementors`. Each row shows the impl header and source

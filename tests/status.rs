@@ -215,3 +215,51 @@ fn status_reports_busy_without_creating_shared_memory() {
     assert_eq!(hashes(&root), before);
     assert_eq!(fs::read_dir(alias.path()).unwrap().count(), 1);
 }
+
+/// Another process writes: every answer comes from one committed state, never from half a write.
+#[test]
+fn status_answers_from_one_snapshot_while_another_process_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("fox.db");
+    let mut writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA user_version = 45;
+             CREATE TABLE project(id INTEGER PRIMARY KEY, name TEXT, root TEXT, kind TEXT, indexed_at INTEGER);
+             CREATE TABLE node(project_id INTEGER, path TEXT, stale INTEGER);",
+        )
+        .unwrap();
+    writer.execute("INSERT INTO project VALUES (1, 'test', ?1, 'dir', 0)", [root.to_str().unwrap()]).unwrap();
+    assert!(fs::metadata(root.join("fox.db-wal")).unwrap().len() > 0);
+
+    // `indexed_at` and the number of stale files always move together.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let writes = std::thread::spawn(move || {
+        let mut n = 0;
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let change = writer.transaction().unwrap();
+            change.execute("UPDATE project SET indexed_at = ?1", [n]).unwrap();
+            change.execute("INSERT INTO node VALUES (1, 'src/' || ?1, 1)", [n]).unwrap();
+            change.commit().unwrap();
+            if n % 50 == 0 {
+                writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            }
+        }
+        n
+    });
+    let mut last = 0;
+    for _ in 0..30 {
+        let output = status(&root, &root);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let seen: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(seen["last_indexed"], seen["stale_files"]);
+        assert!(seen["last_indexed"].as_i64().unwrap() >= last);
+        last = seen["last_indexed"].as_i64().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(writes.join().unwrap() >= last && last > 0);
+}

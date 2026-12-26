@@ -149,7 +149,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Inspect a workspace without opening the store for migration or touching its journals.
+/// Inspect a workspace without migrating the store or changing its data.
 pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
     let usage = "usage: fox status --workspace ABSOLUTE_PATH --read-only --json";
     let workspace = a.opt.get("workspace").map(Path::new).ok_or_else(|| anyhow::anyhow!("{usage}"))?;
