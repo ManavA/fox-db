@@ -113,11 +113,11 @@ const GUESS_ROWS: usize = 10;
 type Hunks = HashMap<String, Vec<(i64, i64)>>;
 
 #[derive(Clone, Copy)]
-struct Hunk {
-    old: i64,
-    old_len: i64,
-    new: i64,
-    new_len: i64,
+pub(crate) struct Hunk {
+    pub old: i64,
+    pub old_len: i64,
+    pub new: i64,
+    pub new_len: i64,
 }
 
 impl Hunk {
@@ -135,9 +135,9 @@ impl Hunk {
 }
 
 #[derive(Default)]
-struct FileDiff {
-    tracked: bool,
-    hunks: Vec<Hunk>,
+pub(crate) struct FileDiff {
+    pub tracked: bool,
+    pub hunks: Vec<Hunk>,
 }
 
 impl FileDiff {
@@ -158,7 +158,7 @@ impl FileDiff {
     }
 }
 
-fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = cmd.output()?;
     if !out.status.success() {
         bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim())
@@ -166,12 +166,12 @@ fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_output(crate::gitsnap::command(root).args(args))?)?)
 }
 
 /// The changed files, and how many changed source paths were left out for not being UTF-8.
-fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
+pub(crate) fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
     let mut unreadable = 0;
     let names =
         git_output(crate::gitsnap::command(root).args(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--"]))?;
@@ -244,11 +244,11 @@ pub fn hunks(root: &Path) -> Result<Hunks> {
 
 /// The checkout `cwd` is in must be the one the project indexes: a linked worktree's files are
 /// not in the index.
-fn same_checkout(p: &Project, cwd: &Path) -> Result<()> {
+pub(crate) fn same_checkout(p: &Project, cwd: &Path) -> Result<()> {
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?.trim());
     let canon = |x: &Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
     if canon(&top) != canon(&p.root) {
-        bail!("{} is a linked worktree; fox indexes {} only, so run fox check there", top.display(), p.root.display());
+        bail!("{} is a linked worktree; fox indexes {} only, so run this command there", top.display(), p.root.display());
     }
     Ok(())
 }
@@ -495,7 +495,7 @@ fn historical_sites(
     Ok((c, at_head.id, sites))
 }
 
-fn index(c: &mut Connection, p: &Project) -> Result<()> {
+pub(crate) fn index(c: &mut Connection, p: &Project) -> Result<()> {
     let _lock = crate::bg::lock_index_run(p.id)?;
     let st = crate::inventory::index_inventory(c, p)?;
     crate::tsindex::index_project_with(c, p, st.delta.as_ref())?;
@@ -1038,7 +1038,7 @@ fn limit(notes: &mut Vec<String>, complete: &mut bool, note: String) {
 }
 
 /// Changed source files whose working-tree content is not what the index holds.
-fn files_behind_index(c: &Connection, p: &Project, files: &[String]) -> Result<usize> {
+pub(crate) fn files_behind_index(c: &Connection, p: &Project, files: &[String]) -> Result<usize> {
     let overrides = crate::inventory::overrides_for(&p.name);
     let mut indexed = c.prepare("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
     let mut behind = 0;

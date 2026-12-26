@@ -329,6 +329,19 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `fox tests --run` exits 4 when a test or the build failed, 5 when nothing ran, 6 on a timeout.
+    if verb.first() == Some(&"tests") {
+        return match foxdb::test_run::cli(&a, &cwd()) {
+            Ok(o) => {
+                print!("{}", o.text);
+                ExitCode::from(o.code)
+            }
+            Err(e) => {
+                eprintln!("fox: {e:#}");
+                ExitCode::from(if e.is::<foxdb::test_run::Usage>() { 2 } else { 1 })
+            }
+        };
+    }
     if verb.first() == Some(&"switch") {
         return match cli::switch(&a, &cwd()) {
             Ok(sw) if a.flags.contains("exec") && !sw.argv.is_empty() => {

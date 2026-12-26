@@ -48,6 +48,8 @@ pub mod swarm;
 pub mod swiftimport;
 #[cfg(feature = "tantivy")]
 pub mod tantivy_index;
+pub mod test_run;
+pub mod test_selection;
 pub mod tiers;
 pub mod toolhook;
 pub mod tscode;

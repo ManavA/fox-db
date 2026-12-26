@@ -11,6 +11,9 @@ pub const USAGE: &str = "usage:
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
   fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
   fox check [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
+  fox tests [diff | SYMBOL...] [--base REV] [--json]   the tests that reach a change
+  fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
+                                           run them under a CPU and memory cap (exit 4 failed, 5 nothing ran, 6 timed out)
   fox context <prompt> [--budget TOKENS]   selective, read-only retrieval; silent for simple prompts
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
   fox watch [PATH]
@@ -114,14 +117,14 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
             "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--no-wait"
-            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" => {
+            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
             | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace"
-            | "--mode" => {
+            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
