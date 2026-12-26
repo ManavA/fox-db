@@ -42,7 +42,7 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --locked
       - name: cargo test --release
-        run: cargo test --release --locked
+        run: cargo test --release --locked --no-fail-fast
       - name: cargo clippy
         run: cargo clippy --release --locked --all-targets -- -D warnings
       - name: cargo fmt --check
