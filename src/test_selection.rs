@@ -5,6 +5,7 @@
 //! `uncovered` with the reason, so an empty answer never reads as a safe one.
 
 use crate::check::{self, FileDiff};
+use crate::gitsnap::Blobs;
 use crate::project::Project;
 use crate::test_run::{ModuleFile, module_files};
 use crate::{lang, tscode, tsindex};
@@ -893,6 +894,8 @@ struct Walk<'a> {
     caps: Caps,
     proofs: tscode::CallProofFreshness<'a>,
     python_current: Option<bool>,
+    symbols: HashMap<i64, Option<Rc<tscode::TSym>>>,
+    collected: HashMap<i64, bool>,
     sources: HashMap<String, Rc<Source>>,
     hops: HashMap<i64, Rc<Vec<Hop>>>,
     /// Rust trait methods, with the methods that implement them.
@@ -921,6 +924,8 @@ impl<'a> Walk<'a> {
             caps,
             proofs: tscode::CallProofFreshness::new(c, &p.root),
             python_current: None,
+            symbols: HashMap::new(),
+            collected: HashMap::new(),
             sources: HashMap::new(),
             hops: HashMap::new(),
             trait_methods: HashMap::new(),
@@ -939,6 +944,11 @@ impl<'a> Walk<'a> {
             bytes: 0,
             stale: false,
         }
+    }
+
+    fn symbol(&mut self, id: i64) -> Option<Rc<tscode::TSym>> {
+        let c = self.c;
+        self.symbols.entry(id).or_insert_with(|| tscode::by_id(c, id).map(Rc::new)).clone()
     }
 
     fn source(&mut self, path: &str) -> Rc<Source> {
@@ -1085,9 +1095,14 @@ impl<'a> Walk<'a> {
         if !sym.path.ends_with(".rs") {
             return true;
         }
+        if let Some(&known) = self.collected.get(&sym.id) {
+            return known;
+        }
         let file = self.p.root.join(&sym.path);
-        self.always_compiled(sym)
-            && (package_dir(&self.p.root, &sym.path).is_none() || self.library(&sym.path).is_some_and(|l| l.compiled.contains(&file)))
+        let collected = self.always_compiled(sym)
+            && (package_dir(&self.p.root, &sym.path).is_none() || self.library(&sym.path).is_some_and(|l| l.compiled.contains(&file)));
+        self.collected.insert(sym.id, collected);
+        collected
     }
 
     /// The trait methods `sym` implements: a call to one may run it.
@@ -1237,7 +1252,7 @@ impl<'a> Walk<'a> {
             }
             self.steps += 1;
             self.visited.insert(id);
-            let Some(sym) = tscode::by_id(self.c, id) else { continue };
+            let Some(sym) = self.symbol(id) else { continue };
             let source = self.source(&sym.path);
             if let Some(block) = source.blocks.iter().find(|b| b.line == sym.line && b.parts.last() == Some(&sym.name)) {
                 let certain = doubt == PROVEN && self.collected(&sym);
@@ -1269,7 +1284,7 @@ impl<'a> Walk<'a> {
 
     /// Whether symbol `id` is a test. 0 stands for the top of a file, where JS tests are.
     fn is_test(&mut self, id: i64) -> bool {
-        let Some(sym) = tscode::by_id(self.c, id) else { return id == 0 };
+        let Some(sym) = self.symbol(id) else { return id == 0 };
         self.source(&sym.path).blocks.iter().any(|b| b.line == sym.line && b.parts.last() == Some(&sym.name))
     }
 
@@ -1283,7 +1298,7 @@ impl<'a> Walk<'a> {
             None if hop.caller == 0 => &everywhere,
             None => return false,
         };
-        let caller = (hop.caller != 0).then(|| tscode::by_id(self.c, hop.caller)).flatten();
+        let caller = (hop.caller != 0).then(|| self.symbol(hop.caller)).flatten();
         let mut found = false;
         for &(block, direct) in uses {
             let block = block.map(|i| &source.blocks[i]);
@@ -1378,11 +1393,11 @@ impl<'a> Walk<'a> {
         found
     }
 
-    fn changed_file(&mut self, path: &str, diff: &FileDiff, base: &str) -> Result<()> {
+    fn changed_file(&mut self, path: &str, diff: &FileDiff, base: &str, blobs: &mut Blobs) -> Result<()> {
         let indexed =
             self.c.query_row("SELECT 1 FROM ts_file WHERE project_id = ?1 AND path = ?2", params![self.p.id, path], |_| Ok(())).is_ok();
         let text = if indexed { crate::guard::read_text(&self.p.root, path, tsindex::MAX_FILE as usize, false) } else { None };
-        let old = if diff.tracked { old_text(&self.p.root, base, path) } else { Some(String::new()) };
+        let old = if diff.tracked { blobs.text(base, path)? } else { Some(String::new()) };
         let (Some(text), Some(old)) = (text, old) else {
             self.miss(Some(path), None, Reason::Unresolved);
             return Ok(());
@@ -1544,6 +1559,7 @@ impl<'a> Walk<'a> {
             ));
             self.visited.clear();
         }
+        let _parses = crate::account::keep_parses();
         for id in &self.visited {
             let mut graph = crate::code_json::Graph::default();
             let opts = crate::code::CodeOpts { rel: "callers", depth: 1, budget: usize::MAX, cursor: 0, fallback: false };
@@ -1613,15 +1629,6 @@ fn below_attributes(classes: &[LineClass], line: i64) -> i64 {
     (line..=classes.len() as i64).find(|&l| class_of(classes, l) == LineClass::Code).unwrap_or(line)
 }
 
-pub(crate) fn old_text(root: &Path, base: &str, path: &str) -> Option<String> {
-    let object = format!("{base}:{path}");
-    let size: u64 = check::git(root, &["cat-file", "-s", &object]).ok()?.trim().parse().ok()?;
-    if size > tsindex::MAX_FILE {
-        return None;
-    }
-    check::git(root, &["show", "--no-ext-diff", "--no-textconv", &object]).ok()
-}
-
 fn old_definitions(path: &str, text: &str) -> Vec<Definition> {
     let Some(lang) = lang::for_path(path) else { return Vec::new() };
     let parsed = tsindex::extract(lang, text.as_bytes());
@@ -1687,11 +1694,12 @@ pub fn for_diff(c: &Connection, p: &Project, base: &str, caps: Caps) -> Result<S
     if unreadable > 0 {
         walk.notes.insert(format!("{} not UTF-8 and was not read.", count(unreadable, "changed path is", "changed paths are")));
     }
+    let mut blobs = Blobs::open(&p.root)?;
     for (path, gone) in &paths {
         match diffs.get(path) {
             _ if is_documentation(path) => {}
             _ if *gone => walk.miss(Some(path), None, Reason::Removed),
-            Some(diff) if lang::for_path(path).is_some() => walk.changed_file(path, diff, base)?,
+            Some(diff) if lang::for_path(path).is_some() => walk.changed_file(path, diff, base, &mut blobs)?,
             _ => walk.miss(Some(path), None, Reason::NotCode),
         }
     }

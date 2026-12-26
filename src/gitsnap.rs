@@ -7,10 +7,12 @@
 //! points at a snapshot, so `git gc` may prune it after its expiry (two weeks by default).
 //! Dates and identity are fixed, so the same tree on the same HEAD is the same commit id.
 
+use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// `git -C root` with the repo-configured programs git would start on its own turned off:
 /// fox runs git in repos it did not create, without the user asking. Callers that print a patch
@@ -28,6 +30,70 @@ pub(crate) fn command(root: &Path) -> Command {
         }
     }
     c
+}
+
+/// One `git cat-file --batch` for every base version read.
+pub(crate) struct Blobs {
+    repo: PathBuf,
+    child: Child,
+    ask: Option<ChildStdin>,
+    answer: BufReader<ChildStdout>,
+}
+
+impl Blobs {
+    pub(crate) fn open(repo: &Path) -> Result<Blobs> {
+        let mut child = command(repo)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("cannot run git")?;
+        let ask = child.stdin.take();
+        let answer = BufReader::new(child.stdout.take().expect("piped"));
+        Ok(Blobs { repo: repo.to_path_buf(), child, ask, answer })
+    }
+
+    /// The blob, or None when it is missing or too large to parse.
+    pub(crate) fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>> {
+        let ask = self.ask.as_mut().expect("open");
+        writeln!(ask, "{id}")?;
+        ask.flush()?;
+        let mut head = String::new();
+        self.answer.read_line(&mut head)?;
+        let Some(size) = head.split_whitespace().nth(2).and_then(|n| n.parse::<u64>().ok()) else { return Ok(None) };
+        let mut body = (&mut self.answer).take(size + 1);
+        if size > crate::tsindex::MAX_FILE {
+            std::io::copy(&mut body, &mut std::io::sink())?;
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        body.read_to_end(&mut bytes)?;
+        bytes.truncate(size as usize);
+        Ok(Some(bytes))
+    }
+}
+
+impl Blobs {
+    /// The text of `path` in commit `rev`. None when it is missing, too large to parse or not UTF-8.
+    pub(crate) fn text(&mut self, rev: &str, path: &str) -> Result<Option<String>> {
+        // The batch protocol takes one name a line.
+        let bytes = if path.contains('\n') {
+            let mut show = command(&self.repo);
+            let out = show.args(["cat-file", "blob", &format!("{rev}:{path}")]).stderr(Stdio::null()).output()?;
+            out.status.success().then_some(out.stdout).filter(|bytes| bytes.len() as u64 <= crate::tsindex::MAX_FILE)
+        } else {
+            self.read(&format!("{rev}:{path}"))?
+        };
+        Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+}
+
+impl Drop for Blobs {
+    fn drop(&mut self) {
+        drop(self.ask.take());
+        let _ = self.child.wait();
+    }
 }
 
 fn bare(root: &Path) -> Command {

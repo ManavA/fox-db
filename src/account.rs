@@ -18,7 +18,7 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What the resolved lines are: the answer's own rows.
@@ -185,6 +185,52 @@ pub fn account(
     }
     cache.push((key, l.clone()));
     Ok(l)
+}
+
+/// Source bytes whose parses are kept; a parse takes many times the space of its source.
+const PARSES_MAX: usize = 8 << 20;
+
+#[derive(Default)]
+struct Parses {
+    holders: usize,
+    bytes: usize,
+    trees: HashMap<(&'static str, Arc<str>), tree_sitter::Tree>,
+}
+
+static PARSES: LazyLock<Mutex<Parses>> = LazyLock::new(Default::default);
+
+/// Accounting for many names reads the same files again and again: while this lives, their parses
+/// are kept, by language and full text.
+pub(crate) struct KeepParses(());
+
+pub(crate) fn keep_parses() -> KeepParses {
+    PARSES.lock().unwrap_or_else(|e| e.into_inner()).holders += 1;
+    KeepParses(())
+}
+
+impl Drop for KeepParses {
+    fn drop(&mut self) {
+        let mut parses = PARSES.lock().unwrap_or_else(|e| e.into_inner());
+        parses.holders -= 1;
+        if parses.holders == 0 {
+            *parses = Parses::default();
+        }
+    }
+}
+
+fn parsed(lang: &'static crate::lang::Lang, text: &str) -> Option<tree_sitter::Tree> {
+    let key = (lang.name, Arc::from(text));
+    if let Some(tree) = PARSES.lock().unwrap_or_else(|e| e.into_inner()).trees.get(&key) {
+        return Some(tree.clone());
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&lang.language()).ok()?;
+    let tree = parser.parse(text.as_bytes(), None)?;
+    let mut parses = PARSES.lock().unwrap_or_else(|e| e.into_inner());
+    if parses.holders > 0 && parses.bytes + text.len() <= PARSES_MAX && parses.trees.insert(key, tree.clone()).is_none() {
+        parses.bytes += text.len();
+    }
+    Some(tree)
 }
 
 /// A line's group, its row (sort rank, text) when it lists one, and whether it is another
@@ -756,12 +802,7 @@ fn scan_file(cx: &Ctx, p: &Project, path: &str, raw: &[u8]) -> FileOut {
             if cx.parsed.fetch_add(text.len() as u64, Ordering::Relaxed) + text.len() as u64 > cx.parse_max {
                 return (false, None);
             }
-            let t = lang.and_then(|l| {
-                let mut ps = tree_sitter::Parser::new();
-                ps.set_language(&l.language()).ok()?;
-                ps.parse(text.as_bytes(), None)
-            });
-            (true, t)
+            (true, lang.and_then(|l| parsed(l, &text)))
         });
         if !t.0 {
             return None;

@@ -381,8 +381,9 @@ fn removed_names(w: &Work) -> BTreeSet<String> {
         crate::tsindex::extract(lang, text.as_bytes()).defs.iter().map(|def| def.name.to_string()).collect()
     };
     let mut out = BTreeSet::new();
+    let Ok(mut blobs) = gitsnap::Blobs::open(&w.p.root) else { return out };
     for path in w.changed.keys().filter(|path| lang::for_path(path).is_some() && !crate::tiers::is_denied_path(path)) {
-        let Some(old) = selection::old_text(&w.p.root, &w.base.commit, path) else { continue };
+        let Ok(Some(old)) = blobs.text(&w.base.commit, path) else { continue };
         let now = crate::guard::read_text(&w.p.root, path, crate::tsindex::MAX_FILE as usize, false).unwrap_or_default();
         let now = names(path, &now);
         out.extend(names(path, &old).into_iter().filter(|name| !now.contains(name)));

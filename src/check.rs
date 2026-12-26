@@ -198,12 +198,36 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_output(crate::gitsnap::command(root).args(args))?)?)
 }
 
+/// The hunks of the changed source files, read by few Git calls. A file is left out when its patch
+/// cannot be told apart from another one.
+fn patches(root: &Path, head: &str, names: &[u8]) -> Result<HashMap<String, Vec<Hunk>>> {
+    let fields: Vec<&[u8]> = names.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    let paths: Vec<&str> = fields
+        .chunks(2)
+        .filter(|entry| matches!(entry[0], b"A" | b"M" | b"D"))
+        .filter_map(|entry| std::str::from_utf8(entry.get(1)?).ok())
+        .filter(|path| crate::lang::for_path(path).is_some() && !path.contains('\n'))
+        .collect();
+    let mut out = HashMap::new();
+    for paths in paths.chunks(200) {
+        let bytes = git_output(
+            crate::gitsnap::command(root)
+                .args(["--literal-pathspecs", "diff", "--raw", "--no-abbrev", "-z", "-p", "-U0", "--text", "--no-color"])
+                .args(["--no-ext-diff", "--no-textconv", "--no-renames", head, "--"])
+                .args(paths),
+        )?;
+        out.extend(crate::radar::read_diff(&bytes)?.into_iter().filter_map(|file| Some((file.path, file.hunks?))));
+    }
+    Ok(out)
+}
+
 /// The changed files, and how many changed source paths were left out for not being UTF-8.
 pub(crate) fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
     let mut unreadable = 0;
     let names =
         git_output(crate::gitsnap::command(root).args(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--"]))?;
     let mut files = BTreeMap::new();
+    let mut together = patches(root, head, &names)?;
     let mut entries = names.split(|b| *b == 0).filter(|s| !s.is_empty());
     while let Some(status) = entries.next() {
         let Some(path) = entries.next() else { bail!("missing path in git diff") };
@@ -212,6 +236,10 @@ pub(crate) fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff
             continue;
         };
         if crate::lang::for_path(path).is_none() {
+            continue;
+        }
+        if let Some(hunks) = together.remove(path) {
+            files.insert(path.to_string(), FileDiff { tracked: status != b"A", hunks });
             continue;
         }
         // Git selects the literal path, so patch headers need no filename decoding.
@@ -360,6 +388,7 @@ struct Definitions {
 
 fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDiff>) -> Result<Definitions> {
     let mut out = Definitions::default();
+    let mut blobs = crate::gitsnap::Blobs::open(root)?;
     for (path, diff) in files {
         if crate::lang::for_path(path).is_none() {
             continue;
@@ -382,14 +411,9 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
             }
         };
         let old = if diff.tracked {
-            let object = format!("{head}:{path}");
-            if git(root, &["cat-file", "-s", &object])?.trim().parse::<u64>()? > crate::tsindex::MAX_FILE {
-                out.skipped.push(path.clone());
-                continue;
-            }
-            match git(root, &["show", &object]) {
-                Ok(text) => text,
-                Err(_) => {
+            match blobs.text(head, path)? {
+                Some(text) => text,
+                None => {
                     out.skipped.push(path.clone());
                     continue;
                 }
@@ -1063,6 +1087,7 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
     if r.changed.iter().any(|d| d.path.ends_with(".swift")) {
         limit(&mut notes, &mut complete, "fox check reads tree-sitter edges only; Swift index-store edges are not used.".into());
     }
+    let _parses = crate::account::keep_parses();
     for (id, name) in &e.targets {
         let mut graph = crate::code_json::Graph::default();
         let opts = crate::code::CodeOpts { rel: "callers", depth: 1, budget: usize::MAX, cursor: 0, fallback: false };

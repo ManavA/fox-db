@@ -10,18 +10,17 @@ mod index;
 
 use crate::check::{Coverage, FileDiff, Hunk};
 use crate::checkouts::{self, Checkout, Uncommitted, git, output};
+use crate::gitsnap::Blobs;
 use crate::tiers::Tier;
 use crate::{db, lang, project, search, tsindex};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use facts::{Class, DefAt, Facts, built_in, one_line};
 use index::{Answer, Ask, Index};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -183,54 +182,6 @@ impl Side {
         };
         let mut found = self.changes.iter().filter(|c| c.what == What::Added && c.path == path && swap(c.def()) == swap(gone));
         found.next().filter(|_| found.next().is_none()).map(|c| c.def())
-    }
-}
-
-/// One `git cat-file --batch` for every base version read.
-struct Blobs {
-    child: Child,
-    ask: Option<ChildStdin>,
-    answer: BufReader<ChildStdout>,
-}
-
-impl Blobs {
-    fn open(repo: &Path) -> Result<Blobs> {
-        let mut child = git(repo)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("cannot run git")?;
-        let ask = child.stdin.take();
-        let answer = BufReader::new(child.stdout.take().expect("piped"));
-        Ok(Blobs { child, ask, answer })
-    }
-
-    /// The blob, or None when it is missing or too large to parse.
-    fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>> {
-        let ask = self.ask.as_mut().expect("open");
-        writeln!(ask, "{id}")?;
-        ask.flush()?;
-        let mut head = String::new();
-        self.answer.read_line(&mut head)?;
-        let Some(size) = head.split_whitespace().nth(2).and_then(|n| n.parse::<u64>().ok()) else { return Ok(None) };
-        let mut body = (&mut self.answer).take(size + 1);
-        if size > tsindex::MAX_FILE {
-            std::io::copy(&mut body, &mut std::io::sink())?;
-            return Ok(None);
-        }
-        let mut bytes = Vec::with_capacity(size as usize + 1);
-        body.read_to_end(&mut bytes)?;
-        bytes.truncate(size as usize);
-        Ok(Some(bytes))
-    }
-}
-
-impl Drop for Blobs {
-    fn drop(&mut self) {
-        drop(self.ask.take());
-        let _ = self.child.wait();
     }
 }
 
@@ -420,16 +371,16 @@ fn visibility<'a>(path: &str, signature: &'a Option<String>) -> (&'a str, &'a st
 }
 
 /// One file of `git diff-index|diff-tree --raw -z`, with `-p` or without.
-struct Changed {
-    status: u8,
+pub(crate) struct Changed {
+    pub status: u8,
     old: String,
     new: String,
-    path: String,
+    pub path: String,
     /// None without a patch, or when the patches do not match the records.
-    hunks: Option<Vec<Hunk>>,
+    pub hunks: Option<Vec<Hunk>>,
 }
 
-fn read_diff(bytes: &[u8]) -> Result<Vec<Changed>> {
+pub(crate) fn read_diff(bytes: &[u8]) -> Result<Vec<Changed>> {
     let mut files = Vec::new();
     let mut rest = bytes;
     let mut take = || -> Option<String> {
