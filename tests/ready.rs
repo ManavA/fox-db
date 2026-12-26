@@ -357,7 +357,7 @@ fn only_notes_this_change_made_stale_are_listed() {
     let lines: Vec<_> =
         v["notes"]["rows"].as_array().unwrap().iter().map(|r| (r["path"].as_str().unwrap(), r["line"].as_i64().unwrap())).collect();
     assert_eq!((statuses(&v)[3], lines), ("warning", vec![("CLAUDE.md", 2), ("CLAUDE.md", 3)]), "{v}");
-    assert!(commands(&v).contains(&"fox mem check"), "{v}");
+    assert_eq!(commands(&v).last(), Some(&"fox mem check"), "{v}");
 }
 
 #[test]

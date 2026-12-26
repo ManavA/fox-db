@@ -209,14 +209,12 @@ fn callers(c: &mut Connection, w: &mut Work) -> (Callers, String) {
     if !r.coverage.complete {
         // `fox check` lists the accounting of each name; here one line stands for all of them.
         let (names, notes): (Vec<&String>, Vec<&String>) =
-            r.coverage.notes.iter().partition(|n| n.contains(" name `") || n.contains(" names `"));
+            r.coverage.notes.iter().partition(|n| n.contains(" name `") || n.contains(" names `") || n.starts_with("may be incomplete"));
         for note in notes {
             w.note("callers", note);
         }
-        let open = names.iter().filter(|n| !n.contains("all accounted for")).count();
-        if open > 0 {
-            let names = count(open, "changed name has", "changed names have");
-            w.note("callers", format!("{names} uses that Fox cannot resolve; `fox check{}` lists them.", w.check_base));
+        if names.iter().any(|n| !n.contains("all accounted for")) {
+            w.note("callers", format!("Fox cannot resolve every use of the changed names; `fox check{}` lists them.", w.check_base));
         }
     }
     let sites: Vec<String> = r
@@ -483,12 +481,16 @@ pub fn run(cwd: &Path, given: Option<&str>) -> Result<Ready> {
     } else {
         State::Unproven
     };
-    // What blocks comes first; the order of the parts holds inside each group.
-    let failed: BTreeSet<&str> = [(callers.status, "fox check"), (radar.status, "fox radar"), (tests.status, "fox tests")]
-        .into_iter()
-        .filter_map(|(status, verb)| (status == Status::Failed).then_some(verb))
-        .collect();
-    w.next.sort_by_key(|n| !n.command.as_deref().is_some_and(|cmd| failed.iter().any(|verb| cmd.starts_with(verb))));
+    // What blocks comes first and guesses come last; the order of the parts holds inside each group.
+    let verbs = [("fox check", callers.status), ("fox radar", radar.status), ("fox tests", tests.status), ("fox mem", notes.status)];
+    w.next.sort_by_key(|n| {
+        let command = n.command.as_deref().unwrap_or("");
+        match verbs.iter().find(|(verb, _)| command.starts_with(verb)) {
+            Some((_, Status::Failed)) => 0,
+            Some((_, Status::Warning)) => 2,
+            _ => 1,
+        }
+    });
     let (files, coverage, next) = (w.changed.len(), Coverage { complete: w.notes.is_empty(), notes: w.notes }, w.next);
     Ok(Ready {
         version: 1,
