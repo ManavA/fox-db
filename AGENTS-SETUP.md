@@ -424,7 +424,8 @@ claude mcp list | grep foxdb
 codex mcp list | grep foxdb
 ```
 
-Expected: `foxdb: … fox mcp - ✔ Connected` for Claude Code and an `enabled` `foxdb` row for Codex.
+Expected: a `foxdb: … fox mcp` row for Claude Code and an `enabled` `foxdb` row for Codex. Claude Code ends
+its row with `✔ Connected`, or with `Not checked` in a folder the user has not trusted yet.
 Finally ask the user to start a new session and run `fox_find` on a symbol they know.
 For a Rust trait, try `fox code module::Trait --rel implementors` or MCP
 `fox_graph target=module::Trait rel=implementors`. Read the impl header and source range

@@ -73,9 +73,47 @@ EOF
     git -C "$p" -c user.name=docs -c user.email=docs@example.invalid commit -qm fixture
 }
 
-# Turn a doc's runnable blocks into one script.
+# handshake.py HARNESS: start the server exactly as the harness has it registered in $HOME, and
+# list its tools. It proves the connection whatever status text the harness prints.
+cat >"$scratch/handshake.py" <<'EOF'
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+harness = sys.argv[1]
+home = pathlib.Path.home()
+if harness == "claude":
+    server = json.loads((home / ".claude.json").read_text())["mcpServers"]["foxdb"]
+else:
+    listed = subprocess.run(["codex", "mcp", "get", "foxdb", "--json"], capture_output=True, text=True, check=True)
+    server = json.loads(listed.stdout)["transport"]
+hello = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "docs-test", "version": "0"}}
+messages = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+]
+run = subprocess.run(
+    [server["command"], *server["args"]],
+    input="".join(json.dumps(m) + "\n" for m in messages),
+    env={**os.environ, **(server.get("env") or {})},
+    capture_output=True,
+    text=True,
+    timeout=60,
+)
+answers = {m["id"]: m for m in map(json.loads, run.stdout.splitlines()) if "id" in m}
+if not {1, 2} <= answers.keys() or any("result" not in answers[i] for i in (1, 2)):
+    sys.exit(f"handshake {harness}: no answer: {run.stdout}{run.stderr}")
+name = answers[1]["result"]["serverInfo"]["name"]
+tools = sorted(t["name"] for t in answers[2]["result"]["tools"])
+print(f"handshake {harness}: {name}", *tools)
+EOF
+
+# Turn a doc's runnable blocks into one script. A handshake follows each `HARNESS mcp list`.
 extract() {
-    awk '
+    awk -v scratch="$scratch" '
         /^```sh runnable/ {
             inb = 1; n++; needs = ""
             if (match($0, /needs=[A-Za-z0-9_-]+/)) needs = substr($0, RSTART + 6, RLENGTH - 6)
@@ -89,6 +127,7 @@ extract() {
             next
         }
         inb { print }
+        inb && /^(claude|codex) mcp list/ { printf "python3 \"%s/handshake.py\" %s\n", scratch, $1 }
     ' "$1"
 }
 
@@ -134,7 +173,11 @@ if [ $status = 0 ]; then
         '"name":"fox_read"' '{"hookSpecificOutput":{"additionalContext":"foxdb · my-app'; do
         expect agents "$t" || status=1
     done
-    if command -v claude >/dev/null 2>&1; then expect agents "Connected" || status=1; fi
+    for harness in claude codex; do
+        command -v "$harness" >/dev/null 2>&1 || continue
+        expect agents "handshake $harness: foxdb fox_find fox_graph fox_memory fox_read" || status=1
+    done
+    if command -v claude >/dev/null 2>&1; then expect agents "foxdb: $scratch/agents/home/.foxdb/bin/fox mcp" || status=1; fi
     if command -v jq >/dev/null 2>&1; then expect agents "SubagentStop" || status=1; fi
     [ ! -e "$scratch/agents/home/.foxdb" ] || { echo "FAIL AGENTS-SETUP.md: uninstall left ~/.foxdb"; status=1; }
 fi
