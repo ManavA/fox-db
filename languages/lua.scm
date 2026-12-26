@@ -2,11 +2,13 @@
   name: [
     (identifier) @name
     (dot_index_expression
+      table: (identifier) @container
       field: (identifier) @name)
   ]) @definition.function
 
 (function_declaration
   name: (method_index_expression
+    table: (identifier) @container
     method: (identifier) @name)) @definition.method
 
 (assignment_statement
@@ -15,6 +17,7 @@
     name: [
       (identifier) @name
       (dot_index_expression
+        table: (identifier) @container
         field: (identifier) @name)
     ])
   (expression_list

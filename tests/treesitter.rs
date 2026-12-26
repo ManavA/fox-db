@@ -80,7 +80,7 @@ const CASES: &[Case] = &[
         &[("Greeter.greet", "format"), ("Main.main", "greet")],
     ),
     ("dart/greeter.dart", &["Greeter", "Greeter.greet", "format", "main"], &[("Greeter.greet", "format"), ("main", "greet")]),
-    ("lua/greeter.lua", &["format_name", "greet", "main"], &[("greet", "format_name"), ("main", "greet")]),
+    ("lua/greeter.lua", &["format_name", "Greeter.greet", "main"], &[("Greeter.greet", "format_name"), ("main", "greet")]),
     ("objc/Greeter.m", &["format", "Greeter", "Greeter.greet", "main"], &[("Greeter.greet", "format"), ("main", "greet")]),
 ];
 

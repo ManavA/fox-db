@@ -237,6 +237,7 @@ pub(crate) struct CallProofFreshness<'a> {
     compile_commands: HashMap<i64, bool>,
     stale: BTreeSet<String>,
     go_mods: crate::tsindex::GoMods,
+    statics: crate::staticproof::Statics,
 }
 
 impl<'a> CallProofFreshness<'a> {
@@ -249,7 +250,14 @@ impl<'a> CallProofFreshness<'a> {
             compile_commands: HashMap::new(),
             stale: BTreeSet::new(),
             go_mods: Default::default(),
+            statics: Default::default(),
         }
+    }
+
+    /// A call that fits the number of arguments a changed definition took before still reaches it.
+    pub(crate) fn with_former(mut self, former: HashMap<i64, crate::statictype::Arity>) -> Self {
+        self.statics.former = former;
+        self
     }
 
     pub(crate) fn file_stale(&mut self, pid: i64, path: &str) -> bool {
@@ -279,6 +287,9 @@ impl<'a> CallProofFreshness<'a> {
                         .is_some_and(|target| crate::tsindex::python_calls::unshadowed(self.root, path, via, &target.path, &target.name))
             });
             return i64::from(!proven);
+        }
+        if crate::statictype::applies(lang.name) {
+            return i64::from(!self.statics.call_proven(self.db, self.root, pid, lang.name, path, dst, rtype));
         }
         if lang.family != "js" {
             return amb;

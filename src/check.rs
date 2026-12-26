@@ -309,6 +309,7 @@ struct Signature<'a> {
     line: i64,
     start: i64,
     end: i64,
+    arity: Option<crate::statictype::Arity>,
 }
 
 fn signatures<'a>(path: &str, text: &'a str) -> Vec<Signature<'a>> {
@@ -325,7 +326,7 @@ fn signatures<'a>(path: &str, text: &'a str) -> Vec<Signature<'a>> {
             let name = parsed.container_of(i).map_or_else(|| def.name.clone(), |parent| format!("{parent}.{}", def.name));
             let (header, start) = def.signature(text).map_or((None, i64::from(def.line)), |(header, line)| (Some(header), line));
             let end = start + header.map_or(0, |header| header.bytes().filter(|&b| b == b'\n').count() as i64);
-            Some(Signature { at: i, name, text: header, line: i64::from(def.line), start, end })
+            Some(Signature { at: i, name, text: header, line: i64::from(def.line), start, end, arity: def.arity })
         })
         .collect()
 }
@@ -377,6 +378,8 @@ struct Definitions {
     current: Vec<(String, String, i64)>,
     /// Those of `current` that only calls with one of these argument names notice.
     renamed: HashMap<(String, String, i64), Vec<String>>,
+    /// How many arguments those of `current` took before.
+    former: HashMap<(String, String, i64), crate::statictype::Arity>,
     removed: Vec<(String, String, i64)>,
     /// Changed source files whose definitions were not compared.
     skipped: Vec<String>,
@@ -450,6 +453,9 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
                 && before.len() == 1
             {
                 out.renamed.insert(key.clone(), names.clone());
+            }
+            if let [Signature { arity: Some(arity), .. }] = before[..] {
+                out.former.insert(key.clone(), *arity);
             }
             out.current.push(key);
         }
@@ -542,7 +548,7 @@ fn historical_sites(
     let cache_path = crate::db::home().join("check-head").join(cache);
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, &HashMap::new(), Some(&tree), head)
+        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, &Definitions::default(), Some(&tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -566,7 +572,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, &HashMap::new(), Some(&tree), head)?;
+    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, &Definitions::default(), Some(&tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -684,7 +690,7 @@ fn collect_sites(
     p: &Project,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
-    renamed: &HashMap<(String, String, i64), Vec<String>>,
+    changes: &Definitions,
     baseline: Option<&Path>,
     head: &str,
 ) -> Result<Sites> {
@@ -693,6 +699,7 @@ fn collect_sites(
     let mut sites = Sites::default();
     let mut targets = HashMap::new();
     let mut names = HashMap::new();
+    let mut former = HashMap::new();
     let mut q = c.prepare(
         "SELECT id, name, json_extract(meta,'$.parent'), json_extract(meta,'$.k'), COALESCE(json_extract(meta,'$.f'),0) FROM node
          WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter' AND path = ?2 AND line = ?3",
@@ -708,7 +715,9 @@ fn collect_sites(
             let qualified = parent.filter(|p| !p.is_empty()).map_or_else(|| indexed.clone(), |p| format!("{p}.{indexed}"));
             if qualified == *key && (field_fn || crate::tsindex::is_callable_kind(&kind)) {
                 targets.insert(id, name);
-                names.extend(renamed.get(def).map(|renamed| (id, renamed)));
+                names.extend(changes.renamed.get(def).map(|renamed| (id, renamed)));
+                let family = crate::lang::for_path(path).map_or("", |l| l.family);
+                former.extend(changes.former.get(def).map(|arity| (id, (*arity, family))));
             }
         }
         sites.unmatched += usize::from(targets.len() == before);
@@ -728,6 +737,20 @@ fn collect_sites(
             }
         }
     }
+    // The old calls of a definition that now takes another number of arguments can resolve to one
+    // that merely shares its name.
+    let mut namesakes = c.prepare(
+        "SELECT o.id, o.path FROM node t JOIN node o ON o.project_id = t.project_id AND o.name = t.name AND o.id <> t.id
+         WHERE t.id = ?1 AND o.kind = 'symbol' AND o.source = 'treesitter'",
+    )?;
+    for (id, (_, family)) in &former {
+        for other in namesakes.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (other, path) = other?;
+            if crate::lang::for_path(&path).is_some_and(|l| l.family == *family) && !targets.contains_key(&other) {
+                bindings.push(format!("({other}, {id}, 2)"));
+            }
+        }
+    }
     let bindings = bindings.join(",");
     let typed = crate::tscode::TYPED_INTERFACE_CALL;
     let mut q = c.prepare(&format!(
@@ -736,12 +759,13 @@ fn collect_sites(
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
          JOIN binding b ON b.dst = r.dst
-         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect = 0 OR {typed})
+         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect IN (0, 2) OR {typed})
          ORDER BY r.path, r.line, s.line, r.name, r.amb, b.target"
     ))?;
     let mut hashes = HashMap::new();
     let mut read = HashMap::new();
-    let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));
+    let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root))
+        .with_former(former.iter().map(|(id, (arity, _))| (*id, *arity)).collect());
     let mut same_line =
         c.prepare("SELECT count(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND kind = 'call' AND name = ?4")?;
     let rows = q.query_map([project_id], |r| {
@@ -759,13 +783,19 @@ fn collect_sites(
             r.get::<_, Option<String>>(10)?,
             r.get::<_, Option<String>>(11)?,
             r.get::<_, i64>(12)?,
-            r.get::<_, bool>(13)?,
+            r.get::<_, i64>(13)?,
             r.get::<_, String>(14)?,
         ))
     })?;
     for row in rows {
         let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect, called) = row?;
-        let mut amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        let mut amb = if indirect == 1 { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        if indirect == 2 {
+            let args = rtype.as_deref().and_then(|r| crate::statictype::split_count(r).1);
+            if amb <= 0 || !args.is_some_and(|n| crate::statictype::takes(former[&target_id].0, n)) {
+                continue;
+            }
+        }
         let target = targets[&target_id];
         let file = files.get(&path);
         let indexed_line = line;
@@ -871,7 +901,7 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
     if index_state == Index::Refresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p, &files, &defs.current, &defs.renamed, None, head)?;
+    let mut sites = collect_sites(c, p, &files, &defs.current, &defs, None, head)?;
     evidence.targets = std::mem::take(&mut sites.targets);
     evidence.accepted = std::mem::take(&mut sites.accepted);
     evidence.dropped = sites.dropped;

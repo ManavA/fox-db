@@ -49,6 +49,8 @@ pub mod scip;
 pub mod search;
 pub mod sessions;
 pub mod spare;
+mod staticproof;
+mod statictype;
 pub mod swarm;
 pub mod swiftimport;
 #[cfg(feature = "tantivy")]

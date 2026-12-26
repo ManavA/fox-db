@@ -28,3 +28,6 @@
 (invocation_expression function: (member_binding_expression name: [(identifier) @name (generic_name . (identifier) @name)])) @reference.send
 ; A field: found by name, never a call target.
 (field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.field
+(struct_declaration name: (identifier) @name) @definition.struct
+(record_declaration name: (identifier) @name) @definition.class
+(enum_declaration name: (identifier) @name) @definition.enum

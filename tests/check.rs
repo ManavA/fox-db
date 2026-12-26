@@ -1555,3 +1555,69 @@ fn an_older_store_reads_dart_and_csharp_files_again() {
         check::render(&report)
     );
 }
+
+#[test]
+fn a_new_parameter_leaves_the_old_calls_certain() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, text, from, to, line) in [
+        (
+            "p/A.java",
+            "class A implements Runnable {\n  void leaf(int a) { }\n  void top(A o) {\n    o.leaf(1);\n  }\n}\n",
+            "leaf(int a)",
+            "leaf(int a, int b)",
+            4,
+        ),
+        ("a.kt", "class A {\n  fun leaf(a: Int) { }\n  fun top() {\n    leaf(1)\n  }\n}\n", "leaf(a: Int)", "leaf(a: Int, b: Int)", 4),
+        (
+            "a.cs",
+            "class A : IDisposable {\n  void Leaf(int a) { }\n  void Top(A o) {\n    o.Leaf(1);\n  }\n}\n",
+            "Leaf(int a)",
+            "Leaf(int a, int b)",
+            4,
+        ),
+        (
+            "a.swift",
+            "class A {\n  func leaf(a: Int) { }\n  func top(o: A) {\n    o.leaf(a: 1)\n  }\n}\n",
+            "leaf(a: Int)",
+            "leaf(a: Int, b: Int)",
+            4,
+        ),
+        (
+            "a.scala",
+            "class A {\n  def leaf(a: Int): Int = a\n  def top(o: A): Int = {\n    o.leaf(1)\n  }\n}\n",
+            "leaf(a: Int)",
+            "leaf(a: Int, b: Int)",
+            4,
+        ),
+    ] {
+        // Another class whose method takes what the old call passes.
+        let other = (
+            format!("q/B.{}", path.rsplit('.').next().unwrap()),
+            text.replace("class A", "class B").replace("o: A", "o: Any").replace("A o", "Object o"),
+        );
+        let (_home, repo) = setup(&[(path, text), (&other.0, &other.1)]);
+        edit(repo.path(), path, from, to);
+        let report = run(repo.path());
+        assert_eq!(sites(&report.missed), [format!("{path}:{line}")], "{}", check::render(&report));
+    }
+}
+
+#[test]
+fn an_old_call_that_now_fits_a_namesake_is_still_listed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = "class A {\n  static void leaf(int a) { }\n}\n";
+    let b = "class B {\n  void leaf(int a) { }\n  void own() { leaf(2); }\n}\n";
+    let (_home, repo) = setup(&[
+        ("A.java", a),
+        ("B.java", b),
+        ("Use.java", "class Use {\n  void top(Object o) { make(o).leaf(1); }\n  void two(Object o) { make(o).leaf(1, 2); }\n}\n"),
+    ]);
+    edit(repo.path(), "A.java", "leaf(int a)", "leaf(int a, int b)");
+    let report = run(repo.path());
+    assert_eq!(
+        (sites(&report.missed), sites(&report.guesses)),
+        (vec![], vec!["Use.java:2".to_string(), "Use.java:3".into()]),
+        "{}",
+        check::render(&report)
+    );
+}

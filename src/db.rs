@@ -676,6 +676,18 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 46;",
         )?;
     }
+    if v < 47 {
+        // Calls keep what the source says about their object, and types the names of their
+        // supertypes: a call without that evidence is a guess.
+        let langs = "('java', 'kotlin', 'scala', 'csharp', 'swift', 'dart', 'php', 'ruby', 'objc', 'lua', 'go')";
+        c.execute_batch(&format!(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND (project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang IN {langs});
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang IN {langs};
+             INSERT OR REPLACE INTO meta(k, v) SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN {langs};
+             PRAGMA user_version = 47;"
+        ))?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -977,7 +989,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 46;
+pub const LATEST: i64 = 47;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

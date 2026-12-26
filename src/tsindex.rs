@@ -70,6 +70,10 @@ pub struct Def {
     pub virt: bool,
     /// Python: a class whose bases include an expression the index cannot follow (`make()`).
     pub dyn_bases: bool,
+    /// The supertypes a type names (see [`crate::statictype`]), joined by `|`.
+    supers: Option<String>,
+    /// How many arguments a function takes (see [`crate::statictype::Evidence::arity`]).
+    pub(crate) arity: Option<crate::statictype::Arity>,
     /// An undecorated Python module-level function with a stable local binding.
     py_def: bool,
     /// C++: an `inline namespace`: its members are named from outside as if it were not there.
@@ -198,11 +202,6 @@ fn has_receiver(n: tree_sitter::Node, p: Option<tree_sitter::Node>) -> bool {
         return p.named_child(0).is_some_and(|c| c.id() != n.id());
     }
     ["object", "receiver", "scope"].iter().any(|f| p.child_by_field_name(f).is_some_and(|c| c.id() != n.id()))
-}
-
-/// Dart: does the call whose name stands in `p` have type arguments?
-fn dart_type_arguments(p: tree_sitter::Node) -> bool {
-    p.child_by_field_name("type_arguments").is_some() || p.parent().is_some_and(|up| up.kind() == "instantiation_expression")
 }
 
 /// The last name of the receiver a call goes through: `x` in `x.f()`, `Evaluator` in
@@ -1483,6 +1482,11 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let cpp = l.name == "cpp";
     let rust = l.name == "rust";
     let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust, tsrecv::Fam::of(l.name, l.family));
+    let evidence = if crate::statictype::applies(l.name) {
+        crate::statictype::extract(l.name, tree.root_node(), src)
+    } else {
+        crate::statictype::Evidence::default()
+    };
     let rust_scopes = if rust { rust_scopes(&walk, src) } else { RustScopes::default() };
     let c_family = l.family == "c";
     // Python `@overload` stubs and property setters/deleters, by start byte: (name, scope node).
@@ -1635,6 +1639,8 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 proto,
                 virt,
                 dyn_bases,
+                supers: evidence.supers.get(&nn.start_byte()).cloned(),
+                arity: evidence.arity.get(&nn.start_byte()).copied(),
                 py_def: false,
                 inline_ns,
             });
@@ -1653,6 +1659,14 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             }
             let parent = walk.parents.get(&nn.id()).copied().or_else(|| nn.parent());
             let kind = ref_kind(k);
+            // Ruby: `def leaf` names a method and calls none.
+            if l.name == "ruby"
+                && parent.is_some_and(|p| {
+                    matches!(p.kind(), "method" | "singleton_method") && p.child_by_field_name("name").is_some_and(|x| x.id() == nn.id())
+                })
+            {
+                continue;
+            }
             // C#: `Leaf<int>` stands where a plain name would.
             let (site, parent) = match parent {
                 Some(p) if kind == "call" && p.kind() == "generic_name" => (p, p.parent()),
@@ -1686,15 +1700,13 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 (false, "call", Some(p)) if l.name == "go" && recv && p.kind() == "selector_expression" => {
                     p.child_by_field_name("operand").and_then(|o| {
                         let local = walk.locals.contains(&o.start_byte()) || walk.file_locals.contains_key(&o.start_byte());
-                        walk.typed.go(o, local)
+                        walk.typed.go(o, local, src)
                     })
                 }
                 (false, "call", Some(p)) if l.family == "js" && recv && p.kind() == "member_expression" => {
                     p.child_by_field_name("object").and_then(|o| walk.typed.js(o, src))
                 }
-                (false, "call", Some(p)) if recv && (site != nn || l.name == "dart" && dart_type_arguments(p)) => {
-                    Some(TYPE_ARGUMENTS.to_string())
-                }
+                (false, "call", _) => evidence.calls.get(&nn.start_byte()).cloned(),
                 _ => None,
             };
             out.refs.push(Ref {
@@ -3291,6 +3303,12 @@ fn store_file(
         if d.dyn_bases {
             meta["db"] = 1.into();
         }
+        if let Some(s) = &d.supers {
+            meta["sup"] = s.as_str().into();
+        }
+        if let Some((least, most)) = d.arity {
+            meta["ar"] = format!("{least}-{}", most.map_or(String::new(), |m| m.to_string())).into();
+        }
         if d.py_def {
             meta["py"] = 1.into();
         }
@@ -3433,6 +3451,8 @@ struct Cand {
     /// C++: a class's name from outside, past inline namespaces (`meta.cq`).
     outside: Option<String>,
     py_def: bool,
+    /// See [`Def::arity`].
+    arity: Option<crate::statictype::Arity>,
 }
 
 /// One reference row to score.
@@ -3455,6 +3475,8 @@ struct RefRow {
     caller_type: String,
     /// The calling definition and the definitions enclosing it, innermost first.
     enclosing: Vec<i64>,
+    /// The supertypes the types around the call name (see [`crate::statictype`]).
+    supers: Vec<String>,
     /// Last name of the receiver (`Evaluator` in `pl.Evaluator.Preempt()`).
     via: Option<String>,
     line: i64,
@@ -3814,7 +3836,7 @@ fn go_import_is_dir(m: &Import, dir: &str) -> bool {
 }
 
 /// `a/./b/../c` -> `a/c`.
-fn normalize(p: &str) -> String {
+pub(crate) fn normalize(p: &str) -> String {
     let mut out: Vec<&str> = vec![];
     for seg in p.split('/') {
         match seg {
@@ -3980,10 +4002,6 @@ impl FileImports {
 }
 
 const UNIQUE_FALLBACK: &[&str] = &["c", "bash", "lua", "ruby", "php", "dart", "dotnet", "swift"];
-
-/// `ts_ref.rtype` of a C# or Dart call through a receiver with type arguments (`o.leaf<int>(1)`):
-/// a library's generic method can have the name of a plain one here.
-const TYPE_ARGUMENTS: &str = "ta:";
 
 /// Receivers that name the enclosing object itself.
 pub(crate) const SELF_NAMES: &[&str] = &["self", "this", "cls", "super"];
@@ -4185,6 +4203,11 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
         let (d, a) = score_name(r, cands, imp);
         return (d, if d != 0 { a.max(1) } else { 0 });
     }
+    if r.kind == "call" && lang::for_path(&r.path).is_some_and(|l| crate::statictype::applies(l.name)) {
+        return static_score(r, cands, imp);
+    }
+    // Go: only a receiver whose type the file names proves its method.
+    let untyped = r.kind == "call" && family == Some("go") && r.recv && r.rtype.is_none();
     let rust_recv = rust && r.recv;
     if rust_recv && let Some(x) = rust_self_score(r, cands) {
         return x;
@@ -4192,7 +4215,81 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
     let (d, a) = score_name(r, cands, imp);
     // C++: a receiver type in doubt never makes the name-based pick certain. Rust: nor does a
     // receiver whose type is unknown (`ft.is_symlink()` may be a library type's method).
-    if (r.recv_doubt || rust_recv) && d != 0 && a == 0 { (d, if rust_recv { 1 } else { 2 }) } else { (d, a) }
+    if (r.recv_doubt || rust_recv || untyped) && d != 0 && a == 0 { (d, if r.recv_doubt { 2 } else { 1 }) } else { (d, a) }
+}
+
+/// A call in a language whose calls carry [`crate::statictype`] evidence: the method of the type
+/// it names, else the best same-name candidate; certain only with evidence, which
+/// [`crate::staticproof`] checks when the row is read.
+fn static_score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
+    let fam = lang::for_path(&r.path).map_or("", |l| l.family);
+    let (evidence, args) = crate::statictype::split_count(r.rtype.as_deref().unwrap_or(""));
+    let fits = |s: &Cand| s.arity.zip(args).is_none_or(|(a, n)| crate::statictype::takes(a, n));
+    if let Some(module) = evidence.strip_prefix("lr:") {
+        let file = module.replace('.', "/");
+        let named = |p: &str| {
+            let p = p.strip_suffix(".lua").unwrap_or(p);
+            let p = p.strip_suffix("/init").unwrap_or(p);
+            p == file || p.ends_with(&format!("/{file}"))
+        };
+        let own: Vec<&Cand> = cands.iter().filter(|s| s.family == fam && is_callable_kind(&s.kind) && named(&s.path)).collect();
+        if let [only] = own[..] {
+            return (only.id, 0);
+        }
+    }
+    let ty = evidence.strip_prefix("st:").map(|t| t.strip_suffix(".new").unwrap_or(t).rsplit('.').next().unwrap_or(t));
+    // Each type to look in, and whether another file may declare it.
+    let mut holders: Vec<(&str, bool)> = vec![];
+    if let Some(chain) = evidence.strip_prefix("sb:") {
+        let known = chain.split('|').take_while(|e| *e != "?").flat_map(|e| e.split('&'));
+        holders.extend(known.map(|e| (e.trim_start_matches(['<', '=']), e.starts_with(['<', '=']))));
+    }
+    holders.extend(ty.map(|t| (t, true)));
+    holders.extend(evidence.strip_prefix("lt:").map(|t| (t, false)));
+    holders.extend(r.supers.iter().map(|t| (t.as_str(), true)));
+    let of = |s: &Cand| s.family == fam && is_callable_kind(&s.kind) && !s.local;
+    for (holder, far) in holders {
+        let own: Vec<&Cand> = cands
+            .iter()
+            .filter(|s| {
+                let companion = || s.parent_full.strip_suffix(".Companion").is_some_and(|p| p.rsplit('.').next() == Some(holder));
+                of(s) && (s.parent == holder || companion())
+            })
+            .collect();
+        let near = |tier: &dyn Fn(&Cand) -> bool| own.iter().copied().filter(|s| tier(s)).collect::<Vec<_>>();
+        for tier in [
+            near(&|s| s.path == r.path),
+            near(&|s| far && imp.is_some_and(|i| i.hits(fam, holder, s))),
+            near(&|s| far && dir_of(&s.path) == dir_of(&r.path)),
+            near(&|_| far),
+        ] {
+            // Of several overloads, those that take this many arguments, when one does.
+            let some = tier.iter().any(|s| fits(s));
+            let tier: Vec<&Cand> = tier.into_iter().filter(|s| !some || fits(s)).collect();
+            let Some(first) = tier.first() else { continue };
+            let split = tier.iter().any(|s| (&s.path, &s.parent_full) != (&first.path, &first.parent_full));
+            return (first.id, if split || !some && tier.len() > 1 { tier.len() as i64 } else { 0 });
+        }
+    }
+    let fitting: Vec<Cand> = cands.iter().filter(|s| fits(s)).cloned().collect();
+    let cands = if fitting.is_empty() { cands } else { &fitting };
+    let (d, a) = score_name(r, cands, imp);
+    let free = || cands.iter().any(|s| s.id == d && s.parent.is_empty() && s.pid == 0);
+    // Swift stores no receiver; a call without evidence has one of unknown type.
+    let recv = r.recv || r.kind == "call" && r.rtype.is_none() && r.path.ends_with(".swift");
+    let doubt = d != 0 && recv && (evidence.is_empty() || evidence.starts_with(['l']) || free());
+    // The one method of the name, reached through a type that may inherit it or have an alias.
+    let only = ty.is_some() && cands.iter().filter(|s| of(s)).count() == 1;
+    (
+        d,
+        if doubt {
+            a.max(1)
+        } else if only {
+            0
+        } else {
+            a
+        },
+    )
 }
 
 /// Rust: a file's module as a path (`src/util/deep.rs` -> `src`, `util`, `deep`); `mod.rs`,
@@ -4352,7 +4449,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     // The best candidate is a function-holding field reached without receiver evidence.
     let mut field_fn_guess = false;
     // The best candidate is reached through a value that may have a method of its own: a Go free
-    // function through a name that is no package's, a Dart one, or a call with type arguments.
+    // function through a name that is no package's, or a Dart one.
     let mut value_guess = false;
     for s in cands {
         if !lang::interop(fam, s.family) || s.id == r.src && call && is_type_kind(&s.kind) {
@@ -4470,8 +4567,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         if score > best.0 {
             best = (score, s.id, 1, same_file, member, score - via_bonus);
             field_fn_guess = s.field_fn && !same_file && !own_receiver;
-            let loose = fam == "dart" && !member || r.rtype.as_deref() == Some(TYPE_ARGUMENTS);
-            value_guess = go_value || call && r.recv && !own_receiver && loose;
+            value_guess = go_value || call && r.recv && !own_receiver && fam == "dart" && !member;
             best_module = r.recv && via.is_some() && source == Some(Source::Match);
         } else if score == best.0 {
             best.2 += 1;
@@ -4518,6 +4614,7 @@ fn map_cand(r: &rusqlite::Row) -> rusqlite::Result<CandRow> {
             virt: r.get::<_, Option<i64>>(13)?.is_some(),
             outside: r.get(14)?,
             py_def: r.get::<_, Option<i64>>(15)?.is_some(),
+            arity: r.get::<_, Option<String>>(16)?.and_then(|a| crate::statictype::read_arity(&a)),
             family: lang::by_name(&lang).map(|l| l.family).unwrap_or(""),
             local: false,
             decl: r.get::<_, Option<i64>>(7)?.is_some(),
@@ -4532,7 +4629,8 @@ fn map_cand(r: &rusqlite::Row) -> rusqlite::Result<CandRow> {
 
 const CAND_COLS: &str = "id, name, path, json_extract(meta,'$.k'), COALESCE(json_extract(meta,'$.pid'),0), \
      COALESCE(json_extract(meta,'$.parent'),''), lang, json_extract(meta,'$.d'), json_extract(meta,'$.s'), json_extract(meta,'$.f'), \
-     json_extract(meta,'$.t'), json_extract(meta,'$.ps'), json_extract(meta,'$.b'), json_extract(meta,'$.v'), json_extract(meta,'$.cq'), json_extract(meta,'$.py')";
+     json_extract(meta,'$.t'), json_extract(meta,'$.ps'), json_extract(meta,'$.b'), json_extract(meta,'$.v'), json_extract(meta,'$.cq'), json_extract(meta,'$.py'), \
+     json_extract(meta,'$.ar')";
 const REF_COLS: &str = "rowid, path, src, name, kind, dst, recv, amb, line, via, rtype, slot";
 
 /// The C symbol a candidate row stands for, when it is one a type path may walk through.
@@ -4568,6 +4666,7 @@ fn map_ref(r: &rusqlite::Row) -> rusqlite::Result<RefRow> {
         caller_parent: -1,
         caller_type: String::new(),
         enclosing: vec![],
+        supers: vec![],
         line: r.get(8)?,
         via: r.get(9)?,
         rtype: r.get(10)?,
@@ -5494,6 +5593,17 @@ fn resolve_with_proofs(
             cur = parent_of.get(&cur).map_or(0, |p| p.0);
         }
     }
+    let mut supers: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut sup = tx.prepare_cached("SELECT json_extract(meta,'$.sup') FROM node WHERE id = ?1")?;
+    for r in refs.iter_mut().filter(|r| r.rtype.as_deref().is_some_and(|t| t.starts_with("sb:") || t.starts_with("su:"))) {
+        for &id in &r.enclosing {
+            let named = supers.entry(id).or_insert_with(|| {
+                let s = sup.query_row([id], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default();
+                s.split('|').map(|t| t.rsplit('.').next().unwrap_or(t).to_string()).filter(|t| !t.is_empty() && t != "?").collect()
+            });
+            r.supers.extend(named.iter().cloned());
+        }
+    }
     trace("resolve: candidates loaded", t0);
     // C type paths, each resolved once: per C reference, its result in `cres_all`.
     let mut cres_all: Vec<CRes> = vec![];
@@ -5742,6 +5852,7 @@ mod via_tests {
             virt: false,
             outside: None,
             py_def: false,
+            arity: None,
         }
     }
 
@@ -5760,6 +5871,7 @@ mod via_tests {
             caller_parent: -1,
             caller_type: String::new(),
             enclosing: vec![],
+            supers: vec![],
             via: Some(via.into()),
             line: 9,
             rtype: None,

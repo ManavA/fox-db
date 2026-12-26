@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The store moves to schema 46. After the upgrade, Go, JavaScript, TypeScript, C#, Dart, PHP and Scala files are parsed again once.
+The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Java, Kotlin, Scala, C#, Swift, Dart, PHP, Ruby, Objective-C and Lua files are parsed again once.
 
 ### New commands
 
@@ -39,6 +39,7 @@ The store moves to schema 46. After the upgrade, Go, JavaScript, TypeScript, C#,
 
 ### Accuracy
 
+- A call through an object of unknown type is a guess in every language, even when only one method in the project has that name. In Java, Kotlin, Scala, C#, Swift, Dart, PHP, Ruby, Objective-C and Lua, a call is certain when the file shows the receiver's type: a typed parameter, local or field, a constructor in the same scope, `this` or `self`, or a static or module call. Many calls through typed objects that were guesses are now certain, and the number of arguments tells overloads apart. See [Limitations](docs/usage.md#limitations).
 - Go calls through a receiver whose declaration states its type (a parameter, a typed `var`, a composite literal or a project function's result) reach that type's method, or the method promoted from its single embedded type. They are certain only when the type and method are unique in the package directory and, for another package's type, the import path and package name match. A package-qualified call such as `util.Parse()` no longer resolves to a same-name method.
 - TypeScript and JavaScript calls through a typed parameter or local, `new Name()` or a typed `this` field are guessed callers of that class's method instead of a guess among every same-name method.
 - C# and Dart calls with type arguments (`Leaf<int>(1)`) and C# calls through `?.` are indexed as calls. Through an object of unknown type, a call with type arguments is a guess, and so is a Dart call (`o.leaf()`, `o..leaf()`) that matches a top-level function.

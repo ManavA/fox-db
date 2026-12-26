@@ -12,7 +12,7 @@
 ## Why fox
 
 - **Find proven callers.** fox-db marks calls it can prove as `certain` in Rust, Go,
-  TypeScript and Python. It can prove supported C and C++ direct calls by replaying recorded Clang commands.
+  TypeScript, Python, Java, Kotlin, C#, Swift, PHP and more. Every other row is marked as a guess. It can prove supported C and C++ direct calls by replaying recorded Clang commands.
   [Call graph changes](CHANGELOG.md#call-graph) · [Resolution rules](docs/usage.md#limitations)
 - **Put definitions, callers and two-hop impact in one packet.** `fox packet` defaults to a budget of
   800 estimated tokens. [Packet command](CHANGELOG.md#commands-and-integrations)

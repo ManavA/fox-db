@@ -22,3 +22,5 @@
 
 ; A field: found by name, never a call target.
 (field_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.field
+(enum_declaration name: (identifier) @name) @definition.enum
+(record_declaration name: (identifier) @name) @definition.class

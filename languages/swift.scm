@@ -8,3 +8,6 @@
 (call_expression . (simple_identifier) @name) @reference.call
 (call_expression . (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @name))) @reference.call
 (import_declaration (identifier) @name) @reference.import
+;; A method in an extension belongs to the extended type.
+(class_declaration name: (user_type (type_identifier) @container .)
+  body: (class_body (function_declaration name: (simple_identifier) @name) @definition.method))

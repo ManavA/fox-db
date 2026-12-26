@@ -245,8 +245,13 @@ impl<'t> Scopes<'t> {
 
 impl Typed {
     /// Go: the `rtype` of a call through bare name `operand`, `local` when it names a parameter
-    /// or local of the file.
-    pub(super) fn go(&self, operand: Node, local: bool) -> Option<String> {
+    /// or local of the file, or through a field of a typed one (`gf:Owner|field`).
+    pub(super) fn go(&self, operand: Node, local: bool, src: &[u8]) -> Option<String> {
+        if operand.kind() == "selector_expression" {
+            let base = operand.child_by_field_name("operand")?;
+            let owner = self.recv.get(&base.start_byte()).filter(|_| base.kind() == "identifier")?.strip_prefix("gt:")?;
+            return Some(format!("gf:{owner}|{}", text(operand.child_by_field_name("field")?, src)?));
+        }
         if operand.kind() != "identifier" {
             return None;
         }
@@ -751,6 +756,35 @@ pub(crate) struct GoMods {
     paths: HashMap<i64, Option<String>>,
     packages: HashMap<(i64, String), Option<String>>,
     factories: HashMap<(i64, String, String), Option<String>>,
+    fields: HashMap<(i64, String, String, String), Option<GoField>>,
+}
+
+/// The file that declares a struct field, and the field's type as written there.
+type GoField = (String, String);
+
+/// The type of field `name` in the struct `owner` a Go file declares.
+fn go_field_type(root: Node, owner: &str, name: &str, src: &[u8]) -> Option<String> {
+    let mut w = root.walk();
+    let specs = root.named_children(&mut w).filter(|n| n.kind() == "type_declaration").flat_map(|d| {
+        let mut w = d.walk();
+        d.named_children(&mut w).collect::<Vec<_>>()
+    });
+    let named = |n: Node, want: &str| text(n, src).as_deref() == Some(want);
+    let spec = specs.into_iter().find(|s| s.child_by_field_name("name").is_some_and(|n| named(n, owner)))?;
+    let fields = spec.child_by_field_name("type").filter(|t| t.kind() == "struct_type")?.named_child(0)?;
+    let mut w = fields.walk();
+    let declared = fields.named_children(&mut w).find_map(|f| {
+        let ty = f.child_by_field_name("type")?;
+        let mut w = f.walk();
+        let mut names = f.children_by_field_name("name", &mut w).peekable();
+        let embedded = names.peek().is_none();
+        let spec = go_type_name(ty, src);
+        let hit = names.any(|n| named(n, name)) || embedded && spec.as_deref().is_some_and(|t| t.rsplit('.').next() == Some(name));
+        hit.then_some(spec)
+    })??;
+    let generic = spec.child_by_field_name("type_parameters").and_then(|p| text(p, src));
+    let param = generic.is_some_and(|g| g.split(|c: char| !c.is_alphanumeric() && c != '_').any(|p| p == declared));
+    (!param).then_some(declared)
 }
 
 /// The module path of the `go.mod` in `root`'s directory `dir`.
@@ -875,6 +909,9 @@ impl GoMods {
         {
             return self.package_call_proven(db, root, pid, path, dst, qualifier);
         }
+        if let Some((owner, field)) = rtype.and_then(|t| t.strip_prefix("gf:")?.split_once('|')) {
+            return self.field_call_proven(db, root, pid, path, dst, owner, field);
+        }
         let Some(spec) = rtype.and_then(|t| t.strip_prefix("gt:").or_else(|| t.strip_prefix("gr:"))) else { return true };
         let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
         let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
@@ -907,5 +944,50 @@ impl GoMods {
             dir.strip_prefix(g.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(if dir == g { "" } else { "\0" })
         };
         *raw == if rel.is_empty() { module } else { format!("{module}/{rel}") }
+    }
+
+    /// Go: `x.field.F()` with `x` of struct type `owner`: the field's declared type holds `dst`.
+    #[allow(clippy::too_many_arguments)]
+    fn field_call_proven(
+        &mut self,
+        db: &Connection,
+        root: &std::path::Path,
+        pid: i64,
+        path: &str,
+        dst: i64,
+        owner: &str,
+        field: &str,
+    ) -> bool {
+        let key = (pid, path.to_string(), owner.to_string(), field.to_string());
+        if !self.fields.contains_key(&key) {
+            let found = self.field(db, root, pid, path, owner, field);
+            self.fields.insert(key.clone(), found);
+        }
+        let Some((file, ty)) = self.fields[&key].clone() else { return false };
+        let holder: Option<String> =
+            db.query_row("SELECT json_extract(meta,'$.parent') FROM node WHERE id = ?1", [dst], |r| r.get(0)).ok().flatten();
+        holder.as_deref() == ty.rsplit('.').next() && self.call_proven(db, root, pid, &file, dst, None, Some(&format!("gt:{ty}")))
+    }
+
+    fn field(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, owner: &str, field: &str) -> Option<GoField> {
+        let name = owner.rsplit('.').next().unwrap_or(owner);
+        let owners: Vec<(i64, String)> = db
+            .prepare_cached(
+                "SELECT id, path FROM node WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter' AND name = ?2
+                 AND lang = 'go' AND json_extract(meta,'$.k') = 'struct' AND COALESCE(json_extract(meta,'$.parent'),'') = ''",
+            )
+            .and_then(|mut q| q.query_map(params![pid, name], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .ok()?;
+        let mut here = owners.into_iter().filter(|(id, _)| self.call_proven(db, root, pid, path, *id, None, Some(&format!("gt:{owner}"))));
+        let (_, file) = here.next()?;
+        if here.next().is_some() {
+            return None;
+        }
+        let source = crate::tsjs::indexed_source(db, root, pid, &file)?;
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::lang::for_path(&file)?.language()).ok()?;
+        let tree = parser.parse(&source, None)?;
+        let ty = go_field_type(tree.root_node(), name, field, &source)?;
+        Some((file, ty))
     }
 }

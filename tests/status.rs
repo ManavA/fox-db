@@ -226,7 +226,7 @@ fn status_answers_from_one_snapshot_while_another_process_writes() {
     writer
         .execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA user_version = 46;
+             PRAGMA user_version = 47;
              CREATE TABLE project(id INTEGER PRIMARY KEY, name TEXT, root TEXT, kind TEXT, indexed_at INTEGER);
              CREATE TABLE node(project_id INTEGER, path TEXT, stale INTEGER);",
         )
