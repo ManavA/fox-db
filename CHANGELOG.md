@@ -59,6 +59,7 @@ The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#,
 
 - Multibyte text in a milestone heading or `.git/HEAD` no longer panics the session hook; hooks print nothing on a panic.
 - Paged answers reserve room for the longest footer line. At very small budgets the first row is still printed whole, so one long row plus the footer can exceed the budget.
+- `fox check` lists the targets of a line in one fixed order, and is several times faster when hundreds of signatures changed.
 - `FOXDB_TRACE` also prints the time spent in each step of the store loop. `bench/scale.py` measures very large repositories.
 
 ## 0.3.0 (2026-11-30)

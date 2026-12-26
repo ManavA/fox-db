@@ -713,7 +713,8 @@ fn collect_sites(
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
          JOIN binding b ON b.dst = r.dst
-         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect = 0 OR {typed}) ORDER BY r.path, r.line"
+         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect = 0 OR {typed})
+         ORDER BY r.path, r.line, s.line, r.name, r.amb, b.target"
     ))?;
     let mut hashes = HashMap::new();
     let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));

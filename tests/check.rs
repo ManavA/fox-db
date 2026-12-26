@@ -531,6 +531,24 @@ fn a_cached_check_reports_untouched_callers_of_a_removed_definition() {
     assert_eq!(sites(&cached.missed), sites(&fresh.missed), "{}", check::render(&cached));
 }
 
+/// One line with guessed calls of several changed methods prints the same way every time.
+#[test]
+fn a_line_with_several_changed_targets_has_one_order() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let types: String = ["Square", "Circle"]
+        .iter()
+        .map(|t| format!("pub struct {t};\nimpl {t} {{\n    pub fn area_of(&self) -> i32 {{ 1 }}\n    pub fn edge_of(&self) -> i32 {{ 1 }}\n    pub fn size_of_it(&self) -> i32 {{ 1 }}\n}}\n"))
+        .collect();
+    let line = "pub fn total<T: Shape>(s: &T) -> i32 { s.size_of_it() + s.edge_of() + s.area_of() }\n";
+    let (_home, repo) = setup(&[("src/lib.rs", &types), ("src/total.rs", line)]);
+    fs::write(repo.path().join("src/lib.rs"), types.replace("(&self)", "(&self, k: i32)")).unwrap();
+    for _ in 0..8 {
+        let r = run(repo.path());
+        assert_eq!(r.guesses.len(), 1, "{r:?}");
+        assert_eq!(r.guesses[0].targets, ["area_of", "edge_of", "size_of_it"]);
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn head_index_is_reused_until_the_commit_or_indexed_sources_change() {
