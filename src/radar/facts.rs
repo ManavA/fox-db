@@ -1,20 +1,24 @@
 //! What one version of one file defines and calls, in a form that ignores formatting and comments.
 
+mod parameters;
+
 use crate::lang::Lang;
 use crate::tsindex::{self, Parsed, Ref};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
-pub(super) struct Facts {
-    pub text: String,
+pub(crate) use parameters::Header;
+
+pub(crate) struct Facts {
+    pub(super) text: String,
     /// Hash of the bytes as read, comparable with the index's.
-    pub hash: String,
-    pub parsed: Parsed,
-    pub defs: Vec<Def>,
+    pub(super) hash: String,
+    pub(super) parsed: Parsed,
+    pub(super) defs: Vec<Def>,
     /// The grammar found an error, so a definition may be missing from `defs`.
-    pub broken: bool,
+    pub(super) broken: bool,
     lang: &'static Lang,
     tree: Tree,
     tokens: Vec<Token>,
@@ -22,6 +26,7 @@ pub(super) struct Facts {
 
 struct Token {
     at: Range<usize>,
+    kind: u16,
     /// Part of a string: no name of the program.
     quoted: bool,
     /// A Python block opens or closes here.
@@ -43,7 +48,7 @@ pub(super) struct Def {
     pub line: i64,
     /// The signature on one line, as written.
     pub shown: Option<String>,
-    pub signature: Option<String>,
+    pub header: Option<Header>,
     /// Everything but the signature and nested definitions.
     pub body: String,
     /// Rust: the header of the `impl` around it, which tells `Display::fmt` from `Debug::fmt`.
@@ -52,8 +57,6 @@ pub(super) struct Def {
     pub conditional: bool,
     /// Two definitions of one name with the same slot exclude each other. None when a second one is legal.
     pub slot: Option<String>,
-    /// The signature without parameter names, where a call cannot name them.
-    pub shape: Option<String>,
     /// A type with a base, whose members can answer for its own.
     pub bases: bool,
     pub kind: String,
@@ -61,6 +64,12 @@ pub(super) struct Def {
     /// Index in `Parsed::defs`.
     pub at: usize,
     pub span: Range<usize>,
+}
+
+impl Def {
+    pub fn signature(&self) -> Option<&str> {
+        self.header.as_ref().map(|header| &*header.signature)
+    }
 }
 
 /// A definition in the version of the file it was read from.
@@ -83,7 +92,7 @@ pub(super) fn one_line(text: &str, max: usize) -> String {
 }
 
 impl Facts {
-    pub(super) fn read(lang: &'static Lang, bytes: &[u8]) -> Option<Facts> {
+    pub(crate) fn read(lang: &'static Lang, bytes: &[u8]) -> Option<Facts> {
         let text = std::str::from_utf8(bytes).ok()?.to_string();
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&lang.language()).ok()?;
@@ -143,9 +152,8 @@ impl Facts {
                 class,
                 line: i64::from(def.line),
                 shown: signature.clone().map(|s| one_line(&self.text[s], 160)),
-                shape: signature.clone().map(|s| self.join(s.clone(), &self.parameter_names(node, &s))),
-                signature: signature.map(|s| self.join(s, &[])),
-                body: self.join(span.clone(), &skip),
+                header: self.header(at),
+                body: self.join(span.clone(), &skip, &HashMap::new()),
                 scope,
                 conditional: if self.lang.name == "rust" { self.rust_cfg(span.start) } else { self.under_condition(node) },
                 slot: self.slot(def, node),
@@ -164,8 +172,9 @@ impl Facts {
         self.parsed.container_of(at).map_or_else(|| name.clone(), |parent| format!("{parent}.{name}"))
     }
 
-    /// The tokens of `span` outside `skip`, which is sorted and does not overlap.
-    fn join(&self, span: Range<usize>, mut skip: &[Range<usize>]) -> String {
+    /// The tokens of `span` outside `skip`, which is sorted and does not overlap. `instead` has
+    /// other text for the tokens at some positions.
+    fn join(&self, span: Range<usize>, mut skip: &[Range<usize>], instead: &HashMap<usize, String>) -> String {
         let first = self.tokens.partition_point(|t| t.at.start < span.start);
         let mut out = String::new();
         let mut comma = false;
@@ -176,7 +185,10 @@ impl Facts {
             if skip.first().is_some_and(|s| s.start <= t.at.start) {
                 continue;
             }
-            let text = t.mark.unwrap_or(&self.text[t.at.clone()]);
+            let text = t.mark.or(instead.get(&t.at.start).map(|s| &**s)).unwrap_or(&self.text[t.at.clone()]);
+            if text.is_empty() {
+                continue;
+            }
             // A trailing comma is formatting.
             if std::mem::take(&mut comma) && !matches!(text, ")" | "]" | "}" | ">") {
                 out.push_str(",\u{1f}");
@@ -204,7 +216,7 @@ impl Facts {
         while node.kind() != "impl_item" {
             node = node.parent()?;
         }
-        Some(self.join(node.start_byte()..node.child_by_field_name("body")?.start_byte(), &[]))
+        Some(self.join(node.start_byte()..node.child_by_field_name("body")?.start_byte(), &[], &HashMap::new()))
     }
 
     fn rust_cfg(&self, start: usize) -> bool {
@@ -324,41 +336,6 @@ impl Facts {
     }
 
     /// The names of the parameters inside `signature`, in languages without named arguments.
-    fn parameter_names(&self, node: Option<Node<'_>>, signature: &Range<usize>) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
-        if !(matches!(self.lang.family, "rust" | "go" | "js") || matches!(self.lang.name, "c" | "cpp" | "java")) {
-            return out;
-        }
-        let mut todo: Vec<Node<'_>> = node.into_iter().collect();
-        while let Some(node) = todo.pop() {
-            if node.start_byte() >= signature.end || node.end_byte() <= signature.start {
-                continue;
-            }
-            let mut cursor = node.walk();
-            let names: Vec<Node<'_>> = match node.kind() {
-                "parameter" | "required_parameter" | "optional_parameter" => node.child_by_field_name("pattern").into_iter().collect(),
-                "formal_parameter" => node.child_by_field_name("name").into_iter().collect(),
-                "variadic_parameter_declaration" => node.children_by_field_name("name", &mut cursor).collect(),
-                "parameter_declaration" if self.lang.family == "go" => node.children_by_field_name("name", &mut cursor).collect(),
-                "parameter_declaration" => {
-                    let mut at = node.child_by_field_name("declarator");
-                    while let Some(inner) = at.and_then(|n| n.child_by_field_name("declarator")) {
-                        at = Some(inner);
-                    }
-                    at.into_iter().collect()
-                }
-                "formal_parameters" => node.named_children(&mut cursor).collect(),
-                _ => Vec::new(),
-            };
-            out.extend(names.iter().filter(|n| n.kind() == "identifier").map(|n| n.byte_range()));
-            todo.extend(node.children(&mut node.walk()));
-        }
-        out.retain(|at| signature.start <= at.start && at.end <= signature.end);
-        out.sort_by_key(|at| at.start);
-        out.dedup();
-        out
-    }
-
     /// Can names enter this file that it does not spell: a glob import, or items from a macro?
     pub(super) fn open(&self) -> bool {
         let mut todo = vec![self.tree.root_node()];
@@ -422,7 +399,7 @@ impl Facts {
     /// closure in its arguments does not.
     pub(super) fn call(&self, r: &Ref) -> (String, Vec<(i64, i64)>) {
         let row = |p: tree_sitter::Point| p.row as i64 + 1;
-        let name = self.tree.root_node().descendant_for_byte_range(r.pos(), r.pos());
+        let name = self.tree.root_node().descendant_for_byte_range(r.pos(), r.pos() + 1);
         let Some(name) = name else { return (r.name.clone(), vec![(i64::from(r.line), i64::from(r.line))]) };
         // Inside a macro a call is only a name before a group of tokens.
         if name.parent().is_some_and(|p| p.kind() == "token_tree") {
@@ -644,7 +621,7 @@ fn tokens(root: Node, text: &str, python: bool) -> Vec<Token> {
         let (node, quoted) = match step {
             Step::Enter(node, quoted) => (node, quoted),
             Step::Close(at) => {
-                out.push(Token { at: at..at, quoted: false, mark: Some("}") });
+                out.push(Token { at: at..at, kind: 0, quoted: false, mark: Some("}") });
                 read = read.max(at);
                 continue;
             }
@@ -655,18 +632,18 @@ fn tokens(root: Node, text: &str, python: bool) -> Vec<Token> {
         if leaf || kind.contains("comment") {
             // Text that no leaf covers, such as the inside of a string in some grammars.
             if start > read && !text[read..start].trim().is_empty() {
-                out.push(Token { at: read..start, quoted: true, mark: None });
+                out.push(Token { at: read..start, kind: 0, quoted: true, mark: None });
             }
             let quoted = quoted || kind.contains("string") || kind.contains("char");
             if !kind.contains("comment") && !text[start..end].trim().is_empty() {
-                out.push(Token { at: start..end, quoted, mark: None });
+                out.push(Token { at: start..end, kind: node.kind_id(), quoted, mark: None });
             }
             read = read.max(end);
             continue;
         }
         let block = python && kind == "block";
         if block {
-            out.push(Token { at: start..start, quoted: false, mark: Some("{") });
+            out.push(Token { at: start..start, kind: 0, quoted: false, mark: Some("{") });
             steps.push(Step::Close(end));
         }
         let quoted = (quoted || kind.contains("string")) && !kind.contains("interpolation") && !kind.contains("substitution");

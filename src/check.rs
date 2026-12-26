@@ -9,6 +9,7 @@
 
 use crate::checkouts::Base;
 use crate::project::Project;
+use crate::radar::{self, facts::Facts};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -54,6 +55,8 @@ pub struct Report {
     pub certain: usize,
     pub missed: Vec<Site>,
     pub guesses: Vec<Site>,
+    /// Calls that do not pass a renamed parameter by its old name, so the change does not reach them.
+    pub unaffected: usize,
     /// `--strict`: an untouched guessed caller blocks too.
     pub strict: bool,
     /// The commit named with `--base`; None for the default, HEAD.
@@ -299,6 +302,8 @@ pub(crate) fn same_checkout(p: &Project, cwd: &Path) -> Result<()> {
 }
 
 struct Signature<'a> {
+    /// Index in `Parsed::defs`.
+    at: usize,
     name: String,
     text: Option<&'a str>,
     line: i64,
@@ -320,28 +325,14 @@ fn signatures<'a>(path: &str, text: &'a str) -> Vec<Signature<'a>> {
             let name = parsed.container_of(i).map_or_else(|| def.name.clone(), |parent| format!("{parent}.{}", def.name));
             let (header, start) = def.signature(text).map_or((None, i64::from(def.line)), |(header, line)| (Some(header), line));
             let end = start + header.map_or(0, |header| header.bytes().filter(|&b| b == b'\n').count() as i64);
-            Some(Signature { name, text: header, line: i64::from(def.line), start, end })
+            Some(Signature { at: i, name, text: header, line: i64::from(def.line), start, end })
         })
         .collect()
-}
-
-/// A Rust header split into its visibility and the rest.
-fn visibility(header: &str) -> (&str, &str) {
-    let Some(rest) = header.strip_prefix("pub") else { return ("", header) };
-    if let Some((_, core)) = rest.strip_prefix('(').and_then(|rest| rest.split_once(')')) {
-        return (&header[..header.len() - core.len()], core.trim_start());
-    }
-    if rest.starts_with(char::is_whitespace) { ("pub", rest.trim_start()) } else { ("", header) }
 }
 
 fn same_signature(path: &str, old: &str, new: &str) -> bool {
     if old == new {
         return true;
-    }
-    if path.ends_with(".rs") {
-        // Every caller still reaches a definition that became more visible.
-        let ((was, old), (now, new)) = (visibility(old), visibility(new));
-        return old == new && (was.is_empty() || now == "pub");
     }
     let Some(lang) = crate::lang::for_path(path).filter(|lang| lang.name == "python") else { return false };
     let mut parser = tree_sitter::Parser::new();
@@ -373,9 +364,19 @@ fn same_signature(path: &str, old: &str, new: &str) -> bool {
     tokens(&mut parser, &old).is_some_and(|old| tokens(&mut parser, &new).as_ref() == Some(&old))
 }
 
+/// The argument names whose calls the change of a definition affects. None: any call may be affected.
+fn affected_names(path: &str, old: (&Facts, &Signature), new: (&Facts, &Signature)) -> Option<Vec<String>> {
+    let names = radar::affected_names(path, &old.0.header(old.1.at)?, &new.0.header(new.1.at)?);
+    // `Facts` leaves out comments, and a type comment is part of a Python signature.
+    let typed = |def: &Signature| def.text.is_some_and(|text| text.contains('#') && text.contains("type:"));
+    names.filter(|_| !(path.ends_with(".py") && (typed(old.1) || typed(new.1))))
+}
+
 #[derive(Default)]
 struct Definitions {
     current: Vec<(String, String, i64)>,
+    /// Those of `current` that only calls with one of these argument names notice.
+    renamed: HashMap<(String, String, i64), Vec<String>>,
     removed: Vec<(String, String, i64)>,
     /// Changed source files whose definitions were not compared.
     skipped: Vec<String>,
@@ -428,12 +429,29 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
         let repeats_a_name =
             |defs: &[Signature]| defs.iter().enumerate().any(|(i, def)| defs[..i].iter().any(|other| other.name == def.name));
         out.overloaded += usize::from(repeats_a_name(&old_defs) || repeats_a_name(&new_defs));
+        let facts = std::cell::LazyCell::new(|| {
+            let read = |text: &str| crate::lang::for_path(path).and_then(|lang| Facts::read(lang, text.as_bytes()));
+            read(&old).zip(read(&current))
+        });
         for new in &new_defs {
-            if new.text.is_some_and(|header| {
-                !old_defs.iter().any(|old| old.name == new.name && old.text.is_none_or(|old| same_signature(path, old, header)))
-            }) {
-                out.current.push((path.clone(), new.name.clone(), new.line));
+            let Some(header) = new.text else { continue };
+            let before: Vec<&Signature> = old_defs.iter().filter(|old| old.name == new.name).collect();
+            if before.iter().any(|old| old.text.is_none_or(|old| same_signature(path, old, header))) {
+                continue;
             }
+            let names = facts
+                .as_ref()
+                .map_or_else(Vec::new, |(was, now)| before.iter().filter_map(|old| affected_names(path, (was, old), (now, new))).collect());
+            if names.iter().any(Vec::is_empty) {
+                continue;
+            }
+            let key = (path.clone(), new.name.clone(), new.line);
+            if let [names] = &names[..]
+                && before.len() == 1
+            {
+                out.renamed.insert(key.clone(), names.clone());
+            }
+            out.current.push(key);
         }
         for old in &old_defs {
             if old.text.is_some() && diff.touches_old(old.start, old.end) && !new_defs.iter().any(|new| new.name == old.name) {
@@ -524,7 +542,7 @@ fn historical_sites(
     let cache_path = crate::db::home().join("check-head").join(cache);
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, Some(&tree), head)
+        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, &HashMap::new(), Some(&tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -548,7 +566,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, Some(&tree), head)?;
+    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, &HashMap::new(), Some(&tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -640,6 +658,8 @@ struct Sites {
     unread: usize,
     /// Changed definitions the index has no symbol for.
     unmatched: usize,
+    /// Calls that do not pass a renamed parameter by its old name.
+    unaffected: std::collections::BTreeSet<(String, i64)>,
 }
 
 impl Sites {
@@ -664,6 +684,7 @@ fn collect_sites(
     p: &Project,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
+    renamed: &HashMap<(String, String, i64), Vec<String>>,
     baseline: Option<&Path>,
     head: &str,
 ) -> Result<Sites> {
@@ -671,11 +692,12 @@ fn collect_sites(
     let historical = baseline.is_some();
     let mut sites = Sites::default();
     let mut targets = HashMap::new();
+    let mut names = HashMap::new();
     let mut q = c.prepare(
         "SELECT id, name, json_extract(meta,'$.parent'), json_extract(meta,'$.k'), COALESCE(json_extract(meta,'$.f'),0) FROM node
          WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter' AND path = ?2 AND line = ?3",
     )?;
-    for (path, key, line) in defs {
+    for def @ (path, key, line) in defs {
         let name = key.rsplit('.').next().unwrap_or(key);
         let before = targets.len();
         let ids = q.query_map(rusqlite::params![project_id, path, line], |r| {
@@ -686,6 +708,7 @@ fn collect_sites(
             let qualified = parent.filter(|p| !p.is_empty()).map_or_else(|| indexed.clone(), |p| format!("{p}.{indexed}"));
             if qualified == *key && (field_fn || crate::tsindex::is_callable_kind(&kind)) {
                 targets.insert(id, name);
+                names.extend(renamed.get(def).map(|renamed| (id, renamed)));
             }
         }
         sites.unmatched += usize::from(targets.len() == before);
@@ -709,7 +732,7 @@ fn collect_sites(
     let typed = crate::tscode::TYPED_INTERFACE_CALL;
     let mut q = c.prepare(&format!(
         "WITH binding(dst, target, indirect) AS (VALUES {bindings})
-         SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via, r.rtype, b.target, b.indirect
+         SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via, r.rtype, b.target, b.indirect, r.name
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
          JOIN binding b ON b.dst = r.dst
@@ -717,6 +740,7 @@ fn collect_sites(
          ORDER BY r.path, r.line, s.line, r.name, r.amb, b.target"
     ))?;
     let mut hashes = HashMap::new();
+    let mut read = HashMap::new();
     let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));
     let mut same_line =
         c.prepare("SELECT count(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND kind = 'call' AND name = ?4")?;
@@ -736,11 +760,12 @@ fn collect_sites(
             r.get::<_, Option<String>>(11)?,
             r.get::<_, i64>(12)?,
             r.get::<_, bool>(13)?,
+            r.get::<_, String>(14)?,
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect) = row?;
-        let amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect, called) = row?;
+        let mut amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
         let target = targets[&target_id];
         let file = files.get(&path);
         let indexed_line = line;
@@ -780,6 +805,20 @@ fn collect_sites(
             file.is_some_and(|f| f.touches_old(start, end))
         };
         sites.accepted.insert((target_id, path.clone(), indexed_line));
+        if let Some(names) = names.get(&target_id) {
+            let facts = read.entry(path.clone()).or_insert_with(|| {
+                let bytes = std::fs::read(root.join(&path)).ok()?;
+                Facts::read(crate::lang::for_path(&path)?, &bytes)
+            });
+            match facts.as_ref().and_then(|facts| facts.passes(line, &called, names)) {
+                Some(true) => {}
+                Some(false) => {
+                    sites.unaffected.insert((path, line));
+                    continue;
+                }
+                None => amb = amb.max(1),
+            }
+        }
         let caller = name.map(|n| match parent {
             Some(p) if !p.is_empty() => format!("{p}.{n}"),
             _ => n,
@@ -832,7 +871,7 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
     if index_state == Index::Refresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p, &files, &defs.current, None, head)?;
+    let mut sites = collect_sites(c, p, &files, &defs.current, &defs.renamed, None, head)?;
     evidence.targets = std::mem::take(&mut sites.targets);
     evidence.accepted = std::mem::take(&mut sites.accepted);
     evidence.dropped = sites.dropped;
@@ -934,6 +973,7 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         certain: sites.certain.len(),
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
+        unaffected: sites.unaffected.len(),
         strict: false,
         base: base.cloned(),
         coverage: Default::default(),
@@ -974,6 +1014,8 @@ pub fn render(r: &Report) -> String {
             why.push(format!("{} calls to the changed definitions could not be checked", r.unchecked()));
         }
         format!("fox check: strict; {}\n", why.join("; "))
+    } else if r.certain == 0 && r.unaffected > 0 {
+        "fox check: ok; no certain caller uses the old name of a renamed parameter\n".to_string()
     } else if r.certain == 0 {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
@@ -991,6 +1033,10 @@ pub fn render(r: &Report) -> String {
     if !r.changed.is_empty() {
         let changed = r.changed.iter().map(|d| format!("{} {}:{}", d.name, d.path, d.line)).collect::<Vec<_>>();
         out.push_str(&format!("changed: {}\n", changed.join(", ")));
+    }
+    if r.unaffected > 0 {
+        let (calls, verb) = if r.unaffected == 1 { ("call", "does") } else { ("calls", "do") };
+        out.push_str(&format!("not affected: {} {calls} {verb} not use the old name of a renamed parameter\n", r.unaffected));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
     if r.strict && !r.guesses.is_empty() {
@@ -1180,6 +1226,9 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         certain_callers: usize,
         untouched: Vec<Row<'a>>,
         guessed: Vec<Row<'a>>,
+        /// Only when a parameter was renamed and calls do not use its old name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unaffected: Option<usize>,
         coverage: &'a Coverage,
         stale: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1210,6 +1259,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         certain_callers: r.certain,
         untouched: r.missed.iter().map(|s| row(s, false)).collect(),
         guessed: r.guesses.iter().map(|s| row(s, true)).collect(),
+        unaffected: (r.unaffected > 0).then_some(r.unaffected),
         coverage: &r.coverage,
         stale: r.stale,
         strict: r.strict.then(|| Strict { blocked_by: r.blocked_by(), unchecked: r.unchecked() }),

@@ -5,7 +5,7 @@
 //! matched by name. An index is built only for a side whose calls need a proof. Nothing is
 //! written into the repository.
 
-mod facts;
+pub(crate) mod facts;
 mod index;
 
 use crate::check::{Coverage, FileDiff, Hunk};
@@ -14,7 +14,7 @@ use crate::gitsnap::Blobs;
 use crate::tiers::Tier;
 use crate::{db, lang, project, search, tsindex};
 use anyhow::{Result, bail};
-use facts::{Class, DefAt, Facts, built_in, one_line};
+use facts::{Class, DefAt, Facts, Header, built_in, one_line};
 use index::{Answer, Ask, Index};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -169,7 +169,7 @@ impl Side {
     fn moved(&self, gone: &DefAt) -> Option<&Change> {
         self.added(&gone.name).find(|c| {
             let new = c.def();
-            new.qname == gone.qname && new.signature == gone.signature && new.body == gone.body
+            new.qname == gone.qname && new.signature() == gone.signature() && new.body == gone.body
         })
     }
 
@@ -178,7 +178,7 @@ impl Side {
         let swap = |def: &DefAt| {
             let swap =
                 |text: &str| text.split('\u{1f}').map(|t| if t == def.name { "\u{1e}" } else { t }).collect::<Vec<_>>().join("\u{1f}");
-            (def.signature.as_deref().map(swap), swap(&def.body))
+            (def.signature().map(swap), swap(&def.body))
         };
         let mut found = self.changes.iter().filter(|c| c.what == What::Added && c.path == path && swap(c.def()) == swap(gone));
         found.next().filter(|_| found.next().is_none()).map(|c| c.def())
@@ -289,7 +289,7 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
         let (mut old, mut new) = (old.remove(&name).unwrap_or_default(), new.remove(&name).unwrap_or_default());
         let conditional = old.iter().chain(&new).any(|d| d.conditional);
         let single = old.len() <= 1 && new.len() <= 1 && !conditional;
-        old.retain(|a| match new.iter().position(|b| a.signature == b.signature && a.body == b.body && a.scope == b.scope) {
+        old.retain(|a| match new.iter().position(|b| a.signature() == b.signature() && a.body == b.body && a.scope == b.scope) {
             Some(i) => {
                 new.remove(i);
                 false
@@ -300,19 +300,20 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
             let mut unique = single;
             let what = match (&a, &b) {
                 (Some(a), Some(b)) => {
-                    if a.class == Class::Callable && b.class == Class::Callable && (a.signature.is_none() || b.signature.is_none()) {
+                    if a.class == Class::Callable && b.class == Class::Callable && (a.signature().is_none() || b.signature().is_none()) {
                         *unsigned += 1;
                         unique = false;
                     }
                     if a.class != b.class {
                         unique = false;
                         What::Signature
-                    } else if a.signature.is_none() || b.signature.is_none() || a.signature == b.signature {
-                        What::Body
-                    } else {
-                        let ((was, a_core), (now, b_core)) = (visibility(path, &a.signature), visibility(path, &b.signature));
+                    } else if let (Some(x), Some(y)) = (&a.header, &b.header)
+                        && x.signature != y.signature
+                    {
+                        let ((was, a_core), (now, b_core)) = (visibility(path, &x.signature), visibility(path, &y.signature));
                         let renamed = a_core != b_core && was == now;
-                        if visibility(path, &a.shape).1 != visibility(path, &b.shape).1 {
+                        let one_shape = visibility(path, &x.shape).1 == visibility(path, &y.shape).1;
+                        if !one_shape || x.renamed(y).is_none_or(|names| !names.is_empty()) {
                             What::Signature
                         } else if renamed {
                             // Only parameter names differ, and no call can spell those.
@@ -327,6 +328,8 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
                             unique = false;
                             What::Signature
                         }
+                    } else {
+                        What::Body
                     }
                 }
                 (Some(_), None) => {
@@ -338,7 +341,7 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
             };
             // The scope alone moved: the text is the same.
             if let (Some(a), Some(b)) = (&a, &b)
-                && a.signature == b.signature
+                && a.signature() == b.signature()
                 && a.body == b.body
             {
                 return;
@@ -360,9 +363,16 @@ fn changed(path: &str, base: Option<&Arc<Facts>>, side: Option<&Arc<Facts>>, out
     }
 }
 
+/// The argument names whose calls the change of a signature affects. None: any call may be affected.
+pub(crate) fn affected_names(path: &str, old: &Header, new: &Header) -> Option<Vec<String>> {
+    let ((was, a), (now, b)) = (visibility(path, &old.shape), visibility(path, &new.shape));
+    // Every caller still reaches a definition that became more visible.
+    let reachable = was == now || was.is_empty() || now == "pub";
+    if reachable && a == b { old.renamed(new) } else { None }
+}
+
 /// A Rust signature split into its visibility and the rest; other languages keep it whole.
-fn visibility<'a>(path: &str, signature: &'a Option<String>) -> (&'a str, &'a str) {
-    let text = signature.as_deref().unwrap_or("");
+fn visibility<'a>(path: &str, text: &'a str) -> (&'a str, &'a str) {
     let Some(rest) = text.strip_prefix("pub\u{1f}").filter(|_| path.ends_with(".rs")) else { return ("", text) };
     match rest.strip_prefix("(\u{1f}").and_then(|r| r.split_once(")\u{1f}")) {
         Some((_, core)) => (text.strip_suffix(core).unwrap_or(text), core),
@@ -695,7 +705,7 @@ impl<'a> Radar<'a> {
             let was = x.base.as_ref().expect("filtered");
             let Some(y) = b.1.change_of(&x.path, was) else { continue };
             let equal = match (&x.side, &y.side) {
-                (Some(p), Some(q)) => p.signature == q.signature && p.body == q.body,
+                (Some(p), Some(q)) => p.signature() == q.signature() && p.body == q.body,
                 (None, None) => true,
                 _ => false,
             };
@@ -758,7 +768,7 @@ impl<'a> Radar<'a> {
                         && new.class != Class::Value
                         && other.class != Class::Value
                         && no_overloads(&x.path);
-                    let same = new.signature == other.signature && new.body == other.body;
+                    let same = new.signature() == other.signature() && new.body == other.body;
                     let check = if same { Check::Twice(new.qname.clone()) } else { Check::None };
                     out.push(Found { row: row("conflict", proven), check });
                 } else if x.path != y.path
@@ -787,6 +797,8 @@ impl<'a> Radar<'a> {
             r: &'s tsindex::Ref,
             text: String,
             stale: bool,
+            /// The call form shows that the change reaches it.
+            shown: bool,
         }
         let mut found: Vec<Candidate> = Vec::new();
         for c in &a.1.changes {
@@ -798,6 +810,8 @@ impl<'a> Radar<'a> {
                 continue;
             }
             let family = lang::for_path(&c.path).map_or("", |l| l.family);
+            let headers = def.header.as_ref().zip(c.side.as_ref().and_then(|d| d.header.as_ref()));
+            let names = headers.filter(|_| stale).and_then(|(old, new)| affected_names(&c.path, old, new));
             let mut per_caller: HashMap<(&str, usize), usize> = HashMap::new();
             for (path, at) in b.1.calls.get(&def.name).into_iter().flatten() {
                 let file = &b.1.files[path];
@@ -808,8 +822,9 @@ impl<'a> Radar<'a> {
                 let r = &facts.parsed.refs[*at];
                 if stale {
                     let (text, lines) = facts.call(r);
-                    if lines.iter().any(|&(first, last)| file.diff.touches_new(first, last)) {
-                        found.push(Candidate { change: c, def, path, facts, r, text, stale });
+                    let passes = names.as_ref().map_or(Some(true), |names| facts.passes(i64::from(r.line), &r.name, names));
+                    if passes != Some(false) && lines.iter().any(|&(first, last)| file.diff.touches_new(first, last)) {
+                        found.push(Candidate { change: c, def, path, facts, r, text, stale, shown: passes.is_some() });
                     }
                     continue;
                 }
@@ -821,7 +836,7 @@ impl<'a> Radar<'a> {
                 let seen = per_caller.entry((path, caller)).or_default();
                 *seen += 1;
                 if *seen <= MAX_CALLS {
-                    found.push(Candidate { change: c, def, path, facts, r, text: facts.call(r).0, stale });
+                    found.push(Candidate { change: c, def, path, facts, r, text: facts.call(r).0, stale, shown: true });
                 }
             }
         }
@@ -855,7 +870,7 @@ impl<'a> Radar<'a> {
                 self.unconnected += 1;
                 continue;
             }
-            let mut proven = answer == Answer::Certain && c.unique && b.1.unique(&c.path, &f.def.qname);
+            let mut proven = answer == Answer::Certain && f.shown && c.unique && b.1.unique(&c.path, &f.def.qname);
             if c.what == What::Removed {
                 let moved = a.1.moved(f.def);
                 // Go finds a function in any file of its package.

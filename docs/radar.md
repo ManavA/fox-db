@@ -41,7 +41,7 @@ compared:
 
 The most important rows come first: certain before guessed, and what Git does not report before what it does.
 
-Changes in formatting and comments alone do not count. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature. A renamed parameter counts as a change of the body in Rust, Go, C, C++, Java, JavaScript and TypeScript, where a call cannot name it.
+Changes in formatting and comments alone do not count. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature. A renamed parameter counts as a change of the body where a call cannot name it: in Rust, Go, C, C++, Java, JavaScript and TypeScript, and for a positional-only parameter elsewhere. Where a call can name it, such as in Python, Swift or Kotlin, only a new call that passes the old name is a `stale_call`. A call that hides the names, such as `f(**options)`, is a guess. Two parameters that swap names are a changed signature.
 
 ## What certain means
 

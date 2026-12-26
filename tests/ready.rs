@@ -530,6 +530,15 @@ fn the_stop_gate_blocks_once_on_a_certain_conflict_with_another_checkout() {
 }
 
 #[test]
+fn a_renamed_parameter_blocks_nothing() {
+    let lab = Lab::feature();
+    edit(&lab.main(), "src/math.rs", "add(a: i32, b: i32) -> i32 {\n    a + b", "add(left: i32, b: i32) -> i32 {\n    left + b");
+    let (_, v) = lab.ready(&lab.main(), &[]);
+    assert_eq!(v["callers"]["status"], "passed", "{v}");
+    assert_eq!(v["callers"]["untouched"], 0, "{v}");
+}
+
+#[test]
 fn wider_visibility_blocks_nothing_and_narrower_does() {
     let lab = Lab::feature();
     let dir = lab.main();

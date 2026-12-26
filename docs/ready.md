@@ -44,7 +44,7 @@ The change is all work on the branch, committed or not, since one base commit:
 
 ## The parts
 
-- **callers**: [`fox check`](usage.md#edit-completeness-gate-fox-check) against the base.
+- **callers**: [`fox check`](usage.md#edit-completeness-gate-fox-check) against the base. A renamed parameter blocks only when an untouched call passes its old name.
 - **radar**: [`fox radar --mine`](radar.md), conflicts between this checkout and the others.
 - **tests**: the tests [`fox tests`](affected-tests.md) selects, and the stored results of `fox tests --run`.
   - A result counts for the exact content of the checkout. A commit keeps it, an edit voids it.

@@ -305,6 +305,40 @@ fn a_call_the_index_cannot_connect_is_a_guess() {
 const TAX: &str = "def rate(country):\n    return 20 if country == \"uk\" else 10\n\n\ndef label(country):\n    return country.upper()\n";
 
 #[test]
+fn parameters_that_swap_or_arrive_change_the_signature() {
+    for (path, from, to) in
+        [("src/a.js", "function leaf(a, b)", "function leaf(b, a)"), ("src/a.js", "function leaf()", "function leaf(a)")]
+    {
+        let text = |header: &str| format!("{header} {{ return 1; }}\n");
+        let lab = Lab::new(&[(path, &text(from))]);
+        let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+        edit(&a, path, from, to);
+        write(&b, path, &format!("{}\n\n\nleaf(1)\n", text(from)));
+        let (_, v) = lab.radar(&a, &[]);
+        assert!(rows(&v).iter().any(|row| row.contains(":signature")), "{to}: {v}");
+    }
+}
+
+#[test]
+fn a_new_call_conflicts_with_a_renamed_parameter_only_by_its_old_name() {
+    let lab = Lab::new(&[("shop/__init__.py", ""), ("shop/tax.py", TAX)]);
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    edit(&a, "shop/tax.py", "def rate(country):\n    return 20 if country", "def rate(land):\n    return 20 if land");
+    let caller = "from shop.tax import rate\n\n\ndef total(kw):\n    rate(\"uk\")\n    rate(country=\"uk\")\n    rate(**kw)\n";
+    write(&b, "shop/cart.py", caller);
+    let (code, v) = lab.radar(&b, &[]);
+    assert_eq!(
+        rows(&v),
+        [
+            "stale_call certain clean rate a:shop/tax.py:1:signature b:shop/cart.py:6:call",
+            "stale_call guessed clean rate a:shop/tax.py:1:signature b:shop/cart.py:7:call"
+        ],
+        "{v}"
+    );
+    assert_eq!(code, 3);
+}
+
+#[test]
 fn a_new_python_call_to_a_renamed_function_is_certain() {
     let lab = Lab::new(&[("shop/__init__.py", ""), ("shop/tax.py", TAX)]);
     let (a, b) = (lab.worktree("a"), lab.worktree("b"));

@@ -522,7 +522,12 @@ signatures in new files. `--base REV` compares with another commit, and `--base 
 commit where the branch starts ([the rule](ready.md#the-change)), so committed changes count too.
 The JSON answer then carries `base` and `base_ref`. A linked worktree gets its own index on first use. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
-Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
+Formatting is no change, and neither is a renamed parameter that a call cannot name
+(Rust, Go, C, C++, Java, JavaScript, TypeScript, Lua, and positional-only parameters elsewhere).
+Where a call can name it (Python, Swift, Kotlin, C#, PHP, Scala, and named parameters in Ruby and
+Dart), the check lists only the calls that pass the old name. A call that hides the names, such as
+`f(**options)`, is a guess, and a `not affected` line counts the others. Two parameters that swap
+names are a changed signature. Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
 enclosing function, or its own line at file top level.
 
 ```
@@ -594,6 +599,8 @@ On an error it prints the message to stderr and no JSON. For the edit above:
   non-empty exactly when the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
   has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
   name. Certain rows omit the `candidates` key.
+- `unaffected` counts the call sites that do not pass a renamed parameter by its old name. They are
+  in no list. The key is present only when there are some.
 - `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
   definition that only the HEAD index holds, `caller` is set and `handle` is null. `targets`
   names the changed definitions the site uses. Paths are stored strings, so any filename

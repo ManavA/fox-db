@@ -1272,3 +1272,240 @@ fn text_rows_for_top_level_and_head_only_callers_are_unchanged() {
          src/lib.rs:14 third calls compute\n"
     );
 }
+
+#[test]
+fn a_renamed_parameter_no_call_can_name_is_no_signature_change() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, text, from, to) in [
+        ("src/lib.rs", "pub fn leaf(leaf: u8, n: &str) -> u8 { 1 }\npub fn top() { leaf(1, \"\"); }\n", "(leaf: u8, n:", "(_: u8, text:"),
+        ("a.go", "package a\n\nfunc leaf(a, b int) (n int) { return 1 }\n\nfunc top() { leaf(1, 2) }\n", "(a, b int) (n", "(x, b int) (m"),
+        (
+            "A.java",
+            "class A {\n  static int leaf(int a, int... b) { return 1; }\n  int top() { return leaf(1, 2); }\n}\n",
+            "a, int... b",
+            "x, int... y",
+        ),
+        (
+            "a.c",
+            "int leaf(int a, char *b, int c[]) { return 1; }\nint top(void) { return leaf(1, 0, 0); }\n",
+            "a, char *b, int c[",
+            "x, char *y, int[",
+        ),
+        ("a.cpp", "int leaf(const int& a, int b = 1) { return 1; }\nint top() { return leaf(1); }\n", "a, int b", "x, int y"),
+        (
+            "a.js",
+            "function leaf(a, b = a, ...c) { return 1; }\nfunction top() { return leaf(1); }\n",
+            "(a, b = a, ...c)",
+            "(x, y = x, ...z)",
+        ),
+        ("b.js", "const leaf = a => 1;\nfunction top() { return leaf(1); }\n", "a =>", "x =>"),
+        (
+            "a.ts",
+            "function leaf(a: unknown, b?: string): a is string { return true; }\nfunction top() { return leaf(1); }\n",
+            "(a: unknown, b?: string): a is",
+            "(x: unknown, y?: string): x is",
+        ),
+        ("a.lua", "function leaf(a, b)\n  return 1\nend\nfunction top()\n  return leaf(1, 2)\nend\n", "(a, b)", "(x, b)"),
+        ("a.py", "def leaf(a, /, *b):\n    return 1\n\ndef top():\n    return leaf(1, **{})\n", "(a, /, *b)", "(x, /, *y)"),
+        ("a.rb", "def leaf(a, b = a)\n  1\nend\ndef top\n  leaf(1, a: 2)\nend\n", "(a, b = a)", "(x, b = x)"),
+        (
+            "a.swift",
+            "func leaf(_ a: Int, with b: Int) -> Int { return 1 }\nfunc top() -> Int { return leaf(1, with: 2) }\n",
+            "_ a: Int, with b",
+            "_ x: Int, with y",
+        ),
+        ("a.dart", "int leaf(int a, [int b = 1]) { return 1; }\nint top() { return leaf(1, 2); }\n", "a, [int b", "x, [int y"),
+    ] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, from, to);
+        let report = run(repo.path());
+        assert!(report.changed.is_empty(), "{path}\n{}", check::render(&report));
+    }
+}
+
+#[test]
+fn a_rename_that_moves_or_adds_a_parameter_still_blocks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, text, from, to) in [
+        ("src/lib.rs", "pub fn leaf(a: u8, b: u8) {}\npub fn top() { leaf(1, 2); }\n", "a: u8, b: u8", "b: u8, a: u8"),
+        ("src/lib.rs", "pub fn leaf(a: u8) {}\npub fn top() { leaf(1); }\n", "a: u8", "b: u16"),
+        ("a.js", "function leaf() { return 1; }\nfunction top() { return leaf(); }\n", "leaf()", "leaf(a)"),
+        ("a.js", "function leaf({ a }) { return 1; }\nfunction top() { return leaf({ a: 1 }); }\n", "{ a }", "{ b }"),
+        ("a.py", "def leaf(a, b):\n    return 1\n\ndef top():\n    return leaf(1, 2)\n", "a, b", "b, a"),
+        ("a.swift", "func leaf(_ a: Int) -> Int { return 1 }\nfunc top() -> Int { return leaf(1) }\n", "_ a", "a"),
+    ] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, from, to);
+        let report = run(repo.path());
+        assert_eq!(report.changed.len(), 1, "{path}: {to}\n{}", check::render(&report));
+        // Python and Swift callers can be guesses for other reasons.
+        assert_eq!(report.missed.len() + report.guesses.len(), 1, "{path}: {to}\n{}", check::render(&report));
+    }
+}
+
+#[test]
+fn a_renamed_parameter_a_call_can_name_lists_the_calls_with_the_old_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // In each file the calls are, line by line: by position, by the old name, and, where the
+    // language has one, a form that does not show the names.
+    for (path, text, from, to, named, unread) in [
+        (
+            "a.py",
+            "def leaf(a, b=1):\n    return 1\n\ndef top(kw):\n    leaf(1, b=2)\n    leaf(\n        a=1)\n    leaf(**kw)\n    leaf(*kw)\n",
+            "(a, b=1)",
+            "(x, b=1)",
+            6,
+            Some(8),
+        ),
+        (
+            "a.swift",
+            "func leaf(a: Int = 1, of b: Int = 1) -> Int { return 1 }\nfunc top() {\n  leaf(a: 1)\n  leaf(of: 2)\n}\n",
+            "of b",
+            "from b",
+            4,
+            None,
+        ),
+        (
+            "a.kt",
+            "fun leaf(a: Int, b: Int = a): Int { return 1 }\nfun top() {\n  leaf(1, b = 2)\n  leaf(a = 1)\n}\n",
+            "(a: Int, b: Int = a)",
+            "(x: Int, b: Int = x)",
+            4,
+            None,
+        ),
+        (
+            "a.cs",
+            "class C {\n  static int Leaf(int a, int b = 1) { return 1; }\n  static void Top() {\n    Leaf(1, b: 2);\n    Leaf(a: 1);\n  }\n}\n",
+            "int a",
+            "int x",
+            5,
+            None,
+        ),
+        (
+            "a.rb",
+            "def leaf(a: 1, b: 2)\n  1\nend\ndef top(kw)\n  leaf b: 2\n  leaf(a: 1)\n  leaf(**kw)\nend\n",
+            "(a: 1",
+            "(x: 1",
+            6,
+            Some(7),
+        ),
+        (
+            "a.php",
+            "<?php\nfunction leaf($a, $b = 1) { return 1; }\nfunction top($kw) {\n  leaf(1, b: 2);\n  leaf(a: 1);\n  leaf(...$kw);\n}\n",
+            "($a",
+            "($x",
+            5,
+            Some(6),
+        ),
+        (
+            "a.scala",
+            "object O {\n  def leaf(a: Int)(b: Int): Int = 1\n  def top(): Unit = {\n    leaf(1)(b = 2)\n    leaf(1)(2)\n  }\n}\n",
+            "(b: Int)",
+            "(x: Int)",
+            4,
+            None,
+        ),
+        (
+            "a.dart",
+            "int leaf(int a, {int b = 1, int c = 1}) { return 1; }\nvoid top() {\n  leaf(1, c: 2);\n  leaf(1, b: 2);\n}\n",
+            "int b",
+            "int x",
+            4,
+            None,
+        ),
+    ] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, from, to);
+        let report = run(repo.path());
+        let shown = check::render(&report);
+        let rows = |v: &[check::Site]| v.iter().map(|s| s.line).collect::<Vec<_>>();
+        let mut all = [rows(&report.missed), rows(&report.guesses)].concat();
+        all.sort_unstable();
+        assert_eq!(all, std::iter::once(named).chain(unread).collect::<Vec<_>>(), "{path}\n{shown}");
+        assert!(unread.is_none_or(|line| !rows(&report.missed).contains(&line)), "{path}\n{shown}");
+        assert_eq!(report.changed.len(), 1, "{path}\n{shown}");
+    }
+}
+
+#[test]
+fn a_python_caller_by_the_old_name_blocks_and_one_by_position_does_not() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[
+        ("api.py", "def leaf(a):\n    return a\n"),
+        ("one.py", "from api import leaf\n\nleaf(1)\n"),
+        ("two.py", "from api import leaf\n\nleaf(a=1)\n"),
+    ]);
+    edit(repo.path(), "api.py", "leaf(a):\n    return a", "leaf(x):\n    return x");
+    let report = run(repo.path());
+    assert_eq!(sites(&report.missed), ["two.py:3"], "{}", check::render(&report));
+    assert!(report.guesses.is_empty());
+    edit(repo.path(), "two.py", "a=1", "x=1");
+    let report = run(repo.path());
+    assert!(!report.blocks() && report.guesses.is_empty(), "{}", check::render(&report));
+    assert!(check::render(&report).starts_with("fox check: ok; "), "{}", check::render(&report));
+    assert!(check::render(&report).contains("2 calls do not use the old name of a renamed parameter"), "{}", check::render(&report));
+}
+
+#[test]
+fn a_name_that_leaves_the_keyword_dictionary_affects_the_calls_that_pass_it() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) =
+        setup(&[("api.py", "def leaf(a, **more):\n    return a\n"), ("one.py", "from api import leaf\n\nleaf(1, x=2)\nleaf(1, y=2)\n")]);
+    edit(repo.path(), "api.py", "leaf(a,", "leaf(x,");
+    let report = run(repo.path());
+    assert_eq!(sites(&report.missed), ["one.py:3"], "{}", check::render(&report));
+}
+
+#[test]
+fn two_calls_on_a_line_that_differ_are_a_guess() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("api.py", "def leaf(a):\n    return a\n"), ("one.py", "from api import leaf\n\nleaf(leaf(a=1))\n")]);
+    edit(repo.path(), "api.py", "leaf(a)", "leaf(x)");
+    let report = run(repo.path());
+    assert!(report.missed.is_empty(), "{}", check::render(&report));
+    assert_eq!(sites(&report.guesses), ["one.py:3"], "{}", check::render(&report));
+}
+
+#[test]
+fn a_call_form_that_is_read_wrong_would_hide_a_caller() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Each file has one call that uses the old name in a less common form.
+    for (path, text, from, to, line) in [
+        ("a.rb", "def leaf(a: 1)\n  1\nend\ndef top(a)\n  leaf(a:)\nend\n", "(a: 1", "(x: 1", 5),
+        ("a.rb", "def leaf(a: 1)\n  1\nend\ndef top\n  leaf :a => 2\nend\n", "(a: 1", "(x: 1", 5),
+        (
+            "a.cs",
+            "class C {\n  static int Leaf(params int[] a) { return 1; }\n  static int Top() {\n    return Leaf(a: null);\n  }\n}\n",
+            "int[] a",
+            "int[] x",
+            4,
+        ),
+        (
+            "a.kt",
+            "fun <T> leaf(vararg a: Int, f: () -> Unit) {}\nfun top() {\n  leaf<Int>(a = intArrayOf(1)) { }\n}\n",
+            "vararg a",
+            "vararg x",
+            3,
+        ),
+        ("a.swift", "func leaf(a: () -> Void, b: () -> Void) {}\nfunc top() {\n  leaf { } b: { }\n}\n", "b: ()", "x: ()", 3),
+        ("a.dart", "int leaf({required int a}) => 1;\nint top() {\n  return leaf(a: 1);\n}\n", "int a", "int x", 3),
+        ("a.py", "def leaf(*, a):\n    return 1\n\nleaf(\n    a=leaf(a=1),\n)\n", "*, a", "*, x", 4),
+    ] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, from, to);
+        let report = run(repo.path());
+        let shown = check::render(&report);
+        assert!(report.missed.iter().chain(&report.guesses).any(|s| s.line == line), "{path}\n{text}\n{shown}");
+    }
+}
+
+#[test]
+fn a_renamed_parameter_is_counted_in_json_and_leaves_the_coverage_whole() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("api.py", "def leaf(a):\n    return a\n\nleaf(1)\n")]);
+    edit(repo.path(), "api.py", "leaf(a):\n    return a", "leaf(x):\n    return x");
+    let (code, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!((&v["unaffected"], &v["untouched"], &v["guessed"]), (&json!(1), &json!([]), &json!([])), "{v}");
+    assert!(!v["coverage"]["notes"].to_string().contains("not read by the check"), "{v}");
+}
