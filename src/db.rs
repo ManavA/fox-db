@@ -664,6 +664,18 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 45;",
         )?;
     }
+    if v < 46 {
+        // C# and Dart calls with type arguments are calls, and a Dart cascade (`o..f()`) goes
+        // through a receiver.
+        c.execute_batch(
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND (project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang IN ('csharp', 'dart'));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('csharp', 'dart');
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('csharp', 'dart');
+             PRAGMA user_version = 46;",
+        )?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -965,7 +977,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 45;
+pub const LATEST: i64 = 46;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

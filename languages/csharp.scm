@@ -22,5 +22,9 @@
 
 (namespace_declaration name: (identifier) @name) @module
 (invocation_expression function: (identifier) @name) @reference.call
+(invocation_expression function: (generic_name . (identifier) @name)) @reference.call
+(invocation_expression function: (member_access_expression name: (generic_name . (identifier) @name))) @reference.send
+; `o?.Leaf()`
+(invocation_expression function: (member_binding_expression name: [(identifier) @name (generic_name . (identifier) @name)])) @reference.send
 ; A field: found by name, never a call target.
 (field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.field

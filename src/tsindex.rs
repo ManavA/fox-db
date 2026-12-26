@@ -190,10 +190,19 @@ fn ref_kind(suffix: &str) -> &'static str {
 fn has_receiver(n: tree_sitter::Node, p: Option<tree_sitter::Node>) -> bool {
     let Some(p) = p else { return false };
     let k = p.kind();
+    // Dart `x..f()` and C# `x?.f()`: the receiver stands outside.
+    if matches!(k, "cascade_call_expression" | "member_binding_expression") {
+        return true;
+    }
     if ["navigation", "member", "field", "selector", "attribute", "scoped", "qualified"].iter().any(|w| k.contains(w)) {
         return p.named_child(0).is_some_and(|c| c.id() != n.id());
     }
     ["object", "receiver", "scope"].iter().any(|f| p.child_by_field_name(f).is_some_and(|c| c.id() != n.id()))
+}
+
+/// Dart: does the call whose name stands in `p` have type arguments?
+fn dart_type_arguments(p: tree_sitter::Node) -> bool {
+    p.child_by_field_name("type_arguments").is_some() || p.parent().is_some_and(|up| up.kind() == "instantiation_expression")
 }
 
 /// The last name of the receiver a call goes through: `x` in `x.f()`, `Evaluator` in
@@ -1644,8 +1653,13 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             }
             let parent = walk.parents.get(&nn.id()).copied().or_else(|| nn.parent());
             let kind = ref_kind(k);
-            let recv = kind != "import" && has_receiver(nn, parent);
-            let rv = if recv { receiver_name(nn, parent, src) } else { None };
+            // C#: `Leaf<int>` stands where a plain name would.
+            let (site, parent) = match parent {
+                Some(p) if kind == "call" && p.kind() == "generic_name" => (p, p.parent()),
+                _ => (nn, parent),
+            };
+            let recv = kind != "import" && has_receiver(site, parent);
+            let rv = if recv { receiver_name(site, parent, src) } else { None };
             let recv_local = rv.as_ref().is_some_and(|(_, at)| walk.locals.contains(at));
             let mut via = if kind == "import" { import_source(nn, &walk.parents, src) } else { rv.map(|x| x.0) };
             // Rust: a call through a path (`db::open_ro()`) keeps the path, read from where it is.
@@ -1677,6 +1691,9 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 }
                 (false, "call", Some(p)) if l.family == "js" && recv && p.kind() == "member_expression" => {
                     p.child_by_field_name("object").and_then(|o| walk.typed.js(o, src))
+                }
+                (false, "call", Some(p)) if recv && (site != nn || l.name == "dart" && dart_type_arguments(p)) => {
+                    Some(TYPE_ARGUMENTS.to_string())
                 }
                 _ => None,
             };
@@ -3964,6 +3981,10 @@ impl FileImports {
 
 const UNIQUE_FALLBACK: &[&str] = &["c", "bash", "lua", "ruby", "php", "dart", "dotnet", "swift"];
 
+/// `ts_ref.rtype` of a C# or Dart call through a receiver with type arguments (`o.leaf<int>(1)`):
+/// a library's generic method can have the name of a plain one here.
+const TYPE_ARGUMENTS: &str = "ta:";
+
 /// Receivers that name the enclosing object itself.
 pub(crate) const SELF_NAMES: &[&str] = &["self", "this", "cls", "super"];
 
@@ -4330,8 +4351,9 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     let mut eligible = 0i64;
     // The best candidate is a function-holding field reached without receiver evidence.
     let mut field_fn_guess = false;
-    // Go: the best candidate is a free function reached through a name that is no package's.
-    let mut go_value_guess = false;
+    // The best candidate is reached through a value that may have a method of its own: a Go free
+    // function through a name that is no package's, a Dart one, or a call with type arguments.
+    let mut value_guess = false;
     for s in cands {
         if !lang::interop(fam, s.family) || s.id == r.src && call && is_type_kind(&s.kind) {
             continue;
@@ -4448,7 +4470,8 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
         if score > best.0 {
             best = (score, s.id, 1, same_file, member, score - via_bonus);
             field_fn_guess = s.field_fn && !same_file && !own_receiver;
-            go_value_guess = go_value;
+            let loose = fam == "dart" && !member || r.rtype.as_deref() == Some(TYPE_ARGUMENTS);
+            value_guess = go_value || call && r.recv && !own_receiver && loose;
             best_module = r.recv && via.is_some() && source == Some(Source::Match);
         } else if score == best.0 {
             best.2 += 1;
@@ -4471,7 +4494,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     let guess = dst != 0
         && !best.3
         && (eligible > 1 && (best.2 > 1 || call && r.recv && !best_module || name_only) || name_only && call && r.recv || via_only);
-    let guess = guess || dst != 0 && (field_fn_guess || go_value_guess);
+    let guess = guess || dst != 0 && (field_fn_guess || value_guess);
     (dst, if guess { eligible.max(1) } else { 0 })
 }
 

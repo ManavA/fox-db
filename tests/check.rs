@@ -1509,3 +1509,49 @@ fn a_renamed_parameter_is_counted_in_json_and_leaves_the_coverage_whole() {
     assert_eq!((&v["unaffected"], &v["untouched"], &v["guessed"]), (&json!(1), &json!([]), &json!([])), "{v}");
     assert!(!v["coverage"]["notes"].to_string().contains("not read by the check"), "{v}");
 }
+
+#[test]
+fn a_call_with_type_arguments_is_a_caller() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cs = "class C {\n  static int Leaf<T>(int a) { return 1; }\n  static void Top() {\n    Leaf<int>(1);\n    F(Leaf<int, C>(1));\n    C.Leaf<List<int>>(1);\n  }\n  static void Other(C o) {\n    o?.Leaf<int>(1);\n    o?.Leaf(1);\n    F(Leaf < 1, 2 > 1);\n  }\n}\n";
+    let dart = "int leaf<T>(int a) => 1;\nvoid top(o) {\n  leaf<int>(1);\n  f(leaf<int, int>(1));\n  var x = leaf<int>;\n}\n";
+    for (path, text, lines) in [("a.cs", cs, vec![4, 5, 6, 9, 10]), ("a.dart", dart, vec![3, 4])] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, "(int a)", "(int a, int b)");
+        let report = run(repo.path());
+        let mut listed: Vec<i64> = report.missed.iter().chain(&report.guesses).map(|s| s.line).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, lines, "{path}\n{}", check::render(&report));
+    }
+}
+
+#[test]
+fn a_call_with_type_arguments_on_an_object_is_a_guess() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dart = "int leaf<T>(int a) => 1;\nvoid top(o) {\n  o.leaf<int>(1);\n  o?.leaf<int>(1);\n  o..leaf<int>(1);\n  o..leaf(1);\n  o.leaf(1);\n  leaf<int>(1);\n}\n";
+    let cs = "class C {\n  int Leaf(int a) { return 1; }\n  void Top(object o) {\n    o.Leaf<int>(1);\n    o?.Leaf<int>(1);\n    this.Leaf<int>(1);\n  }\n}\n";
+    for (path, text, certain, guessed) in [("a.dart", dart, 8, vec![3, 4, 5, 6, 7]), ("a.cs", cs, 6, vec![4, 5])] {
+        let (_home, repo) = setup(&[(path, text)]);
+        edit(repo.path(), path, "(int a)", "(int a, int b)");
+        let report = run(repo.path());
+        let lines = |v: &[check::Site]| v.iter().map(|s| s.line).collect::<Vec<_>>();
+        assert_eq!((lines(&report.missed), lines(&report.guesses)), (vec![certain], guessed), "{path}\n{}", check::render(&report));
+    }
+}
+
+#[test]
+fn an_older_store_reads_dart_and_csharp_files_again() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) =
+        setup(&[("api.dart", "int leaf<T>(int a) => 1;\n"), ("use.dart", "import 'api.dart';\n\nint top() => leaf<int>(1);\n")]);
+    // What the older build stored: no row for the call.
+    db::open_rw().unwrap().execute_batch("DELETE FROM ts_ref WHERE name = 'leaf'; PRAGMA user_version = 45;").unwrap();
+    edit(repo.path(), "api.dart", "(int a)", "(int a, int b)");
+    let report = run(repo.path());
+    assert_eq!(
+        report.missed.iter().chain(&report.guesses).map(|s| &*s.path).collect::<Vec<_>>(),
+        ["use.dart"],
+        "{}",
+        check::render(&report)
+    );
+}

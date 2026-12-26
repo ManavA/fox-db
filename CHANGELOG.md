@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#, PHP and Scala files are parsed again once.
+The store moves to schema 46. After the upgrade, Go, JavaScript, TypeScript, C#, Dart, PHP and Scala files are parsed again once.
 
 ### New commands
 
@@ -41,6 +41,7 @@ The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#,
 
 - Go calls through a receiver whose declaration states its type (a parameter, a typed `var`, a composite literal or a project function's result) reach that type's method, or the method promoted from its single embedded type. They are certain only when the type and method are unique in the package directory and, for another package's type, the import path and package name match. A package-qualified call such as `util.Parse()` no longer resolves to a same-name method.
 - TypeScript and JavaScript calls through a typed parameter or local, `new Name()` or a typed `this` field are guessed callers of that class's method instead of a guess among every same-name method.
+- C# and Dart calls with type arguments (`Leaf<int>(1)`) and C# calls through `?.` are indexed as calls. Through an object of unknown type, a call with type arguments is a guess, and so is a Dart call (`o.leaf()`, `o..leaf()`) that matches a top-level function.
 - `fox check` also lists typed Go and TypeScript calls to an interface method as guessed callers of the implementations. Without `--strict`, guessed callers do not change its exit code.
 - `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” A verb and its inflected form count as one clue. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
 

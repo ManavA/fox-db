@@ -123,6 +123,16 @@
     (null_aware_member_expression property: (identifier) @name)
   ]) @reference.call
 
+; With type arguments: `leaf<int>(1)`.
+(call_expression
+  function: (instantiation_expression
+    function: [
+      (identifier) @name
+      (member_expression property: (identifier) @name)
+      (null_aware_member_expression property: (identifier) @name)
+      (static_member_shorthand (identifier) @name)
+    ])) @reference.call
+
 (cascade_call_expression
   property: (identifier) @name) @reference.call
 
