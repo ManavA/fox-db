@@ -365,28 +365,33 @@ fn stale_hedges_qualified_names_and_skips_non_claims() {
 }
 
 #[test]
-fn stale_leaves_a_checkpointed_store_untouched() {
+fn stale_answers_beside_an_open_store_and_leaves_it_untouched() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fx = setup();
     let home = fx._home.path();
-    assert!(fs::metadata(home.join("fox.db-wal")).unwrap().len() > 0);
-    assert!(run_stale(home).contains("`fox daemon stop`"));
+    let (path, wal, shm) = (home.join("fox.db"), home.join("fox.db-wal"), home.join("fox.db-shm"));
+    let unchanged = || {
+        let before = (fs::read(&path).unwrap(), fs::read(&wal).ok());
+        assert!(run_stale(home).contains("indexed auto-memory notes"));
+        assert!((fs::read(&path).unwrap(), fs::read(&wal).ok()) == before);
+    };
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    unchanged();
     let (busy, frames, checkpointed): (i64, i64, i64) =
         fx.c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
     assert_eq!(busy, 0);
     assert!(frames > 0);
     assert_eq!(frames, checkpointed);
-    assert!(fs::metadata(home.join("fox.db-wal")).unwrap().len() > 0);
-    assert!(run_stale(home).contains("`fox daemon stop`"));
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    unchanged();
     drop(fx.c);
-    let path = home.join("fox.db");
-    let before = fs::read(&path).unwrap();
-    assert!(!home.join("fox.db-shm").exists());
-    assert!(!home.join("fox.db-wal").exists());
-    assert!(run_stale(home).contains("indexed auto-memory notes"));
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(!home.join("fox.db-shm").exists());
-    assert!(!home.join("fox.db-wal").exists());
+    assert!(!shm.exists() && !wal.exists());
+    unchanged();
+    assert!(!shm.exists() && !wal.exists());
+    // A log without its index: only a writer can apply it.
+    fs::write(&wal, "left over").unwrap();
+    assert!(run_stale(home).contains("`fox daemon stop`"));
+    assert!(!shm.exists());
 }
 
 #[cfg(target_os = "linux")]
