@@ -613,7 +613,7 @@ fn fit_code(lines: &mut Vec<String>, budget: usize) {
 
 /// A guess among more same-name definitions than this says nothing about which one is meant
 /// (`response.close()` with dozens of `close` methods): counted, not listed.
-const WEAK_GUESS: i64 = 8;
+pub(crate) const WEAK_GUESS: i64 = 8;
 
 /// Each calling file's imports, read once per file: a guess whose target's type or module the
 /// caller imports by name (`from scrapy.extensions.memdebug import MemoryDebugger`, then

@@ -17,6 +17,8 @@ pub const USAGE: &str = "usage:
   fox radar [REV...] [--mine] [--all] [--base REV] [--json]   work in parallel checkouts that will not fit together (exit 3)
   fox context <prompt> [--budget TOKENS]   selective, read-only retrieval; silent for simple prompts
   fox packet <question> [--project P] [--budget TOKENS]   callers and 2-hop impact of the symbols a question names
+  fox map [--focus PATH|SYMBOL|diff] [--budget TOKENS] [--json]   modules by rank, the calls between them, their main symbols
+  fox why <symbol|path[:line]> [--limit N] [--budget TOKENS] [--cursor N] [--json]   commits, sessions, decisions, notes and docs behind it
   fox watch [PATH]
   fox mcp
   fox daemon status|stop        (run `foxd` to start the daemon)
@@ -28,7 +30,7 @@ pub const USAGE: &str = "usage:
   fox eval retrieval --set bench/eval/SET.json [--repo DIR] [--limit K] [--json] [--gate BASELINE.json]
   fox mem brief [--budget TOKENS] [--harness claude|codex|dsh]
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
-  fox mem read [query] [--kind K]          fox mem pickup h:ID [--by NAME]
+  fox mem read [query|h:ID] [--kind K] [--json]          fox mem pickup h:ID [--by NAME]
   fox mem check                            memory lines citing symbols, paths or flags that are gone
   fox mem stale                            indexed auto-memory references missing from indexed code
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
@@ -125,7 +127,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
             | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace"
-            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" => {
+            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
@@ -204,6 +206,7 @@ pub fn board(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(p) = project::find(&w, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     let rest = a.pos.get(2..).map(|v| v.join(" ")).unwrap_or_default();
     let kind = (a.kind != "any").then_some(a.kind.as_str());
+    let json = a.flags.contains("json");
     match a.pos.get(1).map(String::as_str) {
         Some("post") => {
             let id = crate::handoff::post(
@@ -231,11 +234,13 @@ pub fn board(a: &Args, cwd: &Path) -> anyhow::Result<String> {
                 None if s == "auto" || s == "me" => crate::handoff::Since::Auto(&who),
                 None => anyhow::bail!("--since takes me (or auto) or h:ID"),
             };
-            crate::handoff::read_since(&w, p.id, since, kind, a.opt.get("topic").map(String::as_str), a.budget.unwrap_or(DEFAULT_BUDGET))
+            let read = if json { crate::handoff::read_since_json } else { crate::handoff::read_since };
+            read(&w, p.id, since, kind, a.opt.get("topic").map(String::as_str), a.budget.unwrap_or(DEFAULT_BUDGET))
         }
         Some("read") => match crate::handoff::parse_handle(&rest) {
+            Some(id) if json => crate::handoff::show_json(&w, id),
             Some(id) => crate::handoff::show(&w, id),
-            None => crate::handoff::read(
+            None => (if json { crate::handoff::read_json } else { crate::handoff::read })(
                 &w,
                 p.id,
                 kind,

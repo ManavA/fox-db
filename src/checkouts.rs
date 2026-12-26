@@ -129,11 +129,6 @@ pub(crate) fn commit_of(repo: &Path, rev: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("no commit named {rev}"))
 }
 
-fn iso(ts: i64) -> String {
-    let s = ts.rem_euclid(86_400);
-    format!("{}T{:02}:{:02}:{:02}Z", crate::mcp::ymd(ts), s / 3600, s % 3600 / 60, s % 60)
-}
-
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
@@ -310,7 +305,13 @@ pub fn list(cwd: &Path, store: Option<&Connection>, revs: &[String], all: bool) 
             .remove(&entry.root)
             .unwrap_or_default()
             .into_iter()
-            .map(|a| AgentRow { seen: iso(crate::agents::last_seen(&a)), id: a.id, harness: a.harness, role: a.role, status: a.status })
+            .map(|a| AgentRow {
+                seen: crate::handoff::iso(crate::agents::last_seen(&a)),
+                id: a.id,
+                harness: a.harness,
+                role: a.role,
+                status: a.status,
+            })
             .collect();
         list.push(checkout);
     }
@@ -399,6 +400,6 @@ mod tests {
 
     #[test]
     fn iso_times() {
-        assert_eq!(iso(1_000_000_000), "2001-09-09T01:46:40Z");
+        assert_eq!(crate::handoff::iso(1_000_000_000), "2001-09-09T01:46:40Z");
     }
 }

@@ -1010,11 +1010,6 @@ fn seconds(d: Duration) -> f64 {
     (d.as_secs_f64() * 10.0).round() / 10.0
 }
 
-fn iso(ts: i64) -> String {
-    let s = ts.rem_euclid(86_400);
-    format!("{}T{:02}:{:02}:{:02}Z", crate::mcp::ymd(ts), s / 3600, s / 60 % 60, s % 60)
-}
-
 /// One run at a time on this machine; a second one waits, up to its own time limit.
 fn lock_runs(wait: Duration) -> Result<std::fs::File> {
     let dir = db::home().join("locks");
@@ -1124,7 +1119,7 @@ fn execute(p: &Project, commands: &[Planned], tests: &[Test], wanted: Wanted) ->
             }
         }
     }
-    let run = Run { status, seconds: seconds(started.elapsed()), at: iso(db::now()), tree, limits: runner.limits, results };
+    let run = Run { status, seconds: seconds(started.elapsed()), at: crate::handoff::iso(db::now()), tree, limits: runner.limits, results };
     Ok(Finished { run, passed, failed, notes })
 }
 

@@ -7,7 +7,7 @@
 use crate::check::{self, FileDiff};
 use crate::project::Project;
 use crate::{lang, tscode, tsindex};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::hash_map::Entry;
