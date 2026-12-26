@@ -22,7 +22,8 @@
 - **See whether parallel work fits together.** `fox radar` compares the checkouts of a repository
   and reports calls and definitions that can break even where Git merges cleanly. `fox tests` lists
   the tests that reach a change, and `--run` runs only those under a CPU and time cap.
-  [fox radar](docs/radar.md) · [fox tests](docs/affected-tests.md)
+  `fox ready` joins both with `fox check` into one verdict: ready, blocked or unproven.
+  [fox ready](docs/ready.md) · [fox radar](docs/radar.md) · [fox tests](docs/affected-tests.md)
 - **Carry work across sessions.** Claude Code and Codex share project memory and
   handoffs in the local store. The fox-dev impact-first workflow lists call sites
   before editing a signature, then checks the diff with `fox check`.

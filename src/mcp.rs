@@ -3,7 +3,7 @@
 //! `+N more · cursor=K` footers. Fail-open: a tool error is a one-line `isError` result, never a crash.
 
 use crate::{bg, codanna, code, db, project, query, redact};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -222,7 +222,7 @@ fn await_index(loc: Option<&project::Located>, store: std::path::PathBuf) -> Res
                 let use_process = PROCESS_INDEX_WORKER.get();
                 let checkout = loc.cloned();
                 std::thread::Builder::new().name("fox-cold-index".into()).spawn(move || {
-                    let result = if use_process { run_index_worker(checkout.is_none()) } else { prepare_store(checkout.as_ref()) };
+                    let result = if use_process { run_index_worker(checkout.is_none(), None) } else { prepare_store(checkout.as_ref()) };
                     let _ = tx.send(result);
                     drop(active);
                 })?;
@@ -246,9 +246,28 @@ fn await_index(loc: Option<&project::Located>, store: std::path::PathBuf) -> Res
     result
 }
 
-fn run_index_worker(migrate_only: bool) -> Result<()> {
+/// The project the CLI judges at `cwd`. A linked worktree without an index of its own gets one,
+/// inside the limits of first-use indexing.
+pub(crate) fn checkout_project(c: &Connection, cwd: &std::path::Path) -> Result<Option<project::Project>> {
+    let loc = project::locate_checkout(cwd);
+    if loc.linked_root.is_none() {
+        return project::find(c, &project::locate(cwd));
+    }
+    if let Some(p) = project::find(c, &loc)?.filter(|p| p.indexed_at.is_some()) {
+        return Ok(Some(p));
+    }
+    check_auto_root(&loc.root)?;
+    run_index_worker(false, Some(&loc.root)).context("this linked worktree has no index of its own")?;
+    project::find(c, &loc)
+}
+
+/// `checkout`: index that directory with few threads, instead of the current one.
+fn run_index_worker(migrate_only: bool, checkout: Option<&std::path::Path>) -> Result<()> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("_mcp-index");
+    if let Some(root) = checkout {
+        command.current_dir(root).env("RAYON_NUM_THREADS", bg::GENTLE_THREADS.to_string());
+    }
     if migrate_only {
         command.arg("migrate");
     }

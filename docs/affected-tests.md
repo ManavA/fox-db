@@ -8,13 +8,16 @@ fox tests [diff | SYMBOL...] [--base REV] [--json]
 fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
 ```
 
-- `diff` is the default: the working tree, untracked files included, against `HEAD` or `--base REV`.
+- `diff` is the default: all work on the branch, committed or not, untracked files included. The base
+  is the [same as in `fox ready`](ready.md#the-change); `--base REV` replaces it. On a default branch
+  without an upstream it is `HEAD`, and the answer says so.
 - `SYMBOL` is a name, `Type.name` or a handle from `fox find`. A name with several definitions gives
   guesses only.
 - `--all` takes the project's full test commands instead of a selection.
 - `--run` runs project code. Nothing else starts it, and hooks never do.
 
-Run it in the checkout that Fox indexes. It refreshes the index of changed files first.
+It refreshes the index of changed files first. A linked worktree gets its own index on first use.
+Fox runs at low CPU priority and indexes with at most 4 threads.
 
 ## What it selects
 
@@ -113,7 +116,7 @@ systemd made one. It stops no other process.
 | 2 | Wrong command line |
 | 4 | A test or the build failed |
 | 5 | Nothing ran |
-| 6 | The time limit ended the run |
+| 6 | The time limit ended the run; a note names `--timeout` |
 
 Code 0 does not mean that every selected test ran: a runner skips ignored tests and exits 0. A note
 says when fewer tests ran than were selected.
@@ -124,7 +127,7 @@ A run that passed or failed is stored in `~/.foxdb/test-runs/<project id>.json` 
 of the working tree. It counts for that exact tree: a commit keeps it, an edit voids it. Runs on the
 same tree add up. A failure stays until the test that failed passes, and a failed `--all` run until an
 `--all` run passes. Fox does not store a run
-that timed out, ran nothing or changed files; a note says when files changed.
+that timed out, ran nothing or changed files; a note says when files changed. [`fox ready`](ready.md) reads this evidence.
 
 Fox keeps the last 4 KB of each command's output, with secrets and home paths removed.
 

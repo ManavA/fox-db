@@ -62,7 +62,7 @@ cd ~/src/my-app && ~/.foxdb/bin/fox index .
 | `FOXDB_CODEX_SESSIONS` | `~/.codex/sessions` | Codex rollouts for `fox ingest sessions` |
 | `[hooks] skip_agents` (config.toml) | `["egm-*", "*goldfish*", "*reviewer*"]` | Agents that get no SubagentStart brief |
 | `[hooks] swarm_board` (config.toml) | `false` | Add the swarm board protocol line to SubagentStart and `fox dispatch` briefs ([multi-agent](multi-agent.md)) |
-| `[hooks] stop_check` (config.toml) | `false` | Stop and SubagentStop run `fox check` and block the stop once when certain callers of a changed signature are not in the diff ([Edit-completeness gate](#edit-completeness-gate-fox-check)) |
+| `[hooks] stop_check` (config.toml) | `false` | Stop and SubagentStop run `fox check` and block the stop once when certain callers of a changed signature are not in the diff, or on a certain `fox radar` conflict of this checkout ([Edit-completeness gate](#edit-completeness-gate-fox-check)) |
 | `[search] backend` (config.toml) | `fts5` | `fts5`: never use tantivy; `auto` (opt-in): a project with at least `tantivy_min_docs` rows gets a tantivy index, smaller ones keep FTS5 only; `tantivy`: every project. `[search.projects]` overrides it per project name. See [Big projects](#big-projects-tantivy-and-the-walk-record) |
 | `[search] tantivy_min_docs` (config.toml) | `1000000` | Rows a project needs before `auto` gives it a tantivy index |
 | `[search] writer_mb` (config.toml) | `64` | Indexing memory of `foxd`'s tantivy writer (one thread) |
@@ -102,7 +102,8 @@ can search the checked-out files. A separately registered worktree has its own
 fox --version
 fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh] [--json] [--strict]
+fox ready [--base REV] [--json]
+fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]
 fox tests [diff | SYMBOL...] [--base REV] [--json]
 fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
 fox radar [REV...] [--mine] [--all] [--base REV] [--json]
@@ -137,7 +138,7 @@ foxd [--version]
 fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 ```
 
-Four commands have a page of their own: [`fox tests`](affected-tests.md),
+Five commands have a page of their own: [`fox ready`](ready.md), [`fox tests`](affected-tests.md),
 [`fox radar`](radar.md), [`fox map`](map.md) and [`fox why`](why.md).
 
 `fox status --workspace /absolute/path --read-only --json` inspects the nearest
@@ -466,7 +467,7 @@ Opt-in tool hooks (off by default; AGENTS-SETUP.md step 6 has the settings entri
   count and handle (at most 5 rows). Plain words and names with several definitions add nothing.
 - `stop` and `subagent-stop` with `[hooks] stop_check = true`: the stop gate. When certain
   callers of a changed signature are not in the diff, it blocks the stop once with their
-  `path:line` rows as the reason. A `Stop` with background tasks still running is a pause and is
+  `path:line` rows as the reason. Else it blocks once on a certain conflict with another checkout. A `Stop` with background tasks still running is a pause and is
   never blocked ([Edit-completeness gate](#edit-completeness-gate-fox-check)).
 
 Prompt-cache safety. By default fox-db adds context only at SessionStart and SubagentStart, never from
@@ -515,8 +516,10 @@ For session history, use `fox mem brief`, `fox mem read` / `fox mem post <findin
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh] [--json] [--strict]` compares parsed signatures against HEAD, including
-signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
+`fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]` compares parsed signatures against HEAD, including
+signatures in new files. `--base REV` compares with another commit, and `--base branch` with the
+commit where the branch starts ([the rule](ready.md#the-change)), so committed changes count too.
+The JSON answer then carries `base` and `base_ref`. A linked worktree gets its own index on first use. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
 enclosing function, or its own line at file top level.
@@ -613,7 +616,9 @@ The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.
 the same check from `fox hook stop` and `fox hook subagent-stop`, and blocks the stop once with
 `{"decision": "block", "reason": "<the rows above>"}`. With `stop_hook_active: true` in its
 input it lets the stop through, so it never blocks twice in a row. SubagentStop saves the report
-before running the check. A retry with the same agent ID updates the report in place.
+before running the check. When no caller was missed, the gate also blocks once on a certain
+[`fox radar`](radar.md) conflict that involves this checkout. It stays silent when radar needs more than
+the rest of the time limit. A retry with the same agent ID updates the report in place.
 
 ## Docs anchored to code
 

@@ -81,6 +81,13 @@ pub fn display_path(path: &Path) -> String {
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
 
 fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
+    let mut out = claude_memory(p);
+    out.extend(instructions(c, p)?);
+    out.extend(notes(c, p)?);
+    Ok(out)
+}
+
+fn claude_memory(p: &crate::project::Project) -> Vec<Source> {
     let mut out = vec![];
     let mem = crate::inventory::claude_projects_root().join(claude_dir_name(&p.root)).join("memory");
     let mem = mem.canonicalize().unwrap_or(mem);
@@ -102,6 +109,11 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
             }
         }
     }
+    out
+}
+
+fn instructions(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
+    let mut out = vec![];
     let mut rels: BTreeSet<String> = BTreeSet::new();
     {
         let mut q = c.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file' AND path LIKE '%.md'")?;
@@ -123,6 +135,11 @@ fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
             out.push(Source { label: rel.clone(), text, own: Some(rel), base });
         }
     }
+    Ok(out)
+}
+
+fn notes(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
+    let mut out = vec![];
     let mut q = c.prepare_cached(
         "SELECT id, json_extract(meta, '$.text') FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'note' ORDER BY id",
     )?;
@@ -603,7 +620,21 @@ pub(crate) fn segments(ident: &str) -> Vec<String> {
 
 /// Check every memory source of `p`.
 pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
-    let srcs = sources(c, p)?;
+    Ok(check_with(c, p, None)?.0)
+}
+
+/// [`check`], with the memory and notes of `main`, the project of the main checkout, judged
+/// against the files of `p`. Also returns the citations behind each stale line.
+pub(crate) fn check_with(
+    c: &Connection,
+    p: &crate::project::Project,
+    main: Option<&crate::project::Project>,
+) -> Result<(Report, Vec<Vec<Cite>>)> {
+    let mut srcs = sources(c, p)?;
+    if let Some(main) = main {
+        srcs.extend(claude_memory(main));
+        srcs.extend(notes(c, main)?);
+    }
     let bins = own_bins(&p.root);
     let caps_prefix = {
         let n: String = p.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
@@ -635,10 +666,13 @@ pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
     // Unreached by a capped scan: unknown, so treated as present.
     let known = |w: &str| words.get(w).copied().unwrap_or(false) || found.words.contains(w) || (partial && needles.words.contains(w));
     let mut stale = vec![];
+    let mut cited = vec![];
     for (s, lines) in srcs.iter().zip(per) {
         for (line, text, cs) in lines {
             let mut missing = vec![];
+            let mut gone_cites = vec![];
             for c in cs {
+                let (before, cite) = (missing.len(), c.clone());
                 match c {
                     Cite::Path(raw) => {
                         if pr.path(&raw, s.base.as_deref()) == Some(false) {
@@ -672,9 +706,13 @@ pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
                         }
                     }
                 }
+                if missing.len() > before {
+                    gone_cites.push(cite);
+                }
             }
             if !missing.is_empty() {
                 stale.push(Stale { source: s.label.clone(), line, text, missing });
+                cited.push(gone_cites);
             }
         }
     }
@@ -682,7 +720,7 @@ pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
         .iter()
         .any(|x| x.source.starts_with("memory/"))
         .then(|| display_path(&crate::inventory::claude_projects_root().join(claude_dir_name(&p.root)).join("memory")));
-    Ok(Report { sources: srcs.len(), stale, partial, memory_dir })
+    Ok((Report { sources: srcs.len(), stale, partial, memory_dir }, cited))
 }
 
 fn clip(s: &str, n: usize) -> String {

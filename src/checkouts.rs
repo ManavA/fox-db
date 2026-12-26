@@ -129,6 +129,78 @@ pub(crate) fn commit_of(repo: &Path, rev: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("no commit named {rev}"))
 }
 
+/// The commit a change is compared with.
+#[derive(Debug, Clone)]
+pub struct Base {
+    pub commit: String,
+    /// The ref the commit came from.
+    pub name: Option<String>,
+    /// Why commits on this branch are not part of the change.
+    pub note: Option<String>,
+}
+
+/// The default branch: its ref, the name people use for it, and the local branch.
+fn default_branch(root: &Path) -> Option<(String, String, String)> {
+    let exists = |full: &str| commit_of(root, full).is_ok();
+    if let Ok(full) = line(git(root).args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]))
+        && let Some(branch) = full.strip_prefix("refs/remotes/origin/").filter(|_| exists(&full))
+    {
+        return Some((full.clone(), format!("origin/{branch}"), branch.to_string()));
+    }
+    let main_checkout = || {
+        let trees = output(git(root).args(["worktree", "list", "--porcelain", "-z"])).ok()?;
+        entries(&trees).into_iter().next()?.branch
+    };
+    ["main", "master"]
+        .into_iter()
+        .map(String::from)
+        .find(|branch| exists(&format!("refs/heads/{branch}")))
+        .or_else(main_checkout)
+        .map(|branch| (format!("refs/heads/{branch}"), branch.clone(), branch))
+}
+
+/// The base of the change in the checkout at `root`: `given`, or, for None and `branch`, the
+/// commit where the work on this branch starts.
+pub fn base(root: &Path, given: Option<&str>) -> Result<Base> {
+    if let Some(rev) = given.filter(|rev| *rev != "branch") {
+        let commit = commit_of(root, rev).map_err(|_| anyhow::anyhow!("cannot resolve the diff base {rev:?}"))?;
+        let full = if rev.starts_with('-') { None } else { line(git(root).args(["rev-parse", "--symbolic-full-name", rev])).ok() };
+        let name = full.filter(|full| full.starts_with("refs/")).map(|_| rev.to_string());
+        return Ok(Base { commit, name, note: None });
+    }
+    let head = commit_of(root, "HEAD").map_err(|_| anyhow::anyhow!("this checkout has no commit yet"))?;
+    let only_uncommitted = |note: Option<String>| Base { commit: head.clone(), name: None, note };
+    let current = line(git(root).args(["symbolic-ref", "-q", "--short", "HEAD"])).ok();
+    let dirs = line(git(root).args(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]))?;
+    let linked = dirs.split_once('\n').is_some_and(|(own, common)| canon(Path::new(own)) != canon(Path::new(common)));
+    if current.is_none() && !linked {
+        return Ok(only_uncommitted(Some("HEAD is detached, so only uncommitted work is compared; --base REV adds commits.".into())));
+    }
+    let Some((full, name, local)) = default_branch(root) else {
+        bail!("Fox finds no default branch to compare with; name one with --base REV");
+    };
+    let (full, name) = if current.as_ref() == Some(&local) {
+        let upstream = line(git(root).args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]));
+        match upstream.ok().filter(|name| commit_of(root, name).is_ok()) {
+            Some(upstream) => (upstream.clone(), upstream),
+            None if full.starts_with("refs/remotes/") => (full, name),
+            None => {
+                let note = format!("`{local}` has no upstream, so only uncommitted work is compared; --base REV adds commits.");
+                return Ok(only_uncommitted(Some(note)));
+            }
+        }
+    } else {
+        (full, name)
+    };
+    let Some(commit) = merge_base(root, &head, &commit_of(root, &full)?) else {
+        bail!("HEAD and {name} share no history; name a base with --base REV");
+    };
+    if commit == head && current.as_ref() == Some(&local) {
+        return Ok(only_uncommitted(None));
+    }
+    Ok(Base { commit, name: Some(name), note: None })
+}
+
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
@@ -344,13 +416,13 @@ pub fn list(cwd: &Path, store: Option<&Connection>, revs: &[String], all: bool) 
         if !idle.is_empty() {
             let mut names: Vec<_> = idle.into_iter().map(|c| c.name).collect();
             names.sort();
-            notes.push(format!("Left out, unchanged for {IDLE_DAYS} days: {}. --all adds them.", some(&names)));
+            notes.push(format!("Left out, unchanged for {IDLE_DAYS} days: {}. `fox radar --all` adds them.", some(&names)));
         }
     }
     list.sort_by(|a, b| (!a.current, !a.main, -a.touched, &a.name).cmp(&(!b.current, !b.main, -b.touched, &b.name)));
     if list.len() > MAX_CHECKOUTS {
         let cut: Vec<_> = list.split_off(MAX_CHECKOUTS).into_iter().map(|c| c.name).collect();
-        notes.push(format!("Only the {MAX_CHECKOUTS} newest checkouts were compared; left out: {}.", some(&cut)));
+        notes.push(format!("Only the {MAX_CHECKOUTS} newest checkouts are included; left out: {}.", some(&cut)));
     }
     let mut taken = BTreeSet::new();
     for c in &mut list {

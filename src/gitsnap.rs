@@ -114,6 +114,20 @@ fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Seed a private index from the real one, so unchanged files are not hashed again.
+fn copy_index(repo: &Path, to: &Path) -> Option<()> {
+    let real = git(repo, None, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    if std::fs::copy(&real, to).is_err() {
+        // No index yet (a fresh repo): start empty.
+        let _ = std::fs::remove_file(to);
+        return Some(());
+    }
+    // Git reads a file again when it is as new as the index. A newer copy would hide an edit made
+    // in the second the index was written.
+    let written = std::fs::metadata(&real).and_then(|m| m.modified()).ok()?;
+    std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(written)).ok()
+}
+
 /// The worktree of `repo` as a commit id; None outside git.
 pub fn snapshot(repo: &Path) -> Option<String> {
     git(repo, None, &["rev-parse", "--is-inside-work-tree"]).filter(|s| s == "true")?;
@@ -124,17 +138,12 @@ pub fn snapshot(repo: &Path) -> Option<String> {
     {
         return Some(h);
     }
-    // A private index, seeded from the real one so unchanged files are not re-hashed.
-    let real = git(repo, None, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
     let tmp = std::env::temp_dir().join(format!(
         "foxdb-index-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     ));
-    if std::fs::copy(&real, &tmp).is_err() {
-        // No index yet (a fresh repo): start empty.
-        let _ = std::fs::remove_file(&tmp);
-    }
+    copy_index(repo, &tmp)?;
     let r = (|| {
         git(repo, Some(&tmp), &["add", "-A"])?;
         let tree = git(repo, Some(&tmp), &["write-tree"])?;
@@ -149,9 +158,29 @@ pub fn snapshot(repo: &Path) -> Option<String> {
 }
 
 /// The Git tree id of the worktree of `repo`, the same before and after its changes are committed.
+/// Nothing is written into the repository: new objects go to a directory that is then removed.
 pub fn tree_id(repo: &Path) -> Option<String> {
-    let commit = snapshot(repo)?;
-    git(repo, None, &["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")]).filter(|s| !s.is_empty())
+    let status = git(repo, None, &["status", "--porcelain", "--untracked-files=all"])?;
+    if status.is_empty()
+        && let Some(tree) = git(repo, None, &["rev-parse", "--verify", "-q", "HEAD^{tree}"]).filter(|s| !s.is_empty())
+    {
+        return Some(tree);
+    }
+    let dir = tempfile::tempdir().ok()?;
+    let (index, objects) = (dir.path().join("index"), dir.path().join("objects"));
+    std::fs::create_dir(&objects).ok()?;
+    copy_index(repo, &index)?;
+    let real = git(repo, None, &["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
+    let alternates = format!("\"{}\"", real.replace('\\', "\\\\").replace('"', "\\\""));
+    let run = |args: &[&str]| {
+        let mut c = command(repo);
+        c.args(args).stderr(Stdio::null());
+        c.env("GIT_INDEX_FILE", &index).env("GIT_OBJECT_DIRECTORY", &objects).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates);
+        let out = c.output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    run(&["add", "-A"])?;
+    run(&["write-tree"]).filter(|s| !s.is_empty())
 }
 
 /// Paths that differ between two commits.

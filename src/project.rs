@@ -158,6 +158,12 @@ pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     by_key(key)
 }
 
+/// The project of the repository's main checkout.
+pub(crate) fn main_checkout(c: &Connection, loc: &Located) -> Result<Option<Project>> {
+    let Some(common) = &loc.common_dir else { return Ok(None) };
+    Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [common.to_string_lossy()], row).optional()?)
+}
+
 pub fn by_name(c: &Connection, name: &str) -> Result<Option<Project>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE name = ?1"), [name], row).optional()?)
 }

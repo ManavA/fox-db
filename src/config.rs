@@ -128,7 +128,7 @@ pub struct Hooks {
     #[serde(default)]
     pub swarm_board: bool,
     /// Stop and SubagentStop: run `fox check` and block the stop once when certain callers of a
-    /// changed signature are not in the diff. Off unless set.
+    /// changed signature are not in the diff, or on a certain radar conflict. Off unless set.
     #[serde(default)]
     pub stop_check: bool,
 }

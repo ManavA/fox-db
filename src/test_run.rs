@@ -4,9 +4,9 @@
 //! Test names come from repository source. They reach a runner only as separate arguments, escaped
 //! for its pattern syntax, never through a shell.
 
+use crate::db;
 use crate::project::Project;
 use crate::test_selection::{self as selection, Certainty, Selection, Test, Uncovered};
-use crate::{db, project};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -141,10 +141,15 @@ fn evidence_path(project_id: i64) -> PathBuf {
     db::home().join("test-runs").join(format!("{project_id}.json"))
 }
 
+/// The last stored result, whatever tree it is for.
+pub(crate) fn last(project_id: i64) -> Option<Record> {
+    let record: Record = serde_json::from_slice(&std::fs::read(evidence_path(project_id)).ok()?).ok()?;
+    (record.version == 1).then_some(record)
+}
+
 /// The stored result for exactly this Git tree ([`crate::gitsnap::tree_id`]).
 pub fn evidence(project_id: i64, tree: &str) -> Option<Record> {
-    let record: Record = serde_json::from_slice(&std::fs::read(evidence_path(project_id)).ok()?).ok()?;
-    (record.version == 1 && record.tree == tree).then_some(record)
+    last(project_id).filter(|record| record.tree == tree)
 }
 
 fn store(project_id: i64, tree: &str, run: &Run, all: bool, passed: BTreeSet<TestId>, failed: BTreeSet<TestId>) -> Result<()> {
@@ -625,7 +630,7 @@ fn plan(root: &Path, found: &mut Selection, certain_only: bool, max: Option<usiz
 }
 
 /// The project's full test commands, from its manifests.
-fn full_suite(c: &Connection, p: &Project) -> Result<Vec<Planned>> {
+pub(crate) fn full_suite(c: &Connection, p: &Project) -> Result<Vec<Planned>> {
     const NOT_PROJECTS: &[&str] = &["node_modules", "vendor", "third_party", "fixtures", "testdata", "__fixtures__"];
     let mut q = c.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file' ORDER BY path")?;
     let mut manifests: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -1085,7 +1090,7 @@ fn execute(p: &Project, commands: &[Planned], tests: &[Test], wanted: Wanted) ->
             Ended::TimedOut => {
                 status = Status::TimedOut;
                 notes.push(format!(
-                    "Stopped at the time limit of {} seconds during `{shown}`; {} not run.",
+                    "Stopped at the time limit of {} seconds during `{shown}`; {} not run. --timeout SECS sets a longer limit.",
                     wanted.timeout.as_secs(),
                     match left - 1 {
                         0 => "no later command was".to_string(),
@@ -1130,6 +1135,7 @@ struct Answer<'a> {
     version: u8,
     target: &'a str,
     base: Option<&'a str>,
+    base_ref: Option<&'a str>,
     tests: &'a [Test],
     uncovered: &'a [Uncovered],
     commands: &'a [Planned],
@@ -1178,18 +1184,19 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         },
         timeout: Duration::from_secs(number(a, "timeout")?.map_or(DEFAULT_TIMEOUT, |n| n as u64)),
     };
+    crate::bg::be_gentle();
     // Before the selection, so that a run that waited sees the files as they are then.
     let _lock = if run { Some(lock_runs(wanted.timeout)?) } else { None };
     let mut c = db::open_rw()?;
-    let p = project::find(&c, &project::locate(cwd))?.context("project not indexed; run `fox index` first")?;
+    let p = crate::mcp::checkout_project(&c, cwd)?.context("project not indexed; run `fox index` first")?;
     selection::refresh(&mut c, &p, cwd, !a.flags.contains("no-fresh"))?;
     let mut base = None;
     let mut found = if a.all {
         Selection { complete: true, ..Default::default() }
     } else if diff {
-        let commit = selection::base_commit(&p.root, a.opt.get("base").map_or("HEAD", String::as_str))?;
-        let found = selection::for_diff(&c, &p, &commit, Default::default())?;
-        base = Some(commit);
+        let since = crate::checkouts::base(&p.root, a.opt.get("base").map(String::as_str))?;
+        let found = selection::for_diff(&c, &p, &since.commit, Default::default())?;
+        base = Some(since);
         found
     } else {
         names.dedup();
@@ -1230,7 +1237,8 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
     let answer = Answer {
         version: 1,
         target: &target,
-        base: base.as_deref(),
+        base: base.as_ref().map(|base| base.commit.as_str()),
+        base_ref: base.as_ref().and_then(|base| base.name.as_deref()),
         tests: &found.tests,
         uncovered: &found.uncovered,
         commands: &commands,
@@ -1239,25 +1247,29 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         coverage: Coverage { complete: found.complete, notes: &found.notes },
         stale: found.stale,
     };
-    let text = if a.flags.contains("json") { serde_json::to_string(&answer)? + "\n" } else { render(&answer)? };
+    let text = if a.flags.contains("json") { serde_json::to_string(&answer)? + "\n" } else { render(&answer, base.as_ref())? };
     Ok(Outcome { text, code })
 }
 
 /// `argv` as one line to read: an argument with special characters is quoted.
-fn shown(planned: &Planned) -> String {
+pub(crate) fn shown(planned: &Planned) -> String {
     let bare = |a: &String| !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || "-_=./:,@".contains(c));
     let line = planned.argv.iter().map(|a| if bare(a) { a.clone() } else { format!("'{}'", a.replace('\'', "'\\''")) }).collect::<Vec<_>>();
     let line = crate::query::clip(&line.join(" "), 400);
     if planned.cwd == "." { line } else { format!("{line}  (in {})", planned.cwd) }
 }
 
-fn render(r: &Answer) -> Result<String> {
+fn render(r: &Answer, base: Option<&crate::checkouts::Base>) -> Result<String> {
     const ROWS: usize = 60;
     let mut out = String::new();
     let certain = r.tests.iter().filter(|t| t.certainty == Certainty::Certain).count();
     if r.target != "all" {
         let sure = if r.coverage.complete { "" } else { "; the list is not proven complete" };
         writeln!(out, "{} tests reach the change: {certain} certain, {} guessed{sure}", r.tests.len(), r.tests.len() - certain)?;
+    }
+    if let Some(base) = base {
+        let name = base.name.as_ref().map_or(String::new(), |name| format!(" ({name})"));
+        writeln!(out, "base: {}{name}", &base.commit[..12])?;
     }
     let mut tests: Vec<&Test> = r.tests.iter().collect();
     tests.sort_by_key(|t| std::cmp::Reverse(t.certainty));
@@ -1317,7 +1329,7 @@ fn render(r: &Answer) -> Result<String> {
             writeln!(out, "{status} in {}s with {} jobs, {memory}", run.seconds, run.limits.jobs)?;
         }
     }
-    for note in r.coverage.notes {
+    for note in base.and_then(|base| base.note.as_ref()).into_iter().chain(r.coverage.notes) {
         writeln!(out, "note: {note}")?;
     }
     Ok(out)

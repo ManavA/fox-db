@@ -10,7 +10,8 @@ pub const USAGE: &str = "usage:
   fox --version
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
   fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
-  fox check [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
+  fox ready [--base REV] [--json]          one verdict for this checkout: ready, blocked (exit 3) or unproven (exit 5)
+  fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
   fox tests [diff | SYMBOL...] [--base REV] [--json]   the tests that reach a change
   fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
                                            run them under a CPU and memory cap (exit 4 failed, 5 nothing ran, 6 timed out)

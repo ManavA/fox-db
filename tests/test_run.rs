@@ -293,6 +293,7 @@ fn a_timeout_exits_6_and_stops_only_its_own_processes() {
     assert_eq!(v["run"]["results"].as_array().unwrap().len(), 1);
     assert_eq!(v["run"]["results"][0]["exit_code"], Value::Null);
     assert_eq!(v["run"]["results"][0]["output_tail"], "started\n");
+    assert!(notes(&v).contains("time limit of 2 seconds") && notes(&v).contains("--timeout SECS"), "{v}");
     let gone = ends(&repo.bin.path().join("child"));
     let other_alive = alive(&other.id().to_string());
     other.kill().unwrap();

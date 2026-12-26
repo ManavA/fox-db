@@ -1216,7 +1216,7 @@ fn below_attributes(classes: &[LineClass], line: i64) -> i64 {
     (line..=classes.len() as i64).find(|&l| class_of(classes, l) == LineClass::Code).unwrap_or(line)
 }
 
-fn old_text(root: &Path, base: &str, path: &str) -> Option<String> {
+pub(crate) fn old_text(root: &Path, base: &str, path: &str) -> Option<String> {
     let object = format!("{base}:{path}");
     let size: u64 = check::git(root, &["cat-file", "-s", &object]).ok()?.trim().parse().ok()?;
     if size > tsindex::MAX_FILE {
@@ -1252,7 +1252,7 @@ fn is_documentation(path: &str) -> bool {
 }
 
 /// Every changed path, with whether it is gone; paths that are not UTF-8 are only counted.
-fn changed_paths(root: &Path, base: &str) -> Result<(BTreeMap<String, bool>, usize)> {
+pub(crate) fn changed_paths(root: &Path, base: &str) -> Result<(BTreeMap<String, bool>, usize)> {
     let mut unreadable = 0;
     let mut paths = BTreeMap::new();
     let mut add = |path: &[u8], gone: bool| match std::str::from_utf8(path) {
@@ -1279,11 +1279,6 @@ fn changed_paths(root: &Path, base: &str) -> Result<(BTreeMap<String, bool>, usi
         add(path, false);
     }
     Ok((paths, unreadable))
-}
-
-/// The full id of the commit `rev` names in the checkout at `root`.
-pub fn base_commit(root: &Path, rev: &str) -> Result<String> {
-    crate::checkouts::commit_of(root, rev).map_err(|_| anyhow::anyhow!("cannot resolve the diff base {rev:?}"))
 }
 
 /// The tests that reach the difference between commit `base` and the working tree. The index must

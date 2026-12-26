@@ -61,7 +61,7 @@ Certain does not mean that the compiler will reject the merge. A new optional pa
 - A new call that shares only a name with the changed definition is not listed when nothing connects the two, for example `s.trim()` or a function imported from another module. A note counts such calls.
 - A name defined more than once in a file (overloads, conditional code) gives guesses only.
 - A side's own forgotten callers are the job of [`fox check`](usage.md).
-- It compares at most 12 checkouts, and 200 changed code files in each, newest first. It does not read vendored or generated files, or files with secret-like names. A project with more than 20,000 code files is not indexed, so its calls are guesses.
+- It runs at low CPU priority and indexes with at most 4 threads. It compares at most 12 checkouts, and 200 changed code files in each, newest first. It does not read vendored or generated files, or files with secret-like names. A project with more than 20,000 code files is not indexed, so its calls are guesses.
 - The text form shows the first 30 certain conflicts, 10 guessed conflicts and 10 risks. `--json` lists up to 200 rows.
 - Proof needs an index of each checkout whose calls are in question. Building those is the slow part of a run, and nothing is kept for the next one.
 - When Fox leaves something out or lists a guess, a note says so and `coverage.complete` is false.

@@ -31,7 +31,7 @@ const RACY_NS: i128 = 2_000_000_000;
 
 const MAGIC: &str = "foxdb-walk 1";
 
-fn record_path(pid: i64) -> PathBuf {
+pub(crate) fn record_path(pid: i64) -> PathBuf {
     crate::db::home().join("walk").join(pid.to_string())
 }
 

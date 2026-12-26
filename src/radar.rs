@@ -1182,6 +1182,12 @@ fn told(r: &Row) -> String {
     format!("  {}{guess} {} `{}`: {} {}; {right}{git}", r.level, r.kind, r.definition, at(&r.left), verb(&r.left))
 }
 
+/// The first `max` certain conflicts, one line each.
+pub(crate) fn conflicts(r: &Report, max: usize) -> Vec<String> {
+    let certain = r.rows.iter().filter(|r| r.level == "conflict" && r.certainty == "certain");
+    certain.take(max).map(|r| told(r).trim_start().to_string()).collect()
+}
+
 pub fn render(r: &Report) -> String {
     let guessed = r.conflicts - r.certain;
     let mut parts = Vec::new();
@@ -1241,6 +1247,7 @@ pub fn render(r: &Report) -> String {
 
 /// `fox radar [REV...] [--mine] [--all] [--base REV] [--json]`; None for a usage error.
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Option<Result<Report>> {
+    crate::bg::be_gentle();
     let revs = a.pos[1..].to_vec();
     if revs.iter().any(|r| r.starts_with('-') || r.is_empty()) {
         return None;

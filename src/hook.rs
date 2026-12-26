@@ -10,6 +10,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Which harness reads the output; each caps hook context differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,18 +531,49 @@ fn subagent_stop(cfg: &crate::config::Config, input: &Value, h: Harness) -> Resu
 }
 
 /// The opt-in stop gate (`[hooks] stop_check`): a `decision: block` whose reason lists the
-/// certain callers of changed signatures that the diff missed, else None. A stop that a stop
+/// certain callers of changed signatures that the diff missed, or else the certain conflicts with
+/// another checkout. None when there are neither. A stop that a stop
 /// hook already sent back (`stop_hook_active`) is never blocked again.
 fn stop_check(cfg: &crate::config::Config, input: &Value) -> Option<String> {
     if !cfg.hooks.stop_check || input["stop_hook_active"] == true || !db::db_path().exists() {
         return None;
     }
+    let started = Instant::now();
     let cwd = cwd_of(input);
+    let reason = missed_callers(&cwd).or_else(|| {
+        // Leave time to end the agent after a radar run that gave no answer.
+        let limit = (deadline("stop") * 4 / 5).saturating_sub(started.elapsed());
+        conflicting_work(cwd, limit)
+    })?;
+    Some(json!({"decision": "block", "reason": reason}).to_string())
+}
+
+fn missed_callers(cwd: &Path) -> Option<String> {
     let mut w = db::open_rw().ok()?;
-    let p = project::find(&w, &project::locate(&cwd)).ok()??;
-    let r = crate::check::run(&mut w, &p, &cwd, true).ok()?;
-    let reason = format!("{}Update these call sites, or say why each needs no change.", crate::check::render(&r));
-    r.blocks().then(|| json!({"decision": "block", "reason": reason}).to_string())
+    let p = project::find(&w, &project::locate(cwd)).ok()??;
+    let r = crate::check::run(&mut w, &p, cwd, true).ok()?;
+    r.blocks().then(|| format!("{}Update these call sites, or say why each needs no change.", crate::check::render(&r)))
+}
+
+/// The certain conflicts between this checkout and another one; None when radar needs longer
+/// than `limit`.
+fn conflicting_work(cwd: PathBuf, limit: Duration) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(crate::radar::run(&cwd, &crate::radar::Options { mine: true, ..Default::default() })));
+    let r = rx.recv_timeout(limit).ok()?.ok()?;
+    r.blocks().then(|| {
+        format!(
+            "fox radar: work here certainly conflicts with another checkout\n{}\nChange one side, or say why each needs no change. `fox radar --mine` lists all.",
+            crate::radar::conflicts(&r, 10).join("\n")
+        )
+    })
+}
+
+/// How long a hook may take before `fox` gives up on it and prints nothing.
+pub fn deadline(event: &str) -> Duration {
+    // Leave time for the harness to collect the result before its 30 s timeout.
+    let fallback = if matches!(event, "stop" | "subagent-stop" | "subagent-report") { 25_000 } else { 1500 };
+    Duration::from_millis(std::env::var("FOXDB_BRIEF_DEADLINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(fallback))
 }
 
 /// A report's opening, clipped to fit a swarm entry with the report's handle at its end.

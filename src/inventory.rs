@@ -119,9 +119,11 @@ pub fn index_inventory(c: &mut Connection, p: &Project) -> Result<Stats> {
     index(c, p, None)
 }
 
-/// Record completion of the index passes.
+/// Record completion of the index passes, and drop what deleted worktrees of the repository left.
 pub fn mark_indexed(c: &Connection, p: &Project) -> Result<()> {
     c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), p.id])?;
+    // Best effort: the next run tries again.
+    let _ = crate::prune::deleted_worktrees(c, p);
     Ok(())
 }
 

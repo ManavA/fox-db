@@ -250,9 +250,7 @@ fn main() -> ExitCode {
     // Hooks fail open too: read stdin, print the hook JSON or nothing, always exit 0.
     if verb.first() == Some(&"hook") {
         let event = verb.get(1).map(|s| s.to_string()).unwrap_or_default();
-        // Leave time for the harness to collect the result before its 30 s timeout.
-        let fallback = if matches!(event.as_str(), "stop" | "subagent-stop" | "subagent-report") { 25_000 } else { 1500 };
-        let deadline_ms = std::env::var("FOXDB_BRIEF_DEADLINE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
+        let deadline = hook::deadline(&event);
         let h = hook::Harness::parse(&a.harness);
         let mut input = String::new();
         let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
@@ -260,7 +258,7 @@ fn main() -> ExitCode {
         std::thread::spawn(move || {
             let _ = tx.send(hook::run(&event, &input, h));
         });
-        if let Ok(s) = rx.recv_timeout(std::time::Duration::from_millis(deadline_ms))
+        if let Ok(s) = rx.recv_timeout(deadline)
             && !s.is_empty()
         {
             println!("{s}");
@@ -339,6 +337,23 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("fox: {e:#}");
                 ExitCode::from(if e.is::<foxdb::test_run::Usage>() { 2 } else { 1 })
+            }
+        };
+    }
+    // `fox ready` exits 3 when something is certainly wrong and 5 when evidence is missing.
+    if verb.first() == Some(&"ready") {
+        if a.pos.len() != 1 {
+            println!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        return match foxdb::ready::cli(&a, &cwd()) {
+            Ok((text, code)) => {
+                print!("{text}");
+                ExitCode::from(code)
+            }
+            Err(e) => {
+                eprintln!("fox: {e:#}");
+                ExitCode::FAILURE
             }
         };
     }

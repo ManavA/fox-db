@@ -1,4 +1,5 @@
-//! `fox check`: the edit-completeness gate. It reads the working-tree diff against HEAD, finds
+//! `fox check`: the edit-completeness gate. It reads the working-tree diff against HEAD (or the
+//! base of the branch), finds
 //! the functions whose signature lines the diff touches, and lists each caller whose enclosing
 //! function (or, at file top level, whose line) the diff leaves alone. Callers resolved with
 //! certainty block; callers guessed by name are listed apart and never block.
@@ -6,6 +7,7 @@
 //! The tree-sitter index answers, so `fresh` re-indexes changed files first: the agent's own
 //! edits move lines and add callers the index has not seen yet.
 
+use crate::checkouts::Base;
 use crate::project::Project;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OpenFlags};
@@ -54,6 +56,8 @@ pub struct Report {
     pub guesses: Vec<Site>,
     /// `--strict`: an untouched guessed caller blocks too.
     pub strict: bool,
+    /// The commit named with `--base`; None for the default, HEAD.
+    pub base: Option<Base>,
     /// Filled by [`prove`]; complete stays false until then.
     pub coverage: Coverage,
     pub stale: bool,
@@ -65,6 +69,17 @@ pub struct Report {
 pub struct Coverage {
     pub complete: bool,
     pub notes: Vec<String>,
+}
+
+/// What a check does about files that changed since they were indexed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Index {
+    /// Judge from the rows as they are.
+    Stored,
+    /// Index again when a definition changed.
+    Refresh,
+    /// The caller has just refreshed it.
+    Current,
 }
 
 /// What [`prove`] needs from a run to decide coverage and freshness.
@@ -446,6 +461,7 @@ pub(crate) fn checkout_tree(root: &Path, commit: &str, dir: &Path) -> Result<Pat
 fn historical_sites(
     p: &Project,
     head: &str,
+    cache: &str,
     diff: &BTreeMap<String, FileDiff>,
     removed: &[(String, String, i64)],
 ) -> Result<(Connection, i64, Sites)> {
@@ -467,7 +483,7 @@ fn historical_sites(
     // Hash the actual checkout rather than the Git blobs: filters and ignore rules can change
     // what the resolver sees even when the commit is unchanged.
     let key = head_cache_key(head, &tree, &files).ok();
-    let cache_path = crate::db::home().join("check-head").join(format!("{}.db", p.id));
+    let cache_path = crate::db::home().join("check-head").join(cache);
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
         && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, Some(&tree), head)
@@ -749,8 +765,17 @@ fn collect_sites(
 /// Run the gate for the checkout at `cwd` (re-indexing first when `fresh`).
 pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<Report> {
     same_checkout(p, cwd)?;
+    since(c, p, None, if fresh { Index::Refresh } else { Index::Stored })
+}
+
+/// Run the gate on the difference between `base` (None: HEAD) and the working tree.
+pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_state: Index) -> Result<Report> {
     let head = git(&p.root, &["rev-parse", "HEAD"])?;
-    let head = head.trim();
+    let at_head = base.is_none_or(|base| base.commit == head.trim());
+    let head = base.map_or(head.trim(), |base| base.commit.as_str());
+    // One old index for each kind of base, so a check of the branch keeps the one of HEAD.
+    let cache = if at_head { format!("{}.db", p.id) } else { format!("{}-base.db", p.id) };
+    let fresh = index_state != Index::Stored;
     let (files, unreadable) = diff(&p.root, head)?;
     let defs = changed_definitions(&p.root, head, &files)?;
     let mut evidence = Evidence {
@@ -763,9 +788,9 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         ..Evidence::default()
     };
     if defs.current.is_empty() && defs.removed.is_empty() {
-        return Ok(Report { evidence, ..Report::default() });
+        return Ok(Report { evidence, base: base.cloned(), ..Report::default() });
     }
-    if fresh {
+    if index_state == Index::Refresh {
         index(c, p)?;
     }
     let mut sites = collect_sites(c, p, &files, &defs.current, None, head)?;
@@ -777,7 +802,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         sites.downgrade_python();
     }
     if !defs.removed.is_empty() {
-        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &files, &defs.removed)?;
+        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &cache, &files, &defs.removed)?;
         let mut live_calls = c.prepare(
             "SELECT r.name, r.dst, f.hash, d.path, d.line, d.name, json_extract(d.meta,'$.parent'), t.hash FROM ts_ref r
              JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
@@ -871,6 +896,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
         strict: false,
+        base: base.cloned(),
         coverage: Default::default(),
         stale: false,
         evidence,
@@ -916,6 +942,13 @@ pub fn render(r: &Report) -> String {
     } else {
         format!("fox check: {} of {} certain callers of the changed definitions are not in the diff\n", r.missed.len(), r.certain)
     };
+    if let Some(base) = &r.base {
+        let name = base.name.as_ref().map_or(String::new(), |name| format!(" ({name})"));
+        out.push_str(&format!("base: {}{name}\n", &base.commit[..12]));
+        if let Some(note) = &base.note {
+            out.push_str(&format!("note: {note}\n"));
+        }
+    }
     if !r.changed.is_empty() {
         let changed = r.changed.iter().map(|d| format!("{} {}:{}", d.name, d.path, d.line)).collect::<Vec<_>>();
         out.push_str(&format!("changed: {}\n", changed.join(", ")));
@@ -936,8 +969,9 @@ pub fn render(r: &Report) -> String {
     }
     if r.strict && r.evidence.unread > 0 {
         out.push_str(&format!(
-            "unchecked (blocking with --strict): {} calls at HEAD to a renamed or deleted definition, in files whose imports or definitions changed or on a line with several such calls\n",
-            r.evidence.unread
+            "unchecked (blocking with --strict): {} calls at {} to a renamed or deleted definition, in files whose imports or definitions changed or on a line with several such calls\n",
+            r.evidence.unread,
+            if r.base.is_some() { "the base" } else { "HEAD" }
         ));
     }
     out
@@ -954,7 +988,11 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
     let mut stale = e.dropped > 0 || behind > 0;
     let mut count = |n: usize, one: &str, many: &str| {
         if n > 0 {
-            limit(&mut notes, &mut complete, if n == 1 { format!("1 {one}") } else { format!("{n} {many}") });
+            let mut note = if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+            if r.base.is_some() {
+                note = note.replace("a HEAD index", "an index of the base").replace("HEAD", "the base");
+            }
+            limit(&mut notes, &mut complete, note);
         }
     };
     count(
@@ -1093,6 +1131,11 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
     #[derive(Serialize)]
     struct Answer<'a> {
         version: u8,
+        /// Only with `--base`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base_ref: Option<Option<&'a str>>,
         changed: Vec<Def<'a>>,
         certain_callers: usize,
         untouched: Vec<Row<'a>>,
@@ -1121,6 +1164,8 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
     }
     serde_json::to_string(&Answer {
         version: 1,
+        base: r.base.as_ref().map(|base| base.commit.as_str()),
+        base_ref: r.base.as_ref().map(|base| base.name.as_deref()),
         changed: r.changed.iter().map(|d| Def { name: &d.name, path: &d.path, line: d.line }).collect(),
         certain_callers: r.certain,
         untouched: r.missed.iter().map(|s| row(s, false)).collect(),
@@ -1131,16 +1176,18 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
     })
 }
 
-/// `fox check [--project P] [--no-fresh] [--json] [--strict]` (`--fresh`, the default, is accepted too).
+/// `fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]` (`--fresh`, the default, is accepted too).
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let mut c = crate::db::open_rw()?;
     let p = match a.opt.get("project") {
         Some(name) => crate::project::by_name(&c, name)?.ok_or_else(|| anyhow::anyhow!("no project named {name}; see fox status"))?,
-        None => crate::project::find(&c, &crate::project::locate(cwd))?
-            .ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
+        None => crate::mcp::checkout_project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
     };
     let at = if a.opt.contains_key("project") { p.root.clone() } else { cwd.to_path_buf() };
-    let mut r = run(&mut c, &p, &at, !a.flags.contains("no-fresh"))?;
+    same_checkout(&p, &at)?;
+    let base = a.opt.get("base").map(|rev| crate::checkouts::base(&p.root, Some(rev))).transpose()?;
+    let index = if a.flags.contains("no-fresh") { Index::Stored } else { Index::Refresh };
+    let mut r = since(&mut c, &p, base.as_ref(), index)?;
     r.strict = a.flags.contains("strict");
     if a.flags.contains("json") {
         prove(&c, &p, &mut r)?;
