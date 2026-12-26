@@ -559,7 +559,9 @@ fn missed_callers(cwd: &Path) -> Option<String> {
 /// than `limit`.
 fn conflicting_work(cwd: PathBuf, limit: Duration) -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(crate::radar::run(&cwd, &crate::radar::Options { mine: true, ..Default::default() })));
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::radar::run(&cwd, &crate::radar::Options { mine: true, ..Default::default() }));
+    });
     let r = rx.recv_timeout(limit).ok()?.ok()?;
     r.blocks().then(|| {
         format!(
