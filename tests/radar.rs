@@ -186,6 +186,25 @@ fn a_merge_driver_of_the_repository_does_not_run() {
     assert!(!marker.exists(), "a merge driver from the repository's configuration ran");
 }
 
+/// A Go call through a declared receiver type reaches that type's method and no other `Total`.
+#[test]
+fn a_go_call_through_a_typed_receiver_is_certain() {
+    let lab = Lab::new(&[
+        ("go.mod", "module example.com/shop\n\ngo 1.21\n"),
+        ("cart/cart.go", "package cart\n\ntype Cart struct{}\n\nfunc (c *Cart) Total() int { return 1 }\n"),
+        ("till/till.go", "package till\n\ntype Till struct{}\n\nfunc (t *Till) Total() int { return 2 }\n"),
+    ]);
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    edit(&a, "cart/cart.go", "Total() int", "Total(tax int) int");
+    edit(&a, "till/till.go", "Total() int", "Total(tax int) int");
+    lab.commit(&a);
+    write(&b, "app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\nfunc Sum(c cart.Cart) int {\n\treturn c.Total()\n}\n");
+    lab.commit(&b);
+    let (code, v) = lab.radar(&a, &["b"]);
+    assert_eq!(rows(&v), ["stale_call certain clean Cart.Total a:cart/cart.go:5:signature b:app/app.go:6:call"], "{v}");
+    assert_eq!(code, 3);
+}
+
 #[test]
 fn different_edits_of_one_function_are_certain_when_git_merges_them() {
     let lab = Lab::new(RUST);

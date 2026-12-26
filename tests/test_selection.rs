@@ -382,3 +382,22 @@ fn an_option_nobody_knows_is_a_usage_error() {
     assert_eq!(repo.fox(&["tests", "changed", "--base", "HEAD"]).status.code(), Some(2));
     assert_eq!(repo.fox(&["tests", "diff", "--base", "nowhere"]).status.code(), Some(1));
 }
+
+/// The index proves a Go method call by the type its receiver was declared with; the proof ends
+/// when `go.mod` no longer names the imported package.
+#[test]
+fn a_go_test_that_calls_a_method_through_a_typed_receiver_is_certain() {
+    let repo = Repo::new(&[
+        ("go.mod", "module example.com/shop\n\ngo 1.21\n"),
+        ("cart/cart.go", "package cart\n\ntype Cart struct{}\n\nfunc (c *Cart) Total() int { return 1 }\n"),
+        ("till/till.go", "package till\n\ntype Till struct{}\n\nfunc (t *Till) Total() int { return 2 }\n"),
+        (
+            "app/app_test.go",
+            "package app\n\nimport (\n\t\"testing\"\n\n\t\"example.com/shop/cart\"\n)\n\nfunc TestTotal(t *testing.T) {\n\tvar c cart.Cart\n\tc.Total()\n}\n",
+        ),
+    ]);
+    assert_eq!(selected(&repo.tests(&["Cart.Total"])), ["app/app_test.go:9 TestTotal certain"]);
+    assert_eq!(selected(&repo.tests(&["Till.Total"])), Vec::<String>::new());
+    repo.write("go.mod", "module example.com/other\n\ngo 1.21\n");
+    assert!(!selected(&repo.tests(&["Cart.Total"])).iter().any(|row| row.ends_with(" certain")));
+}
