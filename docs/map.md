@@ -45,12 +45,13 @@ A module is a directory. Fox starts with the top directories and splits a module
  "modules":[{"id":"src/api","files":7,"symbols":120,"rank":0.21}],
  "edges":[{"from":"src/api","to":"src/db","calls":31,"certain":28}],
  "symbols":[{"handle":"c:1f","name":"connect","kind":"function","path":"src/db/mod.rs","line":10,"rank":0.03,"module":"src/db"}],
- "checkouts":[],
+ "checkouts":[{"name":"feature-x","branch":"feature-x","worktree":".claude/worktrees/x","current":false,"dirty":true,"changed_files":4,"modules":[{"id":"src/api","files":3},{"id":"src/db","files":1}],"agents":[]}],
  "coverage":{"complete":false,"notes":["3 calls between modules were guessed by name."]},"stale":false}
 ```
 
 - It holds at most 60 modules, 400 edges and 120 symbols. A note says what was cut. An edge goes when one of its modules was cut.
 - `edges` count call sites between different modules, calls outside any definition included. `certain` is how many of them Fox can prove against the files on disk; the rest are guesses. A call from or to a file that changed since the last index is never certain. Swift index-store calls count as guesses here.
 - `symbols` counts and lists definitions without fields, prototypes and module declarations. `name` includes the containing type.
+- `checkouts` lists the current checkout, the main one and the linked worktrees with work on them, as [`fox radar`](radar.md) does, with the modules each one changes and its running agents. The text form prints those with changes or agents under `changed now:`.
 - `stale` is true when an indexed file changed since the last index. A file added since then is not detected. Run `fox index` to refresh.
 - Handles are only good until the file is parsed again.

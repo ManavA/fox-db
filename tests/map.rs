@@ -157,7 +157,7 @@ fn a_central_function_leads_and_edges_count_proven_calls() {
     assert!((total - 1.0).abs() < 1e-6, "{total}");
     let edge = m["edges"].as_array().unwrap().iter().find(|e| e["from"] == "src/store").unwrap();
     assert_eq!((edge["to"].as_str(), edge["calls"].as_i64(), edge["certain"].as_i64()), (Some("src/log"), Some(2), Some(2)));
-    assert_eq!((m["checkouts"].as_array().map(Vec::len), m["stale"].as_bool()), (Some(0), Some(false)));
+    assert_eq!((m["checkouts"].as_array().map(Vec::len), m["stale"].as_bool()), (Some(1), Some(false)));
 }
 
 #[test]
@@ -227,6 +227,30 @@ fn a_linked_worktree_focuses_on_its_own_diff() {
     assert_eq!(ids(&m)[0], "src/ui", "{m}");
     assert!(m["coverage"]["notes"].to_string().contains("another checkout"), "{m}");
     assert_eq!(json(home.path(), &side.join("src"), &["--focus", "ui.rs"])["focus"], "src/ui.rs");
+}
+
+#[test]
+fn checkouts_name_the_modules_they_change_and_their_agents() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(SHOP);
+    git(&repo, &["worktree", "add", "-q", "-b", "side", ".claude/worktrees/side"]);
+    let side = repo.join(".claude/worktrees/side");
+    write(&side, "src/ui.rs", &format!("pub fn added() {{}}\n\n{UI}"));
+    write(&side, "src/ui/button.rs", "pub fn press() {}\n");
+    write(&side, "src/log.rs", &format!("{LOG}\npub fn more() {{}}\n"));
+    let pid = std::process::id().to_string();
+    ok(home.path(), &side, &["agent", "register", "--id", "cl-1", "--harness", "claude", "--pid", &pid]);
+    let m = json(home.path(), &repo, &[]);
+    let checkouts = m["checkouts"].as_array().unwrap();
+    assert_eq!(checkouts.len(), 2, "{m}");
+    assert_eq!((&checkouts[0]["name"], &checkouts[0]["worktree"], &checkouts[0]["current"]), (&"main".into(), &".".into(), &true.into()));
+    let c = &checkouts[1];
+    assert_eq!((&c["branch"], &c["worktree"], &c["changed_files"]), (&"side".into(), &".claude/worktrees/side".into(), &3.into()), "{c}");
+    assert_eq!(c["modules"], serde_json::json!([{"id": "src/ui", "files": 2}, {"id": "src/log", "files": 1}]));
+    assert_eq!((&c["agents"][0]["id"], &c["agents"][0]["status"]), (&"cl-1".into(), &"running".into()), "{c}");
+    let text = ok(home.path(), &repo, &["map"]);
+    let row = "  side .claude/worktrees/side: src/ui 2 files, src/log 1 file; cl-1 claude running\n";
+    assert!(text.contains(&format!("changed now:\n{row}")) && !text.contains("  main"), "{text}");
 }
 
 #[test]

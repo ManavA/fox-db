@@ -59,6 +59,26 @@ pub struct Symbol {
     pub module: String,
 }
 
+/// How many changed files of a checkout lie in one module.
+#[derive(Debug, Serialize)]
+pub struct Touched {
+    pub id: String,
+    pub files: usize,
+}
+
+/// A checkout of the repository and the modules its work changes, most files first.
+#[derive(Debug, Serialize)]
+pub struct Checkout {
+    pub name: String,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub current: bool,
+    pub dirty: bool,
+    pub changed_files: usize,
+    pub modules: Vec<Touched>,
+    pub agents: Vec<crate::checkouts::AgentRow>,
+}
+
 #[derive(Serialize)]
 pub struct Map {
     pub version: u8,
@@ -67,7 +87,7 @@ pub struct Map {
     pub modules: Vec<Module>,
     pub edges: Vec<Edge>,
     pub symbols: Vec<Symbol>,
-    pub checkouts: Vec<serde_json::Value>,
+    pub checkouts: Vec<Checkout>,
     pub(crate) coverage: Coverage,
     pub stale: bool,
     #[serde(skip)]
@@ -515,6 +535,16 @@ pub fn build(c: &Connection, p: &Project, cwd: &Path, what: Option<&str>) -> Res
         let n = plural(unresolved, "call uses", "calls use");
         notes.push(format!("{n} a name defined here, but the target is not known."));
     }
+    let mut checkouts = Vec::new();
+    if p.kind == "repo" {
+        match crate::checkouts::list(cwd, Some(c), &[], false) {
+            Ok(found) => {
+                notes.extend(found.notes);
+                checkouts.extend(found.list.into_iter().map(|c| touched(c, &split, &mut notes)));
+            }
+            Err(_) => notes.push("Git could not list the checkouts of this repository.".into()),
+        }
+    }
     Ok(Map {
         version: 1,
         project: p.name.clone(),
@@ -524,11 +554,34 @@ pub fn build(c: &Connection, p: &Project, cwd: &Path, what: Option<&str>) -> Res
         modules,
         edges,
         symbols,
-        checkouts: vec![],
+        checkouts,
         split,
         main,
         totals,
     })
+}
+
+fn touched(c: crate::checkouts::Checkout, split: &Split, notes: &mut Vec<String>) -> Checkout {
+    let mut files: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &c.files {
+        *files.entry(split.module(path)).or_default() += 1;
+    }
+    let mut modules: Vec<Touched> = files.into_iter().map(|(id, files)| Touched { id, files }).collect();
+    modules.sort_by(|a, b| b.files.cmp(&a.files).then_with(|| a.id.cmp(&b.id)));
+    if modules.len() > MODULES_MAX {
+        notes.push(format!("{MODULES_MAX} of the {} modules that {} changes are listed.", modules.len(), c.name));
+        modules.truncate(MODULES_MAX);
+    }
+    Checkout {
+        name: c.name,
+        branch: c.branch,
+        worktree: c.worktree,
+        current: c.current,
+        dirty: c.dirty,
+        changed_files: c.changed_files,
+        modules,
+        agents: c.agents,
+    }
 }
 
 fn were(n: i64) -> &'static str {
@@ -537,6 +590,22 @@ fn were(n: i64) -> &'static str {
 
 /// Most symbols the text form prints under one module.
 const TEXT_SYMBOLS: usize = 4;
+
+/// `  feature-x .claude/worktrees/x: src/api 3 files, src/db 1 file; cl-12 claude running`
+fn checkout_row(c: &Checkout) -> String {
+    const SHOWN: usize = 4;
+    let mut row = format!("  {}{} {}: ", c.name, if c.current { " (current)" } else { "" }, c.worktree.as_deref().unwrap_or("-"));
+    let modules: Vec<String> = c.modules.iter().take(SHOWN).map(|t| format!("{} {}", t.id, count(t.files, "file"))).collect();
+    row.push_str(&if modules.is_empty() { "no changes".to_string() } else { modules.join(", ") });
+    if c.modules.len() > SHOWN {
+        row.push_str(&format!(", +{}", count(c.modules.len() - SHOWN, "more module")));
+    }
+    for a in &c.agents {
+        row.push_str(&format!("; {} {} {}", a.id, a.harness, a.status));
+    }
+    row.push('\n');
+    row
+}
 
 /// The outline an agent reads first: modules by rank, what each calls most, its main symbols.
 pub fn render(m: &Map, budget: usize) -> String {
@@ -569,9 +638,23 @@ pub fn render(m: &Map, budget: usize) -> String {
     let mut out =
         format!("{} · {} · {} · {}{focus}\n", m.project, count(files, "file"), count(symbols, "symbol"), count(modules, "module"));
     let mut tail = String::new();
+    // Checkouts may take a third of the answer.
+    let busy: Vec<&Checkout> = m.checkouts.iter().filter(|c| c.changed_files > 0 || !c.agents.is_empty()).collect();
+    for (i, c) in busy.iter().enumerate() {
+        let row = checkout_row(c);
+        if tail.len() + row.len() > max / 3 {
+            tail.push_str(&format!("+{}\n", count(busy.len() - i, "more changed checkout")));
+            break;
+        }
+        if i == 0 {
+            tail.push_str("changed now:\n");
+        }
+        tail.push_str(&row);
+    }
+    let checkouts = tail.len();
     for n in &m.coverage.notes {
         // Notes may take a third of the answer; the JSON form has them all.
-        if tail.len() + n.len() + 7 <= max / 3 {
+        if tail.len() - checkouts + n.len() + 7 <= max / 3 {
             tail.push_str(&format!("note: {n}\n"));
         }
     }
