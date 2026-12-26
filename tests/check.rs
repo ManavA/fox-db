@@ -1557,6 +1557,28 @@ fn an_older_store_reads_dart_and_csharp_files_again() {
 }
 
 #[test]
+fn tests_that_start_a_process_are_named_when_a_definition_changed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[
+        ("src/lib.rs", LIB),
+        (
+            "tests/cli.rs",
+            "use std::process::Command;\n\n#[test]\nfn runs() { Command::new(env!(\"CARGO_BIN_EXE_demo\")).status().unwrap(); }\n",
+        ),
+        ("tests/plain.rs", "#[test]\nfn adds() { assert_eq!(Vec::<u8>::new().len(), 0); }\n"),
+        ("tests/test_cli.py", "import subprocess\n\ndef test_run():\n    subprocess.run(['demo'])\n"),
+        ("src/tool.rs", "pub fn git() { std::process::Command::new(\"git\"); }\n"),
+    ]);
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v.get("process_tests"), None, "{v}");
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i32, b: i32)");
+    let (_, v) = check_json(home.path(), repo.path(), &[]);
+    assert_eq!(v["process_tests"], json!(["tests/cli.rs", "tests/test_cli.py"]), "{v}");
+    let text = String::from_utf8(fox_check(home.path(), repo.path(), &[]).stdout).unwrap();
+    assert!(text.contains("tests that start the program as a process (tests/cli.rs and 1 more)"), "{text}");
+}
+
+#[test]
 fn a_new_parameter_leaves_the_old_calls_certain() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for (path, text, from, to, line) in [

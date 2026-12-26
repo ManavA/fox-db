@@ -18,6 +18,7 @@ The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Jav
 - `fox notes` lists, links, checks and reads project notes: Markdown files under `notes/` (`[notes] dirs` in config.toml) with `[[wikilinks]]`, backlinks and code anchors reported as fresh, stale or unknown. Ambiguous links are reported, not guessed. `fox_read` accepts a note path, `path.md#Heading` or `[[link]]`. One check reads at most 5,000 files and 128 MiB and says when it stopped early.
 - `fox check --strict` also exits 3 when a guessed caller of a changed definition is not in the diff, or when it found a call it could not judge, and says which.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof.
+- `fox check` names test files that start a process, in one line of the text and in `process_tests` with `--json`. They may run the program, and no call in the index shows it.
 - `fox mem read --json` prints the board as JSON, with the same filters, cursor and budget as the text form.
 - `fox status --workspace PATH --read-only --json` and `fox mem stale` answer from one committed state while another process writes. Before, they failed as busy until the write-ahead log was empty.
 

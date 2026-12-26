@@ -57,6 +57,8 @@ pub struct Report {
     pub guesses: Vec<Site>,
     /// Calls that do not pass a renamed parameter by its old name, so the change does not reach them.
     pub unaffected: usize,
+    /// Test files that start a process, which may run a changed definition: no call shows it.
+    pub process_tests: Vec<String>,
     /// `--strict`: an untouched guessed caller blocks too.
     pub strict: bool,
     /// The commit named with `--base`; None for the default, HEAD.
@@ -1003,12 +1005,53 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
         unaffected: sites.unaffected.len(),
+        process_tests: process_tests(c, p)?,
         strict: false,
         base: base.cloned(),
         coverage: Default::default(),
         stale: false,
         evidence,
     })
+}
+
+/// The test files with a call that starts a process.
+fn process_tests(c: &Connection, p: &Project) -> Result<Vec<String>> {
+    let mut q = c.prepare_cached(
+        "SELECT DISTINCT path, name, COALESCE(via,''), recv FROM ts_ref WHERE project_id = ?1 AND kind IN ('call','ref') AND name IN (
+           'new','cargo_bin','cargo_bin_cmd','run','Popen','call','check_call','check_output','system','popen','create_subprocess_exec',
+           'create_subprocess_shell','Command','CommandContext','spawn','spawnSync','exec','execSync','execFile','execFileSync','fork','execa',
+           'ProcessBuilder','Start','proc_open','shell_exec','capture2','capture2e','capture3','popen3') ORDER BY path",
+    )?;
+    let rows =
+        q.query_map([p.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (path, name, via, recv) = row?;
+        let starts = match crate::lang::for_path(&path).map_or("", |l| l.family) {
+            "rust" => name.starts_with("cargo_bin") || name == "new" && via.rsplit("::").next() == Some("Command"),
+            "python" => match name.as_str() {
+                "Popen" | "check_call" | "check_output" | "create_subprocess_exec" | "create_subprocess_shell" => true,
+                "run" | "call" => via == "subprocess",
+                "system" | "popen" => via == "os",
+                _ => false,
+            },
+            "go" => via == "exec" && name.starts_with("Command"),
+            "js" => match name.as_str() {
+                "exec" | "fork" => !recv || via == "child_process",
+                "spawn" | "spawnSync" | "execSync" | "execFile" | "execFileSync" | "execa" => true,
+                _ => false,
+            },
+            "jvm" => name == "ProcessBuilder" || name == "exec" && via == "getRuntime",
+            "dotnet" => name == "Start" && via == "Process",
+            "php" => !recv && matches!(name.as_str(), "exec" | "system" | "proc_open" | "shell_exec" | "popen"),
+            "ruby" => name.starts_with("capture") || name == "popen3" || !recv && matches!(name.as_str(), "system" | "spawn" | "exec"),
+            _ => false,
+        };
+        if starts && out.last() != Some(&path) && (crate::test_selection::is_test_file(&path) || crate::search::is_test_path(&path)) {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 fn row(s: &Site) -> String {
@@ -1066,6 +1109,11 @@ pub fn render(r: &Report) -> String {
     if r.unaffected > 0 {
         let (calls, verb) = if r.unaffected == 1 { ("call", "does") } else { ("calls", "do") };
         out.push_str(&format!("not affected: {} {calls} {verb} not use the old name of a renamed parameter\n", r.unaffected));
+    }
+    if let Some(first) = r.process_tests.first() {
+        let more = r.process_tests.len() - 1;
+        let files = if more == 0 { first.clone() } else { format!("{first} and {more} more") };
+        out.push_str(&format!("not visible to the index: tests that start the program as a process ({files}) can depend on the change\n"));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
     if r.strict && !r.guesses.is_empty() {
@@ -1258,6 +1306,9 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         /// Only when a parameter was renamed and calls do not use its old name.
         #[serde(skip_serializing_if = "Option::is_none")]
         unaffected: Option<usize>,
+        /// Only when a test file starts a process.
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        process_tests: &'a [String],
         coverage: &'a Coverage,
         stale: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1289,6 +1340,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         untouched: r.missed.iter().map(|s| row(s, false)).collect(),
         guessed: r.guesses.iter().map(|s| row(s, true)).collect(),
         unaffected: (r.unaffected > 0).then_some(r.unaffected),
+        process_tests: &r.process_tests,
         coverage: &r.coverage,
         stale: r.stale,
         strict: r.strict.then(|| Strict { blocked_by: r.blocked_by(), unchecked: r.unchecked() }),

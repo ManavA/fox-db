@@ -62,7 +62,8 @@ Changed comments and blank lines outside definitions are ignored.
 
 ## What it cannot see
 
-- Tests that start the program as a separate process, or reach it over a network.
+- Tests that start the program as a separate process, or reach it over a network. `fox check` names the
+  test files that start a process.
 - Reflection, dynamic imports, registration by name, and code that macros generate.
 - pytest fixtures: a test that takes a fixture as a parameter is not linked to it. A note names the
   fixtures a change reaches.

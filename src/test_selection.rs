@@ -135,7 +135,7 @@ impl Source {
     }
 }
 
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let Some(lang) = lang::for_path(path) else { return false };
     let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);

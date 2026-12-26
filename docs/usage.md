@@ -603,6 +603,10 @@ On an error it prints the message to stderr and no JSON. For the edit above:
   name. Certain rows omit the `candidates` key.
 - `unaffected` counts the call sites that do not pass a renamed parameter by its old name. They are
   in no list. The key is present only when there are some.
+- `process_tests` lists the test files that start a process, for example with `Command::new` or
+  `subprocess.run`. They may run the program and depend on the change, and no call in the index shows
+  it. `coverage` covers calls only, so it does not count them. The text form names them in one line. The
+  key is present only when a definition changed and there are such files.
 - `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
   definition that only the HEAD index holds, `caller` is set and `handle` is null. `targets`
   names the changed definitions the site uses. Paths are stored strings, so any filename
