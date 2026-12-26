@@ -173,7 +173,7 @@ impl Statics {
                 open |= unknown;
             }
             if open {
-                return Some(false).filter(|_| i + 1 < all.len());
+                return (i + 1 < all.len()).then_some(false);
             }
         }
         None
