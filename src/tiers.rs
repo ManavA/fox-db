@@ -32,8 +32,18 @@ const SKIP_DIR_NAMES: &[&str] = &[
     "Pods",
     ".swiftpm",
     ".venv",
-    "venv",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".hypothesis",
+    ".tox",
+    ".nox",
+    ".eggs",
+    ".ipynb_checkpoints",
+    ".nyc_output",
+    ".parcel-cache",
+    ".turbo",
     ".codanna",
     ".fastembed_cache",
     ".codebase-memory",
@@ -184,13 +194,57 @@ fn build(globs: &[String]) -> Option<GlobSet> {
     b.build().ok()
 }
 
+/// Files that tests, compilers and coverage tools write.
+const OUTPUT_EXT: &[&str] = &[".pyc", ".pyo", ".profraw", ".profdata", ".gcda", ".gcno", ".tsbuildinfo"];
+const OUTPUT_FILES: &[&str] = &[".coverage", "coverage.xml", "coverage-final.json", "lcov.info", ".DS_Store"];
+
+fn is_output_file(name: &str) -> bool {
+    OUTPUT_FILES.contains(&name) || name.starts_with(".coverage.") || OUTPUT_EXT.iter().any(|e| name.ends_with(e))
+}
+
+/// Output directories whose names source directories have too, by a file each of them holds.
+const MARKED: &[(&str, &[&str])] = &[
+    ("venv", &["pyvenv.cfg"]),
+    ("coverage", &["lcov.info", "coverage-final.json", "lcov-report", "clover.xml"]),
+    ("htmlcov", &["status.json", "class_index.html"]),
+];
+
+/// Is the untracked file `rel` what a tool wrote, whether or not Git ignores it?
+pub fn is_tool_output(root: &Path, rel: &str) -> bool {
+    let dirs = rel.rsplit_once('/').map_or("", |(dir, _)| dir).split('/');
+    is_output_file(name_of(rel)) || dirs.into_iter().any(|dir| SKIP_DIR_NAMES.contains(&dir)) || in_build_output(root, rel)
+}
+
 /// Build manifests whose `target/` sibling is build output (Cargo, Maven, sbt, Gradle, Leiningen).
 const TARGET_MANIFESTS: &[&str] = &["Cargo.toml", "pom.xml", "build.sbt", "build.gradle", "build.gradle.kts", "project.clj"];
 
-/// Is `rel` (under `root`) a build-output directory named `target`: one beside a build manifest,
-/// or holding a cache tag? A source directory of that name (Linux `drivers/target`) is not.
+/// Does Git track a file under directory `rel`? The answer holds for a minute.
+fn holds_tracked(root: &Path, rel: &str) -> bool {
+    type Seen = std::collections::HashMap<std::path::PathBuf, (std::time::Instant, bool)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    let dir = root.join(rel);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, tracked)) = seen.get(&dir)
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return *tracked;
+    }
+    let mut git = crate::gitsnap::command(root);
+    let out = git.args(["--literal-pathspecs", "ls-files", "-z", "--", rel]).stderr(std::process::Stdio::null()).output();
+    let tracked = out.is_ok_and(|o| !o.stdout.is_empty());
+    seen.insert(dir, (std::time::Instant::now(), tracked));
+    tracked
+}
+
+/// Is `rel` (under `root`) an output directory whose name could be a source directory's: a
+/// `target` beside a build manifest or with a cache tag, a `venv` or a coverage report? One that holds
+/// tracked files is not, nor is a source directory of that name (Linux `drivers/target`).
 pub fn is_build_output(root: &Path, rel: &str) -> bool {
-    if name_of(rel) != "target" {
+    let name = name_of(rel);
+    if let Some((_, marks)) = MARKED.iter().find(|(dir, _)| *dir == name) {
+        return marks.iter().any(|m| root.join(rel).join(m).exists()) && !holds_tracked(root, rel);
+    }
+    if name != "target" {
         return false;
     }
     let dir = root.join(rel);
@@ -198,10 +252,10 @@ pub fn is_build_output(root: &Path, rel: &str) -> bool {
         return true;
     }
     let parent = dir.parent().unwrap_or(root);
-    TARGET_MANIFESTS.iter().any(|m| parent.join(m).exists())
+    TARGET_MANIFESTS.iter().any(|m| parent.join(m).exists()) && !holds_tracked(root, rel)
 }
 
-/// [`classify_dir`], plus build-output `target/` directories, which need the file system.
+/// [`classify_dir`], plus the output directories only the file system tells from source.
 pub fn classify_dir_at(root: &Path, rel: &str, ov: &Overrides) -> Tier {
     if is_build_output(root, rel) { Tier::Skip } else { classify_dir(rel, ov) }
 }
@@ -215,7 +269,7 @@ pub fn in_build_output(root: &Path, rel: &str) -> bool {
             acc.push('/');
         }
         acc.push_str(p);
-        if *p == "target" && is_build_output(root, &acc) {
+        if is_build_output(root, &acc) {
             return true;
         }
     }
@@ -248,7 +302,7 @@ pub fn classify_dir(rel: &str, ov: &Overrides) -> Tier {
 /// Built-in decision for a file.
 pub fn classify_file(rel: &str, size: u64, ov: &Overrides) -> Tier {
     let name = name_of(rel);
-    if is_secret_name(name) || Overrides::hit(&ov.skip, rel) {
+    if is_secret_name(name) || is_output_file(name) || Overrides::hit(&ov.skip, rel) {
         return Tier::Skip;
     }
     if Overrides::hit(&ov.name_only, rel) {
@@ -332,6 +386,41 @@ mod tests {
         assert_eq!(classify_dir_at(r, "drivers/target", &o), Tier::Code);
         assert!(in_build_output(r, "target/debug/a.rs"));
         assert!(!in_build_output(r, "drivers/target/core.c"));
+    }
+    #[test]
+    fn tool_output() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let git = |args: &[&str]| assert!(crate::gitsnap::command(r).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        for f in [
+            "pom.xml",
+            "target/src/a.rs",
+            "web/coverage/lcov.info",
+            "coverage/plan.py",
+            "app/pom.xml",
+            "app/target/b.class",
+            "venv/pyvenv.cfg",
+            "lib/venv/main.py",
+        ] {
+            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            std::fs::write(r.join(f), "").unwrap();
+        }
+        git(&["add", "target/src/a.rs"]);
+        for f in
+            ["a/__pycache__/x.txt", "b.pyc", ".pytest_cache/v", "x/.coverage", "web/coverage/a.js", "app/target/b.class", "venv/lib/a.py"]
+        {
+            assert!(is_tool_output(r, f), "{f}");
+        }
+        for f in ["a/x.py", "target/src/b.rs", "coverage/plan.py", "lib/venv/main.py", "web/a.js", "mypy_cache/a.py"] {
+            assert!(!is_tool_output(r, f), "{f}");
+        }
+        let o = Overrides::default();
+        assert_eq!(classify_dir_at(r, "target", &o), Tier::Code);
+        assert_eq!(classify_dir_at(r, "web/coverage", &o), Tier::Skip);
+        assert_eq!(classify_dir_at(r, "coverage", &o), Tier::Code);
+        assert_eq!(classify_dir(".ruff_cache", &o), Tier::Skip);
+        assert_eq!(classify_file("a/x.pyc", 10, &o), Tier::Skip);
     }
     #[test]
     fn files() {

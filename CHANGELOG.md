@@ -60,6 +60,7 @@ The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Jav
 
 ### Fixes
 
+- Tool output such as `__pycache__`, `*.pyc`, `.pytest_cache`, `node_modules`, `target` and coverage files no longer counts as a change when Git does not ignore it. A test run that writes only such files is stored, and `fox map` no longer shows them as modules. Source in a directory named `target` stays visible when Git tracks it.
 - Multibyte text in a milestone heading or `.git/HEAD` no longer panics the session hook; hooks print nothing on a panic.
 - Paged answers reserve room for the longest footer line. At very small budgets the first row is still printed whole, so one long row plus the footer can exceed the budget.
 - `fox check` lists the targets of a line in one fixed order, and is several times faster when hundreds of signatures changed.

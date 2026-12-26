@@ -194,6 +194,35 @@ fn copy_index(repo: &Path, to: &Path) -> Option<()> {
     std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(written)).ok()
 }
 
+/// The untracked files at or below `root` that Git does not ignore and no tool wrote.
+pub(crate) fn untracked(root: &Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    let out = crate::check::git_output(command(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    let files = out.split(|b| *b == 0).filter(|path| !path.is_empty());
+    Ok(files.filter(|path| !crate::tiers::is_tool_output(root, &String::from_utf8_lossy(path))).map(<[u8]>::to_vec).collect())
+}
+
+/// Add the worktree's changes and [`untracked`] files to the index `git` uses.
+fn add_all(repo: &Path, git: impl Fn() -> Command) -> Option<()> {
+    use std::io::Write;
+    let top = command(repo).args(["rev-parse", "--show-toplevel"]).stderr(Stdio::null()).output().ok()?;
+    let top = std::path::PathBuf::from(os_string(top.stdout.strip_suffix(b"\n")?.to_vec()));
+    let mut files: Vec<u8> = vec![];
+    for path in untracked(&top).ok()? {
+        // A nested repository ends in a slash, which `update-index` refuses.
+        files.extend(path.strip_suffix(b"/").unwrap_or(&path));
+        files.push(0);
+    }
+    git().args(["add", "-u", ":/"]).output().ok()?.status.success().then_some(())?;
+    if files.is_empty() {
+        return Some(());
+    }
+    let mut c = git();
+    let mut child =
+        c.arg("-C").arg(&top).args(["update-index", "--add", "--remove", "-z", "--stdin"]).stdin(Stdio::piped()).spawn().ok()?;
+    child.stdin.take()?.write_all(&files).ok()?;
+    child.wait().ok()?.success().then_some(())
+}
+
 /// The worktree of `repo` as a commit id; None outside git.
 pub fn snapshot(repo: &Path) -> Option<String> {
     git(repo, None, &["rev-parse", "--is-inside-work-tree"]).filter(|s| s == "true")?;
@@ -211,7 +240,11 @@ pub fn snapshot(repo: &Path) -> Option<String> {
     ));
     copy_index(repo, &tmp)?;
     let r = (|| {
-        git(repo, Some(&tmp), &["add", "-A"])?;
+        add_all(repo, || {
+            let mut c = command(repo);
+            c.stderr(Stdio::null()).env("GIT_INDEX_FILE", &tmp);
+            c
+        })?;
         let tree = git(repo, Some(&tmp), &["write-tree"])?;
         let mut args = vec!["commit-tree", "--no-gpg-sign", tree.as_str(), "-m", "foxdb snapshot"];
         if let Some(h) = &head {
@@ -238,15 +271,15 @@ pub fn tree_id(repo: &Path) -> Option<String> {
     copy_index(repo, &index)?;
     let real = git(repo, None, &["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
     let alternates = format!("\"{}\"", real.replace('\\', "\\\\").replace('"', "\\\""));
-    let run = |args: &[&str]| {
+    let private = || {
         let mut c = command(repo);
-        c.args(args).stderr(Stdio::null());
+        c.stderr(Stdio::null());
         c.env("GIT_INDEX_FILE", &index).env("GIT_OBJECT_DIRECTORY", &objects).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates);
-        let out = c.output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        c
     };
-    run(&["add", "-A"])?;
-    run(&["write-tree"]).filter(|s| !s.is_empty())
+    add_all(repo, private)?;
+    let out = private().arg("write-tree").output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Paths that differ between two commits.

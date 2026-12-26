@@ -263,8 +263,7 @@ pub(crate) fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff
         let hunks = patch.lines().filter(|line| line.starts_with("@@ ")).map(Hunk::parse).collect::<Result<_>>()?;
         files.insert(path.to_string(), FileDiff { tracked: status != b"A", hunks });
     }
-    let untracked = git_output(crate::gitsnap::command(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
-    for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+    for path in &crate::gitsnap::untracked(root)? {
         match std::str::from_utf8(path) {
             Ok(path) => {
                 files.entry(path.to_string()).or_default();

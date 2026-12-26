@@ -270,6 +270,7 @@ fn checkouts_name_the_modules_they_change_and_their_agents() {
     write(&side, "src/ui.rs", &format!("pub fn added() {{}}\n\n{UI}"));
     write(&side, "src/ui/button.rs", "pub fn press() {}\n");
     write(&side, "src/log.rs", &format!("{LOG}\npub fn more() {{}}\n"));
+    write(&side, "tools/__pycache__/run.pyc", "written by a tool");
     let pid = std::process::id().to_string();
     ok(home.path(), &side, &["agent", "register", "--id", "cl-1", "--harness", "claude", "--pid", &pid]);
     let m = json(home.path(), &repo, &[]);

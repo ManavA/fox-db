@@ -346,6 +346,24 @@ fn a_run_that_changes_files_is_not_stored() {
 }
 
 #[test]
+fn a_run_that_writes_only_tool_output_is_stored() {
+    let repo = demo();
+    fs::remove_file(repo.dir.path().join(".gitignore")).unwrap();
+    repo.commit();
+    repo.behave("mkdir -p src/__pycache__ .pytest_cache target/debug; echo x | tee src/__pycache__/a.pyc src/b.pyc .pytest_cache/v target/debug/c .coverage > /dev/null\n");
+    let (v, code) = repo.json(&["add", "--run"]);
+    assert_eq!((code, notes(&v).contains("not stored")), (0, false), "{v}");
+    assert!(repo.dir.path().join("src/__pycache__/a.pyc").exists() && repo.stored().is_some());
+    let (v, _) = repo.json(&["diff"]);
+    assert_eq!((v["uncovered"].clone(), v["tests"].clone()), (json!([]), json!([])), "{v}");
+
+    repo.write("src/new_file.txt", "source\n");
+    let before = gitsnap::tree_id(repo.dir.path());
+    repo.write("src/new_file.txt", "changed\n");
+    assert_ne!(gitsnap::tree_id(repo.dir.path()), before);
+}
+
+#[test]
 fn all_runs_the_full_commands_and_records_them_as_complete() {
     let repo = demo();
     repo.write("web/package.json", r#"{"scripts": {"test": "vitest run"}}"#);

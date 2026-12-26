@@ -34,6 +34,7 @@ fn touched(root: &Path) -> Vec<(String, String)> {
     let Some(s) = git(root, &["status", "--porcelain=v1", "--no-renames"]) else { return vec![] };
     let mut v: Vec<(String, String)> =
         s.lines().filter(|l| l.len() > 3).map(|l| (l[..2].trim().to_string(), l[3..].trim_matches('"').to_string())).collect();
+    v.retain(|(code, path)| code != "??" || !crate::tiers::is_tool_output(root, path));
     v.sort_by_key(|(code, _)| code == "??");
     v.truncate(20);
     v

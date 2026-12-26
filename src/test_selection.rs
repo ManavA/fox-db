@@ -1678,8 +1678,7 @@ pub(crate) fn changed_paths(root: &Path, base: &str) -> Result<(BTreeMap<String,
     while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
         add(path, status == b"D");
     }
-    let untracked = check::git_output(crate::gitsnap::command(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
-    for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+    for path in &crate::gitsnap::untracked(root)? {
         add(path, false);
     }
     Ok((paths, unreadable))

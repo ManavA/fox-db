@@ -247,7 +247,8 @@ fn uncommitted(root: &Path) -> Result<BTreeMap<String, Uncommitted>> {
                 _ => Uncommitted::Tracked,
             };
             // A nested repository, such as a linked worktree, is one entry that ends in a slash.
-            (!path.ends_with('/')).then(|| (path.to_string(), kind))
+            let written = kind == Uncommitted::Untracked && crate::tiers::is_tool_output(root, path);
+            (!path.ends_with('/') && !written).then(|| (path.to_string(), kind))
         })
         .collect())
 }
