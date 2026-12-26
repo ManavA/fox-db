@@ -112,7 +112,8 @@ fn read_request(conn: &UnixStream) -> Option<Vec<u8>> {
     let mut chunk = [0u8; 8192];
     loop {
         let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
-        conn.set_read_timeout(Some(left)).ok()?;
+        // macOS refuses this once the client has left; the read then ends at once, after any bytes sent.
+        let _ = conn.set_read_timeout(Some(left));
         let n = (&*conn).read(&mut chunk).ok()?;
         if n == 0 {
             return Some(buf);

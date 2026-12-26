@@ -253,6 +253,8 @@ fn oversized_or_stalled_requests_do_not_block_the_daemon() {
     let server = start_daemon();
 
     let mut big = UnixStream::connect(daemon::socket_path()).unwrap();
+    // macOS refuses a timeout once the daemon has closed the connection.
+    big.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let chunk = vec![b'x'; 64 * 1024];
     let mut sent = 0;
     while sent < 2 * daemon::MAX_REQUEST {
@@ -261,7 +263,6 @@ fn oversized_or_stalled_requests_do_not_block_the_daemon() {
         }
         sent += chunk.len();
     }
-    big.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let mut reply = Vec::new();
     let _ = big.read_to_end(&mut reply);
     assert!(reply.is_empty(), "oversized request answered");

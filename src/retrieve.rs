@@ -423,10 +423,10 @@ fn similarities(q: &str, rows: &[Passage]) -> Option<Vec<f64>> {
         Some((tmp, client))
     })?;
     client.connect(path).ok()?;
+    client.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     client.set_nonblocking(true).ok()?;
     client.send(&data).ok()?;
     client.set_nonblocking(false).ok()?;
-    client.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     let mut buf = [0u8; 1024];
     let size = client.recv(&mut buf).ok()?;
     if size == buf.len() {
