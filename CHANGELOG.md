@@ -25,6 +25,7 @@ The store moves to schema 45. After the upgrade, Go, JavaScript, TypeScript, C#,
 - `fox ingest sessions` reads Codex sessions written since 0.147 (turns, title, last answer, parent thread), leaves out Codex's approval reviewer threads, and reads Claude subagent reports handed back through a tool call. The first run digests every transcript in its window again and keeps each `x:` handle unless the session moves to another project; `--since-days` bounds it.
 - Subagent reports delivered through a tool call (`SubagentHandback`, `StructuredOutput`) are saved to the board by a new hook, `fox hook subagent-report`. The plugin registers it; a manual install needs the two new entries from AGENTS-SETUP.md. Claude Code's own internal agents no longer post reports.
 - A resumed subagent, or a teammate that gets a message, receives the brief it already has, byte for byte, and no new board snapshot.
+- `fox check` no longer lists the callers of a Rust function that only became more visible, such as `fn` to `pub(crate) fn`. They still compile.
 - The opt-in stop gate lets a session pause while background tasks run. It also blocks once on a certain `fox radar` conflict that involves the checkout.
 - Codex agents can opt out of the subagent brief with a `# foxdb: off` comment or `foxdb = "off"` in their `.codex/agents/*.toml` file.
 - `fox dispatch --effort E` sets a worker's reasoning effort. On Codex 0.180 and later, writers run with `--approvals-reviewer user` and reviewers with `--no-read-memories --no-subagents`.

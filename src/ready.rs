@@ -207,9 +207,16 @@ fn callers(c: &mut Connection, w: &mut Work) -> (Callers, String) {
         }
     };
     if !r.coverage.complete {
-        // The accounting of a name that is complete limits nothing.
-        for note in r.coverage.notes.iter().filter(|n| !n.contains("all accounted for")) {
+        // `fox check` lists the accounting of each name; here one line stands for all of them.
+        let (names, notes): (Vec<&String>, Vec<&String>) =
+            r.coverage.notes.iter().partition(|n| n.contains(" name `") || n.contains(" names `"));
+        for note in notes {
             w.note("callers", note);
+        }
+        let open = names.iter().filter(|n| !n.contains("all accounted for")).count();
+        if open > 0 {
+            let names = count(open, "changed name has", "changed names have");
+            w.note("callers", format!("{names} uses that Fox cannot resolve; `fox check{}` lists them.", w.check_base));
         }
     }
     let sites: Vec<String> = r

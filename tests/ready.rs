@@ -528,3 +528,19 @@ fn the_stop_gate_blocks_once_on_a_certain_conflict_with_another_checkout() {
     lab.program("git", &slow);
     assert_eq!(stop(&lab, &x, false, "1500"), "", "radar that needs too long stays silent");
 }
+
+#[test]
+fn wider_visibility_blocks_nothing_and_narrower_does() {
+    let lab = Lab::feature();
+    let dir = lab.main();
+    edit(&dir, "src/math.rs", "pub fn add(", "pub(crate) fn add(");
+    lab.commit(&dir);
+    let (code, v) = lab.ready(&dir, &[]);
+    assert_eq!((code, &v["callers"]["changed"], &v["callers"]["untouched"]), (3, &json!(1), &json!(3)), "{v}");
+    edit(&dir, "src/math.rs", "pub(crate) fn add(", "pub fn add(");
+    assert_eq!(lab.fox(&dir, &["check"]).status.code(), Some(0));
+    let v = lab.ready(&dir, &["--base", "HEAD"]).1;
+    assert_eq!((statuses(&v)[0], &v["callers"]["changed"]), ("passed", &json!(0)), "{v}");
+    edit(&dir, "src/math.rs", "pub fn add(a: i32", "pub fn add(a: i64");
+    assert_eq!(lab.fox(&dir, &["check"]).status.code(), Some(3));
+}

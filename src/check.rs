@@ -297,9 +297,23 @@ fn signatures<'a>(path: &str, text: &'a str) -> Vec<Signature<'a>> {
         .collect()
 }
 
+/// A Rust header split into its visibility and the rest.
+fn visibility(header: &str) -> (&str, &str) {
+    let Some(rest) = header.strip_prefix("pub") else { return ("", header) };
+    if let Some((_, core)) = rest.strip_prefix('(').and_then(|rest| rest.split_once(')')) {
+        return (&header[..header.len() - core.len()], core.trim_start());
+    }
+    if rest.starts_with(char::is_whitespace) { ("pub", rest.trim_start()) } else { ("", header) }
+}
+
 fn same_signature(path: &str, old: &str, new: &str) -> bool {
     if old == new {
         return true;
+    }
+    if path.ends_with(".rs") {
+        // Every caller still reaches a definition that became more visible.
+        let ((was, old), (now, new)) = (visibility(old), visibility(new));
+        return old == new && (was.is_empty() || now == "pub");
     }
     let Some(lang) = crate::lang::for_path(path).filter(|lang| lang.name == "python") else { return false };
     let mut parser = tree_sitter::Parser::new();
