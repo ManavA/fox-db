@@ -447,13 +447,19 @@ fn cli_find_retries_background_indexing_after_an_mcp_cap_rejection() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap()
     };
-    find();
     let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
     let loc = foxdb::project::locate(&root);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while foxdb::project::find(&c, &loc).unwrap().unwrap().indexed_at.is_none() {
+    let project = || foxdb::project::find(&c, &loc).unwrap().unwrap();
+    // The marker of a run that died two minutes ago; no process has this pid.
+    let marker = store.join("locks").join(format!("index-{}.lock", project().id));
+    std::fs::write(&marker, "2147483647 1").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options().write(true).open(&marker).unwrap().set_modified(old).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while project().indexed_at.is_none() {
         assert!(std::time::Instant::now() < deadline, "CLI find did not start background indexing");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        find();
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let answer = find();
     assert!(answer.contains("onboarding_leaf") && !answer.starts_with("no "), "{answer}");

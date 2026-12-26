@@ -1,6 +1,6 @@
 //! Detached background indexing, shared by the CLI hooks and the MCP server.
 use crate::{db, project};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn lock_path(pid: i64) -> PathBuf {
     db::home().join("locks").join(format!("index-{pid}.lock"))
@@ -41,16 +41,22 @@ pub fn be_gentle() {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(threads.min(GENTLE_THREADS)).build_global();
 }
 
-/// Spawn a detached `fox index` for the project unless one is already running (fresh lock).
+/// Whether the index run that `marker` names still runs, or ended without removing it (a success
+/// removes it) less than a minute ago: one that always fails must not start at every command.
+fn index_started(marker: &Path) -> bool {
+    let age = std::fs::metadata(marker).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+    let Some(age) = age.map(|a| a.as_secs()) else { return false };
+    let text = std::fs::read_to_string(marker).unwrap_or_default();
+    let mut ids = text.split_whitespace().map(|n| n.parse::<i64>().ok());
+    let runs = ids.next().flatten().is_some_and(|pid| crate::agents::alive(pid, ids.next().flatten()));
+    age < if runs { 1800 } else { 60 }
+}
+
+/// Spawn a detached `fox index` for the project unless one is already running.
 pub fn spawn_background_index(p: &project::Project) {
     let lp = lock_path(p.id);
     let _ = std::fs::create_dir_all(lp.parent().unwrap());
-    if let Ok(md) = std::fs::metadata(&lp)
-        && md.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e.as_secs() < 1800)
-    {
-        return;
-    }
-    if std::fs::write(&lp, std::process::id().to_string()).is_err() {
+    if index_started(&lp) {
         return;
     }
     let Ok(mut exe) = std::env::current_exe() else { return };
@@ -59,7 +65,7 @@ pub fn spawn_background_index(p: &project::Project) {
         exe.set_file_name("fox");
     }
     use std::os::unix::process::CommandExt;
-    let _ = std::process::Command::new(exe)
+    let child = std::process::Command::new(exe)
         .args(["index", "--quiet"])
         .arg(&p.root)
         .stdin(std::process::Stdio::null())
@@ -67,4 +73,9 @@ pub fn spawn_background_index(p: &project::Project) {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn();
+    if let Ok(child) = child {
+        let pid = i64::from(child.id());
+        let start = crate::procinfo::start(pid).map(|s| s.to_string()).unwrap_or_default();
+        let _ = std::fs::write(&lp, format!("{pid} {start}"));
+    }
 }
