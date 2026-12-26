@@ -429,15 +429,17 @@ impl Gather<'_> {
         let rows: Vec<(i64, i64, String, String, String)> = q
             .query_map([serde_json::to_string(&self.ids)?], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut repo_of: HashMap<String, (bool, PathBuf)> = HashMap::new();
+        let mut repo_of: HashMap<String, (bool, PathBuf, Option<PathBuf>)> = HashMap::new();
         let mut past = vec![];
         for (id, pid, name, harness, meta) in rows {
             let meta: serde_json::Value = serde_json::from_str(&meta).unwrap_or_default();
             let Some(cwd) = meta["cwd"].as_str() else { continue };
-            let (ours, top) = repo_of.entry(cwd.to_string()).or_insert_with(|| {
+            let (ours, top, spelled) = repo_of.entry(cwd.to_string()).or_insert_with(|| {
                 let at = Path::new(cwd);
                 let ours = self.common.is_some() && crate::project::locate(at).common_dir == self.common;
-                (ours, crate::map::checkout_root(at, &self.p.root))
+                let top = crate::map::checkout_root(at, &self.p.root);
+                let spelled = crate::project::as_spelled(&top, at);
+                (ours, top, spelled)
             });
             if !*ours && !self.ids.contains(&pid) {
                 continue;
@@ -445,7 +447,8 @@ impl Gather<'_> {
             let path = self.names.path;
             let names_file = meta["anchors"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).any(|a| {
                 let a = a.rsplit_once(':').filter(|(_, l)| l.parse::<u64>().is_ok()).map_or(a, |x| x.0);
-                Path::new(cwd).join(a).strip_prefix(&*top).is_ok_and(|r| r == Path::new(path))
+                let file = Path::new(cwd).join(a);
+                [Some(&*top), spelled.as_ref()].into_iter().flatten().any(|root| file == root.join(path))
             });
             let window = meta["started"].as_str().and_then(seconds).zip(meta["ended"].as_str().and_then(seconds));
             let handle = crate::query::handle("session", id);

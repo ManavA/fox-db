@@ -144,6 +144,8 @@ struct Decisions {
     cwd: Option<String>,
     /// The root of the checkout holding the cwd, and the cwd's path below it (`""` at the root).
     checkout: Option<(String, String)>,
+    /// That root as the cwd spells it, which differs when the cwd goes through a symlink.
+    spelled: Option<String>,
     /// (score, order, (message, first sentence of it), decision)
     cands: Vec<(i32, usize, (usize, bool), Decision)>,
     msg: usize,
@@ -287,6 +289,8 @@ impl Decisions {
     fn set_cwd(&mut self, cwd: &str) {
         self.cwd = Some(cwd.to_string());
         self.checkout = checkout_of(cwd);
+        let top = self.checkout.as_ref().and_then(|(top, _)| project::as_spelled(Path::new(top), Path::new(cwd)));
+        self.spelled = top.and_then(|t| t.to_str().map(String::from));
     }
 
     /// A cited path relative to the checkout root; none outside it. A relative path in a session
@@ -296,7 +300,8 @@ impl Decisions {
         let (top, sub) = self.checkout.as_ref()?;
         let clean = |p: &str| (!p.split('/').any(|x| x.is_empty() || x == "." || x == "..")).then(|| p.to_string());
         if cite.starts_with('/') {
-            clean(cite.strip_prefix(top.as_str())?.strip_prefix('/')?)
+            let below = |root: &str| cite.strip_prefix(root)?.strip_prefix('/');
+            clean(below(top).or_else(|| below(self.spelled.as_deref()?))?)
         } else if cite.starts_with('~') {
             None
         } else {

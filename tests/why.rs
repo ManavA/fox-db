@@ -257,6 +257,18 @@ fn a_commit_links_to_the_only_session_that_fits() {
 }
 
 #[test]
+fn a_session_that_enters_through_a_symlink_fits_its_commit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo, _) = setup();
+    let logs = home.path().join("logs");
+    let link = home.path().join("link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    transcript(&logs, "s-one", &link, "src/price.rs", "2026-11-02T08:00:00.000Z", "2026-11-02T10:00:00.000Z");
+    sessions::ingest(&mut db::open_rw().unwrap(), Some(&logs), None).unwrap();
+    assert!(ok(home.path(), &repo, &["why", "total_price"]).contains("likely session x:"));
+}
+
+#[test]
 fn errors_print_no_json() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (home, repo, _) = setup();

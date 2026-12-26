@@ -78,6 +78,21 @@ fn node_project(c: &rusqlite::Connection, h: &str) -> Option<i64> {
 }
 
 #[test]
+fn a_session_that_enters_through_a_symlink_cites_the_same_files() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = repo();
+    let (_h, mut c, p) = store(repo.path());
+    let tx = tempfile::tempdir().unwrap();
+    let link = tx.path().join("link");
+    std::os::unix::fs::symlink(repo.path(), &link).unwrap();
+    write(tx.path(), "logs/-proj/s-1.jsonl", &transcript(&link.to_string_lossy(), &[("user", ASK), ("assistant", ANSWER)]));
+    assert_eq!(sessions::ingest(&mut c, Some(&tx.path().join("logs")), None).unwrap().sessions, 1);
+
+    let out = recall(&c, &p, "cache key generation", 500);
+    assert!(cited(&out).iter().any(|(_, name)| name == "src/lib.rs:3"), "{out}");
+}
+
+#[test]
 fn decision_rows_carry_the_session_handle_and_only_resolving_citations() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let repo = repo();

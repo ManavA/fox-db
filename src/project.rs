@@ -48,6 +48,13 @@ fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// The folder `top`, a canonical path, as `cwd` spells it: `cwd` may go through a symlink.
+pub(crate) fn as_spelled(top: &Path, cwd: &Path) -> Option<PathBuf> {
+    let real = canon(cwd);
+    let below = real.strip_prefix(top).ok()?;
+    cwd.ends_with(below).then(|| cwd.ancestors().nth(below.components().count()).map(Path::to_path_buf))?
+}
+
 pub(crate) fn unsafe_auto_root(root: &Path) -> bool {
     let root = canon(root);
     root.parent().is_none() || std::env::var_os("HOME").is_some_and(|h| canon(Path::new(&h)) == root)
