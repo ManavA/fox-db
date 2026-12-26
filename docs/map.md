@@ -41,7 +41,7 @@ A module is a directory. Fox starts with the top directories and splits a module
 `--json` prints one object. It ignores `--budget`.
 
 ```json
-{"version":1,"project":"shop","focus":null,
+{"version":1,"project":"shop","focus":null,"modules_total":1,"modules_hidden":0,
  "modules":[{"id":"src/api","files":7,"symbols":120,"rank":0.21}],
  "edges":[{"from":"src/api","to":"src/db","calls":31,"certain":28}],
  "symbols":[{"handle":"c:1f","name":"connect","kind":"function","path":"src/db/mod.rs","line":10,"rank":0.03,"module":"src/db"}],
@@ -49,6 +49,7 @@ A module is a directory. Fox starts with the top directories and splits a module
  "coverage":{"complete":false,"notes":["3 calls between modules were guessed by name."]},"stale":false}
 ```
 
+- `modules_total` counts all modules of the project, and `modules_hidden` those that `modules` leaves out.
 - It holds at most 60 modules, 400 edges and 120 symbols. A note says what was cut. An edge goes when one of its modules was cut.
 - `edges` count call sites between different modules, calls outside any definition included. `certain` is how many of them Fox can prove against the files on disk; the rest are guesses. A call from or to a file that changed since the last index is never certain. Swift index-store calls count as guesses here.
 - `symbols` counts and lists definitions without fields, prototypes and module declarations. `name` includes the containing type.

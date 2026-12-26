@@ -148,6 +148,7 @@ fn a_central_function_leads_and_edges_count_proven_calls() {
     let (home, repo) = setup(SHOP);
     let m = json(home.path(), &repo, &[]);
     assert_eq!((m["version"].as_i64(), m["project"].as_str(), &m["focus"]), (Some(1), Some("shop"), &Value::Null));
+    assert_eq!((m["modules_total"].as_i64(), m["modules_hidden"].as_i64()), (Some(6), Some(0)));
     assert_eq!(m["symbols"][0]["name"], "write_line");
     assert_eq!((m["symbols"][0]["path"].as_str(), m["symbols"][0]["line"].as_i64()), (Some("src/log.rs"), Some(1)));
     assert_eq!(m["symbols"][0]["module"], "src/log");
@@ -343,6 +344,7 @@ fn caps_hold_and_say_so() {
     let notes = m["coverage"]["notes"].to_string();
     assert!(notes.contains("60 of 70 modules") && notes.contains("120 of 208 symbols"), "{notes}");
     assert_eq!(m["coverage"]["complete"], false);
+    assert_eq!((m["modules_total"].as_i64(), m["modules_hidden"].as_i64()), (Some(70), Some(10)));
     let kept = ids(&m);
     assert!(len("edges") > 0);
     for e in m["edges"].as_array().unwrap() {

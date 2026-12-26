@@ -84,6 +84,9 @@ pub struct Map {
     pub version: u8,
     pub project: String,
     pub focus: Option<String>,
+    pub modules_total: usize,
+    /// How many of them `modules` leaves out.
+    pub modules_hidden: usize,
     pub modules: Vec<Module>,
     pub edges: Vec<Edge>,
     pub symbols: Vec<Symbol>,
@@ -565,6 +568,8 @@ pub fn build(c: &Connection, p: &Project, cwd: &Path, what: Option<&str>) -> Res
         focus: seeds.map(|s| s.label),
         coverage: Coverage { complete: notes.is_empty(), notes },
         stale: !stale.is_empty(),
+        modules_total: totals.2,
+        modules_hidden: totals.2 - modules.len(),
         modules,
         edges,
         symbols,
