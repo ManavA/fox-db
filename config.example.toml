@@ -7,6 +7,11 @@ codanna = false
 # first, which downloads the model only after naming it). Off unless true.
 vectors = false
 
+# Folders (relative to each project root) whose Markdown files are project notes for
+# `fox notes` and fox_read note targets. "." makes every Markdown file a note.
+[notes]
+dirs = ["notes"]
+
 [index]
 
 # Maximum eligible files for first-use indexing by the MCP server.

@@ -70,6 +70,7 @@ cd ~/src/my-app && ~/.foxdb/bin/fox index .
 | `vectors` (config.toml) | `false` | The opt-in vector arm (builds with `--features vectors`). See [Vector arm](#vector-arm-opt-in) |
 | `FOXDB_VECTORS` | unset | `1` or `0` overrides `vectors` |
 | `FOXDB_VECTORS_MODEL` | unset | A directory holding a model2vec model (`tokenizer.json`, `model.safetensors`) to use instead of the one `fox vectors setup` fetches |
+| `[notes] dirs` (config.toml) | `["notes"]` | Folders, relative to each project root, whose Markdown files are project notes; `"."` makes every Markdown file a note. See [Project notes](#project-notes) |
 | `codanna` (config.toml) | `false` | Use an external [codanna](https://github.com/bartolli/codanna) binary at `~/.foxdb/bin/codanna` instead of the built-in tree-sitter index |
 
 `~/.foxdb/config.toml` (see [`config.example.toml`](../config.example.toml)) maps build
@@ -99,9 +100,9 @@ can search the checked-out files. A separately registered worktree has its own
 
 ```
 fox --version
-fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory] [--all] [--limit N] [--budget TOKENS]
+fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
-fox check [--project P] [--no-fresh] [--json]
+fox check [--project P] [--no-fresh] [--json] [--strict]
 fox context "<prompt>" [--budget TOKENS]
 fox packet "<question>" [--project P] [--budget TOKENS]
 fox watch [PATH]
@@ -122,6 +123,7 @@ fox mem stale
 fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact [--harness claude|codex|dsh]
 fox drift [doc.md]
 fox pack <doc.md> [--budget TOKENS]
+fox notes [list] | links <note[#Heading]> | check [note] | read <note[#Heading]|[[link]]> [--mode context|outline] [--budget TOKENS]
 fox scip import <index.scip> [--project P] [--trust-mtime]
 fox vectors setup [--yes] | build [--project P] | status
 fox ingest sessions [--since-days N] [--claude DIR] [--codex DIR]
@@ -505,7 +507,7 @@ For session history, use `fox mem brief`, `fox mem read` / `fox mem post <findin
 
 ## Edit-completeness gate (fox check)
 
-`fox check [--project P] [--no-fresh] [--json]` compares parsed signatures against HEAD, including
+`fox check [--project P] [--no-fresh] [--json] [--strict]` compares parsed signatures against HEAD, including
 signatures in new files. A body-only edit leaves the signature unchanged. When the check finds
 a changed or removed definition, it refreshes the project index before looking up callers.
 Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
@@ -524,9 +526,19 @@ Callers resolved with certainty are the ones that block; callers resolved by a g
 same-name definitions get their own list and the existing `guess 1 of N` / `guess by name`
 wording. The exit code is 3 when a certain caller is missed, 0 when every one is in the diff
 (`fox check: ok; all 3 certain callers of the changed definitions are in the diff`), and 1 on an
-error. It reads the tree-sitter index only (no Swift index-store edges yet), runs in the
-checkout the project indexes. For a renamed or deleted definition, it checks HEAD for calls
-that still exist and lack a certain target in the working tree. That historical index is
+error. With `--strict`, an untouched guessed caller blocks too: the check exits 3, the list
+header reads `guessed callers not in the diff (blocking with --strict):`, and when no certain
+caller is missed the head line reads `fox check: strict; N guessed callers of the changed
+definitions are not in the diff`. That includes a guessed caller of a renamed or deleted
+definition whose call now resolves to another definition of the same name. `--strict` also exits 3
+when the check found a call it could not judge: a call left out because its file changed since it
+was indexed (`--no-fresh`), or a call at HEAD to a renamed or deleted definition whose file changed
+its imports or other definitions, or whose line holds several such calls. An `unchecked` line gives
+the count. A typed Go or TypeScript call to an interface method is a guessed caller of the
+implementations the index can identify, with and without `--strict`. The Stop gate
+runs with the default certainty requirement. The check reads the tree-sitter index and runs
+in the checkout the project indexes. For a renamed or deleted definition, it checks HEAD
+for calls that still exist and lack a certain target in the working tree. That historical index is
 cached using the HEAD commit, eligible source contents and index version. Later checks can
 reuse the index when those inputs match. Python caller evidence from HEAD is checked against
 the working tree before it can block. With `--no-fresh`, stale
@@ -566,8 +578,8 @@ On an error it prints the message to stderr and no JSON. For the edit above:
 - `changed` lists the definitions whose signature changed, then those the diff removed or
   renamed (a rename lists the new name and the old one). Lines are one-based.
 - `certain_callers` counts the certain call sites of the changed definitions, touched or not.
-- `untouched` lists every certain call site the diff leaves alone; it is non-empty exactly when
-  the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
+- `untouched` lists every certain call site the diff leaves alone. Without `--strict` it is
+  non-empty exactly when the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
   has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
   name. Certain rows omit the `candidates` key.
 - `caller` and `handle` are null for a file-level use. For a caller of a renamed or deleted
@@ -585,6 +597,9 @@ On an error it prints the message to stderr and no JSON. For the edit above:
   used).
 - `stale` is true when indexed source used for the answer is out of date, for example
   `--no-fresh` with changed files the index has not seen. A stale answer is never complete.
+- `strict` is present only with `--strict`: `{"blocked_by": ["guessed_callers"], "unchecked": 0}`.
+  `blocked_by` holds `certain_callers`, `guessed_callers` and `unchecked_calls` as they apply and is
+  empty when the exit code is 0. `unchecked` counts the calls the check could not judge.
 
 The opt-in Stop gate (`[hooks] stop_check = true`, hook entries in AGENTS-SETUP.md step 6) runs
 the same check from `fox hook stop` and `fox hook subagent-stop`, and blocks the stop once with
@@ -627,6 +642,89 @@ memory/cli.md:5 | Preview with `my-app sync --dry-run`. | `--dry-run` (no such f
   it cites (and the top-level symbols of every file it cites), within the budget: the minimal,
   reproducible context a fresh reviewer gets. Citations that no longer resolve are listed as
   `not found:`.
+
+## Project notes
+
+Project notes are plain Markdown files under `notes/` (set `[notes] dirs` in config.toml). People
+write and edit them; fox indexes and reads them but never writes them.
+
+- **Links.** `[[Note Title]]`, `[[note-file]]`, `[[dir/note]]`, `[[Note|alias]]`,
+  `[[Note#Heading]]`, `[[#Heading]]` (same note) and `![[Note]]` link notes. Links inside fenced
+  blocks and inline code are ignored. A link resolves by the note's path below the notes folder,
+  then its file name, then its title (frontmatter `title:`, else the first `# ` heading), then
+  a slug of either (lowercase, spaces to `-`), ignoring case. A name with no letter or digit has no
+  slug. If two notes match at the first
+  rule that matches, the link is reported as ambiguous and fox does not pick one. A heading that
+  does not exist leaves the link unresolved. `^block` ids are not checked. The index stores
+  each file's title and raw links, and links resolve when you read them. Creating, renaming or
+  deleting a note therefore updates every link to it without reindexing the linking notes.
+- **Anchors.** Backticked code-shaped spans in a note are anchors: names with a code signal
+  (`fn_name`, `Type.member`, `a::b`, `f()`, `CamelCase`), `path`, `path:line` and handles. Plain
+  lowercase words such as `node` are prose. Each anchor is `fresh`, `stale` or `unknown`, judged
+  from the index and git only. The baseline is the commit that last wrote the anchor's line in
+  the note (`git blame`).
+  - A name is fresh when the files that define it now are the files that defined it at the
+    baseline (fox parses that commit with the indexer's parser), those files are as indexed, and
+    its definitions outside test code are unchanged since the baseline.
+  - A bare name that only members of a type define (fields, properties, methods) is unknown,
+    with a hint to anchor it as `Type.name`; qualified names and top-level functions, types and
+    constants follow the rules above. Go and Rust methods named by their receiver, and Swift
+    index-store symbols, carry no owner kind, so any of them with an owner counts as a member.
+  - A name is stale when its single definition was edited since the baseline. It is also stale
+    when a project file defined it at the baseline and nothing defines or uses it now.
+  - A path is fresh when it exists. It is stale when git shows it deleted or moved since the
+    baseline (the new path is named).
+  - A `path:line` is fresh only when git proves the line unchanged and in the same place since
+    the baseline. It is stale when the line changed, moved (the new line is named), or was in
+    range at the baseline and is now past the end of the file.
+  - Everything else is unknown: handles (node ids change on reindex), names no project file
+    defined at the baseline (an outside API), names now defined in other files than at the
+    baseline, names only test code defines, code files changed, moved or deleted since the last
+    index run, defining files git shows deleted, missing paths git never had, note lines not yet
+    committed, lines blamed on the graft commit of a shallow clone, and projects without git.
+  - To learn what a commit defined, fox parses each file version once and keeps the result by
+    blob id under `$FOXDB_HOME/cache/blob-defs-*`, so a repeated check reads it back. Deleting
+    that folder is safe; it fills again. Nothing evicts old entries.
+  - One run reads at most 5,000 files and 128 MiB of notes and code history, searches at most 200
+    trees and parses on at most 4 threads. Past a limit `fox notes check` prints an `incomplete:`
+    line and the anchors it could not look up are unknown.
+  - Known limits: the baseline moves when a note line is rewritten (reflowing a paragraph
+    re-dates its anchors), nested brackets such as `[[a [[b]] c]]` are not parsed as links, and
+    on Git versions that cannot detect shallow clones, boundary lines are unknown.
+- **Reads.** Use `fox_read` with a note path, `path.md#Heading` or `[[link]]`. With no mode it
+  returns the note or section text. `mode=context` returns the outgoing links, backlinks and
+  anchor states, and `mode=outline` returns the headings. Every read pages within `budget`. A note
+  section's `d:` handle with `mode=context` returns that section's links, anchors and backlinks.
+  `fox_find kind=doc` finds note sections as it does other docs.
+- **CLI.** `fox notes` lists the notes with link and backlink counts. `fox notes links <note>`
+  is the context view. `fox notes check [note]` prints anchor counts and the stale and unknown
+  rows. `fox notes read <note|[[link]]>` prints a note.
+
+A repo whose `src/auth.rs` gained a first line and lost `legacy_token` after the notes were
+committed:
+
+```
+$ fox notes
+notes/auth-flow.md "Auth Flow": 2 links (1 unresolved), 1 backlinks
+notes/storage.md "Storage": 1 links (0 unresolved), 1 backlinks
+$ fox notes links notes/auth-flow.md
+note notes/auth-flow.md "Auth Flow": 2 links (1 unresolved), 1 backlinks, 4 anchors (2 fresh, 2 stale, 0 unknown)
+links
+  notes/auth-flow.md:3 [[Storage#Tables]] -> notes/storage.md#Tables
+  notes/auth-flow.md:7 [[Token Rotation]] unresolved: no such note
+backlinks
+  notes/storage.md:5 [[Auth Flow#Tokens|the token code]] -> #Tokens
+anchors
+  fresh   notes/auth-flow.md:3 `login()` src/auth.rs:6, unchanged since df421d7
+  fresh   notes/auth-flow.md:3 `Session` src/auth.rs:2, unchanged since df421d7
+  stale   notes/auth-flow.md:3 `src/auth.rs:5` moved to src/auth.rs:6 since df421d7
+  stale   notes/auth-flow.md:7 `legacy_token` gone: defined in src/auth.rs at df421d7, neither defined nor used now
+$ fox notes read "[[Storage#Tables]]"
+note notes/storage.md:3-5 of 5 "Storage"
+3	## Tables
+4
+5	Sessions are written by [[Auth Flow#Tokens|the token code]].
+```
 
 ## Precise tier (SCIP)
 
@@ -752,10 +850,36 @@ project's index; `fox vectors build` rebuilds a damaged one. To stop using it, s
 (`~/.claude/projects/*/*.jsonl`, including `subagents/`) and Codex rollouts
 (`~/.codex/sessions/**/rollout-*.jsonl` and `.jsonl.zst`) read-only. Each transcript becomes one
 redacted digest (first real prompt, last answer, up to 15 file anchors, turn count, dates, parent
-session for subagents), searchable with `fox find --kind memory` or `fox_memory recall`, and
-readable with `fox_read x:<id>`. Raw transcripts are never copied. Unchanged files are skipped by
-size and mtime; a first run over a large history is best bounded with `--since-days`.
-Roots: `FOXDB_CLAUDE_PROJECTS`, `FOXDB_CODEX_SESSIONS`.
+session for subagents, and up to 10 decision rows), searchable with `fox find --kind memory` or
+`fox_memory recall`, and readable with `fox_read x:<id>`. Raw transcripts are never copied.
+Unchanged files are skipped by size and mtime; a first run over a large history is best bounded
+with `--since-days`. Roots: `FOXDB_CLAUDE_PROJECTS`, `FOXDB_CODEX_SESSIONS`.
+
+Decision rows are sentences from the answers that read as a decision ("decided", "instead of",
+"never"), a failure ("root cause", "failed", "regression") or a finding ("found", "because",
+"verified"), the final answer's first sentence (`outcome`), and cue sentences of the prompts
+(`asked`). Word cues alone choose them: no model runs at ingest or query time. Code blocks,
+questions and narration ("Let me ...") are skipped, and the text is redacted first.
+`fox_memory recall` (CLI: `fox find --kind recall`) shows under each session the rows that share
+words with the question, with the handles they cite:
+
+```text
+x:2a session Fix the cache key
+  failure: Root cause: the cache key in src/lib.rs:3 ignored the generation.  [f:12 src/lib.rs:3, c:3f cache_key]
+```
+
+A cited path or backticked name gets a handle only when it resolves in the session's own project
+in the current index: a path to its file, a bare file name or a name to the one file or symbol
+that has it. A path outside the session's checkout gets no handle. In a session started below the
+checkout root, a relative path gets one only when exactly one of its two readings (from the
+working directory or from the root) is a file. A name that is also a file's stem (a test target) gets none
+either. Anything else stays plain text in the row. Line numbers are as the session wrote them.
+Recall hides transcript and note storage paths and masks absolute, `~` and `../` paths in the excerpts
+as `[path]`. URLs stay, and so do routes: `/login`, a path after an HTTP method such as `GET`, and a
+path below `/api`, `/v1` or a similar root. An unquoted path is masked up to its first space.
+`fox_read x:<id>` lists all of a session's rows,
+and a session keeps its `x:` handle when its transcript is digested again, unless it moves to
+another project.
 
 ## With headroom
 
@@ -781,7 +905,8 @@ a test checks the tool list, instructions, briefs, answers and the report schema
 ## Limitations
 
 - Swift symbols need an Xcode index store (a build must have run); unbuilt targets only show `~` tree-sitter rows. On Linux Swift needs `FOXDB_INDEXSTORE_LIB`. Existing records without reliable build timestamps stay guessed after a database upgrade until the index store supplies replacement records.
-- Non-Swift callers use tree-sitter and may use a fresh SCIP import (see [Precise tier](#precise-tier-scip)). Treat `callers` and `impact` as a lower bound. Outside C, C++, JS/TS and Python, a call through a receiver resolves by its last name: certainly when the receiver is named like the type (`inputs.render()` reaches `Inputs.render`; a Go local or parameter counts only by its declared type: `x := &T{}`, `x *T`, or `x := NewT()` with `NewT` declared in the same file), as a guess when the name has several words and at most three members share it, and not at all for one-word names (`push`, `get`) with no scope signal, so calls on interfaces, generics and library types are often missed. Guessed rows are marked `guess 1 of N` (or `guess by name` for a lone candidate) and counted in the header (`12 call sites in 4 files, 5 guessed by name`).
+- Non-Swift callers use tree-sitter and may use a fresh SCIP import (see [Precise tier](#precise-tier-scip)). Treat `callers` and `impact` as a lower bound. Outside C, C++, Go, JS/TS and Python, a call through a receiver resolves by its last name: certainly when the receiver is named like the type (`inputs.render()` reaches `Inputs.render`), as a guess when the name has several words and at most three members share it, and not at all for one-word names (`push`, `get`) with no scope signal, so calls on interfaces, generics and library types are often missed. Guessed rows are marked `guess 1 of N` (or `guess by name` for a lone candidate) and counted in the header (`12 call sites in 4 files, 5 guessed by name`).
+- Go and TypeScript calls through a receiver whose type its declaration states resolve by that type: a parameter, a `var` with a type, a local set from a composite literal (`a := store.Audit{}`, `&T{}`) or from a project function's result (`st := store.New()`), and in TypeScript also an annotated local, a `const` set from `new Name()`, `new Name()` itself, and an annotated or readonly `new`-initialized field or a constructor parameter property read through `this` in a method of the class. A name declared twice in one function, through a type switch, `range` or receive, or used before its declaration gets no type. A Go call is certain when the type is the only one of its name in its package directory, the method is declared once on it (or promoted from its single unqualified embedded type), and for a type from another package the import path equals the `module` path of the nearest `go.mod` joined with the type's directory (a `go.mod` above the indexed root counts, with the root's path inside that module). A package imported without an alias must also declare the name the call uses. Without a matching `go.mod` the call is a guess. A call through a function-typed struct field reaches no method, and a package-qualified call (`util.Parse()`) reaches only that package's functions, and is a guess when the imported directory declares another package name. TypeScript typed calls are always guesses: a subclass may override the method and types are structural. A class imported from a bare specifier (a package or a path alias) keeps the name-based resolution. In both languages, calls through a typed interface receiver also appear as guesses for implementations the index can identify. Field chains (`s.store.Put()`), `new(T)`, inherited TypeScript methods and namespace imports keep the name-based resolution.
 - For C and C++, supported Clang commands in a root `compile_commands.json` can resolve direct calls, including namespace and overload selection. The proof applies to the recorded compiler invocations. With no compilation database, the source-only resolver can prove a limited set of calls with visible compatible declarations and a unique definition. It checks for conflicting bindings such as macros and function-pointer aliases. A C/C++ source file the database does not list keeps the other files' proofs only when it has no preprocessor directives, `asm` or `_Pragma`; calls to a function whose source or linker name that file spells as an identifier stay guesses. Clang sees headers through inclusion. When the database is present, calls without a replayed compiler proof remain guesses. Adding, removing, or changing the compilation database makes stored C/C++ call proofs stale until reindexing.
 - TypeScript and JavaScript caller answers say `certain` when every reported call has a lexical proof and the index accounts for all indexed lines naming the symbol. Proofs cover unambiguous local const functions and exported declarations, named and default bindings through relative ES imports and explicit re-exports, and directly constructed receivers or single-use local `const` receivers with a class private to their module or block and whose methods cannot access the instance. Overloaded imports link to the implementation. Cyclic relative dependencies, unsupported compiler resolution settings, dynamic dispatch and SCIP line/name matches remain likely.
 - Python caller certainty covers bare-name calls to stable, undecorated module-level functions. A call inside a function body can reach a function defined later in the module, unless the name could fall back to a builtin before that definition runs or an indexed file uses `runpy`, which can start a module with names already in its globals. A module-level `from module import name` can also earn certainty when it resolves to an unambiguous indexed module under the project root. Shadowing, including by a package or module skipped by the index, can prevent a proof. Reassignment, star imports and detected namespace mutation can also prevent a proof. Method and other dynamically resolved calls are guesses. Certainty also requires a fresh check of the indexed Python files, bounded at 4,096 files and 32 MiB.

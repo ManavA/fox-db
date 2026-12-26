@@ -42,7 +42,6 @@ pub struct Stats {
 
 pub(crate) struct Entry {
     pub(crate) rel: String,
-    pub(crate) abs: PathBuf,
     pub(crate) size: u64,
     pub(crate) mtime: i64,
 }
@@ -297,7 +296,7 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
                 );
             }
         }
-        entries.push(Entry { rel, abs: e.path().to_path_buf(), size: md.len(), mtime: mtime_ms(&md) });
+        entries.push(Entry { rel, size: md.len(), mtime: mtime_ms(&md) });
     }
     let notes = notes.lock().unwrap().clone();
     Ok(Walk { entries, notes, dirs })
@@ -421,7 +420,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         if tier == Tier::Skip {
             continue;
         }
-        index_file(&tx, &sink, p.id, e, tier, st)?;
+        index_file(&tx, &sink, &p.root, p.id, e, tier, st)?;
     }
     let gone: Vec<String> = match delta {
         Some(d) => d.keys().filter(|k| !seen.contains(k.as_str())).cloned().collect(),
@@ -616,7 +615,7 @@ fn cap(s: &str, n: usize) -> &str {
     &s[..i]
 }
 
-fn index_file(tx: &Transaction, sink: &Sink, pid: i64, e: &Entry, tier: Tier, st: &mut Stats) -> Result<()> {
+fn index_file(tx: &Transaction, sink: &Sink, root: &Path, pid: i64, e: &Entry, tier: Tier, st: &mut Stats) -> Result<()> {
     let name = e.rel.rsplit('/').next().unwrap_or(&e.rel).to_string();
     let file_id = insert_node(
         tx,
@@ -655,7 +654,7 @@ fn index_file(tx: &Transaction, sink: &Sink, pid: i64, e: &Entry, tier: Tier, st
     } else {
         tiers::TEXT_MAX_BYTES as usize
     };
-    let Some(text) = guard::read_text(&e.abs, &e.rel, limit, is_log) else { return Ok(()) };
+    let Some(text) = guard::read_text(root, &e.rel, limit, is_log) else { return Ok(()) };
     if !is_md {
         tx.execute(
             "INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1, ?2, '', ?3, ?4)",
@@ -669,6 +668,9 @@ fn index_file(tx: &Transaction, sink: &Sink, pid: i64, e: &Entry, tier: Tier, st
         params![file_id, split_ident(&name), e.rel],
     )?;
     sink.put(tx, pid, TBL_NODE, file_id, &[&split_ident(&name), "", &e.rel, ""])?;
+    if doc_ext.is_none() {
+        tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![crate::notes::meta(&text, &e.rel).to_string(), file_id])?;
+    }
     let mlog = markdown::is_milestone_log(&name);
     let sections = match &doc_ext {
         Some(ext) => markdown::split_doc(&text, ext),
@@ -762,6 +764,7 @@ pub fn claude_projects_root() -> PathBuf {
 pub fn index_global(c: &mut Connection) -> Result<usize> {
     let g = crate::project::global(c)?;
     let root = claude_projects_root();
+    let root = root.canonicalize().unwrap_or(root);
     let mut files = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&root) {
         for proj in rd.flatten() {
@@ -787,21 +790,21 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     let tx = c.transaction()?;
     let sink = Sink::open(&tx);
     let mut seen = HashSet::new();
-    for (proj, name, abs, size, mtime) in &files {
+    for (proj, name, _, size, mtime) in &files {
         let rel = format!("{proj}/memory/{name}");
         let key = format!("g:{rel}");
         seen.insert(key.clone());
         let unchanged = existing.get(&key).filter(|&&(_, old_size, old_mtime, _)| old_size == *size as i64 && old_mtime == *mtime);
         if let Some(&(id, _, _, has_text)) = unchanged {
             if has_text != Some(true)
-                && let Some(text) = guard::read_text(abs, &rel, 256 * 1024, false)
+                && let Some(text) = guard::read_text(&root, &rel, 256 * 1024, false)
             {
                 tx.execute("UPDATE node SET meta = json_set(meta, '$.text', ?1) WHERE id = ?2", params![cap(&text, FTS_BODY_MAX), id])?;
             }
             continue;
         }
         remove_file(&tx, &sink, g.id, &rel)?;
-        let Some(text) = guard::read_text(abs, &rel, 256 * 1024, false) else { continue };
+        let Some(text) = guard::read_text(&root, &rel, 256 * 1024, false) else { continue };
         let title = text
             .lines()
             .find_map(|l| l.strip_prefix("name:").map(|x| x.trim().to_string()))

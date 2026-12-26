@@ -126,7 +126,7 @@ fn row_line(r: &rusqlite::Row) -> rusqlite::Result<String> {
     if let Some(cb) = claimed {
         let _ = write!(l, "  [claimed by {cb}]");
     }
-    Ok(l)
+    Ok(query::one_line(&l).into_owned())
 }
 
 /// Where a `read --since` starts.
@@ -357,11 +357,12 @@ pub fn show(c: &Connection, id: i64) -> Result<String> {
         )
         .optional()?;
     let Some((kind, title, body, at, who, claimed, ev, session, parent, lease, topic)) = r else { bail!("no handoff {}", handle(id)) };
+    let (who, topic) = (query::one_line(&who).into_owned(), topic.map(|t| query::one_line(&t).into_owned()));
     let mut s = format!("{} {kind} {} {}", handle(id), crate::mcp::ymd(at), if who.is_empty() { "-" } else { &who });
     if let Some(t) = topic {
         let _ = write!(s, " #{t}");
     }
-    let _ = writeln!(s, "  {title}");
+    let _ = writeln!(s, "  {}", query::one_line(&title));
     if let Some(p) = parent {
         let _ = writeln!(s, "parent: {}", handle(p));
     }
@@ -393,7 +394,8 @@ pub fn show(c: &Connection, id: i64) -> Result<String> {
             }
         }
     }
-    s.push_str(&body);
+    let _ = writeln!(s, "--- text posted by {}, quoted ---", if who.is_empty() { "-" } else { &who });
+    s.push_str(&query::strip_controls(&body));
     s.push('\n');
     Ok(s)
 }

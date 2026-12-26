@@ -12,7 +12,6 @@ use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct Cite {
@@ -49,12 +48,17 @@ pub(crate) fn is_path(s: &str) -> bool {
 
 /// Identifier with a code signal: `_`, `.`, `::`, `()` or an uppercase letter. Plain lowercase
 /// words still count when they resolve to a symbol.
-fn strong(s: &str) -> bool {
+pub(crate) fn strong(s: &str) -> bool {
     s.contains('_') || s.contains('.') || s.contains("::") || s.ends_with("()") || s.chars().any(char::is_uppercase)
 }
 
 /// Code-shaped backtick spans outside fenced blocks, in order, with their section.
 pub fn citations(md: &str) -> Vec<Cite> {
+    spans(md, |s| is_path(s) || is_ident(s))
+}
+
+/// Backtick spans outside fenced blocks that `keep` accepts, in order, with their section.
+pub(crate) fn spans(md: &str, keep: impl Fn(&str) -> bool) -> Vec<Cite> {
     let mut out = vec![];
     let (mut section, mut section_line) = (String::new(), 0);
     let mut fence = false;
@@ -76,7 +80,7 @@ pub fn citations(md: &str) -> Vec<Cite> {
         for (k, span) in parts.iter().enumerate() {
             if k % 2 == 1 && k + 1 < parts.len() {
                 let s = span.trim();
-                if is_path(s) || is_ident(s) {
+                if keep(s) {
                     out.push(Cite { text: s.to_string(), line: i + 1, section: section.clone(), section_line });
                 }
             }
@@ -127,8 +131,8 @@ fn file_known(c: &Connection, p: &Project, rel: &str) -> bool {
         || p.root.join(rel).is_file()
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").args(args).current_dir(root).stderr(std::process::Stdio::null()).output().ok()?;
+pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let o = crate::gitsnap::command(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -151,7 +155,7 @@ fn changes_since_doc(root: &Path, doc: &str) -> Changes {
     let mut it = head.split_whitespace();
     let base = it.next().unwrap_or_default().to_string();
     ch.base_time = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
-    if let Some(ns) = git(root, &["diff", "--name-status", "-M", &base]) {
+    if let Some(ns) = git(root, &["diff", "--name-status", "-M", "--no-ext-diff", &base]) {
         for l in ns.lines() {
             let f: Vec<&str> = l.split('\t').collect();
             match f.first().map(|s| &s[..1]) {
@@ -165,7 +169,7 @@ fn changes_since_doc(root: &Path, doc: &str) -> Changes {
             }
         }
     }
-    if let Some(diff) = git(root, &["diff", "-U0", "--no-color", "-M", &base]) {
+    if let Some(diff) = git(root, &["diff", "-U0", "--no-color", "-M", "--no-ext-diff", "--no-textconv", &base]) {
         let mut cur: Option<String> = None;
         for l in diff.lines() {
             if let Some(p) = l.strip_prefix("+++ ") {
@@ -187,7 +191,7 @@ fn changes_since_doc(root: &Path, doc: &str) -> Changes {
 }
 
 fn read_doc(p: &Project, doc: &str) -> Result<String> {
-    let Some(t) = crate::guard::read_text(&p.root.join(doc), doc, 4 << 20, false) else { bail!("cannot read {doc}") };
+    let Some(t) = crate::guard::read_text(&p.root, doc, 4 << 20, false) else { bail!("cannot read {doc}") };
     Ok(t)
 }
 
@@ -291,7 +295,7 @@ pub fn drift_all(c: &Connection, p: &Project) -> Result<String> {
 
 /// The declaration lines of a symbol: from its first line to the one that opens the body.
 fn signature(p: &Project, path: &str, line: i64) -> Vec<String> {
-    let Some(text) = crate::guard::read_text(&p.root.join(path), path, 4 << 20, false) else { return vec![] };
+    let Some(text) = crate::guard::read_text(&p.root, path, 4 << 20, false) else { return vec![] };
     let mut out = vec![];
     for l in text.lines().skip((line.max(1) - 1) as usize).take(6) {
         out.push(crate::query::clip(l.trim_end(), 160));

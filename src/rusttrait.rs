@@ -229,7 +229,7 @@ fn standard_targets(c: &Connection, pid: i64) -> Result<bool> {
     while let Some(r) = rows.next()? {
         let root = std::path::PathBuf::from(r.get::<_, String>(0)?);
         let path = r.get_ref(1)?.as_str()?;
-        let Some(text) = crate::guard::read_text(&root.join(path), path, 1 << 20, false) else { return Ok(false) };
+        let Some(text) = crate::guard::read_text(&root, path, 1 << 20, false) else { return Ok(false) };
         let Ok(manifest) = toml::from_str::<toml::Value>(&text) else { return Ok(false) };
         let package = manifest.get("package");
         let auto = ["autolib", "autobins", "autoexamples", "autotests", "autobenches"];

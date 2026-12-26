@@ -20,8 +20,19 @@ use tree_sitter::{Parser, QueryCursor};
 
 #[path = "python_calls.rs"]
 pub(crate) mod python_calls;
+#[path = "tsrecv.rs"]
+mod tsrecv;
+pub(crate) use tsrecv::GoMods;
 
 pub const MAX_FILE: u64 = 2 << 20;
+/// Deepest JavaScript or TypeScript syntax nesting parsed for symbols. The JS passes look up a
+/// node's parent, which costs its depth, so a deeply nested file (a hostile `[[[[...]]]]`) would
+/// take time quadratic in its size. A deeper file is indexed as a file with no symbols and no
+/// `ts_file` row, like an oversized one: nothing can resolve to it with certainty. Left-recursive
+/// syntax nests a level or two per item, so ordinary code reaches thousands of levels (a union of
+/// 1,200 members, an `else if` chain of 600 arms); the cap sits above that. Other languages
+/// index deep nesting in linear time and have no cap.
+pub const MAX_DEPTH: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Def {
@@ -95,6 +106,8 @@ pub struct Ref {
 pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    /// The syntax tree nests deeper than [`MAX_DEPTH`]: nothing was extracted.
+    pub too_deep: bool,
     py_writes: HashSet<String>,
     rust_traits: Option<Box<crate::rusttrait::File>>,
 }
@@ -995,6 +1008,8 @@ struct Walk<'t> {
     rust_methods: HashSet<usize>,
     /// Rust: the functions declared in a block, as (block node id, name).
     rust_block_fns: HashSet<(usize, String)>,
+    /// Go and JS: receivers typed by their declaration.
+    typed: tsrecv::Typed,
 }
 
 /// Rust: where a node sits: the inline modules around it (outermost first), the type of the impl
@@ -1016,8 +1031,9 @@ impl Walk<'_> {
 /// One top-down pass over the tree (see [`Walk`]). Linear in the tree size: ancestors are kept
 /// on a stack, never looked up with `parent()`, which walks down from the root on every call
 /// and made deeply nested functions (a long `else if` chain) quadratic.
-fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool, go: bool) -> Walk<'t> {
+fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: bool, rust: bool, fam: Option<tsrecv::Fam>) -> Walk<'t> {
     let cfam = c_lang || cpp;
+    let mut decl_types = fam.map(tsrecv::Scopes::new);
     let mut parents: HashMap<usize, tree_sitter::Node<'t>> = HashMap::new();
     // Scope 0 is the file. (parent scope, declared names)
     let mut scopes: Vec<(usize, HashSet<String>)> = vec![(0, HashSet::new())];
@@ -1026,25 +1042,6 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     // Rust: per scope, where a name only `let` declares becomes visible (the end of its first
     // `let`): `let builder = builder(&root);` still calls the function.
     let mut let_from: Vec<HashMap<String, usize>> = vec![HashMap::new()];
-    // Go: per scope, the named type of each name declared there once, and the bytes where that
-    // declaration is in force (from its end to the end of its block); `C_TYPE_CONFLICT` for any
-    // other name. Go blocks open no scope here, hence the range.
-    let mut go_types: Vec<HashMap<String, (String, usize, usize)>> = vec![HashMap::new()];
-    // Go: type parameters and types declared inside functions: a type name that may be either
-    // proves nothing.
-    let mut go_hidden: HashSet<String> = HashSet::new();
-    // Go: this file's package functions by name, with their single named result type (None for
-    // any other result, or a name declared twice).
-    let mut go_ctors: HashMap<String, Option<String>> = HashMap::new();
-    if go {
-        let mut c = root.walk();
-        for f in root.named_children(&mut c).filter(|f| f.kind() == "function_declaration") {
-            if let Some(name) = f.child_by_field_name("name").and_then(|x| x.utf8_text(src).ok()) {
-                let t = f.child_by_field_name("result").and_then(|r| go_named_type(r, src));
-                go_ctors.entry(name.to_string()).and_modify(|e| *e = None).or_insert(t);
-            }
-        }
-    }
     // Open scopes: (depth of the scope node, scope index).
     let mut open: Vec<(usize, usize)> = vec![];
     // C++: open classes and out-of-line methods: (depth of the node, class name).
@@ -1065,6 +1062,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     let mut cur = root.walk();
     'walk: loop {
         let n = cur.node();
+        if let Some(t) = decl_types.as_mut() {
+            t.enter(n, &anc, src);
+        }
         if cpp && let Some(c) = cpp_class_context(n, src) {
             classes.push((anc.len(), c));
         }
@@ -1150,22 +1150,12 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
             scopes.push((parent, HashSet::new()));
             types.push(HashMap::new());
             let_from.push(HashMap::new());
-            go_types.push(HashMap::new());
+            if let Some(t) = decl_types.as_mut() {
+                t.open();
+            }
             open.push((anc.len(), scopes.len() - 1));
         }
         let scope = open.last().map_or(0, |o| o.1);
-        if go && (n.kind() == "type_parameter_declaration" || matches!(n.kind(), "type_spec" | "type_alias") && scope != 0) {
-            let mut c = n.walk();
-            for t in n.children_by_field_name("name", &mut c) {
-                go_hidden.insert(t.utf8_text(src).unwrap_or("").to_string());
-            }
-        }
-        if go
-            && n.kind() == "method_declaration"
-            && let Some(r) = n.child_by_field_name("receiver")
-        {
-            go_type_args(r, false, src, &mut go_hidden);
-        }
         if is_ident(n.kind())
             && let Ok(name) = n.utf8_text(src)
         {
@@ -1176,6 +1166,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     && !anc.last().is_some_and(|p| p.kind() == "assignment" && anc.iter().any(|a| a.kind() == "module"));
             if file_ok && !(cfam && c_foreign_param(&anc)) && declares(n, &anc, src) {
                 let fresh = scopes[scope].1.insert(name.to_string());
+                if let Some(t) = decl_types.as_mut() {
+                    t.declare(scope, name, n, &anc, src);
+                }
                 if rust {
                     match anc.iter().rev().find(|a| a.kind() == "let_declaration") {
                         Some(d) if fresh => {
@@ -1200,23 +1193,6 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                     if *e != t {
                         *e = C_TYPE_CONFLICT.to_string();
                     }
-                }
-                if go && scope != 0 {
-                    // A function type's or interface method's parameter declares nothing in the body.
-                    let signature_only = anc
-                        .iter()
-                        .rposition(|a| matches!(a.kind(), "parameter_list" | "block"))
-                        .is_some_and(|i| anc[i].kind() == "parameter_list" && i > 0 && !FN_KINDS.contains(&anc[i - 1].kind()));
-                    let t = go_declared_type(n, &anc, src)
-                        .filter(|t| !go_hidden.contains(t.rsplit('.').next().unwrap_or(t)) && fresh && !signature_only)
-                        .unwrap_or_else(|| C_TYPE_CONFLICT.to_string());
-                    let from = anc.iter().rev().find(|a| GO_DECLS.contains(&a.kind())).map_or(n.end_byte(), |a| a.end_byte());
-                    let to = anc
-                        .iter()
-                        .rev()
-                        .find(|a| GO_BLOCKS.contains(&a.kind()) || FN_KINDS.contains(&a.kind()))
-                        .map_or(0, |a| a.end_byte());
-                    go_types[scope].insert(name.to_string(), (t, from, to));
                 }
             }
             if let Some(p) = anc.last()
@@ -1245,6 +1221,9 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
         }
         loop {
             // Leaving the node at depth `anc.len()`.
+            if let Some(t) = decl_types.as_mut() {
+                t.leave(anc.len());
+            }
             if open.last().is_some_and(|o| o.0 == anc.len()) {
                 open.pop();
             }
@@ -1265,33 +1244,15 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
     }
     let (mut locals, mut file_locals) = (HashSet::new(), HashMap::new());
     let mut recv_types = HashMap::new();
+    let mut declared = HashMap::new();
     for (pos, mut sc, name) in uses {
         loop {
             if scopes[sc].1.contains(&name) && let_from[sc].get(&name).is_none_or(|f| pos >= *f) {
                 if let Some(t) = types[sc].get(&name).filter(|t| *t != C_TYPE_CONFLICT) {
                     recv_types.insert(pos, t.clone());
                 }
-                if let Some((t, from, to)) = go_types[sc].get(&name)
-                    && t != C_TYPE_CONFLICT
-                    && (*from..*to).contains(&pos)
-                {
-                    match t.strip_suffix("()") {
-                        // A call of this file's package function, declared by no enclosing
-                        // function (the call sits in the local's own scope).
-                        Some(f) => {
-                            let shadowed = std::iter::successors(Some(sc), |&i| (i != 0).then(|| scopes[i].0))
-                                .any(|i| i != 0 && scopes[i].1.contains(f));
-                            if let Some(Some(r)) = go_ctors.get(f)
-                                && !go_hidden.contains(r.rsplit('.').next().unwrap_or(r))
-                                && !shadowed
-                            {
-                                recv_types.insert(pos, r.clone());
-                            }
-                        }
-                        None => {
-                            recv_types.insert(pos, t.clone());
-                        }
-                    }
+                if let Some(t) = decl_types.as_ref().and_then(|d| d.type_at(sc, &name, pos, |s| scopes[s].0)) {
+                    declared.insert(pos, t.to_string());
                 }
                 if sc == 0 {
                     file_locals.insert(pos, name);
@@ -1322,91 +1283,7 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
         rust_fns,
         rust_methods,
         rust_block_fns,
-    }
-}
-
-/// Go: statements that declare a local; it is in force after the statement.
-const GO_DECLS: &[&str] =
-    &["short_var_declaration", "var_spec", "parameter_declaration", "range_clause", "receive_statement", "type_switch_statement"];
-
-/// Go: nodes whose end ends a local declared inside them.
-const GO_BLOCKS: &[&str] = &[
-    "block",
-    "if_statement",
-    "for_statement",
-    "expression_switch_statement",
-    "type_switch_statement",
-    "select_statement",
-    "expression_case",
-    "type_case",
-    "default_case",
-    "communication_case",
-];
-
-/// Go: collect the type identifiers inside `n`'s type arguments (a receiver's `Box[K, V]`
-/// names its type parameters K and V).
-fn go_type_args(n: tree_sitter::Node, inside: bool, src: &[u8], out: &mut HashSet<String>) {
-    if inside && n.kind() == "type_identifier" {
-        out.insert(n.utf8_text(src).unwrap_or("").to_string());
-    }
-    let inside = inside || n.kind() == "type_arguments";
-    let mut c = n.walk();
-    for k in n.named_children(&mut c) {
-        go_type_args(k, inside, src, out);
-    }
-}
-
-/// Go: the named type (`T`, `pkg.T`) of `*T`, `T[K]` and the like; None for any other type.
-fn go_named_type(t: tree_sitter::Node, src: &[u8]) -> Option<String> {
-    match t.kind() {
-        "type_identifier" => t.utf8_text(src).ok().map(str::to_string),
-        "qualified_type" => t.utf8_text(src).ok().map(|x| x.split_whitespace().collect()),
-        "pointer_type" | "parenthesized_type" => go_named_type(t.named_child(0)?, src),
-        "generic_type" => go_named_type(t.child_by_field_name("type")?, src),
-        _ => None,
-    }
-}
-
-/// Go: the named type a local or parameter `x` is declared with: its written type
-/// (`var x T`, `x *T`), or that of a composite literal it is initialized with (`x := &T{}`).
-/// A local initialized by a plain call (`x := NewT()`) gets `NewT()`, for the walk to resolve.
-/// `anc` holds its ancestors, the parent last.
-fn go_declared_type(x: tree_sitter::Node, anc: &[tree_sitter::Node], src: &[u8]) -> Option<String> {
-    let p = *anc.last()?;
-    let nth = |list: tree_sitter::Node, field: Option<&str>| {
-        let mut c = list.walk();
-        let items: Vec<_> = match field {
-            Some(f) => list.children_by_field_name(f, &mut c).collect(),
-            None => list.named_children(&mut c).collect(),
-        };
-        items.iter().position(|y| y.id() == x.id())
-    };
-    let literal = |list: Option<tree_sitter::Node>, i: usize| {
-        let mut v = list?.named_child(u32::try_from(i).ok()?)?;
-        if v.kind() == "unary_expression" && v.child_by_field_name("operator").is_some_and(|o| o.kind() == "&") {
-            v = v.child_by_field_name("operand")?;
-        }
-        match v.kind() {
-            "composite_literal" => go_named_type(v.child_by_field_name("type")?, src),
-            // `NewT()`: resolved against this file's package functions once the walk is done.
-            "call_expression" => {
-                let f = v.child_by_field_name("function").filter(|f| f.kind() == "identifier")?;
-                f.utf8_text(src).ok().map(|f| format!("{f}()"))
-            }
-            _ => None,
-        }
-    };
-    match p.kind() {
-        "parameter_declaration" => go_named_type(p.child_by_field_name("type")?, src),
-        "var_spec" => match p.child_by_field_name("type") {
-            Some(t) => go_named_type(t, src),
-            None => literal(p.child_by_field_name("value"), nth(p, Some("name"))?),
-        },
-        "expression_list" => {
-            let g = *anc.get(anc.len().checked_sub(2)?)?;
-            (g.kind() == "short_var_declaration").then(|| literal(g.child_by_field_name("right"), nth(p, None)?)).flatten()
-        }
-        _ => None,
+        typed: decl_types.map(|d| d.finish(declared)).unwrap_or_default(),
     }
 }
 
@@ -1543,6 +1420,28 @@ fn signature_end(node: tree_sitter::Node, last: tree_sitter::Node) -> Option<usi
     }
 }
 
+/// True when some node of the tree sits more than `max` levels below `root`. Linear: the cursor
+/// keeps its own path, so moving up is free.
+fn deeper_than(root: tree_sitter::Node<'_>, max: usize) -> bool {
+    let mut cur = root.walk();
+    let mut depth = 0;
+    loop {
+        if cur.goto_first_child() {
+            depth += 1;
+            if depth > max {
+                return true;
+            }
+            continue;
+        }
+        while !cur.goto_next_sibling() {
+            if !cur.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 /// Parse one file and extract definitions and references.
 pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let mut out = Parsed::default();
@@ -1552,6 +1451,10 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         return out;
     }
     let Some(tree) = parser.parse(src, None) else { return out };
+    if l.family == "js" && deeper_than(tree.root_node(), MAX_DEPTH) {
+        out.too_deep = true;
+        return out;
+    }
     let names = q.capture_names();
     let mut cur = QueryCursor::new();
     let mut it = cur.matches(q, tree.root_node(), src);
@@ -1559,8 +1462,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     let c_lang = l.name == "c";
     let cpp = l.name == "cpp";
     let rust = l.name == "rust";
-    let go = l.name == "go";
-    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust, go);
+    let walk = walk_tree(tree.root_node(), src, c_lang, cpp, rust, tsrecv::Fam::of(l.name, l.family));
     let rust_scopes = if rust { rust_scopes(&walk, src) } else { RustScopes::default() };
     let c_family = l.family == "c";
     // Python `@overload` stubs and property setters/deleters, by start byte: (name, scope node).
@@ -1639,6 +1541,13 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             // A function typedef's declared type is its return type, no alias.
             if td.is_some() {
                 ty = None;
+            }
+            if l.name == "go" {
+                ty = match kind.as_str() {
+                    "function" => tsrecv::go_results(node, src),
+                    "struct" => tsrecv::go_embeds(node, src),
+                    _ => None,
+                };
             }
             let proto = cpp && !field_fn && kind == "method" && node.kind() == "field_declaration";
             let virt = cpp && !field_fn && kind == "method" && cpp_virtual(node);
@@ -1727,7 +1636,6 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
             let recv = kind != "import" && has_receiver(nn, parent);
             let rv = if recv { receiver_name(nn, parent, src) } else { None };
             let recv_local = rv.as_ref().is_some_and(|(_, at)| walk.locals.contains(at));
-            let go_ty = if go && recv_local { rv.as_ref().and_then(|(_, at)| walk.recv_types.get(at)) } else { None };
             let mut via = if kind == "import" { import_source(nn, &walk.parents, src) } else { rv.map(|x| x.0) };
             // Rust: a call through a path (`db::open_ro()`) keeps the path, read from where it is.
             let qual = rust && kind == "call" && recv && parent.is_some_and(|p| p.kind() == "scoped_identifier");
@@ -1750,7 +1658,16 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 (false, "call", Some(p)) if cpp && recv && p.kind() == "field_expression" => {
                     cpp_chain(p, &walk, src, 0).map(|t| cpp_with_ns(t, p, src))
                 }
-                _ => go_ty.map(|t| format!("{GO_TYPE}{t}")),
+                (false, "call", Some(p)) if l.name == "go" && recv && p.kind() == "selector_expression" => {
+                    p.child_by_field_name("operand").and_then(|o| {
+                        let local = walk.locals.contains(&o.start_byte()) || walk.file_locals.contains_key(&o.start_byte());
+                        walk.typed.go(o, local)
+                    })
+                }
+                (false, "call", Some(p)) if l.family == "js" && recv && p.kind() == "member_expression" => {
+                    p.child_by_field_name("object").and_then(|o| walk.typed.js(o, src))
+                }
+                _ => None,
             };
             out.refs.push(Ref {
                 kind,
@@ -2680,6 +2597,8 @@ pub struct Stats {
 
 enum Work {
     Touch(String, i64, i64),
+    /// A file nested deeper than [`MAX_DEPTH`]: its old rows go, no new ones are written.
+    TooDeep(String, i64, i64),
     Parse {
         path: String,
         lang: &'static str,
@@ -2762,6 +2681,23 @@ pub(crate) fn is_indexable(path: &str, size: u64) -> bool {
     lang::for_path(path).is_some() && size <= MAX_FILE && !crate::tiers::is_denied_path(path)
 }
 
+fn too_deep_key(pid: i64, path: &str) -> String {
+    format!("toodeep:{pid}:{path}")
+}
+
+/// The state a too-deep file was skipped in. It holds the schema version, so an upgrade, which may
+/// bring a new grammar, parses the file once more.
+fn too_deep_stamp(size: i64, mtime: i64) -> String {
+    format!("{}:{size}:{mtime}", db::LATEST)
+}
+
+/// Files skipped for their depth, which have no `ts_file` row to compare with, and their stamps.
+fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
+    let prefix = too_deep_key(pid, "");
+    let mut q = c.prepare_cached("SELECT substr(k, length(?1) + 1), v FROM meta WHERE k >= ?1 AND k < ?2")?;
+    Ok(q.query_map([&prefix, &format!("toodeep:{pid};")], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Incrementally (re)index the project's code files from the inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     index_project_with(c, p, None)
@@ -2832,8 +2768,18 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     // Files an upgrade asked to parse again (empty hash): when they are most of the project, the
     // rewrite leaves many full-text segments behind, merged once at the end.
     let forced = old.values().filter(|o| o.0.is_empty()).count();
-    let todo: Vec<&(String, i64, i64)> =
-        files.iter().filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.1 != *size || o.2 != *mtime)).collect();
+    let too_deep = too_deep_files(c, p.id)?;
+    let todo: Vec<&(String, i64, i64)> = files
+        .iter()
+        .filter(|(path, size, mtime)| {
+            reindex
+                || match old.get(path) {
+                    Some(o) => o.1 != *size || o.2 != *mtime,
+                    None => too_deep.get(path) != Some(&too_deep_stamp(*size, *mtime)),
+                }
+        })
+        .collect();
+    let todo_paths: HashSet<&str> = todo.iter().map(|f| f.0.as_str()).collect();
     let root = p.root.clone();
     let work: Vec<Work> = todo
         .par_iter()
@@ -2846,6 +2792,9 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 return Some(Work::Touch(path.clone(), *size, *mtime));
             }
             let parsed = extract(l, &bytes);
+            if parsed.too_deep {
+                return Some(Work::TooDeep(path.clone(), *size, *mtime));
+            }
             let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
             let words = file_words(&bytes);
             if same {
@@ -2855,6 +2804,13 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         })
         .collect();
     trace("ts parse", t0);
+    let mut c_files: HashSet<String> = crate::ccalls::stored_files(c, p.id)?.into_keys().collect();
+    c_files.extend(files.iter().map(|f| f.0.clone()).filter(|path| crate::ccalls::applies(path)));
+    for path in &removed {
+        c_files.remove(path);
+    }
+    let evidence = crate::ccalls::Evidence::gather(&p.root, c_files);
+    trace("ts c calls", t0);
     let tx = c.transaction()?;
     let sink = Sink::open(&tx);
     let mut emitted: HashSet<i64> = HashSet::new();
@@ -2899,10 +2855,33 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, path])?;
         st.removed += 1;
     }
+    for path in too_deep.keys().filter(|path| todo_paths.contains(path.as_str()) || (only.is_none() && !now.contains(path.as_str()))) {
+        tx.execute("DELETE FROM meta WHERE k = ?1", [too_deep_key(p.id, path)])?;
+    }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
     let mut words_rows: Vec<(String, String)> = Vec::new();
+    let mut laps = Laps::new();
     for w in work {
         match w {
+            Work::TooDeep(path, size, mtime) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)",
+                    params![too_deep_key(p.id, &path), too_deep_stamp(size, mtime)],
+                )?;
+                if old.contains_key(&path) {
+                    if !full && !bulk && is_py(&path) {
+                        py_old_classes(&tx, p.id, &path, &mut cchange)?;
+                    }
+                    if !full && !bulk && is_c(&path) {
+                        cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &HashSet::new());
+                    }
+                    old_names(&path, &mut sc_names)?;
+                    sc_paths.insert(path.clone());
+                    sc_names.extend(drop_file(&tx, &sink, p.id, &path)?);
+                    tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, &path])?;
+                    st.removed += 1;
+                }
+            }
             Work::Touch(path, size, mtime) => {
                 tx.execute(
                     "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
@@ -2934,7 +2913,8 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
                 }
                 sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
                 sc_paths.insert(path.clone());
-                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
+                laps.lap(7);
+                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted), &mut laps)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![p.id, path, lang, hash, size, mtime, py_writes(&parsed), parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
@@ -2946,11 +2926,14 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
             }
         }
     }
+    laps.lap(7);
     words_rows.sort_by_cached_key(|(path, _)| word_rowid(p.id, path));
     for (path, words) in &words_rows {
         store_words(&tx, p.id, path, words)?;
     }
     drop(words_rows);
+    laps.lap(8);
+    laps.print();
     if bulk {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS ts_ref_name ON ts_ref(project_id, name);
@@ -2963,7 +2946,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let c_calls = crate::ccalls::has_files(&tx, p.id)?;
     let mut call_proofs_changed = false;
     if st.parsed > 0 || st.removed > 0 || rescore || c_calls {
-        let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange)?;
+        let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange, &evidence)?;
         (st.rescored, st.resolved) = (r.rescored, r.resolved);
         call_proofs_changed = r.call_proofs_changed;
     }
@@ -3002,9 +2985,54 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     Ok(st)
 }
 
-pub(crate) fn trace(what: &str, t0: std::time::Instant) {
+/// Print `what` and the time since `t0` to stderr under `FOXDB_TRACE`.
+pub fn trace(what: &str, t0: std::time::Instant) {
     if std::env::var_os("FOXDB_TRACE").is_some() {
         eprintln!("{what} {:?}", t0.elapsed());
+    }
+}
+
+/// Per-row time spent in each step of the store loop, summed over a run and printed once under
+/// `FOXDB_TRACE`. Off, it reads no clock.
+pub(crate) struct Laps {
+    on: Option<std::time::Instant>,
+    total: [std::time::Duration; LAPS.len()],
+}
+
+const LAPS: [&str; 9] = [
+    "meta build",
+    "node insert",
+    "fts_node insert",
+    "fts_trigram insert",
+    "fts_body insert",
+    "sink puts",
+    "ts_ref insert",
+    "per-file other",
+    "words",
+];
+
+impl Laps {
+    pub(crate) fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("FOXDB_TRACE").is_some());
+        Laps { on: on.then(std::time::Instant::now), total: Default::default() }
+    }
+
+    /// Charge the time since the previous lap to step `i`.
+    fn lap(&mut self, i: usize) {
+        if let Some(t) = self.on.as_mut() {
+            let now = std::time::Instant::now();
+            self.total[i] += now - *t;
+            *t = now;
+        }
+    }
+
+    fn print(&self) {
+        if self.on.is_some() {
+            for (name, d) in LAPS.iter().zip(&self.total) {
+                eprintln!("total: store {name} {d:?}");
+            }
+        }
     }
 }
 
@@ -3189,6 +3217,7 @@ fn store_file(
     p: &Parsed,
     texts: &[String],
     mut emitted: Option<&mut HashSet<i64>>,
+    laps: &mut Laps,
 ) -> Result<()> {
     let mut ins = tx.prepare_cached(
         "INSERT INTO node(project_id, kind, key, name, path, line, end_line, sig, lang, tier, source, meta, updated_at)
@@ -3199,6 +3228,7 @@ fn store_file(
     let mut body = tx.prepare_cached("INSERT INTO fts_body(rowid, name, sig, path, body) VALUES (?1,?2,?3,?4,?5)")?;
     let now = crate::db::now();
     let mut ids: Vec<i64> = Vec::with_capacity(p.defs.len());
+    laps.lap(0);
     for (i, d) in p.defs.iter().enumerate() {
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
@@ -3248,18 +3278,26 @@ fn store_file(
         {
             meta["ps"] = 1.into();
         }
-        ins.execute(params![pid, format!("t:{pid}:{path}#{i}"), d.name, path, d.line, d.end_line, lang, meta.to_string(), now])?;
+        let key = format!("t:{pid}:{path}#{i}");
+        let meta = meta.to_string();
+        laps.lap(0);
+        ins.execute(params![pid, key, d.name, path, d.line, d.end_line, lang, meta, now])?;
         let id = tx.last_insert_rowid();
         ids.push(id);
+        laps.lap(1);
         let q = match &parent {
             Some(pn) => format!("{pn}.{}", d.name),
             None => d.name.clone(),
         };
         let split = crate::inventory::split_ident(&d.name);
         let text = texts.get(i).map(String::as_str).unwrap_or("");
+        laps.lap(0);
         fts.execute(params![id, split, q, path])?;
+        laps.lap(2);
         tri.execute(params![id, path, d.name])?;
+        laps.lap(3);
         body.execute(params![id, split, q, path, text])?;
+        laps.lap(4);
         if sink.on(pid) {
             sink.put(tx, pid, TBL_NODE, id, &[&split, &q, path, ""])?;
             sink.put(tx, pid, TBL_TRI, id, &[path, &d.name])?;
@@ -3267,6 +3305,7 @@ fn store_file(
             if let Some(e) = emitted.as_deref_mut() {
                 e.insert(id);
             }
+            laps.lap(5);
         }
     }
     let mut r = tx.prepare_cached(
@@ -3284,6 +3323,7 @@ fn store_file(
         };
         r.execute(params![pid, path, src, x.name, x.line, x.kind, recv, x.via, x.rtype])?;
     }
+    laps.lap(6);
     Ok(())
 }
 
@@ -3321,14 +3361,9 @@ fn fill_rest(tx: &Connection, sink: &Sink, pid: i64, emitted: &HashSet<i64>) -> 
                 sink.put(tx, pid, TBL_BODY, id, &[&split, &q, &path, ""])?;
             }
             ("session", _) => {
-                let s = |k: &str| meta[k].as_str().unwrap_or("").to_string();
-                let anchors = meta["anchors"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
-                    .unwrap_or_default();
-                let title = if name == "(no prompt)" { String::new() } else { name.clone() };
-                let body = format!("{title}\n{}\n{anchors}", s("last"));
-                sink.put(tx, pid, TBL_NODE, id, &[&name, &s("harness"), &path, &body])?;
+                let title = if name == "(no prompt)" { "" } else { name.as_str() };
+                let body = crate::sessions::fts_body(title, &meta);
+                sink.put(tx, pid, TBL_NODE, id, &[&name, meta["harness"].as_str().unwrap_or(""), &path, &body])?;
                 sink.put(tx, pid, TBL_TRI, id, &[&path, &name])?;
             }
             ("memory", "note") => {
@@ -3799,6 +3834,8 @@ struct FileImports {
     sources: HashMap<String, String>,
     /// Python: modules imported whole (`import core`), so `core.plan()` names that module's `plan`.
     modules: HashSet<String>,
+    /// Go: a dot import (`import . "example.com/m/util"`).
+    go_dot: bool,
 }
 
 /// Where an explicitly imported name's module puts a candidate.
@@ -3815,6 +3852,7 @@ enum Source {
 impl FileImports {
     fn push(&mut self, name: &str, source: Option<&str>, go: bool) {
         let mut i = Import::parse(name);
+        self.go_dot |= go && source == Some(".");
         if go {
             // Go: `source` is the import's alias (`ilog "example.com/m/internal/log"`).
             if let Some(alias) = source.filter(|a| !a.is_empty() && *a != "_" && *a != ".") {
@@ -4269,17 +4307,7 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     // Go: a local or parameter receiver names a type by its declared type (`x := &pkg.T{}`,
     // `x *T`), never by its own name: `var widget Runner = other{}` is no `Widget`.
     let go_local = fam == "go" && r.recv_local;
-    let go_ty = r.rtype.as_deref().and_then(|t| t.strip_prefix(GO_TYPE)).filter(|_| go_local);
-    let named = |v: &str, s: &Cand| {
-        if !go_local {
-            return via_match(v, &s.parent);
-        }
-        let typed = go_ty.is_some_and(|t| match t.rsplit_once('.') {
-            Some((q, n)) => n == s.parent && imp.is_some_and(|i| i.qualifier_names_dir(q, dir_of(&s.path))),
-            None => t == s.parent && dir_of(&s.path) == dir_of(&r.path),
-        });
-        if typed { 20 } else { 0 }
-    };
+    let named = |v: &str, s: &Cand| if go_local { 0 } else { via_match(v, &s.parent) };
     let via_hit = via.is_some_and(|v| cands.iter().any(|s| s.family == fam && named(v, s) == 20));
     // Go: `pkg.Name` through an imported package's name reaches only a package of that name
     // (`io.Reader` is not this package's `Reader`).
@@ -4304,6 +4332,10 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
             continue;
         }
         let member = s.pid != 0 || !s.parent.is_empty();
+        // Go: a bare import name (`util.Parse()`) names a package-level declaration, no method.
+        if pkg_qualified && member && r.rtype.as_deref() == Some(tsrecv::GO_PKG) {
+            continue;
+        }
         // Go: only an imported package's name qualifies a free function (`fzf.Run()`). Through a
         // value (`cmd.Run()`, `exec.Command(c).Run()`) it is a method call; through another name
         // (a package variable, a field) it may be one.
@@ -4431,9 +4463,6 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
     let guess = guess || dst != 0 && (field_fn_guess || go_value_guess);
     (dst, if guess { eligible.max(1) } else { 0 })
 }
-
-/// Go: the prefix of a reference's `rtype` that holds its local receiver's declared named type.
-const GO_TYPE: &str = "go:";
 
 /// A candidate row: name, candidate, its C type (`meta.t`) and whether its container is a struct
 /// tag (`meta.ps`).
@@ -4949,7 +4978,8 @@ pub fn resolve(tx: &Connection, pid: i64) -> Result<Resolved> {
 /// those references, their files' imports and their names' candidates are read, so the cost
 /// follows the change, not the project. Scoring runs in parallel.
 pub fn resolve_scoped(tx: &Connection, pid: i64, scope: Option<(&HashSet<String>, &HashSet<String>)>) -> Result<Resolved> {
-    resolve_scoped_c(tx, pid, scope, &CChange::default())
+    let evidence = crate::ccalls::Evidence::stored(tx, pid)?;
+    resolve_scoped_c(tx, pid, scope, &CChange::default(), &evidence)
 }
 
 /// What changed in the C types of the files a run re-parsed or removed, so a scoped resolution
@@ -5179,8 +5209,9 @@ pub(crate) fn resolve_scoped_c(
     pid: i64,
     scope: Option<(&HashSet<String>, &HashSet<String>)>,
     c: &CChange,
+    evidence: &crate::ccalls::Evidence,
 ) -> Result<Resolved> {
-    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid)).transpose()?;
+    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid, evidence)).transpose()?;
     resolve_with_proofs(tx, pid, scope, c, call_proofs.as_ref())
 }
 
@@ -5271,6 +5302,7 @@ fn resolve_with_proofs(
                 );
             }
             rowids.extend(c.extra.iter().copied());
+            rowids.extend(tsrecv::rescope(tx, pid, paths, names)?);
             rowids.sort_unstable();
             let mut one = tx.prepare_cached(&format!("SELECT {REF_COLS} FROM ts_ref WHERE rowid = ?1"))?;
             for id in rowids {
@@ -5479,6 +5511,7 @@ fn resolve_with_proofs(
         trace("resolve: C type paths", t0);
     }
     drop(ctypes);
+    let typed = tsrecv::targets(tx, pid, &refs, &cands, &imports)?;
     let python_calls = PythonCalls::load(tx, pid, &refs)?;
     // 3. Score in parallel; write only what changed. A C call through a member reaches that
     //    member; a function stored in a member records it as its slot.
@@ -5495,6 +5528,11 @@ fn resolve_with_proofs(
             if let Some(id) = python_calls.target(r, all) {
                 return (id, 0, 0);
             }
+            let unproven = match typed.get(&i) {
+                Some(&tsrecv::Hit::At(d, a)) => return (d, a, 0),
+                Some(tsrecv::Hit::Unproven) => true,
+                None => false,
+            };
             // A value stored in a member (`x->f = name`, `.f = name`) is a function or nothing.
             let (d, a) = if r.rtype.is_some() && r.kind == "ref" {
                 let callable: Vec<Cand> = all.iter().filter(|s| is_callable_kind(&s.kind)).cloned().collect();
@@ -5502,6 +5540,7 @@ fn resolve_with_proofs(
             } else {
                 score(r, all, imports.get(&r.path))
             };
+            let a = if unproven && d != 0 { a.max(1) } else { a };
             let slot = c.filter(|_| d != 0).map_or(0, c_slot_id);
             (d, a, slot)
         })
@@ -5627,6 +5666,7 @@ fn resolve_with_proofs(
             }
         }
     }
+    trace("resolve: edges written", t0);
     // Python calls whose method resolution order a changed class may touch: a second pass, over
     // what the first one stored.
     if !py_extra.is_empty() {

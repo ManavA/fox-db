@@ -43,7 +43,7 @@ impl TSym {
     }
     /// `~c:1f method Type.name  path:line`
     pub fn row(&self) -> String {
-        format!("~{} {} {}  {}:{}", self.h(), self.kind, self.qname(), self.path, self.line)
+        crate::query::one_line(&format!("~{} {} {}  {}:{}", self.h(), self.kind, self.qname(), self.path, self.line)).into_owned()
     }
 }
 
@@ -236,11 +236,20 @@ pub(crate) struct CallProofFreshness<'a> {
     modules: HashMap<i64, crate::tsjs::Modules<'a>>,
     compile_commands: HashMap<i64, bool>,
     stale: BTreeSet<String>,
+    go_mods: crate::tsindex::GoMods,
 }
 
 impl<'a> CallProofFreshness<'a> {
     pub(crate) fn new(db: &'a Connection, root: &'a Path) -> Self {
-        Self { db, root, current: HashMap::new(), modules: HashMap::new(), compile_commands: HashMap::new(), stale: BTreeSet::new() }
+        Self {
+            db,
+            root,
+            current: HashMap::new(),
+            modules: HashMap::new(),
+            compile_commands: HashMap::new(),
+            stale: BTreeSet::new(),
+            go_mods: Default::default(),
+        }
     }
 
     fn file_stale(&mut self, pid: i64, path: &str) -> bool {
@@ -251,11 +260,14 @@ impl<'a> CallProofFreshness<'a> {
         }
         !current
     }
-    pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, amb: i64) -> i64 {
+    pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, rtype: Option<&str>, amb: i64) -> i64 {
         if amb != 0 {
             return amb;
         }
         let Some(lang) = crate::lang::for_path(path) else { return amb };
+        if lang.name == "go" {
+            return i64::from(!self.go_mods.call_proven(self.db, self.root, pid, path, dst, via, rtype));
+        }
         if matches!(lang.name, "c" | "cpp") {
             let current = self.compile_commands.entry(pid).or_insert_with(|| crate::ccalls::proof_current(self.db, pid, self.root));
             return if *current { amb } else { 1 };
@@ -281,6 +293,24 @@ impl<'a> CallProofFreshness<'a> {
     }
 }
 
+/// Interface calls are possible calls to an implementation, even when the
+/// reference itself binds unambiguously to the interface method.
+pub(crate) fn caller_interfaces(c: &Connection, p: &Project, top: &TSym) -> Result<Vec<i64>> {
+    if !crate::lang::for_path(&top.path).is_some_and(|l| matches!(l.family, "go" | "js")) || top.parent.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut owners = Owners::default();
+    let mut ids = Vec::new();
+    for method in dispatch(c, p, top)?.up {
+        if owner_type(c, p.id, &method, &mut owners)?.is_some_and(|owner| owner.kind == "interface") {
+            ids.push(method.id);
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) const TYPED_INTERFACE_CALL: &str = "(r.rtype GLOB 'gt:*' OR r.rtype GLOB 'gr:*' OR r.rtype GLOB 'jt:*')";
+
 /// Call or reference sites of `targets`, grouped by file: `path (n)` then `  :line Caller c:h`.
 /// A site whose target was guessed by name among several same-name definitions ends in
 /// `guess 1 of N`; one guessed among more than [`WEAK_GUESS`] is only counted. A site of a
@@ -299,18 +329,25 @@ fn sites(
     let name = &top.name;
     let ids = std::iter::once(&top.id).chain(macros.keys()).map(i64::to_string).collect::<Vec<_>>().join(",");
     let kind = if calls_only { "AND r.kind = 'call'" } else { "" };
+    let interfaces = if calls_only { caller_interfaces(c, project, top)? } else { Vec::new() };
+    let extra = if interfaces.is_empty() {
+        String::new()
+    } else {
+        let ids = interfaces.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        format!(" OR (r.dst IN ({ids}) AND {TYPED_INTERFACE_CALL})")
+    };
     let sql = format!(
         "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.recv, r.via, json_extract(d.meta,'$.parent'),
-                d.path, r.project_id, r.dst, r.name, r.kind
+                d.path, r.project_id, r.dst, r.name, r.kind, r.rtype
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src LEFT JOIN node d ON d.id = r.dst
-         WHERE r.dst != 0 AND r.dst IN ({ids}) {kind} ORDER BY r.path, r.line, r.amb"
+         WHERE r.dst != 0 AND (r.dst IN ({ids}){extra}) {kind} ORDER BY r.path, r.line, r.amb"
     );
     let mut q = c.prepare(&sql)?;
     let mut sites = BTreeMap::<_, SiteLine>::new();
     let mut weak_sites = HashSet::new();
     let mut imports = FileImportNames::default();
     let mut python_proof_current = None;
-    for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst, spelling, kind) in q
+    for (path, line, src, sname, sparent, amb, recv, via, dparent, dpath, pid, dst, spelling, kind, rtype) in q
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -327,6 +364,7 @@ fn sites(
                 r.get::<_, i64>(11)?,
                 r.get::<_, String>(12)?,
                 r.get::<_, String>(13)?,
+                r.get::<_, Option<String>>(14)?,
             ))
         })?
         .flatten()
@@ -334,9 +372,10 @@ fn sites(
         if macros.contains_key(&src) {
             continue;
         }
+        let amb = if interfaces.contains(&dst) { 1 } else { amb };
         let scip = amb < 0;
         let js = kind == "call" && crate::lang::for_path(&path).is_some_and(|l| l.family == "js");
-        let amb = if kind == "call" { proofs.ambiguity(&path, pid, dst, via.as_deref(), amb) } else { amb };
+        let amb = if kind == "call" { proofs.ambiguity(&path, pid, dst, via.as_deref(), rtype.as_deref(), amb) } else { amb };
         let family = |path: &str| crate::lang::for_path(path).map(|l| l.family);
         let amb = if calls_only && amb == 0 && (family(&path) == Some("python") || dpath.as_deref().and_then(family) == Some("python")) {
             let proven = via.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
@@ -473,9 +512,7 @@ impl<'a> SrcLines<'a> {
         let root = self.root;
         self.files
             .entry(path.to_string())
-            .or_insert_with(|| {
-                crate::guard::read_text(&root.join(path), path, 4 << 20, false).map(|t| t.lines().map(str::to_string).collect())
-            })
+            .or_insert_with(|| crate::guard::read_text(root, path, 4 << 20, false).map(|t| t.lines().map(str::to_string).collect()))
             .as_ref()
     }
 }
@@ -1029,12 +1066,12 @@ pub(crate) fn run_with_graph(
         }
         "callees" => {
             let mut q = c.prepare_cached(&format!(
-                "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via FROM ts_ref r JOIN node n ON n.id = r.dst
+                "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via, r.rtype FROM ts_ref r JOIN node n ON n.id = r.dst
                  WHERE r.src = ?1 AND r.src != 0 AND r.kind = 'call' ORDER BY n.path, n.line, n.id, r.line"
             ))?;
             let mut proofs = CallProofFreshness::new(c, &p.root);
             let mut v: Vec<(TSym, String, i64)> = Vec::new();
-            for (target, line, amb, path, pid, via) in q
+            for (target, line, amb, path, pid, via, rtype) in q
                 .query_map([top.id], |r| {
                     Ok((
                         map(r)?,
@@ -1043,11 +1080,12 @@ pub(crate) fn run_with_graph(
                         r.get::<_, String>(9)?,
                         r.get::<_, i64>(10)?,
                         r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
                     ))
                 })?
                 .flatten()
             {
-                let amb = proofs.ambiguity(&path, pid, target.id, via.as_deref(), amb);
+                let amb = proofs.ambiguity(&path, pid, target.id, via.as_deref(), rtype.as_deref(), amb);
                 if let Some((_, at, a)) = v.last_mut().filter(|x| x.0.id == target.id) {
                     at.push(',');
                     at.push_str(&line.to_string());
@@ -1094,8 +1132,7 @@ pub(crate) fn run_with_graph(
             lines.extend(v.iter().map(|m| format!(" {} {} {} {}", m.line, m.kind, m.name, m.h())));
         }
         "src" => {
-            let abs = p.root.join(&top.path);
-            let Some(text) = crate::guard::read_text(&abs, &top.path, 4 << 20, false) else { bail!("cannot read {}", top.path) };
+            let Some(text) = crate::guard::read_text(&p.root, &top.path, 4 << 20, false) else { bail!("cannot read {}", top.path) };
             lines.push(format!("~{} {}:{}-{}", top.h(), top.path, top.line, top.end_line));
             let first = (top.line as usize).saturating_sub(1);
             for (i, l) in text.lines().enumerate().take(top.end_line.max(top.line) as usize).skip(first) {
@@ -1367,13 +1404,13 @@ fn impact(
         }
         let ids = frontier.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let mut q = c.prepare(&format!(
-            "SELECT src, dst, amb, path, line, kind, recv, via, project_id FROM ts_ref WHERE dst != 0 AND dst IN ({ids}) AND (src != 0 OR kind != 'import') ORDER BY path, line"
+            "SELECT src, dst, amb, path, line, kind, recv, via, project_id, rtype FROM ts_ref WHERE dst != 0 AND dst IN ({ids}) AND (src != 0 OR kind != 'import') ORDER BY path, line"
         ))?;
         let mut lvl = if d == 0 { std::mem::take(&mut first) } else { Level::default() };
         let mut found: HashMap<i64, ImpactUse> = HashMap::new();
         let mut new = 0;
         let mut tops: BTreeMap<String, BTreeMap<i64, ImpactUse>> = BTreeMap::new();
-        for (src, dst, amb, path, line, kind, recv, rvia, ref_pid) in q
+        for (src, dst, amb, path, line, kind, recv, rvia, ref_pid, rtype) in q
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1385,12 +1422,13 @@ fn impact(
                     r.get::<_, bool>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })?
             .flatten()
         {
             let scip = amb < 0;
-            let amb = if kind == "call" { proofs.ambiguity(&path, ref_pid, dst, rvia.as_deref(), amb) } else { amb };
+            let amb = if kind == "call" { proofs.ambiguity(&path, ref_pid, dst, rvia.as_deref(), rtype.as_deref(), amb) } else { amb };
             if amb > WEAK_GUESS && {
                 let (dpath, parent) =
                     parents.entry(dst).or_insert_with(|| by_id(c, dst).map(|t| (t.path, t.parent)).unwrap_or_default()).clone();

@@ -380,7 +380,7 @@ fn parent_read_line(c: &Connection, p: &project::Project, transcript: &Path, roo
             break;
         }
         let Ok(id) = s.query_row(rusqlite::params![p.id, rel], |r| r.get::<_, i64>(0)) else { continue };
-        let item = format!("{}{} {rel}", if line.len() == HEAD.len() { " " } else { ", " }, query::handle("file", id));
+        let item = format!("{}{} {}", if line.len() == HEAD.len() { " " } else { ", " }, query::handle("file", id), query::one_line(&rel));
         if line.chars().count() + item.chars().count() + 1 > room {
             break;
         }

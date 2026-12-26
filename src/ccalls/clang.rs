@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -49,9 +51,25 @@ struct Source {
     line_starts: Vec<usize>,
 }
 
+/// Translation units compiled for proofs; a bigger database gets none, and its calls stay guesses.
+const MAX_ENTRIES: usize = 5_000;
+/// Time one translation unit may take; a slower one gets no proofs, like a failed compile.
+const COMPILE_DEADLINE: Duration = Duration::from_secs(20);
+/// Time one index pass may spend replaying the whole database. Every unit is needed to prove a
+/// call, so a replay cut short gives no proofs at all.
+const PASS_DEADLINE: Duration = Duration::from_secs(60);
+
 pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<Item = &'a str>) -> Option<Proofs> {
+    proofs_within(PASS_DEADLINE, root, database, indexed)
+}
+
+fn proofs_within<'a>(limit: Duration, root: &Path, database: &[u8], indexed: impl Iterator<Item = &'a str>) -> Option<Proofs> {
+    let start = Instant::now();
     let root = root.canonicalize().ok()?;
     let entries: Vec<CompileEntry> = serde_json::from_slice(database).ok()?;
+    if entries.len() > MAX_ENTRIES {
+        return None;
+    }
     let mut seen = HashSet::new();
     let mut compilers = HashMap::new();
     let entries = entries
@@ -86,7 +104,8 @@ pub(super) fn proofs<'a>(root: &Path, database: &[u8], indexed: impl Iterator<It
     let mut sources = Sources { root: &root, files: HashMap::new() };
     let mut units = Vec::new();
     for (clang, arguments, directory, mut file) in entries {
-        let (ast, c_language) = compile(&clang, &arguments[1..], &directory, &file)?;
+        let left = limit.checked_sub(start.elapsed())?;
+        let (ast, c_language) = compile(&clang, &arguments[1..], &directory, &file, left.min(COMPILE_DEADLINE))?;
         let mut unit = Unit { c_language, ..Unit::default() };
         unit.walk(&ast, &directory, &mut file, false, false, &mut sources);
         units.push(unit);
@@ -140,7 +159,7 @@ fn compiler(clang: &Path) -> Command {
     command
 }
 
-fn compile(clang: &Path, arguments: &[String], directory: &Path, file: &Path) -> Option<(Value, bool)> {
+fn compile(clang: &Path, arguments: &[String], directory: &Path, file: &Path, deadline: Duration) -> Option<(Value, bool)> {
     let flags = compile_flags(arguments, directory, file)?;
     let cpp_driver = clang.file_name()?.to_str()?.starts_with("clang++");
     let c_language = flags.windows(2).rev().find(|pair| pair[0] == "-x").map_or_else(
@@ -149,11 +168,34 @@ fn compile(clang: &Path, arguments: &[String], directory: &Path, file: &Path) ->
     );
     let mut command = compiler(clang);
     command.current_dir(directory).args(["--no-default-config", "-fsyntax-only", "-Xclang", "-ast-dump=json"]);
-    let output = command.args(flags).arg("--").arg(file).output().ok()?;
-    if !output.status.success() {
-        return None;
+    command.args(flags).arg("--").arg(file);
+    let stdout = run_bounded(command, deadline)?;
+    Some((serde_json::from_slice(&stdout).ok()?, c_language))
+}
+
+/// The stdout of a successful run, or None when it fails or outlives `deadline` (it is killed).
+fn run_bounded(mut command: Command, deadline: Duration) -> Option<Vec<u8>> {
+    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?.ok()?;
+                return status.success().then_some(bytes);
+            }
+            Ok(None) if start.elapsed() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    Some((serde_json::from_slice(&output.stdout).ok()?, c_language))
 }
 
 fn compile_flags(arguments: &[String], directory: &Path, file: &Path) -> Option<Vec<String>> {
@@ -478,5 +520,54 @@ impl Unit {
             let id = decl.previous.as_deref()?;
             self.declarations.get(id).map(|parent| (id, parent))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bound_tests {
+    use super::*;
+
+    #[test]
+    fn clang_compile_times_out_to_no_proofs() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 5; echo '{}'"]);
+        let t0 = Instant::now();
+        assert_eq!(run_bounded(slow, Duration::from_millis(200)), None);
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo ok"]);
+        assert_eq!(run_bounded(quick, Duration::from_secs(10)).as_deref(), Some(&b"ok\n"[..]));
+    }
+
+    #[test]
+    fn too_many_compile_entries_gives_no_proofs() {
+        let t = tempfile::tempdir().unwrap();
+        let entries: Vec<Value> = (0..=MAX_ENTRIES)
+            .map(|i| {
+                let file = format!("a{i}.c");
+                std::fs::write(t.path().join(&file), "int f(void) { return 0; }\n").unwrap();
+                serde_json::json!({"directory": ".", "file": file, "arguments": ["clang", "-c", file]})
+            })
+            .collect();
+        let database = serde_json::to_vec(&entries).unwrap();
+        let t0 = Instant::now();
+        assert!(proofs(t.path(), &database, std::iter::empty()).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn replay_past_its_total_limit_gives_no_proofs() {
+        if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a.c"), "int f(void) { return 0; }\nint g(void) { return f(); }\n").unwrap();
+        let database = serde_json::to_vec(&serde_json::json!([
+            {"directory": t.path(), "file": "a.c", "arguments": ["clang", "-c", "a.c"]}
+        ]))
+        .unwrap();
+        let run = |limit| proofs_within(limit, t.path(), &database, ["a.c"].into_iter());
+        assert_eq!(run(PASS_DEADLINE).map(|proofs| proofs.len()), Some(1));
+        assert_eq!(run(Duration::ZERO), None);
     }
 }

@@ -650,11 +650,17 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
         )?;
     }
     if v < 45 {
-        // Newer C#, PHP and Scala grammars parse syntax the stored rows were read without.
+        // Newer C#, PHP and Scala grammars parse syntax the stored rows were read without. Go and
+        // TypeScript calls record their receiver's declared type, and Go functions and structs
+        // their result and embedded types. JavaScript and TypeScript files nested past
+        // `tsindex::MAX_DEPTH` get no symbols. Rows the old rules made certain wait for the parse.
         c.execute_batch(
-            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('csharp', 'php', 'scala');
+            "UPDATE ts_ref SET amb = 1 WHERE kind = 'call' AND dst != 0 AND amb <= 0
+               AND ((project_id, path) IN (SELECT project_id, path FROM ts_file WHERE lang IN ('go', 'javascript', 'typescript', 'tsx'))
+                   OR dst IN (SELECT id FROM node WHERE kind = 'symbol' AND source = 'treesitter' AND lang IN ('go', 'javascript', 'typescript', 'tsx')));
+             UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('csharp', 'php', 'scala', 'go', 'javascript', 'typescript', 'tsx');
              INSERT OR REPLACE INTO meta(k, v)
-             SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('csharp', 'php', 'scala');
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('csharp', 'php', 'scala', 'go', 'javascript', 'typescript', 'tsx');
              PRAGMA user_version = 45;",
         )?;
     }

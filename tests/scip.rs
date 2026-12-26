@@ -39,7 +39,7 @@ fn index(c: &mut Connection, root: &Path) -> project::Project {
 
 const X: &str = "package a\n\ntype T struct{}\n\nfunc (t *T) Errorf() {}\n\nfunc Helper() {}\n";
 const Y: &str = "package a\n\ntype U struct{}\n\nfunc (u *U) Errorf() {}\n";
-const Z: &str = "package a\n\nfunc Use(t *T) {\n\tt.Errorf()\n\tHelper()\n}\n";
+const Z: &str = "package a\n\nfunc Use(t I) {\n\tt.Errorf()\n\tHelper()\n}\n\n// An alias the index does not follow: the receiver type is unknown.\ntype I = *T\n";
 
 fn sym(desc: &str) -> String {
     format!("scip-go gomod example.com/m v1 `example.com/m/pkg/a`/{desc}")

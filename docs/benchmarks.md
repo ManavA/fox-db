@@ -303,6 +303,44 @@ abort), 46.50 and 43.92 MB without tantivy. On this repository old (abort) again
 back at host load 16-23: the same `find` answers byte for byte (8 queries), `find` 28 against
 25-26 ms, the same files under `FOXDB_HOME` and store sizes within one 4 KB page.
 
+## Very large repositories (scale pass)
+
+The scale driver in `bench/scale.py` was used with shallow clones of Linux v6.12
+(`adc2186`) and Rust 1.83.0 (`90b35a6`, without submodules), using the default FTS5
+backend and separate scratch homes. Both Linux runs were stopped after the store
+phase. The Rust runs completed. The host was heavily contended and sometimes
+exhausted swap. `bench/results/scale-large-repos.json` retains the run log for
+diagnosis. A quiet-host run is needed to evaluate performance.
+
+The driver reports wall time, peak RSS from `wait4`, SQLite database and WAL size,
+and `MemAvailable` before indexing. Under `FOXDB_TRACE`, the raw `ts parse+store`
+stamp is cumulative. In the driver's parsed output, that stage is the difference
+between the `ts parse` and `ts parse+store` stamps. It covers the transaction setup
+and store phase through the bulk reference index rebuild. Store-step totals are
+included in that interval. Reference resolution and commit follow it.
+
+To check query and store equality, use an absolute binary directory and separate,
+fresh homes and dump directories. Run `scale.py index` on each binary, generate
+one query set from the first store, and use it for both dumps:
+
+```sh
+python3 scale.py queries --db "$BEFORE_HOME/fh/fox.db" --name rust --out "$QUERIES" --per-kind 80
+python3 scale.py dump --bin "$BEFORE_BIN" --repo "$REPO" --home "$BEFORE_HOME" --queries "$QUERIES" --out "$BEFORE_DUMP"
+python3 scale.py dump --bin "$AFTER_BIN" --repo "$REPO" --home "$AFTER_HOME" --queries "$QUERIES" --out "$AFTER_DUMP"
+python3 scale.py diff "$BEFORE_DUMP" "$AFTER_DUMP" --mask time-capped-scan --min-queries 200
+```
+
+The optional mask excludes entire capped impact answers from the comparison and
+the verified count. The minimum counts distinct query commands. If it falls
+short, expand the query set and repeat the dumps in fresh directories.
+
+The historical Rust cache experiment agreed on 148 of 150 dumped query outputs,
+with two capped impact answers excluded. The fresh store dumps agreed. After the
+1,000-file edit rounds, the incremental and fresh full semantic store dumps also
+agreed. A comparison of at least 200 distinct query answers remains outstanding.
+The applied cache sizes were unrecorded. Record them and run the comparison and
+performance check before drawing conclusions about the cache change.
+
 ## Vector arm (milestone 8)
 
 `bench/results/m8-vector-arm.json`. Old is `0b0ab9d` (milestone 7). Same host, back to back,

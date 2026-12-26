@@ -595,6 +595,7 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
         }
         docs.push((path, if fresh { tsindex::content_hash(&src) } else { String::new() }, occs, rust_occurrences));
     }
+    let evidence = crate::ccalls::Evidence::stored(c, p.id)?;
     let tx = c.transaction()?;
     tx.execute_batch(SCHEMA)?;
     let mut paths: HashSet<String> = {
@@ -660,7 +661,7 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
         "INSERT OR REPLACE INTO scip_import(project_id, file, tool, imported_at, docs, occs) VALUES (?1,?2,?3,?4,?5,?6)",
         params![p.id, abs.to_string_lossy(), tool, now, docs.len() as i64, (st.definitions + st.references) as i64],
     )?;
-    let r = tsindex::resolve_scoped(&tx, p.id, Some((&paths, &HashSet::new())))?;
+    let r = tsindex::resolve_scoped_c(&tx, p.id, Some((&paths, &HashSet::new())), &tsindex::CChange::default(), &evidence)?;
     (st.precise, st.upgraded) = (r.precise, r.upgraded);
     crate::db::bump_project(&tx, p.id)?;
     tx.commit()?;

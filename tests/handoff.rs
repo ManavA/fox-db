@@ -290,13 +290,13 @@ fn codex_item_events_are_digested_and_guardian_threads_are_left_out() {
     write(codex.path(), "2026/12/02/rollout-2026-12-02T09-00-00-x-21.jsonl", &GUARDIAN_JSONL.replace("CWD", &cwd));
     assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 1);
     let d = sessions::digest_by_key(&c, "codex", "x-20").unwrap();
-    assert!(d.contains("turns:2") && d.contains("prompt: Make the parser skip blank lines\n"), "{d}");
-    assert!(d.contains("last answer: Blank lines are skipped now.") && d.contains("src/parse.rs:7"), "{d}");
+    assert!(d.contains("turns:2") && d.contains("prompt (quoted): Make the parser skip blank lines\n"), "{d}");
+    assert!(d.contains("last answer (quoted): Blank lines are skipped now.") && d.contains("src/parse.rs:7"), "{d}");
     assert!(d.contains("parent: x-1\n"), "{d}");
     assert_eq!(sessions::digest_by_key(&c, "codex", "x-21"), None);
 
     // A session stored by the digest before this one is read again though its file is unchanged.
-    c.execute("UPDATE node SET name = '(no prompt)', meta = json_remove(meta, '$.digest') WHERE kind = 'session'", []).unwrap();
+    c.execute("UPDATE node SET name = '(no prompt)', meta = json_remove(meta, '$.v') WHERE kind = 'session'", []).unwrap();
     assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 1);
     assert!(sessions::digest_by_key(&c, "codex", "x-20").unwrap().contains("Make the parser skip blank lines"));
     assert_eq!(sessions::ingest(&mut c, None, Some(codex.path())).unwrap().sessions, 0);

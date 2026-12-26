@@ -224,3 +224,60 @@ fn warm_ecmascript_callers_recheck_the_export_chain() {
     let after = ask(&mut warm);
     assert!(after.contains("guess by name"), "{after}");
 }
+
+fn start_daemon() -> std::thread::JoinHandle<()> {
+    let server = std::thread::spawn(|| daemon::serve().unwrap());
+    for _ in 0..500 {
+        if daemon::ping() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(daemon::ping(), "daemon did not come up");
+    server
+}
+
+/// A request over the size cap, or a client that never finishes its line, does not stop the
+/// daemon from answering others.
+#[cfg(unix)]
+#[test]
+fn oversized_or_stalled_requests_do_not_block_the_daemon() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FOXDB_HOME", home.path());
+        std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
+    }
+    let server = start_daemon();
+
+    let mut big = UnixStream::connect(daemon::socket_path()).unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut sent = 0;
+    while sent < 2 * daemon::MAX_REQUEST {
+        if big.write_all(&chunk).is_err() {
+            break;
+        }
+        sent += chunk.len();
+    }
+    big.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut reply = Vec::new();
+    let _ = big.read_to_end(&mut reply);
+    assert!(reply.is_empty(), "oversized request answered");
+
+    let mut stalled: Vec<UnixStream> =
+        (0..daemon::MAX_CONNECTIONS + 4).map(|_| UnixStream::connect(daemon::socket_path()).unwrap()).collect();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let t0 = std::time::Instant::now();
+    let mut up = daemon::ping();
+    while !up && t0.elapsed() < std::time::Duration::from_secs(8) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        up = daemon::ping();
+    }
+    assert!(up, "daemon stopped answering");
+    stalled.clear();
+
+    daemon::shutdown();
+    server.join().unwrap();
+}

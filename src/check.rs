@@ -52,6 +52,8 @@ pub struct Report {
     pub certain: usize,
     pub missed: Vec<Site>,
     pub guesses: Vec<Site>,
+    /// `--strict`: an untouched guessed caller blocks too.
+    pub strict: bool,
     /// Filled by [`prove`]; complete stays false until then.
     pub coverage: Coverage,
     pub stale: bool,
@@ -78,11 +80,30 @@ struct Evidence {
     targets: Vec<(i64, String)>,
     accepted: std::collections::HashSet<(i64, String, i64)>,
     dropped: usize,
+    /// Calls to a removed definition in the HEAD index that could not be matched to the working tree.
+    unread: usize,
 }
 
 impl Report {
     pub fn blocks(&self) -> bool {
-        !self.missed.is_empty()
+        !self.blocked_by().is_empty()
+    }
+
+    /// Calls the check found but could not judge.
+    fn unchecked(&self) -> usize {
+        self.evidence.dropped + self.evidence.unread
+    }
+
+    /// Why the check exits 3.
+    fn blocked_by(&self) -> Vec<&'static str> {
+        [
+            (!self.missed.is_empty(), "certain_callers"),
+            (self.strict && !self.guesses.is_empty(), "guessed_callers"),
+            (self.strict && self.unchecked() > 0, "unchecked_calls"),
+        ]
+        .into_iter()
+        .filter_map(|(blocks, why)| blocks.then_some(why))
+        .collect()
     }
 }
 
@@ -146,13 +167,14 @@ fn git_output(cmd: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git_output(Command::new("git").arg("-C").arg(root).args(args))?)?)
+    Ok(String::from_utf8(git_output(crate::gitsnap::command(root).args(args))?)?)
 }
 
 /// The changed files, and how many changed source paths were left out for not being UTF-8.
 fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> {
     let mut unreadable = 0;
-    let names = git_output(Command::new("git").arg("-C").arg(root).args(["diff", "--name-status", "-z", "--no-renames", head, "--"]))?;
+    let names =
+        git_output(crate::gitsnap::command(root).args(["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", head, "--"]))?;
     let mut files = BTreeMap::new();
     let mut entries = names.split(|b| *b == 0).filter(|s| !s.is_empty());
     while let Some(status) = entries.next() {
@@ -165,7 +187,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
             continue;
         }
         // Git selects the literal path, so patch headers need no filename decoding.
-        let patch = git_output(Command::new("git").arg("-C").arg(root).args([
+        let patch = git_output(crate::gitsnap::command(root).args([
             "--literal-pathspecs",
             "diff",
             "-U0",
@@ -193,7 +215,7 @@ fn diff(root: &Path, head: &str) -> Result<(BTreeMap<String, FileDiff>, usize)> 
         }
         files.insert(path.to_string(), FileDiff { tracked: status != b"A", hunks });
     }
-    let untracked = git_output(Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+    let untracked = git_output(crate::gitsnap::command(root).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
     for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         match std::str::from_utf8(path) {
             Ok(path) => {
@@ -368,7 +390,7 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
 }
 
 // Bump the cache version when a change can alter the historical resolver's output.
-const HEAD_INDEX_VERSION: &str = concat!("1:", env!("CARGO_PKG_VERSION"));
+const HEAD_INDEX_VERSION: &str = concat!("2:", env!("CARGO_PKG_VERSION"));
 
 fn head_cache_key(head: &str, tree: &Path, files: &[crate::inventory::Entry]) -> std::io::Result<String> {
     let mut hash = Sha256::new();
@@ -414,9 +436,9 @@ fn historical_sites(
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     std::fs::create_dir(&tree)?;
-    let mut git = Command::new("git");
-    git.arg("-C").arg(&p.root).args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
-    git_output(Command::new("git").arg("-C").arg(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
+    let mut git = crate::gitsnap::command(&p.root);
+    git.args(["--work-tree"]).arg(&tree).env("GIT_INDEX_FILE", dir.path().join("index"));
+    git_output(crate::gitsnap::command(&p.root).env("GIT_INDEX_FILE", dir.path().join("index")).args(["read-tree", head]))?;
     git_output(git.args(["checkout-index", "--all", "--prefix", &format!("{}/", tree.display())]))?;
 
     let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));
@@ -437,7 +459,7 @@ fn historical_sites(
     let cache_path = crate::db::home().join("check-head").join(format!("{}.db", p.id));
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, id, &p.root, diff, removed, Some(&tree), head)
+        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, Some(&tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -461,7 +483,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, at_head.id, &p.root, diff, removed, Some(&tree), head)?;
+    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, Some(&tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -549,6 +571,8 @@ struct Sites {
     accepted: std::collections::HashSet<(i64, String, i64)>,
     /// Indexed call rows left out because their file changed since it was indexed.
     dropped: usize,
+    /// HEAD call rows left out because their line holds several calls to the name.
+    unread: usize,
     /// Changed definitions the index has no symbol for.
     unmatched: usize,
 }
@@ -572,13 +596,13 @@ impl Sites {
 
 fn collect_sites(
     c: &Connection,
-    project_id: i64,
-    root: &Path,
+    p: &Project,
     files: &BTreeMap<String, FileDiff>,
     defs: &[(String, String, i64)],
     baseline: Option<&Path>,
     head: &str,
 ) -> Result<Sites> {
+    let (project_id, root) = (p.id, p.root.as_path());
     let historical = baseline.is_some();
     let mut sites = Sites::default();
     let mut targets = HashMap::new();
@@ -606,12 +630,25 @@ fn collect_sites(
     if targets.is_empty() {
         return Ok(sites);
     }
-    let list = targets.keys().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut bindings = Vec::new();
+    let indexed_project = Project { root: baseline.unwrap_or(root).to_path_buf(), ..p.clone() };
+    for id in targets.keys() {
+        bindings.push(format!("({id}, {id}, 0)"));
+        if let Some(method) = crate::tscode::by_id(c, *id) {
+            for interface in crate::tscode::caller_interfaces(c, &indexed_project, &method)? {
+                bindings.push(format!("({interface}, {id}, 1)"));
+            }
+        }
+    }
+    let bindings = bindings.join(",");
+    let typed = crate::tscode::TYPED_INTERFACE_CALL;
     let mut q = c.prepare(&format!(
-        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via
+        "WITH binding(dst, target, indirect) AS (VALUES {bindings})
+         SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.amb, r.dst, f.hash, r.via, r.rtype, b.target, b.indirect
          FROM ts_ref r LEFT JOIN node s ON s.id = r.src
          JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
-         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst IN ({list}) ORDER BY r.path, r.line"
+         JOIN binding b ON b.dst = r.dst
+         WHERE r.project_id = ?1 AND r.kind = 'call' AND r.dst != 0 AND (b.indirect = 0 OR {typed}) ORDER BY r.path, r.line"
     ))?;
     let mut hashes = HashMap::new();
     let mut proofs = crate::tscode::CallProofFreshness::new(c, baseline.unwrap_or(root));
@@ -630,18 +667,22 @@ fn collect_sites(
             r.get::<_, i64>(8)?,
             r.get::<_, String>(9)?,
             r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, bool>(13)?,
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via) = row?;
-        let amb = proofs.ambiguity(&path, project_id, dst, via.as_deref(), amb);
-        let target = targets[&dst];
-        if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
-            continue;
-        }
+        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect) = row?;
+        let amb = if indirect { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        let target = targets[&target_id];
         let file = files.get(&path);
         let indexed_line = line;
         let (start, end) = (start.unwrap_or(line), end.unwrap_or(line));
+        if historical && same_line.query_row(rusqlite::params![project_id, path, line, target], |r| r.get::<_, i64>(0))? != 1 {
+            sites.unread += usize::from(!file.is_some_and(|f| f.touches_old(start, end)));
+            continue;
+        }
         let working_hash = hashes
             .entry((false, path.clone()))
             .or_insert_with(|| std::fs::read(root.join(&path)).ok().map(|bytes| crate::tsindex::content_hash(&bytes)));
@@ -672,7 +713,7 @@ fn collect_sites(
             }
             file.is_some_and(|f| f.touches_old(start, end))
         };
-        sites.accepted.insert((dst, path.clone(), indexed_line));
+        sites.accepted.insert((target_id, path.clone(), indexed_line));
         let caller = name.map(|n| match parent {
             Some(p) if !p.is_empty() => format!("{p}.{n}"),
             _ => n,
@@ -716,7 +757,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
     if fresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p.id, &p.root, &files, &defs.current, None, head)?;
+    let mut sites = collect_sites(c, p, &files, &defs.current, None, head)?;
     evidence.targets = std::mem::take(&mut sites.targets);
     evidence.accepted = std::mem::take(&mut sites.accepted);
     evidence.dropped = sites.dropped;
@@ -754,12 +795,14 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
                 }
             }
         }
+        evidence.unread = old_sites.unread;
         let mut hashes = HashMap::new();
         let mut unchanged_context = HashMap::new();
         for (key, (site, hit)) in old_sites.certain {
             if files.contains_key(&site.path)
                 && !*unchanged_context.entry(site.path.clone()).or_insert_with(|| caller_context_matches(&p.root, head, &site.path))
             {
+                evidence.unread += usize::from(!hit);
                 continue;
             }
             let hash = hashes
@@ -816,6 +859,7 @@ pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<R
         certain: sites.certain.len(),
         missed: sites.certain.into_values().filter_map(|(site, hit)| (!hit).then_some(site)).collect(),
         guesses: sites.guesses.into_values().collect(),
+        strict: false,
         coverage: Default::default(),
         stale: false,
         evidence,
@@ -845,6 +889,15 @@ fn rows(out: &mut String, v: &[Site], cap: usize) {
 pub fn render(r: &Report) -> String {
     let mut out = if r.changed.is_empty() {
         "fox check: ok; the diff changes no function signature\n".to_string()
+    } else if r.missed.is_empty() && r.blocks() {
+        let mut why = Vec::new();
+        if !r.guesses.is_empty() {
+            why.push(format!("{} guessed callers of the changed definitions are not in the diff", r.guesses.len()));
+        }
+        if r.unchecked() > 0 {
+            why.push(format!("{} calls to the changed definitions could not be checked", r.unchecked()));
+        }
+        format!("fox check: strict; {}\n", why.join("; "))
     } else if r.certain == 0 {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
@@ -857,9 +910,24 @@ pub fn render(r: &Report) -> String {
         out.push_str(&format!("changed: {}\n", changed.join(", ")));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
-    if !r.guesses.is_empty() {
+    if r.strict && !r.guesses.is_empty() {
+        out.push_str("guessed callers not in the diff (blocking with --strict):\n");
+        rows(&mut out, &r.guesses, MISSED_ROWS);
+    } else if !r.guesses.is_empty() {
         out.push_str("guessed callers not in the diff (not blocking; confirm the ones that matter):\n");
         rows(&mut out, &r.guesses, GUESS_ROWS);
+    }
+    if r.strict && r.evidence.dropped > 0 {
+        out.push_str(&format!(
+            "unchecked (blocking with --strict): {} calls in files that changed since they were indexed; run fox check without --no-fresh\n",
+            r.evidence.dropped
+        ));
+    }
+    if r.strict && r.evidence.unread > 0 {
+        out.push_str(&format!(
+            "unchecked (blocking with --strict): {} calls at HEAD to a renamed or deleted definition, in files whose imports or definitions changed or on a line with several such calls\n",
+            r.evidence.unread
+        ));
     }
     out
 }
@@ -913,6 +981,11 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
             e.dropped,
             "indexed call was left out because its file changed since it was indexed.",
             "indexed calls were left out because their files changed since they were indexed.",
+        );
+        count(
+            e.unread,
+            "call at HEAD to a renamed or deleted definition could not be matched to the working tree.",
+            "calls at HEAD to renamed or deleted definitions could not be matched to the working tree.",
         );
         count(
             behind,
@@ -1015,6 +1088,14 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         guessed: Vec<Row<'a>>,
         coverage: &'a Coverage,
         stale: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strict: Option<Strict>,
+    }
+    /// Only with `--strict`.
+    #[derive(Serialize)]
+    struct Strict {
+        blocked_by: Vec<&'static str>,
+        unchecked: usize,
     }
     fn row(s: &Site, guessed: bool) -> Row<'_> {
         Row {
@@ -1035,10 +1116,11 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         guessed: r.guesses.iter().map(|s| row(s, true)).collect(),
         coverage: &r.coverage,
         stale: r.stale,
+        strict: r.strict.then(|| Strict { blocked_by: r.blocked_by(), unchecked: r.unchecked() }),
     })
 }
 
-/// `fox check [--project P] [--no-fresh] [--json]` (`--fresh`, the default, is accepted too).
+/// `fox check [--project P] [--no-fresh] [--json] [--strict]` (`--fresh`, the default, is accepted too).
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let mut c = crate::db::open_rw()?;
     let p = match a.opt.get("project") {
@@ -1048,6 +1130,7 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     };
     let at = if a.opt.contains_key("project") { p.root.clone() } else { cwd.to_path_buf() };
     let mut r = run(&mut c, &p, &at, !a.flags.contains("no-fresh"))?;
+    r.strict = a.flags.contains("strict");
     if a.flags.contains("json") {
         prove(&c, &p, &mut r)?;
     }

@@ -574,8 +574,8 @@ fn head_index_is_reused_until_the_commit_or_indexed_sources_change() {
     fs::write(repo.path().join(".git/info/attributes"), "api.py filter=check-head\n").unwrap();
     git(repo.path(), &["config", "filter.check-head.smudge", "sed 's/def leaf/def twig/'"]);
     let after_filter = run(repo.path());
-    assert_ne!(fs::metadata(cache).unwrap().ino(), second_inode);
-    assert!(after_filter.missed.is_empty(), "{}", check::render(&after_filter));
+    assert_eq!(fs::metadata(cache).unwrap().ino(), second_inode);
+    assert_eq!(sites(&after_filter.missed), ["caller.py:4"]);
     fs::remove_file(cache).unwrap();
     assert_eq!(format!("{:?}", run(repo.path())), format!("{after_filter:?}"));
 
@@ -709,6 +709,158 @@ fn fox_check(home: &Path, dir: &Path, args: &[&str]) -> std::process::Output {
         .env("FOXDB_NO_DAEMON", "1")
         .output()
         .unwrap()
+}
+
+fn fox_check_text(home: &Path, repo: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = fox_check(home, repo, args);
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+const SQUARE_SIG: (&str, &str) =
+    ("pub fn area(&self, k: i32) -> i32 {\n        k\n", "pub fn area(&self, k: i64) -> i32 {\n        k as i32\n");
+
+#[test]
+fn strict_exits_3_when_only_a_guessed_caller_is_untouched() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let (code, text) = fox_check_text(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.starts_with("fox check: strict; 1 guessed callers of the changed definitions are not in the diff\n"), "{text}");
+    assert!(text.contains("guessed callers not in the diff (blocking with --strict):\n  src/shapes.rs:17 "), "{text}");
+}
+
+#[test]
+fn strict_passes_once_the_guessed_caller_is_in_the_diff() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    edit(repo.path(), "src/shapes.rs", "s.area(1)", "s.area(1) + 0");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("guessed callers"), "{text}");
+}
+
+#[test]
+fn default_output_is_the_same_with_strict_support() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let out = check::render(&run(repo.path()));
+    assert!(out.starts_with("fox check: ok; the changed definitions have no certain callers\nchanged: "), "{out}");
+    assert!(out.contains("\nguessed callers not in the diff (not blocking; confirm the ones that matter):\n  src/shapes.rs:17 "), "{out}");
+    let (_home, repo) = setup(&[("src/lib.rs", LIB)]);
+    edit(repo.path(), "src/lib.rs", "compute(a: i32)", "compute(a: i32, b: i32)");
+    assert!(
+        check::render(&run(repo.path())).starts_with("fox check: 3 of 3 certain callers of the changed definitions are not in the diff\n")
+    );
+    for call in ["compute(1)", "compute(2)", "compute(3)"] {
+        edit(repo.path(), "src/lib.rs", call, &call.replace(')', ", 0)"));
+    }
+    assert!(
+        check::render(&run(repo.path())).starts_with("fox check: ok; all 3 certain callers of the changed definitions are in the diff\n")
+    );
+}
+
+#[test]
+fn stop_hook_does_not_block_on_guessed_callers() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let on = config::parse("[hooks]\nstop_check = true\n");
+    assert_eq!(hook::run_with(&on, "stop", &stop_input(repo.path(), false), hook::Harness::Claude), "");
+}
+
+#[test]
+fn strict_json_says_why_it_blocks() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    edit(repo.path(), "src/shapes.rs", SQUARE_SIG.0, SQUARE_SIG.1);
+    let (code, v) = check_json(home.path(), repo.path(), &["--strict"]);
+    assert_eq!((code, &v["untouched"]), (Some(3), &json!([])), "{v}");
+    assert_eq!(v["strict"], json!({"blocked_by": ["guessed_callers"], "unchecked": 0}), "{v}");
+    edit(repo.path(), "src/shapes.rs", "s.area(1)", "s.area(1) + 0");
+    let (code, v) = check_json(home.path(), repo.path(), &["--strict"]);
+    assert_eq!((code, &v["strict"]), (Some(0), &json!({"blocked_by": [], "unchecked": 0})), "{v}");
+    assert!(check_json(home.path(), repo.path(), &[]).1.get("strict").is_none());
+}
+
+#[test]
+fn strict_blocks_on_a_call_left_out_because_its_file_changed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", LIB)]);
+    fix_two_of_three(repo.path());
+    edit(repo.path(), "src/lib.rs", "compute(3)", "compute(3, 0)");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+    edit(repo.path(), "src/lib.rs", "compute(3, 0)", "compute(3, 9)");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict", "--no-fresh"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(!text.contains("ok;") && text.contains("could not be checked"), "{text}");
+    let (_, v) = check_json(home.path(), repo.path(), &["--strict", "--no-fresh"]);
+    assert_eq!(v["strict"]["blocked_by"], json!(["unchecked_calls"]), "{v}");
+}
+
+#[test]
+fn strict_blocks_on_calls_to_a_removed_definition_that_share_a_line() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[
+        ("src/lib.rs", "pub mod user;\n\npub fn compute(a: i32) -> i32 {\n    a\n}\n"),
+        ("src/user.rs", "use crate::compute;\n\npub fn both() -> i32 {\n    compute(1) + compute(2)\n}\n"),
+    ]);
+    edit(repo.path(), "src/lib.rs", "compute(", "calculate(");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(!text.contains("ok;") && text.contains("could not be checked"), "{text}");
+    edit(repo.path(), "src/user.rs", "compute(1) + compute(2)", "calculate(1) + calculate(2)");
+    edit(repo.path(), "src/user.rs", "crate::compute", "crate::calculate");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
+const SHAPES_LIB: &str = "pub mod user;\n\npub struct Square;\npub struct Circle;\n\nimpl Square {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n\nimpl Circle {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n";
+const SHAPES_USER: &str =
+    "use crate::Square;\n\npub fn make() -> Square {\n    Square\n}\n\npub fn total() -> i32 {\n    let s = make();\n    s.area_of(1)\n}\n";
+
+#[test]
+fn strict_blocks_on_a_removed_definitions_guess_that_now_resolves_elsewhere() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("src/lib.rs", SHAPES_LIB), ("src/user.rs", SHAPES_USER)]);
+    edit(repo.path(), "src/lib.rs", "impl Square {\n    pub fn area_of(&self, k: i32) -> i32 {\n        k\n    }\n}\n\n", "");
+    let (code, default) = fox_check_text(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{default}");
+    assert!(default.contains("  src/user.rs:9 "), "{default}");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("guessed callers not in the diff (blocking with --strict):\n  src/user.rs:9 "), "{text}");
+}
+
+const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\ntype AuditStore struct {\n\t*Store\n}\n";
+const GO_SVC: &str = "package svc\n\nimport \"example.com/fx/store\"\n\nfunc Audit() {\n\ta := store.AuditStore{Store: store.New()}\n\ta.Put(\"audit\", \"1\")\n}\n";
+
+#[test]
+fn go_promoted_method_caller_blocks_the_check() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, repo) = setup(&[("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("store/store.go", GO_STORE), ("svc/svc.go", GO_SVC)]);
+    edit(repo.path(), "store/store.go", "Put(key string, val string) {", "Put(key string, val string, ttl int) {");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("svc/svc.go:7 "), "{text}");
+}
+
+#[test]
+fn go_interface_call_is_guessed_when_an_implementation_signature_changes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = "package store\n\ntype Putter interface { Put(key string) }\n\ntype Store struct{}\n\nfunc (Store) Put(key string) {}\n\nfunc use(p Putter) { p.Put(\"a\") }\n";
+    let (home, repo) = setup(&[("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("store.go", source)]);
+    edit(repo.path(), "store.go", "func (Store) Put(key string)", "func (Store) Put(key string, ttl int)");
+    let (code, json) = check_json(home.path(), repo.path(), &["--strict"]);
+    assert_eq!(code, Some(3), "{json}");
+    assert_eq!(json["certain_callers"], 0, "{json}");
+    assert_eq!(json["guessed"][0]["path"], "store.go", "{json}");
+    assert_eq!(json["guessed"][0]["line"], 9, "{json}");
 }
 
 /// `fox check --json` with `args`: the exit code and the one JSON line it printed.

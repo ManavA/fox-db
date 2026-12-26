@@ -18,6 +18,10 @@ impl Lang {
     pub fn language(&self) -> Language {
         (self.language)()
     }
+    pub(crate) fn query_sources(&self) -> &[&str] {
+        self.queries
+    }
+
     /// Compiled tag query (cached per language). None if the grammar rejects it.
     pub fn query(&self) -> Option<&'static Query> {
         static Q: [OnceLock<Option<Query>>; 32] = [const { OnceLock::new() }; 32];

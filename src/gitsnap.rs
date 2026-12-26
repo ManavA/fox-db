@@ -7,12 +7,89 @@
 //! points at a snapshot, so `git gc` may prune it after its expiry (two weeks by default).
 //! Dates and identity are fixed, so the same tree on the same HEAD is the same commit id.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+/// `git -C root` with the repo-configured programs git would start on its own turned off:
+/// fox runs git in repos it did not create, without the user asking. Callers that print a patch
+/// add `--no-ext-diff --no-textconv`. Filter drivers and hooks the repo's own config defines are
+/// turned off (git 2.31 or newer reads the override); ones from the user's global config, such as
+/// Git LFS, still run.
+pub(crate) fn command(root: &Path) -> Command {
+    let mut c = bare(root);
+    let overrides = repo_programs(root);
+    if !overrides.is_empty() {
+        c.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+        for (i, (k, v)) in overrides.iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), k);
+            c.env(format!("GIT_CONFIG_VALUE_{i}"), v);
+        }
+    }
+    c
+}
+
+fn bare(root: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"])
+        .arg("-C")
+        .arg(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // A partial clone fetches a missing object through whatever transport its config names.
+        // Git before 2.45 ignores the first variable; an empty protocol list stops it there.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .stdin(Stdio::null());
+    c
+}
+
+/// Settings that turn off the filter drivers and hooks named in the repo's own config
+/// (`.git/config`, its worktree config and what they include). Reading config runs nothing.
+fn repo_programs(root: &Path) -> Vec<(OsString, &'static str)> {
+    let Ok(o) = bare(root)
+        .args(["config", "--show-scope", "-z", "--name-only", "--get-regexp", r"^(filter|hook)\."])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return vec![];
+    };
+    let mut names: BTreeSet<&[u8]> = BTreeSet::new();
+    let mut it = o.stdout.split(|&b| b == 0);
+    while let (Some(scope), Some(key)) = (it.next(), it.next()) {
+        if matches!(scope, b"local" | b"worktree")
+            && let Some(dot) = key.iter().rposition(|&b| b == b'.')
+        {
+            names.insert(&key[..dot]);
+        }
+    }
+    let mut out = vec![];
+    for name in names {
+        let keys: &[(&str, &str)] = if name.starts_with(b"hook.") {
+            &[("enabled", "false")]
+        } else {
+            &[("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")]
+        };
+        out.extend(keys.iter().map(|(k, v)| (os_string([name, b".", k.as_bytes()].concat()), *v)));
+    }
+    out
+}
+
+/// A config name as git wrote it: it need not be UTF-8.
+#[cfg(unix)]
+fn os_string(bytes: Vec<u8>) -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(bytes)
+}
+
+#[cfg(not(unix))]
+fn os_string(bytes: Vec<u8>) -> OsString {
+    String::from_utf8_lossy(&bytes).into_owned().into()
+}
+
+fn git(repo: &Path, index: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut c = command(repo);
+    c.args(args).stderr(Stdio::null());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -69,6 +146,6 @@ pub fn changed(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
     if base == head {
         return Some(vec![]);
     }
-    let out = git(repo, None, &["diff", "--name-only", "--no-renames", base, head])?;
+    let out = git(repo, None, &["diff", "--name-only", "--no-renames", "--no-ext-diff", base, head])?;
     Some(out.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
