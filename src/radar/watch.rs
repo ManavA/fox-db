@@ -35,9 +35,18 @@ fn reader() -> libc::c_int {
 
 /// Waits up to `wait`, or until a signal. False when the reader left.
 fn listened(reader: libc::c_int, wait: Duration) -> bool {
-    let mut out = libc::pollfd { fd: reader, events: 0, revents: 0 };
+    // macOS reports a reader that left only to a poll that asks for input.
+    let mut out = libc::pollfd { fd: reader, events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd.
-    unsafe { libc::poll(&mut out, 1, wait.as_millis() as libc::c_int) <= 0 }
+    if unsafe { libc::poll(&mut out, 1, wait.as_millis() as libc::c_int) } <= 0 {
+        return true;
+    }
+    if out.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return false;
+    }
+    // Input from the other end of a socket, which would end every poll at once.
+    std::thread::sleep(wait);
+    true
 }
 
 /// A conflict without its lines: an edit elsewhere in the file does not make it a new one.
