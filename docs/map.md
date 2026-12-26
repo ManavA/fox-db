@@ -25,7 +25,7 @@ Rank is PageRank over calls and type references: a definition ranks high when ce
 - Tests, generated code and vendored code keep a tenth of their rank.
 - Code outside any definition counts as a node of its own, one per file.
 
-`--focus` starts the rank at a file, a directory, a symbol, or the definitions the uncommitted diff touches (`diff`). Code near the focus rises, callers included. If a symbol name has several definitions, the map uses the first and a note names it.
+`--focus` starts the rank at a module, a file, a directory, a symbol, or the definitions the uncommitted diff touches (`diff`). Code near the focus rises, callers included. It takes every module id the map lists, such as `src/lang` for `src/lang.rs`. When a directory is split, its id means the files the map keeps in that module, and `src/` with a slash means the whole directory. Below the top of the checkout, a path from the current directory comes first. For a directory named `diff`, write `./diff`. If a symbol name has several definitions, the map uses the first and a note names it.
 
 ## Modules
 

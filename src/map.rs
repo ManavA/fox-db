@@ -263,6 +263,7 @@ fn overlaps(n: &Node, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The nodes a `--focus` names: node numbers of definitions, and of files (see [`build`]).
+#[allow(clippy::too_many_arguments)]
 fn focus(
     c: &Connection,
     p: &Project,
@@ -271,6 +272,7 @@ fn focus(
     nodes: &[Node],
     files: &BTreeMap<String, usize>,
     file_node: &HashMap<&str, i64>,
+    module: &HashMap<&str, String>,
 ) -> Result<Seeds> {
     let root = checkout_root(cwd, &p.root);
     if what == "diff" {
@@ -296,7 +298,19 @@ fn focus(
         return Ok(Seeds { label: "diff".into(), nodes: seeds, note });
     }
     let given = Path::new(what.trim_end_matches('/'));
+    let under_any = |rel: &str| files.keys().any(|f| f == rel || f.strip_prefix(rel).is_some_and(|r| r.starts_with('/')));
     let from_cwd = std::fs::canonicalize(cwd.join(given)).ok().and_then(|a| a.strip_prefix(&root).ok().map(Path::to_path_buf));
+    // A module as the map lists it, which is narrower than its directory when that is split. Below
+    // the top of the checkout, a path from the current directory comes first.
+    let at_top = std::fs::canonicalize(cwd).is_ok_and(|cwd| std::fs::canonicalize(&root).is_ok_and(|root| cwd == root));
+    if at_top || what != "." && !from_cwd.as_ref().is_some_and(|rel| under_any(&rel.to_string_lossy())) {
+        let held = |path: &str| module.get(path).is_some_and(|id| id == what);
+        let mut seeds: Vec<i64> = nodes.iter().enumerate().filter(|(_, n)| held(&n.path)).map(|(i, _)| i as i64).collect();
+        seeds.extend(files.keys().filter(|f| held(f)).map(|f| file_node[f.as_str()]));
+        if !seeds.is_empty() {
+            return Ok(Seeds { label: what.into(), nodes: seeds, note: None });
+        }
+    }
     for rel in from_cwd.into_iter().chain([given.strip_prefix(".").unwrap_or(given).to_path_buf()]) {
         let rel = rel.to_string_lossy().into_owned();
         let under = |path: &str| rel.is_empty() || path == rel || path.strip_prefix(&rel).is_some_and(|r| r.starts_with('/'));
@@ -427,7 +441,7 @@ pub fn build(c: &Connection, p: &Project, cwd: &Path, what: Option<&str>) -> Res
         }
     }
 
-    let seeds = what.map(|w| focus(c, p, cwd, w, &nodes, &files, &file_node)).transpose()?;
+    let seeds = what.map(|w| focus(c, p, cwd, w, &nodes, &files, &file_node, &module)).transpose()?;
     notes.extend(seeds.as_ref().and_then(|s| s.note.clone()));
     let focused: HashSet<i64> = seeds.iter().flat_map(|s| s.nodes.iter().copied()).collect();
     let paths: Vec<&str> = nodes.iter().map(|n| n.path.as_str()).chain(files.keys().map(String::as_str)).collect();

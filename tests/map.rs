@@ -217,6 +217,37 @@ fn focus_moves_the_rank() {
 }
 
 #[test]
+fn focus_accepts_every_module_the_map_lists() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let one = |name: &str| format!("pub fn {name}() {{}}\n");
+    // `src` is split into directories with its own files kept together; `lib` into its files.
+    let mut files: Vec<(String, String)> = vec![("build.rs".into(), one("main_build")), ("tests/flow.rs".into(), one("checks_flow"))];
+    files.extend(
+        ["lib.rs", "api/get.rs", "api/put.rs", "db/open.rs", "db/close.rs"]
+            .map(|f| (format!("src/{f}"), one(&format!("s_{}", f.replace(['/', '.'], "_"))))),
+    );
+    files
+        .extend(["log", "lang", "mark", "ring", "ring/inner"].map(|f| (format!("lib/{f}.rs"), one(&format!("l_{}", f.replace('/', "_"))))));
+    let (home, repo) = setup(&files);
+    let plain = json(home.path(), &repo, &[]);
+    let listed = ids(&plain);
+    for id in [".", "src", "src/api", "lib/lang", "lib/ring", "tests"] {
+        assert!(listed.contains(&id), "{id}: {listed:?}");
+    }
+    for id in listed {
+        let m = json(home.path(), &repo, &["--focus", id]);
+        assert_eq!(m["focus"], id);
+        assert_eq!(ids(&m)[0], id, "{m}");
+        assert_eq!(m["symbols"][0]["module"], id, "{m}");
+    }
+    // A trailing slash is the whole directory, and a path from the current directory comes first.
+    let whole = json(home.path(), &repo, &["--focus", "src/"]);
+    let near = json(home.path(), &repo.join("src"), &["--focus", "api"]);
+    assert!(rank(&whole, "modules", "id", "src/api") > rank(&whole, "modules", "id", "src"), "{whole}");
+    assert_eq!((near["focus"].as_str(), ids(&near)[0]), (Some("src/api"), "src/api"));
+}
+
+#[test]
 fn a_linked_worktree_focuses_on_its_own_diff() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (home, repo) = setup(SHOP);
