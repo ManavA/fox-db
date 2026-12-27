@@ -198,7 +198,7 @@ fn codex_mcp_server_forwards_the_agent_identity() {
     let m = json("plugin/codex/mcp.json");
     let s = &m["mcpServers"]["foxdb"];
     assert_eq!(s["command"], "sh");
-    assert_eq!(s["env_vars"], serde_json::json!(["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION"]));
+    assert_eq!(s["env_vars"], serde_json::json!(["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", "FOXDB_NO_GLOBAL"]));
     assert_eq!(s["tool_timeout_sec"], 60);
 }
 

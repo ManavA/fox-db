@@ -93,7 +93,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
         kind: "any".into(),
         all: false,
         quiet: false,
-        no_global: false,
+        no_global: crate::bg::no_global(),
         no_swift: false,
         no_codanna: false,
         fallback: false,
@@ -664,13 +664,13 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let can_index = loc.kind != "huge" && !db::rw_forbidden();
     if can_index {
         match &cur {
-            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => spawn_background_index(p),
+            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => spawn_background_index(p, a.no_global),
             None => {
                 // Auto-register and index in the background; this query searches everything known.
                 if let Ok(w) = db::open_rw()
                     && let Ok(p) = project::ensure(&w, &loc)
                 {
-                    spawn_background_index(&p);
+                    spawn_background_index(&p, a.no_global);
                 }
             }
             _ => {}

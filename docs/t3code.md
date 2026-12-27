@@ -38,7 +38,7 @@ or in `config.toml`:
 [mcp_servers.foxdb]
 command = "fox"
 args = ["mcp"]
-env_vars = ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION"]
+env_vars = ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", "FOXDB_NO_GLOBAL"]
 ```
 
 A Codex instance with a shadow home shares the main home's configuration, so one entry covers

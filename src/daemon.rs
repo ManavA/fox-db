@@ -175,7 +175,7 @@ pub fn call_with(argv: &[String], cwd: &Path, session: Option<&str>) -> Option<R
     if !argv.first().is_some_and(|v| serves(v)) || std::env::var_os("FOXDB_NO_DAEMON").is_some() || !socket_path().exists() {
         return None;
     }
-    let v = roundtrip(&json!({"argv": argv, "cwd": cwd, "session": session}), Duration::from_secs(5))?;
+    let v = roundtrip(&json!({"argv": argv, "cwd": cwd, "session": session, "no_global": crate::bg::no_global()}), Duration::from_secs(5))?;
     match v["code"].as_i64()? {
         0 => Some(Reply { code: 0, text: v["out"].as_str().unwrap_or_default().to_string() }),
         1 => Some(Reply { code: 1, text: v["err"].as_str().unwrap_or_default().to_string() }),
@@ -197,6 +197,7 @@ fn answer(state: &Mutex<State>, req: &Value) -> Value {
     let Ok(mut a) = cli::parse(argv) else { return json!({"code": 2}) };
     // The client's session, not whatever the daemon was started with.
     a.session = req["session"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    a.no_global = req["no_global"] == true;
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if st.ro.is_none() {
         st.ro = db::open_ro();

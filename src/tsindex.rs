@@ -2851,7 +2851,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     }
     let evidence = crate::ccalls::Evidence::gather(&p.root, c_files);
     trace("ts c calls", t0);
-    let tx = c.transaction()?;
+    let tx = crate::db::write_tx(c)?;
     let sink = Sink::open(&tx);
     let mut emitted: HashSet<i64> = HashSet::new();
     // A big cold run builds the name index once at the end: a sort, not millions of random inserts.

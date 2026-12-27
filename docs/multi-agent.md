@@ -156,7 +156,7 @@ the Claude Code CLI reference:
 
 | Harness | Command |
 |---|---|
-| Codex | `codex exec --json -o <agents/ID/last.txt> --output-schema <agents/ID/report.schema.json> -C <repo> -s read-only\|workspace-write [--skip-git-repo-check outside git] -c mcp_servers.foxdb.command="<fox>" -c 'mcp_servers.foxdb.args=["mcp"]' -c 'mcp_servers.foxdb.env_vars=["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION"]' [-m M] [the 0.180 flags below] -` |
+| Codex | `codex exec --json -o <agents/ID/last.txt> --output-schema <agents/ID/report.schema.json> -C <repo> -s read-only\|workspace-write [--skip-git-repo-check outside git] -c mcp_servers.foxdb.command="<fox>" -c 'mcp_servers.foxdb.args=["mcp"]' -c 'mcp_servers.foxdb.env_vars=["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION","FOXDB_NO_GLOBAL"]' [-m M] [the 0.180 flags below] -` |
 | Claude | `claude -p --output-format json --json-schema <schema> --session-id <uuid> --mcp-config '<json>' --allowedTools 'mcp__foxdb__*' --exclude-dynamic-system-prompt-sections [--permission-mode acceptEdits for writers] [--model M] [--effort E]` |
 | dsh | `dsh --profile headless --patch <agents/ID/foxdb.cordis.yml> --json --permission-mode read-only\|workspace-write --approval-policy never -` |
 
@@ -318,7 +318,7 @@ Codex `~/.codex/config.toml` (forward the identity variables; Codex gives a serv
 [mcp_servers.foxdb]
 command = "/path/to/home/.foxdb/bin/fox"
 args = ["mcp"]
-env_vars = ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION"]
+env_vars = ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", "FOXDB_NO_GLOBAL"]
 tool_timeout_sec = 60
 ```
 

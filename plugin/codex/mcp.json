@@ -3,7 +3,7 @@
     "foxdb": {
       "command": "sh",
       "args": ["-c", "f=$FOXDB_HOME; [ -n \"$f\" ] || f=$HOME/.foxdb; exec \"$f/bin/fox\" mcp"],
-      "env_vars": ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION"],
+      "env_vars": ["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", "FOXDB_NO_GLOBAL"],
       "tool_timeout_sec": 60
     }
   }

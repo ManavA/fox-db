@@ -153,7 +153,7 @@ fn trace(what: &str, t0: std::time::Instant) {
 
 /// Home directory or `/`: top-level names only, never descend, never open.
 fn index_huge(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
-    let tx = c.transaction()?;
+    let tx = crate::db::write_tx(c)?;
     let sink = Sink::open(&tx);
     for t in [TBL_NODE, TBL_TRI, TBL_BODY] {
         sink.del_where(&tx, p.id, t, "SELECT id FROM node WHERE project_id = ?1", &[&p.id])?;
@@ -392,7 +392,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         })
         .collect::<Result<_>>()?;
 
-    let tx = c.transaction()?;
+    let tx = crate::db::write_tx(c)?;
     let mut sink = Sink::open(&tx);
     // A derived search index's fill starts here: a reset, then every row written again (files as
     // if changed; the tree-sitter pass of this run writes the symbols and finishes the fill).
@@ -789,7 +789,7 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     let existing: HashMap<String, (i64, i64, i64, Option<bool>)> =
         q.query_map([g.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?.flatten().collect();
     drop(q);
-    let tx = c.transaction()?;
+    let tx = crate::db::write_tx(c)?;
     let sink = Sink::open(&tx);
     let mut seen = HashSet::new();
     for (proj, name, _, size, mtime) in &files {

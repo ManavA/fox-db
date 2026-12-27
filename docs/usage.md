@@ -53,6 +53,7 @@ cd ~/src/my-app && ~/.foxdb/bin/fox index .
 |---|---|---|
 | `FOXDB_HOME` | `~/.foxdb` | Data dir: `fox.db`, `bin/`, `mirrors/`, `projects/`, `config.toml` |
 | `FOXDB_CLAUDE_PROJECTS` | `~/.claude/projects` | Root of the global memory corpus (`*/memory/*.md`) |
+| `FOXDB_NO_GLOBAL` | unset | `1`: every index run leaves out the global memory notes, as `--no-global` does, also the runs that `fox mcp`, the hooks and dispatched workers start. Notes already in the store stay |
 | `FOXDB_SWIFT_STORES` | auto | Colon-separated Xcode index-store dirs to read instead of auto-discovery |
 | `FOXDB_INDEXSTORE_LIB` | auto | Path to `libIndexStore` (needed on Linux for Swift) |
 | `FOXDB_BRIEF_DEADLINE_MS` | `1500` | Time limit for `fox mem brief` |

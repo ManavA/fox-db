@@ -199,6 +199,12 @@ pub fn optimize(c: &Connection, full: bool) {
     let _ = fts_merge(c, 64);
 }
 
+/// A transaction that reads and then writes. It takes the write lock at once and waits for it: a
+/// read lock cannot become a write lock while another process writes, whatever the busy timeout.
+pub fn write_tx(c: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
 /// Read-write connection; creates the store and schema if needed.
 pub fn open_rw() -> Result<Connection> {
     let h = home();

@@ -150,7 +150,7 @@ fn current_project(c: Option<&Connection>) -> Option<project::Project> {
     }
     let w = db::open_rw().ok()?;
     let p = project::ensure(&w, &loc).ok()?;
-    bg::spawn_background_index(&p);
+    bg::spawn_background_index(&p, bg::no_global());
     Some(p)
 }
 

@@ -43,6 +43,87 @@ fn read_saved_handoff_before_store_migration() {
     assert!(!error && answer.contains("Saved before migration"), "{answer}");
 }
 
+/// A post is refused before the first index, but it makes the store.
+fn make_store(home: &Path, store: &Path) {
+    fox(home, home, store).args(["mem", "post", "hello"]).output().unwrap();
+    assert!(store.join("fox.db").exists());
+}
+
+/// Memory notes in the store once the index run that `command` starts has ended.
+fn global_notes_after(home: &Path, store: &Path, mut command: Command) -> i64 {
+    let ran = format!("{command:?}");
+    let note = home.join(".claude/projects/other/memory/planted.md");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(note, "name: planted\nplanted secret plan\n").unwrap();
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "fox_memory", "arguments": {"op": "post", "text": "hello"}}})
+    )
+    .unwrap();
+    child.wait().unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let ready = "SELECT count(*) FROM project WHERE indexed_at IS NOT NULL AND kind != 'global'";
+        if let Ok(c) = rusqlite::Connection::open_with_flags(store.join("fox.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && c.query_row(ready, [], |r| r.get::<_, i64>(0)).is_ok_and(|n| n > 0)
+        {
+            return c.query_row("SELECT count(*) FROM node WHERE kind = 'memory'", [], |r| r.get(0)).unwrap();
+        }
+        assert!(started.elapsed().as_secs() < 30, "no index run ended after {ran}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn no_global_setting_holds_for_every_index_run_it_leads_to() {
+    for (setting, notes) in [("", 1), ("0", 1), ("1", 0)] {
+        for args in [&["mcp"][..], &["mem", "brief"], &["find", "leaf"], &["index", "--quiet"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let (root, home) = (temp.path().join("folder"), temp.path().join("home"));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(root.join("main.rs"), "fn leaf() {}\n").unwrap();
+            let store = home.join("store");
+            make_store(&home, &store);
+            let mut command = fox(&root, &home, &store);
+            command.args(args).env("FOXDB_NO_GLOBAL", setting);
+            assert_eq!(global_notes_after(&home, &store, command), notes, "{args:?} with {setting:?}");
+        }
+    }
+}
+
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn foxd_takes_the_no_global_setting_from_its_client() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, home) = (temp.path().join("folder"), temp.path().join("home"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(root.join("main.rs"), "fn leaf() {}\n").unwrap();
+    let store = home.join("store");
+    make_store(&home, &store);
+    let foxd = Command::new(env!("CARGO_BIN_EXE_foxd")).env("HOME", &home).env("FOXDB_HOME", &store).spawn().unwrap();
+    let _foxd = Running(foxd);
+    let started = std::time::Instant::now();
+    while !store.join("foxd.sock").exists() && started.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut command = fox(&root, &home, &store);
+    command.args(["find", "leaf"]).env("FOXDB_NO_GLOBAL", "1");
+    assert_eq!(global_notes_after(&home, &store, command), 0);
+}
+
 #[test]
 fn first_project_tool_call_can_read_the_index() {
     for (tool, args, expected) in [

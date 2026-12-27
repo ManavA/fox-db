@@ -24,6 +24,8 @@ The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Jav
 
 ### Agents and harnesses
 
+- `FOXDB_NO_GLOBAL=1` keeps Claude Code's global memory notes out of every index run that a process or its children start, such as the automatic run of `fox mcp`.
+- An index run no longer ends with `database is locked` when another fox process writes at the same moment. The first automatic index of a project could be lost that way.
 - `fox_memory op=recall` (CLI `fox find --kind recall`) shows, under each past session or memory note, the decision rows that share words with the question, with handles for the code they cite. `fox ingest sessions` keeps up to 10 such rows per transcript, chosen by word cues after redaction. No model runs.
 - `fox ingest sessions` reads Codex sessions written since 0.147 (turns, title, last answer, parent thread), leaves out Codex's approval reviewer threads, and reads Claude subagent reports handed back through a tool call. The first run digests every transcript in its window again and keeps each `x:` handle unless the session moves to another project; `--since-days` bounds it.
 - Subagent reports delivered through a tool call (`SubagentHandback`, `StructuredOutput`) are saved to the board by a new hook, `fox hook subagent-report`. The plugin registers it; a manual install needs the two new entries from AGENTS-SETUP.md. Claude Code's own internal agents no longer post reports.

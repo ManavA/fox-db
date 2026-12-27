@@ -27,13 +27,13 @@ fn cmd_brief(a: &Args) -> anyhow::Result<String> {
         && let Some(p) = project::find(&c, &loc)?
     {
         if p.indexed_at.is_none_or(|t| db::now() - t > REFRESH_AFTER_SECS) {
-            spawn_background_index(&p);
+            spawn_background_index(&p, a.no_global);
         }
         return hook::brief_for(&c, &p, loc.git_dir.as_deref().and_then(project::branch).as_deref(), h, budget);
     }
     let c = db::open_rw()?;
     let p = project::ensure(&c, &loc)?;
-    spawn_background_index(&p);
+    spawn_background_index(&p, a.no_global);
     hook::brief_for(&c, &p, loc.git_dir.as_deref().and_then(project::branch).as_deref(), h, budget)
 }
 

@@ -166,7 +166,7 @@ mkdir -p ~/.codex
 [ ! -f ~/.codex/config.toml ] || [ -f ~/.codex/config.toml.foxdb-backup ] || cp ~/.codex/config.toml ~/.codex/config.toml.foxdb-backup
 codex mcp add foxdb -- "$HOME/.foxdb/bin/fox" mcp
 grep -q '"FOXDB_SESSION"' ~/.codex/config.toml || {
-  awk '{ print } $0 == "[mcp_servers.foxdb]" { print "env_vars = [\"FOXDB_AGENT\", \"FOXDB_PARENT\", \"FOXDB_HOME\", \"FOXDB_SESSION\"]"; print "tool_timeout_sec = 60" }' \
+  awk '{ print } $0 == "[mcp_servers.foxdb]" { print "env_vars = [\"FOXDB_AGENT\", \"FOXDB_PARENT\", \"FOXDB_HOME\", \"FOXDB_SESSION\", \"FOXDB_NO_GLOBAL\"]"; print "tool_timeout_sec = 60" }' \
     ~/.codex/config.toml > ~/.codex/config.toml.foxdb-new &&
   cat ~/.codex/config.toml.foxdb-new > ~/.codex/config.toml && rm ~/.codex/config.toml.foxdb-new
 }

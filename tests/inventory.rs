@@ -287,3 +287,30 @@ fn walk_record_runs_match_full_walk_runs() {
     write(r, "docs/guide.md", "# Guide\n\n## Start\n\ntext\n\n## More\n\nmore text\n");
     both("a markdown file edited", true);
 }
+
+#[test]
+fn an_index_run_waits_for_another_writer() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup();
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    let other = db::open_rw().unwrap();
+    let stop = &std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                other.execute("INSERT INTO meta(k, v) VALUES ('busy', 1) ON CONFLICT(k) DO UPDATE SET v = v + 1", []).unwrap();
+            }
+        });
+        let runs: Vec<_> = (0..200)
+            .map(|i| {
+                fs::write(repo.path().join("main.rs"), format!("fn leaf_{i}() {{}}\n")).unwrap();
+                inventory::index_project(&mut c, &p).and_then(|_| foxdb::tsindex::index_project(&mut c, &p)).map(|_| ())
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for run in runs {
+            run.unwrap();
+        }
+    });
+}

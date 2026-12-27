@@ -209,7 +209,7 @@ impl Ctx<'_> {
 /// Apply read data to the database (one transaction).
 pub fn apply(c: &mut Connection, p: &Project, stores: &[StoreData], reached: &HashSet<String>) -> Result<ImportStats> {
     let mut st = ImportStats { stores: stores.len(), ..Default::default() };
-    let tx = c.transaction()?;
+    let tx = crate::db::write_tx(c)?;
     // 1. Units that vanished from stores we could read.
     {
         let rows: Vec<(i64, String)> = {

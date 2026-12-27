@@ -52,8 +52,17 @@ fn index_started(marker: &Path) -> bool {
     age < if runs { 1800 } else { 60 }
 }
 
-/// Spawn a detached `fox index` for the project unless one is already running.
-pub fn spawn_background_index(p: &project::Project) {
+/// `FOXDB_NO_GLOBAL=1`: index runs leave out the global memory notes, as `--no-global` does. Child
+/// processes inherit it, so it also holds for the runs they start.
+pub const NO_GLOBAL: &str = "FOXDB_NO_GLOBAL";
+
+pub fn no_global() -> bool {
+    std::env::var(NO_GLOBAL).is_ok_and(|v| !matches!(v.as_str(), "" | "0"))
+}
+
+/// Spawn a detached `fox index` for the project unless one is already running. `no_global` is the
+/// caller's setting: foxd answers for clients whose environment is not its own.
+pub fn spawn_background_index(p: &project::Project, no_global: bool) {
     let lp = lock_path(p.id);
     let _ = std::fs::create_dir_all(lp.parent().unwrap());
     if index_started(&lp) {
@@ -68,6 +77,7 @@ pub fn spawn_background_index(p: &project::Project) {
     let child = std::process::Command::new(exe)
         .args(["index", "--quiet"])
         .arg(&p.root)
+        .env(NO_GLOBAL, if no_global { "1" } else { "0" })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
