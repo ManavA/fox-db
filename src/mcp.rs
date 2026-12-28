@@ -109,18 +109,18 @@ pub fn tools() -> Value {
             "lines": {"type": "string", "description": "a-b, for files"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_memory",
-         "description": "What was decided or found before? recall searches notes, memory files, milestones and past sessions. Also: brief; context (relevant saved evidence for a file or error); note (save a durable fact with source and scope); check (memory lines citing code that is gone); post a fact/failed approach/question/decision; read the board (since=me: what is new to you; subagents add agent=<name>); pickup or take (leased) a handoff; packet: create (text=goal) or render id=h:; agents: the agent tree; dispatch a codex/claude worker (text=task); wait for agents or h: (bounded, call again).",
+         "description": "What was decided or found before? recall searches notes, memory files, milestones and past sessions. Also: brief; context (notes for a file or error); note; check (memory lines citing code that is gone); post a fact/failed approach/question/decision; read the board (since=me: what is new to you; subagents add agent=<name>); pickup or take (leased) a handoff; packet: create (text=goal) or render id=h:; agents: the agent tree; dispatch a codex/claude worker (text=task); wait for agents or h: (bounded, call again).",
          "inputSchema": {"type": "object", "required": ["op"], "properties": {
             "op": {"type": "string", "enum": ["brief", "recall", "context", "note", "check", "post", "read", "pickup", "take", "packet", "agents", "dispatch", "wait"]},
             "q": {"type": "string", "description": "recall or read filter"},
             "text": {"type": "string", "description": "note/post text, packet goal, dispatch task"},
-            "reason": {"type": "string", "description": "why a durable decision was made"},
-            "scope": {"type": "string", "description": "note visibility: project (default), all, or machine"},
+            "reason": {"type": "string"},
+            "scope": {"enum": ["project", "all", "machine"]},
             "source_type": {"enum": ["session", "commit", "file", "web", "issue", "tool"]},
-            "source_ref": {"type": "string", "description": "source reference: commit ID, file, or external citation"},
-            "file": {"type": "string", "description": "project-relative source file checked for changes"},
-            "error": {"type": "string", "description": "stable literal error text that should recall the note"},
-            "supersedes": {"type": "string", "description": "g: handle of the decision this replaces"},
+            "source_ref": {"type": "string"},
+            "file": {"type": "string", "description": "source file to watch"},
+            "error": {"type": "string", "description": "error text that recalls it"},
+            "supersedes": {"type": "string", "description": "g: handle it replaces"},
             "kind": {"type": "string", "enum": ["fact", "failed", "question", "finding", "claim", "request", "decision", "report", "packet", "preference", "how-to"]},
             "topic": {"type": "string", "description": "board topic, for post and read"},
             "since": {"type": "string", "description": "'me' or h:"},
@@ -685,13 +685,14 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                     let text = crate::recall::hide_private_paths(&crate::redact::redact(&draft.text));
                     let text: String = text.chars().take(2000).collect();
                     let id = save_note(&w, p.id, &text)?;
-                    return Ok(format!("saved {}\n", query::handle("memory", id)));
+                    return Ok(saved_note(id, &text));
                 }
                 let client = client_name().unwrap_or_else(|| "mcp".into());
                 let author = arg_s(a, "agent").unwrap_or(&client);
                 let session = agent_id(&Value::Null);
+                let redacted = crate::redact::redact(&draft.text);
                 let id = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref())?;
-                Ok(format!("saved {}\n", query::handle("memory", id)))
+                Ok(saved_note(id, &redacted))
             }
             "post" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for post"))?;
@@ -842,6 +843,11 @@ fn harness_of_client() -> Option<String> {
     } else {
         None
     }
+}
+
+fn saved_note(id: i64, text: &str) -> String {
+    let hidden = if text.contains("[redacted]") { ", secrets redacted" } else { "" };
+    format!("saved {} ({} chars){hidden}\n", query::handle("memory", id), text.chars().count())
 }
 
 pub fn save_note(w: &Connection, pid: i64, text: &str) -> Result<i64> {
