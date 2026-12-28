@@ -519,6 +519,115 @@ fn an_external_import_rebind_does_not_leave_a_certain_caller_of_the_removed_defi
 }
 
 #[test]
+fn renamed_calls_are_checked_in_edited_untouched_and_new_files() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let call = "from tally import total\n\ndef report(items):\n    return f\"Total: {total(items)}\"\n";
+    let (_home, repo) = setup(&[("tally.py", "def total(items):\n    return sum(items)\n"), ("report.py", call), ("receipt.py", call)]);
+    let dir = repo.path();
+    edit(dir, "tally.py", "total(items)", "total(items, currency=0)");
+    edit(dir, "report.py", "total(items)}", "total(items, currency=0)}");
+    assert_eq!(sites(&run(dir).missed), ["receipt.py:4"]);
+
+    edit(dir, "tally.py", "def total", "def sum_items");
+    fs::write(dir.join("invoice.py"), call).unwrap();
+    git(dir, &["add", "invoice.py"]);
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/test_tally.py"), call).unwrap();
+    let expected = ["invoice.py:4", "receipt.py:4", "report.py:4", "tests/test_tally.py:4"];
+    let report = run(dir);
+    assert_eq!(sites(&report.missed), expected, "{report:?}");
+    assert!(report.guesses.is_empty(), "{report:?}");
+
+    fs::remove_file(dir.join("tally.py")).unwrap();
+    assert_eq!(sites(&run(dir).missed), expected);
+}
+
+#[test]
+fn renamed_calls_ignore_rebindings_and_non_calls() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let call = "from tally import total\n\ndef report(items):\n    return total(items)\n";
+    let (_home, repo) = setup(&[
+        ("tally.py", "def total(items):\n    return sum(items)\n"),
+        ("other.py", "def total(items):\n    return len(items)\n"),
+        ("caller.py", call),
+    ]);
+    let dir = repo.path();
+    edit(dir, "tally.py", "def total", "def sum_items");
+    edit(dir, "caller.py", "from tally import total", "from other import total");
+    fs::write(dir.join("local.py"), "def total(items):\n    return len(items)\n\ntotal([])\n").unwrap();
+    fs::write(dir.join("outside.py"), "from external_package import total\n\ntotal([])\n").unwrap();
+    fs::write(dir.join("words.py"), "# total([])\ntext = 'total([])'\n").unwrap();
+    fs::write(dir.join("fixed.py"), "from tally import sum_items\n\nsum_items([])  # total([])\n").unwrap();
+    let report = run(dir);
+    assert!(report.missed.is_empty() && report.guesses.is_empty(), "{report:?}");
+    fs::write(dir.join("caller.py"), call.replace("total", "sum_items")).unwrap();
+    let report = run(dir);
+    assert!(report.missed.is_empty() && report.guesses.is_empty(), "{report:?}");
+}
+
+#[test]
+fn renamed_calls_ignore_an_external_import_in_the_defining_file() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("tally.py", "def total(items):\n    return sum(items)\n\ntotal([])\n")]);
+    let dir = repo.path();
+    fs::write(dir.join("tally.py"), "from external_package import total\n\ndef sum_items(items):\n    return sum(items)\n\ntotal([1])\n")
+        .unwrap();
+    let report = run(dir);
+    assert!(report.missed.is_empty() && report.guesses.is_empty(), "{report:?}");
+}
+
+#[test]
+fn renamed_calls_ignore_a_shadowing_parameter_and_inner_import() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let call = "from tally import total\n\ndef report(items):\n    placeholder = None\n    return total(items)\n";
+    let (_home, repo) = setup(&[("tally.py", "def total(items):\n    return sum(items)\n"), ("report.py", call)]);
+    let dir = repo.path();
+    edit(dir, "tally.py", "def total", "def sum_items");
+    edit(dir, "report.py", "def report(items)", "def report(items, total)");
+    let report = run(dir);
+    assert!(report.missed.is_empty() && report.guesses.is_empty(), "{report:?}");
+    fs::write(dir.join("report.py"), call.replace("placeholder = None", "from external_package import total")).unwrap();
+    let report = run(dir);
+    assert!(report.missed.is_empty() && report.guesses.is_empty(), "{report:?}");
+}
+
+#[test]
+fn renamed_calls_keep_javascript_import_certainty_and_follow_aliases() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[
+        ("tally.js", "export function total(items) { return items.length; }\n"),
+        ("barrel.js", "export { total } from './tally.js';\n"),
+        ("report.js", "import { total } from './tally.js';\nexport function report() { return total([]); }\n"),
+    ]);
+    let dir = repo.path();
+    edit(dir, "tally.js", "function total", "function totalItems");
+    edit(dir, "report.js", "total([])", "total([1])");
+    fs::write(dir.join("test_tally.js"), "import { total as calculate } from './barrel.js';\ncalculate([]);\n").unwrap();
+    let report = run(dir);
+    assert_eq!(sites(&report.missed), ["report.js:2", "test_tally.js:2"], "{report:?}");
+    assert!(report.guesses.is_empty(), "{report:?}");
+    fs::write(dir.join("replacement.js"), "export const total = () => 1;\n").unwrap();
+    edit(dir, "report.js", "./tally.js", "./replacement.js");
+    let report = run(dir);
+    assert_eq!(sites(&report.missed), ["test_tally.js:2"], "{report:?}");
+    assert!(report.guesses.is_empty(), "{report:?}");
+}
+
+#[test]
+fn renamed_calls_keep_guesses_nonblocking_except_in_strict_mode() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_home, repo) = setup(&[("src/shapes.rs", SHAPES)]);
+    let dir = repo.path();
+    fs::write(dir.join("src/shapes.rs"), SHAPES.replace("fn area", "fn size").replace("s.area(1)", "s.area(2)")).unwrap();
+    let mut report = run(dir);
+    assert!(report.missed.is_empty(), "{report:?}");
+    assert_eq!(sites(&report.guesses), ["src/shapes.rs:17"], "{report:?}");
+    assert!(!report.blocks());
+    report.strict = true;
+    assert!(report.blocks());
+}
+
+#[test]
 fn a_cached_check_reports_untouched_callers_of_a_removed_definition() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_home, repo) = setup(&[("api.py", "def leaf(x):\n    return x\n"), ("caller.py", "from api import leaf\n\nleaf(1)\n")]);
@@ -852,7 +961,7 @@ fn strict_blocks_on_a_removed_definitions_guess_that_now_resolves_elsewhere() {
     assert!(default.contains("  src/user.rs:9 "), "{default}");
     let (code, text) = fox_check_text(home.path(), repo.path(), &["--strict"]);
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("guessed callers not in the diff (blocking with --strict):\n  src/user.rs:9 "), "{text}");
+    assert!(text.contains("guessed callers that may need updates (blocking with --strict):\n  src/user.rs:9 "), "{text}");
 }
 
 const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]string\n}\n\nfunc New() *Store {\n\treturn &Store{data: map[string]string{}}\n}\n\nfunc (s *Store) Put(key string, val string) {\n\ts.data[key] = val\n}\n\ntype AuditStore struct {\n\t*Store\n}\n";
@@ -1265,7 +1374,7 @@ fn text_rows_for_top_level_and_head_only_callers_are_unchanged() {
     let out = fox_check(home.path(), repo.path(), &[]);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "fox check: 3 of 3 certain callers of the changed definitions are not in the diff\n\
+        "fox check: 3 of 3 certain callers of the changed definitions need updates\n\
          changed: renamed src/lib.rs:1, compute src/lib.rs:1\n  \
          src/lib.rs:6 first calls compute\n  \
          src/lib.rs:10 second calls compute\n  \

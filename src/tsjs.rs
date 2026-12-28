@@ -28,6 +28,12 @@ enum Export<'a> {
     Remote(Node<'a>, Option<Node<'a>>),
 }
 
+enum ExportBinding {
+    Found { id: i64, path: String },
+    Missing { path: String },
+    MissingModule { importer: String, specifier: String },
+}
+
 impl<'a> Modules<'a> {
     pub(crate) fn indexed(db: &'a Connection, root: &'a Path, pid: i64) -> Self {
         Self { indexed_only: true, ..Self::live(db, root, pid) }
@@ -51,24 +57,53 @@ impl<'a> Modules<'a> {
         if !*self.current.entry(importer.to_owned()).or_insert_with(|| source_unchanged(self.db, self.root, self.pid, importer)) {
             return None;
         }
-        let origin = importer;
+        let ExportBinding::Found { id, .. } = self.export_binding(importer, specifier, export)? else { return None };
+        self.relative_graph_acyclic(importer, &mut HashSet::new(), &mut 1024).then_some(id)
+    }
+
+    /// A current import still follows the base binding until the old export is missing.
+    pub(crate) fn removed_export(&mut self, base: &mut Self, importer: &str, specifier: &str, export: &str) -> Option<(i64, bool)> {
+        let old_module = base.path(importer, specifier)?;
+        let ExportBinding::Found { id, path } = base.export_binding(importer, specifier, export)? else { return None };
+        if !base.relative_graph_acyclic(&old_module, &mut HashSet::new(), &mut 1024) {
+            return None;
+        }
+        match self.export_binding(importer, specifier, export)? {
+            ExportBinding::Missing { path: current } if current == path => {
+                Some((id, self.relative_graph_acyclic(importer, &mut HashSet::new(), &mut 1024)))
+            }
+            ExportBinding::MissingModule { importer, specifier }
+                if base.path(&importer, &specifier).as_ref() == Some(&path)
+                    && self.root.join(&path).symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Some((id, false))
+            }
+            _ => None,
+        }
+    }
+
+    fn export_binding(&mut self, importer: &str, specifier: &str, export: &str) -> Option<ExportBinding> {
         let mut importer = importer.to_owned();
         let mut specifier = specifier.to_owned();
         let mut export = export.to_owned();
         let mut seen = HashSet::new();
         for _ in 0..64 {
-            let path = self.path(&importer, &specifier)?;
+            let Some(path) = self.path(&importer, &specifier) else {
+                return Some(ExportBinding::MissingModule { importer, specifier });
+            };
             if !seen.insert((path.clone(), export.clone())) {
                 return None;
             }
             let module = self.module(&path)?;
-            let binding = module.export(&export)?;
+            let Some(binding) = module.export(&export) else {
+                return (!module.could_export(&export)).then_some(ExportBinding::Missing { path });
+            };
             let (source, name) = match binding {
                 Export::Remote(source, name) => (source, name),
                 Export::Local(name) => match module.local(name)? {
                     Export::Local(binding) => {
                         let id = self.indexed_id(&path, &module, binding)?;
-                        return self.relative_graph_acyclic(origin, &mut HashSet::new(), &mut 1024).then_some(id);
+                        return Some(ExportBinding::Found { id, path });
                     }
                     Export::Remote(source, name) => (source, name),
                 },
@@ -324,6 +359,31 @@ impl Module {
             }
         }
         sources
+    }
+
+    fn could_export(&self, wanted: &str) -> bool {
+        let root = self.tree.root_node();
+        root.named_children(&mut root.walk()).filter(|node| node.kind() == "export_statement" && !type_only(*node)).any(|node| {
+            if token(node, "*") || child(node, "namespace_export").is_some() {
+                return true;
+            }
+            if token(node, "default") {
+                return wanted == "default";
+            }
+            if let Some(clause) = child(node, "export_clause") {
+                return clause.named_children(&mut clause.walk()).filter(|item| item.kind() == "export_specifier").any(|item| {
+                    item.child_by_field_name("alias")
+                        .or_else(|| item.child_by_field_name("name"))
+                        .is_none_or(|name| self.text(name) == Some(wanted) || self.string(name) == Some(wanted))
+                });
+            }
+            let Some(declaration) = node.child_by_field_name("declaration") else { return true };
+            let names = declaration_names(declaration);
+            let has_pattern = declaration.named_children(&mut declaration.walk()).any(|n| {
+                n.kind() == "variable_declarator" && n.child_by_field_name("name").is_some_and(|name| name.kind() != "identifier")
+            });
+            has_pattern || names.is_empty() || names.iter().any(|name| self.text(*name) == Some(wanted))
+        })
     }
 
     fn export(&self, wanted: &str) -> Option<Export<'_>> {

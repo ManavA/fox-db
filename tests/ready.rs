@@ -201,6 +201,66 @@ fn a_tested_change_is_ready_until_the_next_edit() {
 }
 
 #[test]
+fn renamed_calls_give_check_and_ready_the_same_verdict() {
+    let lab = Lab::feature();
+    let dir = lab.main();
+    let call = "from tally import total\n\ndef report(items):\n    return f\"Total: {total(items)}\"\n";
+    write(&dir, "tally.py", "def total(items):\n    return sum(items)\n");
+    write(&dir, "report.py", call);
+    write(&dir, "receipt.py", call);
+    lab.commit(&dir);
+    edit(&dir, "report.py", "total(items)}", "total(items, currency=0)}");
+    edit(&dir, "tally.py", "total(items)", "total(items, currency=0)");
+    let (code, ready) = lab.ready(&dir, &["--base", "HEAD"]);
+    assert_eq!((code, &ready["callers"]["untouched"]), (3, &json!(1)), "{ready}");
+
+    edit(&dir, "tally.py", "def total", "def sum_items");
+    write(&dir, "test_tally.py", call);
+    let (code, ready) = lab.ready(&dir, &["--base", "HEAD"]);
+    assert_eq!((code, &ready["callers"]["untouched"]), (3, &json!(3)), "{ready}");
+    assert_eq!(ready["callers"]["guessed"], 0, "{ready}");
+    let cli = lab.fox(&dir, &["check", "--json"]);
+    assert_eq!(cli.status.code(), Some(3));
+    let check: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    for (row, path) in ready["callers"]["rows"].as_array().unwrap().iter().zip(["receipt.py", "report.py", "test_tally.py"]) {
+        assert_eq!(row["path"], path, "{ready}");
+    }
+
+    let paths = |rows: &Value| rows.as_array().unwrap().iter().map(|row| row["path"].clone()).collect::<Vec<_>>();
+    assert_eq!(paths(&check["untouched"]), paths(&ready["callers"]["rows"]), "{check}");
+
+    write(&dir, "receipt.py", &call.replace("total", "sum_items"));
+    write(&dir, "other.py", "def total(items, currency=0):\n    return len(items)\n");
+    write(&dir, "report.py", &call.replace("from tally", "from other"));
+    write(&dir, "test_tally.py", "# total([])\ntext = 'total([])'\n");
+    let (_, ready) = lab.ready(&dir, &["--base", "HEAD"]);
+    assert_eq!((statuses(&ready)[0], &ready["callers"]["untouched"]), ("passed", &json!(0)), "{ready}");
+}
+
+#[test]
+fn renamed_calls_with_unproven_imports_warn_in_ready() {
+    let lab = Lab::feature();
+    let dir = lab.main();
+    write(&dir, "src/tally.py", "def total(items):\n    return sum(items)\n");
+    write(&dir, "src/report.py", "from tally import total\n\ntotal([])\n");
+    lab.commit(&dir);
+    edit(&dir, "src/tally.py", "total(items)", "sum_items(items, currency=0)");
+    edit(&dir, "src/report.py", "total([])", "total([], currency=0)");
+    write(&dir, "tests/test_tally.py", "from tally import total\n\ntotal([])\n");
+    let (code, ready) = lab.ready(&dir, &["--base", "HEAD"]);
+    assert_ne!(code, 3, "{ready}");
+    assert_eq!(
+        (statuses(&ready)[0], &ready["callers"]["untouched"], &ready["callers"]["guessed"]),
+        ("warning", &json!(0), &json!(2)),
+        "{ready}"
+    );
+    let cli = lab.fox(&dir, &["check", "--strict", "--json"]);
+    assert_eq!(cli.status.code(), Some(3));
+    let check: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(check["guessed"].as_array().unwrap().len(), 2, "{check}");
+}
+
+#[test]
 fn a_missed_caller_blocks_before_and_after_the_commit() {
     let lab = Lab::feature();
     let dir = lab.main();

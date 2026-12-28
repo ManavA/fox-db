@@ -4093,6 +4093,60 @@ enum Source {
     External,
 }
 
+/// An explicit import from elsewhere rules out a restored definition, even when the
+/// normal resolver also considers same-file candidates or falls back to a guess.
+pub(crate) fn import_can_name_removed(caller: &str, via: Option<&str>, target: &str) -> bool {
+    if let Some(module) = via.and_then(|via| via.strip_prefix(python_calls::IMPORT)) {
+        return imported_source("python", module, caller, target) != Some(Source::External);
+    }
+    true
+}
+
+fn imported_source(fam: &str, src: &str, from: &str, target: &str) -> Option<Source> {
+    let stem = target.rsplit_once('.').map_or(target, |(stem, _)| stem);
+    let module = match fam {
+        "js" => {
+            if !src.starts_with('.') {
+                return Some(Source::External);
+            }
+            normalize(&format!("{}/{src}", dir_of(from)))
+        }
+        "python" => {
+            let dots = src.chars().take_while(|c| *c == '.').count();
+            let rest = src[dots..].replace('.', "/");
+            if dots == 0 {
+                rest
+            } else {
+                let mut base = dir_of(from).to_string();
+                for _ in 1..dots {
+                    base = dir_of(&base).to_string();
+                }
+                normalize(&format!("{base}/{rest}"))
+            }
+        }
+        _ => return None,
+    };
+    // The module's file, its package (`pkg/core/__init__`, `dir/index`), or a module inside
+    // that package (a re-export).
+    let ends = |a: &str, b: &str| a == b || a.ends_with(b) && a[..a.len() - b.len()].ends_with('/');
+    let inside = stem.starts_with(&format!("{module}/")) || stem.contains(&format!("/{module}/"));
+    let hit = ends(stem, &module)
+        || match fam {
+            // A package re-exports what its modules define (`django.db.models` -> `fields/`).
+            "python" => inside,
+            _ => stem.ends_with("/index") && ends(dir_of(stem), &module),
+        };
+    // Python: a name imported from a module names that module's definition and no other;
+    // a module the project does not hold (`json`) names none of the project's.
+    Some(if hit {
+        Source::Match
+    } else if fam == "python" {
+        Source::External
+    } else {
+        Source::Other
+    })
+}
+
 impl FileImports {
     fn push(&mut self, name: &str, source: Option<&str>, go: bool) {
         let mut i = Import::parse(name);
@@ -4116,54 +4170,13 @@ impl FileImports {
     /// JS and Python: where the module `name` was imported from puts candidate `s`. None when the
     /// name was not imported by name with a known module.
     fn source(&self, fam: &str, name: &str, from: &str, s: &Cand) -> Option<Source> {
-        let stem = s.path.rsplit_once('.').map_or(s.path.as_str(), |x| x.0);
         let src = match self.sources.get(name) {
             Some(src) => src,
             // `import core` then `core.plan()`: the module is the name itself.
             None if fam == "python" && self.modules.contains(name) => name,
             None => return None,
         };
-        let module = match fam {
-            "js" => {
-                if !src.starts_with('.') {
-                    return Some(Source::External);
-                }
-                normalize(&format!("{}/{src}", dir_of(from)))
-            }
-            "python" => {
-                let dots = src.chars().take_while(|c| *c == '.').count();
-                let rest = src[dots..].replace('.', "/");
-                if dots == 0 {
-                    rest
-                } else {
-                    let mut base = dir_of(from).to_string();
-                    for _ in 1..dots {
-                        base = dir_of(&base).to_string();
-                    }
-                    normalize(&format!("{base}/{rest}"))
-                }
-            }
-            _ => return None,
-        };
-        // The module's file, its package (`pkg/core/__init__`, `dir/index`), or a module inside
-        // that package (a re-export).
-        let ends = |a: &str, b: &str| a == b || a.ends_with(b) && a[..a.len() - b.len()].ends_with('/');
-        let inside = stem.starts_with(&format!("{module}/")) || stem.contains(&format!("/{module}/"));
-        let hit = ends(stem, &module)
-            || match fam {
-                // A package re-exports what its modules define (`django.db.models` -> `fields/`).
-                "python" => inside,
-                _ => stem.ends_with("/index") && ends(dir_of(stem), &module),
-            };
-        // Python: a name imported from a module names that module's definition and no other;
-        // a module the project does not hold (`json`) names none of the project's.
-        Some(if hit {
-            Source::Match
-        } else if fam == "python" {
-            Source::External
-        } else {
-            Source::Other
-        })
+        imported_source(fam, src, from, &s.path)
     }
     fn hits(&self, fam: &str, name: &str, s: &Cand) -> bool {
         let dir = dir_of(&s.path);

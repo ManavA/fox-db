@@ -1,8 +1,7 @@
 //! `fox check`: the edit-completeness gate. It reads the working-tree diff against HEAD (or the
 //! base of the branch), finds
-//! the functions whose signature lines the diff touches, and lists each caller whose enclosing
-//! function (or, at file top level, whose line) the diff leaves alone. Callers resolved with
-//! certainty block; callers guessed by name are listed apart and never block.
+//! changed signatures and removed definitions. It reports untouched callers of changed signatures
+//! and calls that still use removed names. Certain callers block, and guesses block in strict mode.
 //!
 //! The tree-sitter index answers, so `fresh` re-indexes changed files first: the agent's own
 //! edits move lines and add callers the index has not seen yet.
@@ -11,13 +10,13 @@ use crate::checkouts::Base;
 use crate::project::Project;
 use crate::radar::{self, facts::Facts};
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// One call site the diff did not touch.
+/// One call site that needs an update.
 #[derive(Debug, Clone)]
 pub struct Site {
     pub path: String,
@@ -377,6 +376,7 @@ fn affected_names(path: &str, old: (&Facts, &Signature), new: (&Facts, &Signatur
 #[derive(Default)]
 struct Definitions {
     current: Vec<(String, String, i64)>,
+    added: std::collections::HashSet<(String, String, i64)>,
     /// Those of `current` that only calls with one of these argument names notice.
     renamed: HashMap<(String, String, i64), Vec<String>>,
     /// How many arguments those of `current` took before.
@@ -450,6 +450,9 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
                 continue;
             }
             let key = (path.clone(), new.name.clone(), new.line);
+            if before.is_empty() {
+                out.added.insert(key.clone());
+            }
             if let [names] = &names[..]
                 && before.len() == 1
             {
@@ -525,14 +528,12 @@ fn historical_sites(
     p: &Project,
     head: &str,
     cache: &str,
+    tree: &Path,
     diff: &BTreeMap<String, FileDiff>,
     removed: &[(String, String, i64)],
 ) -> Result<(Connection, i64, Sites)> {
-    let dir = tempfile::tempdir()?;
-    let tree = checkout_tree(&p.root, head, dir.path())?;
-
     let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));
-    let mut files = crate::inventory::walk(&tree, &overrides, None).entries;
+    let mut files = crate::inventory::walk(tree, &overrides, None).entries;
     let oversized_python = files.iter().any(|entry| {
         entry.rel.ends_with(".py")
             && entry.size > crate::tsindex::MAX_FILE
@@ -545,11 +546,11 @@ fn historical_sites(
     files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     // Hash the actual checkout rather than the Git blobs: filters and ignore rules can change
     // what the resolver sees even when the commit is unchanged.
-    let key = head_cache_key(head, &tree, &files).ok();
+    let key = head_cache_key(head, tree, &files).ok();
     let cache_path = crate::db::home().join("check-head").join(cache);
     if let Some(key) = &key
         && let Some((c, id)) = open_head_cache(&cache_path, key)
-        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, &Definitions::default(), Some(&tree), head)
+        && let Ok(mut sites) = collect_sites(&c, &Project { id, ..p.clone() }, diff, removed, &Definitions::default(), Some(tree), head)
     {
         if oversized_python {
             sites.downgrade_python();
@@ -559,7 +560,7 @@ fn historical_sites(
 
     let mut c = Connection::open_in_memory()?;
     crate::db::migrate(&c)?;
-    let at_head = crate::project::ensure(&c, &crate::project::locate(&tree))?;
+    let at_head = crate::project::ensure(&c, &crate::project::locate(tree))?;
     {
         let tx = c.transaction()?;
         let mut add = tx.prepare(
@@ -573,7 +574,7 @@ fn historical_sites(
         tx.commit()?;
     }
     let indexed = crate::tsindex::index_project(&mut c, &at_head)?;
-    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, &Definitions::default(), Some(&tree), head)?;
+    let mut sites = collect_sites(&c, &Project { id: at_head.id, ..p.clone() }, diff, removed, &Definitions::default(), Some(tree), head)?;
     if oversized_python || indexed.parsed != files.len() {
         sites.downgrade_python();
     }
@@ -871,6 +872,152 @@ fn collect_sites(
     Ok(sites)
 }
 
+/// Re-resolve current call sites with the removed definitions available. This reads the
+/// current imports and scopes, including in files that did not exist at the base.
+fn collect_removed_calls(
+    c: &mut Connection,
+    p: &Project,
+    baseline: &Connection,
+    base_id: i64,
+    base_tree: &Path,
+    historical: &Sites,
+    sites: &mut Sites,
+) -> Result<()> {
+    if historical.targets.is_empty() {
+        return Ok(());
+    }
+    let tx = c.savepoint()?;
+    let python_current = std::cell::OnceCell::new();
+    let mut before = baseline.prepare(
+        "SELECT n.path, n.line, n.lang, n.meta, json_extract(parent.meta,'$.parent'), parent.name
+         FROM node n LEFT JOIN node parent ON parent.id = json_extract(n.meta,'$.pid')
+         WHERE n.id = ?1",
+    )?;
+    let mut targets = HashMap::new();
+    let mut names = std::collections::HashSet::new();
+    let mut js_targets = HashMap::new();
+    for (id, name) in &historical.targets {
+        let (path, line, lang, meta, owner_parent, owner) = before.query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        // Parent IDs belong to the original index. Find the equivalent current scope.
+        let parent = if let Some(owner) = owner {
+            let mut q = tx.prepare_cached(
+                "SELECT id FROM node WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter'
+                 AND path = ?2 AND name = ?3 AND json_extract(meta,'$.parent') IS ?4
+                 ORDER BY id LIMIT 1",
+            )?;
+            q.query_row(rusqlite::params![p.id, path, owner, owner_parent], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0)
+        } else {
+            0
+        };
+        if lang == "python" {
+            python_current.get_or_init(|| crate::account::python_proof_current(&tx, p));
+        }
+        if crate::lang::for_path(&path).is_some_and(|lang| lang.family == "js") {
+            js_targets.insert(*id, name.as_str());
+        }
+        let target = tx.query_row(
+            "INSERT INTO node(project_id, kind, key, name, path, line, lang, meta, source, updated_at)
+             VALUES (?1, 'symbol', ?2, ?3, ?4, ?5, ?6, json_set(?7,'$.pid',?8), 'treesitter', 0)
+             RETURNING id",
+            rusqlite::params![p.id, format!("check-removed:{id}"), name, path, line, lang, meta, parent],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if lang == "python" {
+            // A deleted module still needs to be visible to the binding resolver.
+            tx.execute(
+                "INSERT OR IGNORE INTO ts_file(project_id, path, lang, hash, size, mtime) VALUES (?1, ?2, 'python', '', 0, 0)",
+                rusqlite::params![p.id, path],
+            )?;
+        }
+        targets.insert(target, (name.as_str(), path));
+        names.insert(name.clone());
+    }
+    {
+        // Only consider calls without a certain live target. Keep the current index intact.
+        tx.execute_batch("CREATE TEMP TABLE check_removed_calls(rowid INTEGER PRIMARY KEY)")?;
+        let mut select = tx.prepare_cached(
+            "INSERT INTO check_removed_calls SELECT rowid FROM ts_ref
+             WHERE project_id = ?1 AND name = ?2 AND kind = 'call' AND (dst = 0 OR amb > 0)",
+        )?;
+        for name in &names {
+            select.execute(rusqlite::params![p.id, name])?;
+        }
+        if !js_targets.is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO check_removed_calls
+                 SELECT rowid FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND (dst = 0 OR amb > 0) AND via GLOB 'js:import:*'",
+                [p.id],
+            )?;
+        }
+        crate::tsindex::resolve_scoped(&tx, p.id, Some((&Default::default(), &names)))?;
+        let mut calls = tx.prepare(
+            "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), r.amb, r.dst, r.via, r.rtype,
+                    (SELECT count(*) FROM ts_ref other WHERE other.project_id = r.project_id
+                     AND other.path = r.path AND other.line = r.line AND other.name = r.name AND other.kind = 'call')
+             FROM check_removed_calls old JOIN ts_ref r ON r.rowid = old.rowid
+             LEFT JOIN node s ON s.id = r.src",
+        )?;
+        let mut rows = calls.query([])?;
+        let mut proofs = crate::tscode::CallProofFreshness::new(&tx, &p.root);
+        let mut js_live = crate::tsjs::Modules::live(&tx, &p.root, p.id);
+        let mut js_base = crate::tsjs::Modules::live(baseline, base_tree, base_id);
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let via: Option<String> = row.get(7)?;
+            let (target, amb) = if let Some((specifier, export)) = crate::tsindex::js_import_marker(via.as_deref()) {
+                let Some((id, proven)) = js_live.removed_export(&mut js_base, &path, specifier, export) else { continue };
+                let Some(&target) = js_targets.get(&id) else { continue };
+                (target, i64::from(!proven))
+            } else {
+                let dst = row.get(6)?;
+                let Some((target, target_path)) = targets.get(&dst) else { continue };
+                if !crate::tsindex::import_can_name_removed(&path, via.as_deref(), target_path) {
+                    continue;
+                }
+                let rtype: Option<String> = row.get(8)?;
+                (*target, proofs.ambiguity(&path, p.id, dst, via.as_deref(), rtype.as_deref(), row.get(5)?))
+            };
+            if proofs.file_stale(p.id, &path) {
+                continue;
+            }
+            let line = row.get(1)?;
+            let key = (path.clone(), line);
+            if sites.certain.get(&key).is_some_and(|(site, _)| site.targets.iter().any(|name| name == target)) {
+                continue;
+            }
+            let src: i64 = row.get(2)?;
+            let name: Option<String> = row.get(3)?;
+            let parent: Option<String> = row.get(4)?;
+            let caller = name.map(|name| match parent {
+                Some(parent) if !parent.is_empty() => format!("{parent}.{name}"),
+                _ => name,
+            });
+            let multiple = row.get::<_, i64>(9)? > 1;
+            let amb = if multiple || path.ends_with(".py") && python_current.get() == Some(&false) { amb.max(1) } else { amb };
+            let handle = caller.as_ref().map(|_| format!("c:{src:x}"));
+            let site = || Site { path, line, caller, handle, targets: Vec::new(), amb };
+            if amb <= 0 {
+                let (entry, touched) = sites.certain.entry(key).or_insert_with(|| (site(), false));
+                *touched = false;
+                entry.add_target(target);
+            } else {
+                sites.guesses.entry(key).or_insert_with(site).add_target(target);
+            }
+        }
+    }
+    tx.finish()?;
+    Ok(())
+}
+
 /// Run the gate for the checkout at `cwd` (re-indexing first when `fresh`).
 pub fn run(c: &mut Connection, p: &Project, cwd: &Path, fresh: bool) -> Result<Report> {
     same_checkout(p, cwd)?;
@@ -902,7 +1049,16 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
     if index_state == Index::Refresh {
         index(c, p)?;
     }
-    let mut sites = collect_sites(c, p, &files, &defs.current, &defs, None, head)?;
+    // A call bound to a newly added replacement has already moved off the removed target.
+    let removed_names: std::collections::HashSet<_> =
+        defs.removed.iter().map(|(_, name, _)| name.rsplit('.').next().unwrap_or(name)).collect();
+    let changed = defs
+        .current
+        .iter()
+        .filter(|def| !defs.added.contains(*def) || !removed_names.contains(def.1.rsplit('.').next().unwrap_or(&def.1)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut sites = collect_sites(c, p, &files, &changed, &defs, None, head)?;
     evidence.targets = std::mem::take(&mut sites.targets);
     evidence.accepted = std::mem::take(&mut sites.accepted);
     evidence.dropped = sites.dropped;
@@ -911,9 +1067,11 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         sites.downgrade_python();
     }
     if !defs.removed.is_empty() {
-        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &cache, &files, &defs.removed)?;
+        let dir = tempfile::tempdir()?;
+        let base_tree = checkout_tree(&p.root, head, dir.path())?;
+        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &cache, &base_tree, &files, &defs.removed)?;
         let mut live_calls = c.prepare(
-            "SELECT r.name, r.dst, f.hash, d.path, d.line, d.name, json_extract(d.meta,'$.parent'), t.hash FROM ts_ref r
+            "SELECT r.name, r.dst, f.hash, d.path, d.line, d.name, json_extract(d.meta,'$.parent'), t.hash, r.amb FROM ts_ref r
              JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
              LEFT JOIN node d ON d.id = r.dst
              LEFT JOIN ts_file t ON t.project_id = d.project_id AND t.path = d.path
@@ -943,11 +1101,16 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         evidence.unread = old_sites.unread;
         let mut hashes = HashMap::new();
         let mut unchanged_context = HashMap::new();
-        for (key, (site, hit)) in old_sites.certain {
+        let historical = old_sites
+            .certain
+            .iter()
+            .map(|(key, (site, hit))| (key, site, *hit, true))
+            .chain(old_sites.guesses.iter().map(|(key, site)| (key, site, false, false)));
+        for (key, site, hit, certain) in historical {
             if files.contains_key(&site.path)
                 && !*unchanged_context.entry(site.path.clone()).or_insert_with(|| caller_context_matches(&p.root, head, &site.path))
             {
-                evidence.unread += usize::from(!hit);
+                evidence.unread += usize::from(certain && !hit);
                 continue;
             }
             let hash = hashes
@@ -963,11 +1126,12 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })?;
             let mut calls_by_name = HashMap::new();
             for call in calls {
-                let (name, dst, indexed, target_path, target_line, target_name, target_parent, target_hash) = call?;
+                let (name, dst, indexed, target_path, target_line, target_name, target_parent, target_hash, amb) = call?;
                 if hash.as_ref() == Some(&indexed) {
                     let cached_removal = match (target_path, target_line, target_name, target_hash) {
                         (Some(path), Some(line), Some(name), Some(hash)) => {
@@ -977,22 +1141,34 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
                         }
                         _ => false,
                     };
-                    calls_by_name.entry(name).and_modify(|single| *single = false).or_insert(dst == 0 || cached_removal);
+                    let still_possible = dst == 0 || cached_removal || !certain && amb > 0;
+                    calls_by_name.entry(name).and_modify(|single| *single = false).or_insert(still_possible);
                 }
             }
             let remaining = site.targets.iter().filter(|name| calls_by_name.get(name.as_str()) == Some(&true)).collect::<Vec<_>>();
-            if !remaining.is_empty() {
-                let (entry, touched) = sites.certain.entry(key).or_insert_with(|| {
-                    let site = Site { targets: Vec::new(), ..site.clone() };
-                    (site, hit)
-                });
-                *touched &= hit;
-                for name in remaining {
-                    entry.add_target(name);
-                }
+            if remaining.is_empty() {
+                continue;
+            }
+            let new_site = || Site { targets: Vec::new(), ..site.clone() };
+            let entry = if certain {
+                let (entry, touched) = sites.certain.entry(key.clone()).or_insert_with(|| (new_site(), false));
+                *touched = false;
+                entry
+            } else {
+                sites.guesses.entry(key.clone()).or_insert_with(new_site)
+            };
+            for name in remaining {
+                entry.add_target(name);
             }
         }
-        sites.guesses.extend(old_sites.guesses);
+        drop(live_calls);
+        collect_removed_calls(c, p, &baseline, head_project_id, &base_tree, &old_sites, &mut sites)?;
+        sites.guesses.retain(|key, site| {
+            if let Some((certain, _)) = sites.certain.get(key) {
+                site.targets.retain(|name| !certain.targets.contains(name));
+            }
+            !site.targets.is_empty()
+        });
     }
     Ok(Report {
         changed: defs
@@ -1080,7 +1256,8 @@ pub fn render(r: &Report) -> String {
     } else if r.missed.is_empty() && r.blocks() {
         let mut why = Vec::new();
         if !r.guesses.is_empty() {
-            why.push(format!("{} guessed callers of the changed definitions are not in the diff", r.guesses.len()));
+            let state = if r.evidence.removed > 0 { "may need updates" } else { "are not in the diff" };
+            why.push(format!("{} guessed callers of the changed definitions {state}", r.guesses.len()));
         }
         if r.unchecked() > 0 {
             why.push(format!("{} calls to the changed definitions could not be checked", r.unchecked()));
@@ -1092,6 +1269,8 @@ pub fn render(r: &Report) -> String {
         "fox check: ok; the changed definitions have no certain callers\n".to_string()
     } else if r.missed.is_empty() {
         format!("fox check: ok; all {} certain callers of the changed definitions are in the diff\n", r.certain)
+    } else if r.evidence.removed > 0 {
+        format!("fox check: {} of {} certain callers of the changed definitions need updates\n", r.missed.len(), r.certain)
     } else {
         format!("fox check: {} of {} certain callers of the changed definitions are not in the diff\n", r.missed.len(), r.certain)
     };
@@ -1116,12 +1295,15 @@ pub fn render(r: &Report) -> String {
         out.push_str(&format!("not visible to the index: tests that start the program as a process ({files}) can depend on the change\n"));
     }
     rows(&mut out, &r.missed, MISSED_ROWS);
-    if r.strict && !r.guesses.is_empty() {
-        out.push_str("guessed callers not in the diff (blocking with --strict):\n");
-        rows(&mut out, &r.guesses, MISSED_ROWS);
-    } else if !r.guesses.is_empty() {
-        out.push_str("guessed callers not in the diff (not blocking; confirm the ones that matter):\n");
-        rows(&mut out, &r.guesses, GUESS_ROWS);
+    if !r.guesses.is_empty() {
+        let heading = if r.evidence.removed > 0 { "guessed callers that may need updates" } else { "guessed callers not in the diff" };
+        if r.strict {
+            out.push_str(&format!("{heading} (blocking with --strict):\n"));
+            rows(&mut out, &r.guesses, MISSED_ROWS);
+        } else {
+            out.push_str(&format!("{heading} (not blocking; confirm the ones that matter):\n"));
+            rows(&mut out, &r.guesses, GUESS_ROWS);
+        }
     }
     if r.strict && r.evidence.dropped > 0 {
         out.push_str(&format!(
@@ -1175,8 +1357,8 @@ pub fn prove(c: &Connection, p: &Project, r: &mut Report) -> Result<()> {
     if !r.changed.is_empty() {
         count(
             e.removed,
-            "renamed or deleted definition was checked against a HEAD index; calls to its old name added since HEAD are not listed.",
-            "renamed or deleted definitions were checked against a HEAD index; calls to their old names added since HEAD are not listed.",
+            "renamed or deleted definition was checked using the base and working tree indexes; some calls may not resolve.",
+            "renamed or deleted definitions were checked using the base and working tree indexes; some calls may not resolve.",
         );
         count(
             e.unmatched,

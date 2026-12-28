@@ -527,7 +527,8 @@ Where a call can name it (Python, Swift, Kotlin, C#, PHP, Scala, and named param
 Dart), the check lists only the calls that pass the old name. A call that hides the names, such as
 `f(**options)`, is a guess, and a `not affected` line counts the others. Two parameters that swap
 names are a changed signature. Use `--no-fresh` to skip that refresh. A caller counts as updated when the diff touches its
-enclosing function, or its own line at file top level.
+enclosing function, or its own line at file top level. Calls that still use a
+removed name need updates even in edited or newly added files.
 
 ```
 $ fox check
@@ -553,9 +554,9 @@ its imports or other definitions, or whose line holds several such calls. An `un
 the count. A typed Go or TypeScript call to an interface method is a guessed caller of the
 implementations the index can identify, with and without `--strict`. The Stop gate
 runs with the default certainty requirement. The check reads the tree-sitter index and runs
-in the checkout the project indexes. For a renamed or deleted definition, it checks HEAD
-for calls that still exist and lack a certain target in the working tree. That historical index is
-cached using the HEAD commit, eligible source contents and index version. Later checks can
+in the checkout the project indexes. For a renamed or deleted definition, check finds the old
+definition in the base index and uses the working tree index to check current calls.
+It caches the historical index by base commit, eligible source contents and index version. Later checks can
 reuse the index when those inputs match. Python caller evidence from HEAD is checked against
 the working tree before it can block. With `--no-fresh`, stale
 caller rows are used only when their indexed source can be checked against the working tree or HEAD.
@@ -594,10 +595,10 @@ On an error it prints the message to stderr and no JSON. For the edit above:
 - `changed` lists the definitions whose signature changed, then those the diff removed or
   renamed (a rename lists the new name and the old one). Lines are one-based.
 - `certain_callers` counts the certain call sites of the changed definitions, touched or not.
-- `untouched` lists every certain call site the diff leaves alone. Without `--strict` it is
-  non-empty exactly when the exit code is 3. `guessed` lists every guessed call site outside the diff. Neither list
-  has a row cap. `candidates` is the number of same-name candidates, or null for a guess by
-  name. Certain rows omit the `candidates` key.
+- `untouched` lists certain calls that need updates. Without `--strict` it is non-empty
+  exactly when exit code is 3. `guessed` lists possible calls that need updates. Both lists
+  include edited and new calls that still use a removed name. Neither list has a row cap.
+  `candidates` is the number of same-name candidates, or null for a guess by name. Certain rows omit it.
 - `unaffected` counts the call sites that do not pass a renamed parameter by its old name. They are
   in no list. The key is present only when there are some.
 - `process_tests` lists the test files that start a process, for example with `Command::new` or
@@ -611,8 +612,7 @@ On an error it prints the message to stderr and no JSON. For the edit above:
 - `coverage.complete` is true only when no known limit applies and, for each changed
   definition, the `fox code --rel callers` accounting proves every line naming it is accounted
   for and the check read each of its call sites. `notes` give that accounting and each limit
-  that applies: guessed callers, renamed or deleted definitions (checked against HEAD, so new
-  calls to the old name are not listed), changed files that were not compared, definitions
+  that applies: guessed callers, renamed or deleted definitions, changed files that were not compared, definitions
   without a parsed signature, changed files with more than one callable of the same name
   (overloads are matched by name, so a changed or removed overload can go unlisted), changed
   definitions with no indexed symbol, and Swift definitions (Swift index-store edges are not

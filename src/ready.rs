@@ -236,7 +236,7 @@ fn callers(c: &mut Connection, w: &mut Work) -> (Callers, String) {
         (Status::Failed, format!("{} not updated: {}", count(missed, "certain caller", "certain callers"), some(&sites)))
     } else if guessed > 0 {
         w.next(format!("{} the change. Confirm each.", count(guessed, "guessed caller may need", "guessed callers may need")), command);
-        (Status::Warning, format!("{definitions}; {} not in the change", count(guessed, "guessed caller", "guessed callers")))
+        (Status::Warning, format!("{definitions}; {} to confirm", count(guessed, "guessed caller", "guessed callers")))
     } else if !w.changed.keys().any(|path| lang::for_path(path).is_some()) {
         (Status::NotNeeded, "no code changed".to_string())
     } else if r.changed.is_empty() {

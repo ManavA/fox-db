@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `fox check` and `fox ready` report calls that still use a removed function name, including calls in edited and new files.
+
 ## 0.4.1 (2026-12-28)
 
 The first release of the 0.4 series. The v0.4.0 tag has no downloads, because the release build stopped on a false alarm in its own check.
