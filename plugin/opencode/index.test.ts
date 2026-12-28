@@ -10,10 +10,10 @@ type Tool = Plugin.Context["tool"]
 type SessionInfo = Awaited<ReturnType<Session["get"]>>
 type SessionArgs = Parameters<Session["get"]>[0]
 type Before = import("@opencode/plugin/promise/tool").ToolHooks["execute.before"]
-type Context = import("@opencode/plugin/promise/session").SessionContext
+type After = import("@opencode/plugin/promise/tool").ToolHooks["execute.after"]
 type Prompt = import("@opencode/plugin/promise/session").SessionPrompt
 
-test("adds startup and file evidence using the published host fields", async () => {
+test("adds the startup note to the first prompt and sends file and error notes", async () => {
   const store = mkdtempSync(join(tmpdir(), "fox-opencode-"))
   const previous = process.env.FOXDB_HOME
   process.env.FOXDB_HOME = store
@@ -24,12 +24,12 @@ test("adds startup and file evidence using the published host fields", async () 
 let input = "";
 process.stdin.on("data", chunk => { input += chunk });
 process.stdin.on("end", () => {
-  const { cwd, file } = JSON.parse(input);
+  const { cwd, file, error } = JSON.parse(input);
   if (cwd !== process.env.FOXDB_HOME) process.exit(2);
   if (process.argv[3] === "session-start") {
     console.log(JSON.stringify({ hookSpecificOutput: { additionalContext: "startup note" } }));
-  } else if (file === "lib.rs") {
-    console.log("file note");
+  } else if (process.argv[3] === "memory-context") {
+    console.log(file ? "note for " + file : "note for " + error);
   }
 });
 `)
@@ -42,13 +42,15 @@ process.stdin.on("end", () => {
       return { dispose: async () => { callbacks.delete(name) } }
     }
     const location = { directory: store } satisfies Pick<SessionInfo["location"], "directory">
+    const notes: unknown[] = []
     const session = {
+      synthetic: async (input: unknown) => { notes.push(input) },
       get: async (input: SessionArgs) => {
         assert.equal(input.sessionID, sessionID)
         return { location } as SessionInfo
       },
       hook: register,
-    } satisfies Pick<Session, "get" | "hook">
+    }
     const tool = { hook: register } satisfies Pick<Tool, "hook">
     const { default: plugin } = await import("./index.ts")
     const dispose = await plugin.setup({ session, tool } as unknown as Plugin.Context)
@@ -57,16 +59,21 @@ process.stdin.on("end", () => {
       assert.equal(typeof hook, "function")
       await hook(event)
     }
-    const system: Context["system"] = []
-    await emit("prompt", { sessionID } as Prompt)
-    await emit("context", { sessionID, system } as Context)
-    assert.deepEqual(system.map(part => part.type === "text" && part.text), ["startup note"])
+    const first = { sessionID, prompt: { text: "Fix it" } } as Prompt
+    await emit("prompt", first)
+    assert.equal(first.prompt.text, "Fix it\n\nstartup note")
+    const second = { sessionID, prompt: { text: "Go on" } } as Prompt
+    await emit("prompt", second)
+    assert.equal(second.prompt.text, "Go on")
 
     for (const tool of ["read", "edit", "write"]) {
       await emit("execute.before", { sessionID, tool, input: { path: "lib.rs" } } as Before)
-      await emit("context", { sessionID, system } as Context)
-      assert.deepEqual(system.pop(), { type: "text", text: "file note" })
+      assert.deepEqual(notes.pop(), { sessionID, text: "note for lib.rs" })
     }
+    await emit("execute.before", { sessionID, tool: "bash", input: { path: "lib.rs" } } as Before)
+    assert.deepEqual(notes, [])
+    await emit("execute.after", { sessionID, status: "error", error: { message: "boom" } } as After)
+    assert.deepEqual(notes, [{ sessionID, text: "note for boom" }])
     await dispose?.()
   } finally {
     if (previous === undefined) delete process.env.FOXDB_HOME
