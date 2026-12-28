@@ -1,9 +1,7 @@
 //! Source-only proofs for direct calls with a visible, compatible declaration.
 //!
-//! Files are read and parsed in small batches twice: the first pass records declarations,
-//! includes and preprocessor safety; the second records calls and any name that could be used
-//! as a value. Keeping only compact metadata between the passes bounds peak memory on large C
-//! trees without changing which calls are proved.
+//! Parse files in bounded batches and keep only the facts needed to prove calls
+//! across files.
 
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -45,22 +43,17 @@ struct Call {
 struct Symbol {
     declarations: Vec<Decl>,
     calls: Vec<Call>,
-    uncertain: bool,
 }
 
 struct FileMeta {
     header: bool,
     safe: bool,
-    decl_starts: Vec<usize>,
     includes: Vec<(usize, usize)>,
 }
 
-struct FileDecls {
+struct FileFacts {
     meta: FileMeta,
     declarations: Vec<Decl>,
-}
-
-struct FileUses {
     calls: Vec<(String, Call)>,
     uncertain: Vec<String>,
 }
@@ -203,36 +196,32 @@ fn parser_for(cpp: bool) -> Option<tree_sitter::Parser> {
     Some(parser)
 }
 
-/// First pass for one applicable file: declarations, include offsets and whether preprocessor
-/// expansion or an unusual token could change identifiers.
-fn first_pass(
-    root: &Path,
-    index: usize,
-    path: &str,
-    expected: &str,
-    header: bool,
-    cpp: bool,
-    headers: &HashMap<&str, usize>,
-) -> Result<FileDecls, ()> {
+fn file_facts(root: &Path, index: usize, path: &str, expected: &str, cpp: bool, headers: &HashMap<&str, usize>) -> Result<FileFacts, ()> {
     let source = read_verified(&root.join(path), expected)?;
-    let mut declarations = Vec::new();
-    let mut decl_starts = Vec::new();
-    let mut includes = Vec::new();
-    let mut safe = std::str::from_utf8(&source).is_ok()
-        && !source.windows(2).any(|pair| matches!(pair, b"??" | b"%:" | b"\\u" | b"\\U" | b"\\\n" | b"\\\r"));
+    let header = is_header(path);
+    let mut facts = FileFacts {
+        meta: FileMeta { header, safe: false, includes: Vec::new() },
+        declarations: Vec::new(),
+        calls: Vec::new(),
+        uncertain: Vec::new(),
+    };
+    let mut decl_starts = HashSet::new();
+    let mut uncertain = HashSet::new();
     let mut parser = parser_for(cpp);
     let Some(tree) = parser.as_mut().and_then(|parser| parser.parse(&source, None)) else {
-        return Ok(FileDecls { meta: FileMeta { header, safe: false, decl_starts, includes }, declarations });
+        return Ok(facts);
     };
+    let mut safe = std::str::from_utf8(&source).is_ok()
+        && !source.windows(2).any(|pair| matches!(pair, b"??" | b"%:" | b"\\u" | b"\\U" | b"\\\n" | b"\\\r"));
     let tree_root = tree.root_node();
     safe = safe && !tree_root.has_error();
     for node in children(tree_root) {
         if let Some(decl) = declaration(node, &source, cpp) {
             let start_byte = decl.name.start_byte();
             let line = line(decl.name);
-            decl_starts.push(start_byte);
+            decl_starts.insert(start_byte);
             if let Some(name) = text(decl.name, &source) {
-                declarations.push(Decl {
+                facts.declarations.push(Decl {
                     file: index,
                     name: name.to_string(),
                     signature: decl.signature,
@@ -243,47 +232,25 @@ fn first_pass(
             }
         }
     }
-    walk(tree_root, |node, parent, _| match node.kind() {
-        "preproc_include" if !header && parent == Some(tree_root) => {
-            let header = include_path(node, &source).and_then(|include| {
-                let relative = Path::new(path).parent()?.join(include);
-                headers.get(relative.to_str()?).copied()
-            });
-            if let Some(header) = header {
-                includes.push((node.start_byte(), header));
-            } else {
-                safe = false;
-            }
-        }
-        "using_declaration" | "namespace_alias_definition" | "asm_statement" | "gnu_asm_expression" => safe = false,
-        kind if kind.starts_with("preproc_") => safe = false,
-        _ => {}
-    });
-    Ok(FileDecls { meta: FileMeta { header, safe, decl_starts, includes }, declarations })
-}
-
-/// Second pass for one applicable file: direct calls and any other identifier use of a declared
-/// function name (which makes that name's proofs uncertain).
-fn second_pass(
-    root: &Path,
-    index: usize,
-    path: &str,
-    expected: &str,
-    meta: &FileMeta,
-    cpp: bool,
-    declared: &HashSet<String>,
-) -> Result<FileUses, ()> {
-    let source = read_verified(&root.join(path), expected)?;
-    let mut calls = Vec::new();
-    let mut uncertain = Vec::new();
-    let mut parser = parser_for(cpp);
-    let Some(tree) = parser.as_mut().and_then(|parser| parser.parse(&source, None)) else {
-        return Ok(FileUses { calls, uncertain });
-    };
-    let tree_root = tree.root_node();
     walk(tree_root, |node, parent, in_body| {
+        match node.kind() {
+            "preproc_include" if !header && parent == Some(tree_root) => {
+                let header = include_path(node, &source).and_then(|include| {
+                    let relative = Path::new(path).parent()?.join(include);
+                    headers.get(relative.to_str()?).copied()
+                });
+                if let Some(header) = header {
+                    facts.meta.includes.push((node.start_byte(), header));
+                } else {
+                    safe = false;
+                }
+            }
+            "using_declaration" | "namespace_alias_definition" | "asm_statement" | "gnu_asm_expression" => safe = false,
+            kind if kind.starts_with("preproc_") => safe = false,
+            _ => {}
+        }
         if !matches!(node.kind(), "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier")
-            || meta.decl_starts.contains(&node.start_byte())
+            || decl_starts.contains(&node.start_byte())
         {
             return;
         }
@@ -296,97 +263,77 @@ fn second_pass(
             return;
         }
         let Some(name) = text(node, &source) else { return };
-        if !declared.contains(name) {
-            return;
-        }
-        if !meta.header
+        if !header
             && in_body
             && let Some(call) = parent
             && call.kind() == "call_expression"
             && call.child_by_field_name("function") == Some(node)
         {
-            let args = call.child_by_field_name("arguments").map(|args| children(args).count());
-            calls.push((name.to_string(), Call { file: index, start_byte: call.start_byte(), line: line(call), args }));
+            if safe {
+                let args = call.child_by_field_name("arguments").map(|args| children(args).count());
+                facts.calls.push((name.to_string(), Call { file: index, start_byte: call.start_byte(), line: line(call), args }));
+            }
         } else {
-            uncertain.push(name.to_string());
+            uncertain.insert(name);
         }
     });
-    Ok(FileUses { calls, uncertain })
+    facts.meta.safe = safe;
+    if !safe {
+        facts.calls.clear();
+    }
+    facts.uncertain = uncertain.into_iter().map(str::to_owned).collect();
+    Ok(facts)
 }
 
 pub(super) fn proofs(root: &Path, files: &[(String, String)]) -> super::Proofs {
     let mut out = super::Proofs::new();
     for cpp in [false, true] {
         let candidates: Vec<&(String, String)> = files.iter().filter(|(path, _)| applicable(path, cpp)).collect();
-        if candidates.is_empty() {
+        if candidates.iter().all(|(path, _)| is_header(path)) {
             continue;
         }
         let headers: HashMap<&str, usize> =
             candidates.iter().enumerate().filter(|(_, (path, _))| is_header(path)).map(|(i, (path, _))| (path.as_str(), i)).collect();
         let mut metas: Vec<FileMeta> = Vec::with_capacity(candidates.len());
         let mut symbols: HashMap<String, Symbol> = HashMap::new();
-        let mut failed = false;
+        let mut uncertain = HashSet::new();
         for (start, chunk) in candidates.chunks(PARSE_BATCH).enumerate() {
             let base = start * PARSE_BATCH;
-            let batch: Vec<Result<FileDecls, ()>> = chunk
+            let batch: Vec<_> = chunk
                 .par_iter()
                 .enumerate()
-                .map(|(offset, (path, expected))| first_pass(root, base + offset, path, expected, is_header(path), cpp, &headers))
+                .map(|(offset, (path, expected))| file_facts(root, base + offset, path, expected, cpp, &headers))
                 .collect();
-            if batch.iter().any(|item| item.is_err()) {
-                failed = true;
-                break;
-            }
             for item in batch {
-                let parsed = item.unwrap_or(FileDecls {
-                    meta: FileMeta { header: false, safe: false, decl_starts: vec![], includes: vec![] },
-                    declarations: vec![],
-                });
-                let file = metas.len();
-                metas.push(parsed.meta);
-                for mut decl in parsed.declarations {
-                    decl.file = file;
+                let Ok(facts) = item else { break };
+                metas.push(facts.meta);
+                for decl in facts.declarations {
                     symbols.entry(decl.name.clone()).or_default().declarations.push(decl);
                 }
+                for name in facts.uncertain {
+                    if let Some(symbol) = symbols.get_mut(&name) {
+                        symbol.calls.clear();
+                    }
+                    uncertain.insert(name);
+                }
+                for (name, call) in facts.calls {
+                    if !uncertain.contains(&name) {
+                        symbols.entry(name).or_default().calls.push(call);
+                    }
+                }
             }
-        }
-        if failed {
-            continue;
-        }
-        let declared: HashSet<String> = symbols.keys().cloned().collect();
-        for (start, chunk) in candidates.chunks(PARSE_BATCH).enumerate() {
-            let base = start * PARSE_BATCH;
-            let batch: Vec<Result<FileUses, ()>> = chunk
-                .par_iter()
-                .enumerate()
-                .map(|(offset, (path, expected))| {
-                    let index = base + offset;
-                    second_pass(root, index, path, expected, &metas[index], cpp, &declared)
-                })
-                .collect();
-            if batch.iter().any(|item| item.is_err()) {
-                failed = true;
+            if metas.len() != base + chunk.len() {
                 break;
             }
-            for uses in batch.into_iter().flatten() {
-                for (name, call) in uses.calls {
-                    if let Some(symbol) = symbols.get_mut(&name) {
-                        symbol.calls.push(call);
-                    }
-                }
-                for name in uses.uncertain {
-                    if let Some(symbol) = symbols.get_mut(&name) {
-                        symbol.uncertain = true;
-                    }
-                }
-            }
         }
-        if failed {
+        // If a file changed since we collected its facts, they cannot prove calls
+        // in this language. Verify the hashes without parsing the files again.
+        if metas.len() != candidates.len() || candidates.par_iter().any(|(path, hash)| read_verified(&root.join(path), hash).is_err()) {
             continue;
         }
         let unit_safe = |file: usize| metas[file].safe && metas[file].includes.iter().all(|&(_, header)| metas[header].safe);
         for (name, symbol) in symbols {
-            if symbol.uncertain || symbol.calls.is_empty() {
+            if uncertain.contains(&name) || symbol.calls.is_empty() {
                 continue;
             }
             let mut definitions = symbol.declarations.iter().filter(|decl| decl.definition);

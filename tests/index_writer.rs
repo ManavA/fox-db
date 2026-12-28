@@ -1,0 +1,174 @@
+#![cfg(unix)]
+
+use foxdb::{db, inventory, project, tsindex};
+use rusqlite::Connection;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn setup(home: &Path, files: usize) -> (tempfile::TempDir, Connection, project::Project) {
+    // SAFETY: the tests serialize their setup, before starting any index threads.
+    unsafe { std::env::set_var("FOXDB_HOME", home) };
+    let repo = tempfile::tempdir().unwrap();
+    for i in 0..files {
+        fs::write(repo.path().join(format!("a{i:03}.py")), format!("def f{i}():\n    return 1\n")).unwrap();
+    }
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_inventory(&mut c, &p).unwrap();
+    (repo, c, p)
+}
+
+fn pipe_at(path: &Path) {
+    fs::remove_file(path).unwrap();
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+fn wait_for_reader(path: &Path) -> File {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
+            Ok(pipe) => return pipe,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("parser did not open {path:?}: {e}"),
+        }
+    }
+}
+
+fn indexed(c: &Connection, pid: i64) -> i64 {
+    c.query_row("SELECT COUNT(*) FROM ts_file WHERE project_id = ?1", [pid], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_write_during_parsing_does_not_fail_the_index_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, mut c, p) = setup(home.path(), 1);
+    let path = repo.path().join("a000.py");
+    pipe_at(&path);
+    let other = db::open_rw().unwrap();
+    let run = thread::spawn(move || tsindex::index_project(&mut c, &p));
+    let mut pipe = wait_for_reader(&path);
+    let write = other.execute("INSERT INTO saving(day, tool, answers, saved) VALUES (1, 'writer', 1, 1)", []);
+    pipe.write_all(b"def f0():\n    return 1\n").unwrap();
+    drop(pipe);
+    write.unwrap();
+    assert_eq!(run.join().unwrap().unwrap().parsed, 1);
+}
+
+#[test]
+fn an_error_after_the_first_batch_preserves_the_previous_index() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, mut c, p) = setup(home.path(), 257);
+    let path = repo.path().join("a256.py");
+    pipe_at(&path);
+    let other = db::open_rw().unwrap();
+    other.busy_timeout(Duration::from_millis(200)).unwrap();
+    let pid = p.id;
+    let run = thread::spawn(move || tsindex::index_project(&mut c, &p));
+    let mut pipe = wait_for_reader(&path);
+    let before = indexed(&other, pid);
+    let trigger = other.execute_batch(&format!(
+        "CREATE TRIGGER stop_batch BEFORE INSERT ON ts_file
+         WHEN NEW.project_id = {pid} AND NEW.path = 'a256.py'
+         BEGIN SELECT RAISE(ABORT, 'stop batch'); END;"
+    ));
+    pipe.write_all(b"def f256():\n    return 1\n").unwrap();
+    drop(pipe);
+    let result = run.join().unwrap();
+    trigger.unwrap();
+    assert_eq!(before, 0);
+    assert!(result.unwrap_err().to_string().contains("stop batch"));
+    assert_eq!(indexed(&other, pid), 0);
+    other.execute_batch("DROP TRIGGER stop_batch").unwrap();
+}
+
+#[test]
+fn two_projects_can_index_into_the_same_store_at_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, mut c, p) = setup(home.path(), 257);
+    let (_other_repo, mut other, other_project) = setup(home.path(), 1);
+    other.busy_timeout(Duration::from_millis(200)).unwrap();
+    let path = repo.path().join("a256.py");
+    pipe_at(&path);
+    let run = thread::spawn(move || tsindex::index_project(&mut c, &p));
+    let mut pipe = wait_for_reader(&path);
+    let second = tsindex::index_project(&mut other, &other_project);
+    pipe.write_all(b"def f256():\n    return 1\n").unwrap();
+    drop(pipe);
+    assert_eq!(run.join().unwrap().unwrap().parsed, 257);
+    assert_eq!(second.unwrap().parsed, 1);
+}
+
+#[test]
+fn the_cli_reports_a_code_index_failure() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, c, p) = setup(home.path(), 1);
+    c.execute_batch(&format!(
+        "CREATE TRIGGER stop_cli BEFORE INSERT ON ts_file WHEN NEW.project_id = {}
+         BEGIN SELECT RAISE(ABORT, 'stop code index'); END;",
+        p.id
+    ))
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fox"))
+        .args(["index", "--no-global"])
+        .arg(repo.path())
+        .env("FOXDB_NO_DAEMON", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{:?}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stop code index"));
+    assert_eq!(indexed(&c, p.id), 0);
+}
+
+#[test]
+fn stopping_between_batches_leaves_the_index_retryable() {
+    const CHILD_REPO: &str = "FOXDB_INDEX_STOP_TEST_REPO";
+    if let Some(repo) = std::env::var_os(CHILD_REPO) {
+        let mut c = db::open_rw().unwrap();
+        let p = project::find(&c, &project::locate(Path::new(&repo))).unwrap().unwrap();
+        tsindex::index_project(&mut c, &p).unwrap();
+        return;
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, mut c, p) = setup(home.path(), 257);
+    let path = repo.path().join("a256.py");
+    let original = fs::read(&path).unwrap();
+    pipe_at(&path);
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stopping_between_batches_leaves_the_index_retryable"])
+        .env(CHILD_REPO, repo.path())
+        .spawn()
+        .unwrap();
+    // The first batch finished before the child opened this pipe. Stop while
+    // it is still waiting on the second.
+    let pipe = wait_for_reader(&path);
+    c.busy_timeout(Duration::from_millis(200)).unwrap();
+    let write = c.execute("INSERT INTO saving(day, tool, answers, saved) VALUES (1, 'interrupted', 1, 1)", []);
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    drop(pipe);
+    write.expect("the index holds no write lock between parse batches");
+    assert_eq!(indexed(&c, p.id), 0);
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, original).unwrap();
+    inventory::index_inventory(&mut c, &p).unwrap();
+    assert_eq!(tsindex::index_project(&mut c, &p).unwrap().parsed, 257);
+    assert_eq!(indexed(&c, p.id), 257);
+}
