@@ -2,7 +2,7 @@
 //! Output is compact line text under a token budget (bytes = 4 x tokens), with short handles and
 //! `+N more · cursor=K` footers. Fail-open: a tool error is a one-line `isError` result, never a crash.
 
-use crate::{bg, codanna, code, db, project, query, redact};
+use crate::{bg, codanna, code, db, project, query};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -105,16 +105,23 @@ pub fn tools() -> Value {
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["target"], "properties": {
             "target": {"type": "string", "description": "handle, symbol name or repo path"},
-            "mode": {"type": "string", "enum": ["outline", "signature", "body", "section", "context"]},
+            "mode": {"type": "string", "enum": ["outline", "signature", "body", "section", "context", "json"]},
             "lines": {"type": "string", "description": "a-b, for files"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_memory",
-         "description": "What was decided or found before? recall searches notes, memory files, milestones and past sessions. Also: brief; note; check (memory lines citing code that is gone); post a fact/failed approach/question/decision; read the board (since=me: what is new to you; subagents add agent=<name>); pickup or take (leased) a handoff; packet: create (text=goal) or render id=h:; agents: the agent tree; dispatch a codex/claude worker (text=task); wait for agents or h: (bounded, call again).",
+         "description": "What was decided or found before? recall searches notes, memory files, milestones and past sessions. Also: brief; context (relevant saved evidence for a file or error); note (save a durable fact with source and scope); check (memory lines citing code that is gone); post a fact/failed approach/question/decision; read the board (since=me: what is new to you; subagents add agent=<name>); pickup or take (leased) a handoff; packet: create (text=goal) or render id=h:; agents: the agent tree; dispatch a codex/claude worker (text=task); wait for agents or h: (bounded, call again).",
          "inputSchema": {"type": "object", "required": ["op"], "properties": {
-            "op": {"type": "string", "enum": ["brief", "recall", "note", "check", "post", "read", "pickup", "take", "packet", "agents", "dispatch", "wait"]},
+            "op": {"type": "string", "enum": ["brief", "recall", "context", "note", "check", "post", "read", "pickup", "take", "packet", "agents", "dispatch", "wait"]},
             "q": {"type": "string", "description": "recall or read filter"},
             "text": {"type": "string", "description": "note/post text, packet goal, dispatch task"},
-            "kind": {"type": "string", "enum": ["fact", "failed", "question", "finding", "claim", "request", "decision", "report", "packet"]},
+            "reason": {"type": "string", "description": "why a durable decision was made"},
+            "scope": {"type": "string", "description": "note visibility: project (default), all, or machine"},
+            "source_type": {"enum": ["session", "commit", "file", "web", "issue", "tool"]},
+            "source_ref": {"type": "string", "description": "source reference: commit ID, file, or external citation"},
+            "file": {"type": "string", "description": "project-relative source file checked for changes"},
+            "error": {"type": "string", "description": "stable literal error text that should recall the note"},
+            "supersedes": {"type": "string", "description": "g: handle of the decision this replaces"},
+            "kind": {"type": "string", "enum": ["fact", "failed", "question", "finding", "claim", "request", "decision", "report", "packet", "preference", "how-to"]},
             "topic": {"type": "string", "description": "board topic, for post and read"},
             "since": {"type": "string", "description": "'me' or h:"},
             "agent": {"type": "string"},
@@ -554,7 +561,16 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                     }
                     "memory" => {
                         let (f, e) = range.unwrap_or((1, 60));
-                        if rel.starts_with("~note") {
+                        if let Some(text) = crate::memory::read(
+                            &c,
+                            node_handle_id(t).expect("resolved handle"),
+                            &std::env::current_dir()?,
+                            budget,
+                            cursor,
+                            mode == "json",
+                        )? {
+                            Ok(text)
+                        } else if rel.starts_with("~note") {
                             Ok(format!("{}\n", n.name))
                         } else {
                             let home = crate::inventory::claude_projects_root();
@@ -626,7 +642,8 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "brief" => {
                 let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
-                let Some(p) = project::find(&c, &loc)? else { return Ok("foxdb: project not indexed yet\n".into()) };
+                let Some(mut p) = project::find(&c, &loc)? else { return Ok("foxdb: project not indexed yet\n".into()) };
+                p.root = loc.root;
                 query::brief(
                     &c,
                     &p,
@@ -637,28 +654,44 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "recall" => {
                 let q = arg_s(a, "q").ok_or_else(|| anyhow::anyhow!("q is required for recall"))?;
                 let Some(c) = ro else { bail!("no store yet") };
-                let cur = current_project(Some(&c));
+                let loc = project::locate_checkout(&std::env::current_dir()?);
+                let cur = current_project(Some(&c)).map(|p| project::Project { root: loc.root, ..p });
                 let o = query::FindOpts { kind: "recall", all: false, budget, limit: FIND_ROWS, offset: cursor };
                 let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
                 crate::search::find_warm(&mut w, &c, cur.as_ref(), q, &o)
             }
+            "context" => {
+                let Some(c) = ro else { return Ok(String::new()) };
+                let loc = project::locate_checkout(&std::env::current_dir()?);
+                let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
+                crate::memory::relevant(&c, &p, &loc.root, arg_s(a, "file"), arg_s(a, "error"))
+            }
             "check" => {
                 let Some(c) = ro else { bail!("no store yet") };
                 let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
-                Ok(crate::memcheck::render_capped(&crate::memcheck::check(&c, &p)?, budget * 4))
+                let loc = project::locate_checkout(&std::env::current_dir()?);
+                let changed = crate::memory::changed(&c, &p, &loc.root)?;
+                let legacy = crate::memcheck::render_capped(&crate::memcheck::check(&c, &p)?, budget * 4);
+                Ok(crate::hook::cap_lines(&format!("{changed}{legacy}"), budget * 4))
             }
             "note" => {
-                let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for note"))?;
-                let text = redact::redact(text).chars().take(2000).collect::<String>();
+                let draft: crate::memory::Draft = serde_json::from_value(a.clone()).context("invalid memory note")?;
                 let w = db::open_rw()?;
-                let Some(p) = current_project(None) else { bail!("not in a project") };
-                let id = save_note(&w, p.id, &text)?;
-                Ok(format!(
-                    "saved {} ({} chars){}\n",
-                    query::handle("memory", id),
-                    text.len(),
-                    if text.contains("[redacted]") { ", secrets redacted" } else { "" }
-                ))
+                let Some(p) = current_project(Some(&w)) else { bail!("not in a project") };
+                let loc = project::locate_checkout(&std::env::current_dir()?);
+                if let Some(args) = a.as_object()
+                    && args.keys().all(|key| matches!(key.as_str(), "op" | "text" | "budget"))
+                {
+                    let text = crate::recall::hide_private_paths(&crate::redact::redact(&draft.text));
+                    let text: String = text.chars().take(2000).collect();
+                    let id = save_note(&w, p.id, &text)?;
+                    return Ok(format!("saved {}\n", query::handle("memory", id)));
+                }
+                let client = client_name().unwrap_or_else(|| "mcp".into());
+                let author = arg_s(a, "agent").unwrap_or(&client);
+                let session = agent_id(&Value::Null);
+                let id = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref())?;
+                Ok(format!("saved {}\n", query::handle("memory", id)))
             }
             "post" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for post"))?;
@@ -815,24 +848,29 @@ pub fn save_note(w: &Connection, pid: i64, text: &str) -> Result<i64> {
     let now = db::now();
     let date = crate::mcp::ymd(now);
     let title: String = text.lines().next().unwrap_or("").chars().take(70).collect();
-    let key = format!("note:{pid}:{now}:{}", text.len());
-    w.execute(
-        "INSERT OR REPLACE INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at) VALUES (?1,'memory',?2,?3,?4,1,2,'note',?5,?6)",
+    let key = format!("note:{pid}:{}", crate::tsindex::content_hash(text.as_bytes()));
+    let tx = rusqlite::Transaction::new_unchecked(w, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(id) = tx.query_row("SELECT id FROM node WHERE key = ?1", [&key], |r| r.get(0)).optional()? {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at) VALUES (?1,'memory',?2,?3,?4,1,2,'note',?5,?6)",
         params![pid, key, title, format!("~note/{date}"), json!({"text": text, "ts": now}).to_string(), now],
     )?;
-    let id = w.last_insert_rowid();
-    w.execute(
+    let id = tx.last_insert_rowid();
+    tx.execute(
         "INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1,?2,'note',?3,?4)",
         params![id, crate::inventory::split_ident(&title), format!("~note/{date}"), text],
     )?;
-    w.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
-    let sink = crate::outbox::Sink::open(w);
+    tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
+    let sink = crate::outbox::Sink::open(&tx);
     if sink.on(pid) {
         let path = format!("~note/{date}");
-        sink.put(w, pid, crate::outbox::TBL_NODE, id, &[&crate::inventory::split_ident(&title), "note", &path, text])?;
-        sink.put(w, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
+        sink.put(&tx, pid, crate::outbox::TBL_NODE, id, &[&crate::inventory::split_ident(&title), "note", &path, text])?;
+        sink.put(&tx, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
     }
-    db::bump_generation(w)?;
+    db::bump_generation(&tx)?;
+    tx.commit()?;
     Ok(id)
 }
 

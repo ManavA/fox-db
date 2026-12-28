@@ -474,15 +474,11 @@ Opt-in tool hooks (off by default; AGENTS-SETUP.md step 6 has the settings entri
   `path:line` rows as the reason. Else it blocks once on a certain conflict with another checkout. A `Stop` with background tasks still running is a pause and is
   never blocked ([Edit-completeness gate](#edit-completeness-gate-fox-check)).
 
-Prompt-cache safety. By default fox-db adds context only at SessionStart and SubagentStart, never from
-PreToolUse, PostToolUse or UserPromptSubmit (`subagent-report` prints nothing; the opt-in tool hooks above are the exception): Claude Code rewrites the cached history when a tool
-hook returns context (anthropics/claude-code#83913), and per-prompt context grows every turn. A
-test runs every hook event and fails if any other one injects. The PreCompact lines are
-summariser instructions, plain text rather than `additionalContext`, and the same test checks
-they stay that way. `context-budget.json` commits the
-size of everything fox-db puts in a cached prefix (brief caps, `tools/list` bytes, server
-instructions, the dispatch brief, the report schema); a test fails if any of them changes, so
-growth is a reviewed edit to that file.
+SessionStart and SubagentStart provide the initial context. Memory tool hooks add
+a short note when a file or error matches saved evidence. PreCompact hands plain
+text to the summariser. `context-budget.json` records the size of brief caps,
+tool definitions, server instructions, the dispatch brief and the report schema.
+See [shared memory](shared-memory.md) for memory hooks and scope.
 
 Reviewers stay zero-context. Fresh-eyes review agents must not get a brief. `subagent-start` skips any agent whose name or type
 matches `[hooks] skip_agents` in `config.toml` (default `["egm-*", "*goldfish*", "*reviewer*"]`;

@@ -106,7 +106,7 @@ fn mcp_tool_definitions_are_frozen() {
     assert_eq!(tools, mcp::tools().to_string());
 }
 
-const FROZEN_TOOLS_HASH: &str = "765866e0e2b0a921";
+const FROZEN_TOOLS_HASH: &str = "3c84e657b2e75d75";
 
 fn fnv_hex(s: &str) -> String {
     // FNV-1a 64: dependency-free and stable across platforms; collisions are irrelevant here.
@@ -120,12 +120,9 @@ fn fnv_hex(s: &str) -> String {
 
 // ---- milestone 3: cache safety ----
 
-/// Claude Code rewrites the cached history when PreToolUse/PostToolUse return context
-/// (anthropics/claude-code#83913), and UserPromptSubmit context grows every turn. By default
-/// foxdb injects only at session start and subagent start. The opt-in hooks are covered in
-/// tests/factgate.rs and tests/toolhooks.rs.
+/// Advisory tool hooks stay silent until the input matches a saved note or configured check.
 #[test]
-fn context_is_injected_only_at_session_and_subagent_start() {
+fn unmatched_hooks_only_inject_at_start() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_home, repo) = setup();
     let (_c, _p) = indexed(repo.path());
@@ -137,6 +134,9 @@ fn context_is_injected_only_at_session_and_subagent_start() {
         ("pre-compact", "PreCompact"),
         ("pre-tool-use", "PreToolUse"),
         ("post-tool-use", "PostToolUse"),
+        ("memory-pre-tool", "PreToolUse"),
+        ("memory-tool-failure", "PostToolUseFailure"),
+        ("memory-post-tool", "PostToolUse"),
         ("user-prompt-submit", "UserPromptSubmit"),
         ("stop", "Stop"),
         ("notification", "Notification"),
@@ -175,7 +175,9 @@ fn context_is_injected_only_at_session_and_subagent_start() {
             || (l.contains("context(\"PreToolUse\"") && l.contains("cfg.hooks.fact_gate"))
             || (l.contains("context(\"PostToolUse\"") && l.contains("cfg.hooks.grep_context"))
             || (l.contains("context(\"UserPromptSubmit\"") && src.contains("if cfg.hooks.prompt_context || cfg.hooks.task_context"));
-        assert!(ok, "new context carrier: {l}");
+        let memory = l.contains("memory_context(&input)")
+            && [r#""memory-pre-tool""#, r#""memory-tool-failure""#, r#""memory-post-tool""#].iter().any(|event| l.contains(event));
+        assert!(ok || memory, "new context carrier: {l}");
     }
     // Each opt-in hook is wired exactly once, as a guarded match arm.
     for (arm, carrier) in [
@@ -183,7 +185,7 @@ fn context_is_injected_only_at_session_and_subagent_start() {
         ("\"post-tool-use\" if cfg.hooks.grep_context =>", "context(\"PostToolUse\""),
         ("\"user-prompt-submit\" if cfg.hooks.prompt_context || cfg.hooks.task_context =>", "context(\"UserPromptSubmit\""),
     ] {
-        let lines: Vec<&str> = src.lines().filter(|l| l.contains(carrier)).collect();
+        let lines: Vec<&str> = src.lines().filter(|l| l.contains(carrier) && !l.contains("memory_context(&input)")).collect();
         assert_eq!(lines.len(), 1, "{carrier} must appear once: {lines:?}");
         assert!(
             src.split_once(arm).is_some_and(|(_, rest)| rest

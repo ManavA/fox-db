@@ -170,7 +170,7 @@ fi
 run_doc agents AGENTS-SETUP.md || status=1
 if [ $status = 0 ]; then
     for t in "fox $version" '"name":"fox_find"' '"name":"fox_graph"' '"name":"fox_memory"' \
-        '"name":"fox_read"' '{"hookSpecificOutput":{"additionalContext":"foxdb · my-app'; do
+        '"name":"fox_read"' '"hookEventName":"SessionStart"' 'foxdb · my-app'; do
         expect agents "$t" || status=1
     done
     for harness in claude codex; do
@@ -200,7 +200,7 @@ if command -v codex >/dev/null 2>&1; then
     mkdir -p "$home/.codex"
     cx() { env -i HOME="$home" CODEX_HOME="$home/.codex" PATH="$clean_path" codex "$@" 2>&1; }
     if out=$(cx plugin marketplace add "$repo" && cx plugin add foxdb@foxdb && cx mcp get foxdb --json) \
-        && printf '%s' "$out" | tr -d ' \n' | grep -q '"env_vars":\["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION"\]'; then
+        && printf '%s' "$out" | tr -d ' \n' | grep -q '"env_vars":\["FOXDB_AGENT","FOXDB_PARENT","FOXDB_HOME","FOXDB_SESSION","FOXDB_NO_GLOBAL"\]'; then
         echo "PASS codex plugin add foxdb@foxdb"
     else
         echo "FAIL codex plugin: $out"

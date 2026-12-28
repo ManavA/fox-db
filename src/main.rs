@@ -19,7 +19,7 @@ fn cwd() -> PathBuf {
 }
 
 fn cmd_brief(a: &Args) -> anyhow::Result<String> {
-    let loc = project::locate(&cwd());
+    let loc = project::locate_checkout(&cwd());
     let budget = a.budget.unwrap_or(400);
     let h = hook::Harness::parse(&a.harness);
     // Hot path: read-only. Register (one write) only for unknown projects.
@@ -29,11 +29,13 @@ fn cmd_brief(a: &Args) -> anyhow::Result<String> {
         if p.indexed_at.is_none_or(|t| db::now() - t > REFRESH_AFTER_SECS) {
             spawn_background_index(&p, a.no_global);
         }
+        let p = project::Project { root: loc.root.clone(), ..p };
         return hook::brief_for(&c, &p, loc.git_dir.as_deref().and_then(project::branch).as_deref(), h, budget);
     }
     let c = db::open_rw()?;
     let p = project::ensure(&c, &loc)?;
     spawn_background_index(&p, a.no_global);
+    let p = project::Project { root: loc.root, ..p };
     hook::brief_for(&c, &p, loc.git_dir.as_deref().and_then(project::branch).as_deref(), h, budget)
 }
 
@@ -442,6 +444,7 @@ fn main() -> ExitCode {
             Some("packet") => cli::question_packet(&a, &cwd()),
             Some("map") if a.pos.len() == 1 => foxdb::map::cli(&a, &cwd()),
             Some("why") if a.pos.len() == 2 && !a.pos[1].starts_with("--") => foxdb::why::cli(&a, &cwd()),
+            Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("note" | "show")) => cli::durable_memory(&a, &cwd()),
             Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("post" | "read" | "pickup")) => cli::board(&a, &cwd()),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),

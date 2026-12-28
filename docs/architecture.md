@@ -303,11 +303,10 @@ user service; fox-db never starts it for you.
   answer is sent once; later calls get a one-line reference (`--fresh` resends), and the
   PreCompact hook clears the set. The MCP server keeps no such set: it serves a session and all
   its subagents and outlives compactions.
-- **Prompt-cache safety.** fox-db adds context only at SessionStart and SubagentStart, and every
-  byte it puts in a cached prefix (tool definitions, server instructions, brief caps, the dispatch
-  brief, the report schema) is committed in `context-budget.json`, which a test enforces. Briefs
-  are deterministic, so siblings share a cached prefix. See
-  [usage.md](usage.md#claude-code-setup) for the hook rules.
+- **Context budgets.** `context-budget.json` records the size of tool definitions, server
+  instructions, brief caps, the dispatch brief and the report schema. Startup context is
+  deterministic for siblings. Memory tool hooks add evidence when a file or error matches.
+  See [shared memory](shared-memory.md).
 
 ## Security
 

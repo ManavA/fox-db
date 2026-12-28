@@ -1260,7 +1260,7 @@ pub fn find(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Res
     let t0 = std::time::Instant::now();
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
     trace("search pool", t0);
-    find_inner(c, &mut pool, None, None, cur, q, o)
+    Ok(find_inner(c, &mut pool, None, None, cur, q, o)?.0)
 }
 
 /// Warm search: graph and connections from `w`, and the generation-keyed result cache.
@@ -1285,11 +1285,13 @@ pub fn find_warm(w: &mut Warm, c: &Connection, cur: Option<&Project>, q: &str, o
     };
     let Warm { graphs, pool, derived, .. } = w;
     let warm = WarmRefs { graph: cur.filter(|_| current).and_then(|p| graphs.get(&p.id)).map(|x| &x.1) };
-    let out = find_inner(c, pool, Some(warm), Some(derived), cur, q, o)?;
-    if w.cache.len() >= CACHE_MAX {
-        w.cache.clear();
+    let (out, live_memory) = find_inner(c, pool, Some(warm), Some(derived), cur, q, o)?;
+    if !live_memory {
+        if w.cache.len() >= CACHE_MAX {
+            w.cache.clear();
+        }
+        w.cache.insert(key, out.clone());
     }
-    w.cache.insert(key, out.clone());
     Ok(out)
 }
 
@@ -1306,22 +1308,30 @@ fn find_inner(
     cur: Option<&Project>,
     q: &str,
     o: &FindOpts,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let hits = ranked(c, pool, warm, derived, cur, q, o, o.offset + o.limit.max(1))?;
     let show_project = o.all || cur.is_none();
     let terms: Vec<String> = if o.kind == "recall" { terms(q).iter().map(|t| t.to_lowercase()).collect() } else { vec![] };
     let mut rows: Vec<Row> = hits
         .iter()
-        .map(|h| match h.kind.as_str() {
-            "session" | "memory" if o.kind == "recall" => crate::recall::row(c, h, &terms),
-            _ => Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) },
+        .map(|h| {
+            if h.kind == "memory"
+                && let Some(row) = crate::memory::recall(c, h, cur)
+            {
+                return row;
+            }
+            if matches!(h.kind.as_str(), "session" | "memory") && o.kind == "recall" {
+                return crate::recall::row(c, h, &terms);
+            }
+            Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) }
         })
         .collect();
     if hits.is_empty() {
         let none = if o.kind == "recall" { "no matches".to_string() } else { format!("no matches for {q:?}") };
         rows.push(Row { full: none.clone(), skeleton: none.clone(), id: none });
     }
-    Ok(tiered(&rows, o.offset, o.budget, o.limit).0)
+    let live_memory = hits.iter().any(|hit| hit.kind == "memory");
+    Ok((tiered(&rows, o.offset, o.budget, o.limit).0, live_memory))
 }
 
 /// Ranked hits for `q`, best first, without rendering (`fox eval` reads these). The first
@@ -1403,6 +1413,7 @@ fn ranked(
     let mut scored: Vec<(Hit, f64)> = top
         .into_iter()
         .filter_map(|(id, s)| hits.remove(&id).map(|h| (h, s)))
+        .filter(|(h, _)| crate::memory::visible(h, cur))
         .map(|(h, s)| {
             let b = feature_boost(&h, q, ident.as_deref());
             (h, s * b)

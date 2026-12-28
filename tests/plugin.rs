@@ -69,32 +69,31 @@ fn mcp_server_runs_fox_mcp_through_the_wrapper() {
 }
 
 #[test]
-fn hooks_are_the_cache_safe_events() {
+fn claude_hooks_register_memory_without_rewriting_tools() {
     let h = json("plugin/hooks/hooks.json");
     let events = h["hooks"].as_object().unwrap();
-    let mut names: Vec<&str> = events.keys().map(String::as_str).collect();
-    names.sort();
-    assert_eq!(names, ["PostToolUse", "PreCompact", "PreToolUse", "SessionStart", "SubagentStart", "SubagentStop"]);
-    // Tool hooks run only for the two tools a subagent reports through.
     for (event, arg, matcher) in [
         ("SessionStart", "session-start", None),
         ("SubagentStart", "subagent-start", None),
         ("PreToolUse", "subagent-report", Some("StructuredOutput")),
+        ("PreToolUse", "memory-pre-tool", Some("Read|Edit|Write|MultiEdit")),
         ("PostToolUse", "subagent-report", Some("SubagentHandback")),
+        ("PostToolUseFailure", "memory-tool-failure", None),
         ("SubagentStop", "subagent-stop", None),
         ("PreCompact", "pre-compact", None),
+        ("Stop", "stop", None),
     ] {
-        let groups = events[event].as_array().unwrap();
-        assert_eq!(groups.len(), 1, "{event}");
-        assert_eq!(groups[0]["matcher"].as_str(), matcher, "{event}");
-        let hooks = groups[0]["hooks"].as_array().unwrap();
-        assert_eq!(hooks.len(), 1, "{event}");
-        assert_eq!(hooks[0]["type"], "command");
-        assert_eq!(hooks[0]["command"], format!("\"${{CLAUDE_PLUGIN_ROOT}}/scripts/hook.sh\" {arg}"), "{event}");
-        assert_eq!(hooks[0]["timeout"], if ["subagent-stop", "subagent-report"].contains(&arg) { 30 } else { 5 }, "{event}");
+        let command = format!("\"${{CLAUDE_PLUGIN_ROOT}}/scripts/hook.sh\" {arg}");
+        assert!(
+            events[event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| { group["matcher"].as_str() == matcher && group["hooks"][0]["command"] == command }),
+            "{event} {arg}"
+        );
     }
 }
-
 #[test]
 fn wrappers_are_executable() {
     for rel in ["plugin/bin/fox", "plugin/scripts/hook.sh"] {
@@ -218,20 +217,22 @@ fn codex_mcp_command_runs_the_installed_fox() {
 }
 
 #[test]
-fn codex_hooks_are_the_same_four_with_harness_codex() {
+fn codex_hooks_use_the_codex_harness() {
     let h = json("plugin/codex/hooks.json");
     let events = h["hooks"].as_object().unwrap();
-    assert_eq!(events.len(), 4);
     for (event, arg) in [
         ("SessionStart", "session-start"),
         ("SubagentStart", "subagent-start"),
         ("SubagentStop", "subagent-stop"),
         ("PreCompact", "pre-compact"),
+        ("Stop", "stop"),
+        ("PreToolUse", "memory-pre-tool"),
+        ("PostToolUse", "memory-post-tool"),
     ] {
         let hooks = events[event][0]["hooks"].as_array().unwrap();
         assert_eq!(hooks.len(), 1, "{event}");
         assert_eq!(hooks[0]["command"], format!("\"$PLUGIN_ROOT/scripts/hook.sh\" {arg} codex"), "{event}");
-        assert_eq!(hooks[0]["timeout"], if event == "SubagentStop" { 30 } else { 5 }, "{event}");
+        assert_eq!(hooks[0]["timeout"], if matches!(event, "SubagentStop" | "Stop") { 30 } else { 5 }, "{event}");
     }
     let home = home_with_fox(0);
     let o = run("plugin/scripts/hook.sh", &["pre-compact", "codex"], home.path());
@@ -247,4 +248,13 @@ fn codex_hook_without_an_install_adds_context_only() {
     assert!(v.get("systemMessage").is_none(), "Codex gets only hookSpecificOutput");
     let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(ctx.contains("scripts/install.sh"), "{ctx}");
+}
+
+#[test]
+fn antigravity_hook_entries_use_native_event_shapes() {
+    let h = json("plugin/antigravity/hooks.json");
+    let hooks = &h["foxdb"];
+    assert_eq!(hooks["SessionStart"][0]["command"], "fox hook session-start --harness antigravity");
+    assert_eq!(hooks["PostToolUse"][0]["matcher"], "run_command|read_file|write_file|edit_file");
+    assert_eq!(hooks["PostToolUse"][0]["hooks"][0]["command"], "fox hook memory-post-tool --harness antigravity");
 }

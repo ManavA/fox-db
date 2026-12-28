@@ -31,6 +31,8 @@ pub const USAGE: &str = "usage:
   fox index rebuild [PATH] [--backend tantivy|fts5]   build (or drop) a big project's tantivy index
   fox eval retrieval --set bench/eval/SET.json [--repo DIR] [--limit K] [--json] [--gate BASELINE.json]
   fox mem brief [--budget TOKENS] [--harness claude|codex|dsh]
+  fox mem note <text> [--kind preference|fact|decision|failed|how-to] [--scope project|all|machine]
+  fox mem show g:ID [--json]
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
   fox mem read [query|h:ID] [--kind K] [--json]          fox mem pickup h:ID [--by NAME]
   fox mem check                            memory lines citing symbols, paths or flags that are gone
@@ -129,7 +131,8 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             | "--question" | "--parent" | "--transcript" | "--agent" | "--for" | "--lease" | "--to" | "--from" | "--session" | "--task"
             | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
             | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace"
-            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" | "--interval" => {
+            | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" | "--interval" | "--scope" | "--reason"
+            | "--source-type" | "--source-ref" | "--file" | "--error" | "--supersedes" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
@@ -200,6 +203,37 @@ fn account(served: &Option<Served>, pid: Option<i64>, tool: &str, out: String) -
         Some(w) => savings::account_with(w, pid, tool, out),
         None => savings::account(pid, tool, out),
     }
+}
+
+pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
+    use crate::memory;
+    if a.pos.get(1).is_some_and(|verb| verb == "show") {
+        let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet"))?;
+        let id = memory::prior(a.pos.get(2).ok_or_else(|| anyhow::anyhow!("expected a g: memory handle"))?)?;
+        return memory::read(&c, id, cwd, a.budget.unwrap_or(DEFAULT_BUDGET), a.cursor, a.flags.contains("json"))?
+            .ok_or_else(|| anyhow::anyhow!("unknown durable memory handle"));
+    }
+    let loc = project::locate_checkout(cwd);
+    anyhow::ensure!(loc.kind != "huge", "not in a project");
+    let c = db::open_rw()?;
+    let p = project::ensure(&c, &loc)?;
+    let opt = |name: &str| a.opt.get(name).cloned();
+    let note = memory::Draft {
+        text: a.pos[2..].join(" "),
+        kind: (a.kind != "any").then(|| a.kind.clone()),
+        scope: opt("scope"),
+        reason: opt("reason"),
+        source_type: opt("source-type"),
+        source_ref: opt("source-ref"),
+        file: opt("file"),
+        error: opt("error"),
+        supersedes: opt("supersedes"),
+    };
+    let author = opt("agent").or_else(|| std::env::var("FOXDB_AGENT").ok());
+    let harness = crate::hook::Harness::parse(&a.harness).name();
+    let author = author.as_deref().unwrap_or(if a.harness_set { harness } else { "cli" });
+    let id = memory::save(&c, &p, &loc.root, note, author, a.session.as_deref())?;
+    Ok(format!("saved {}\n", query::handle("memory", id)))
 }
 
 /// `fox mem post|read|pickup`: the handoff board for agents that use the CLI (Codex, scripts).
@@ -471,7 +505,9 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
 pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
     let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
-    Ok(crate::memcheck::render(&crate::memcheck::check(&c, &p)?))
+    let mut text = crate::memcheck::render(&crate::memcheck::check(&c, &p)?);
+    text.push_str(&crate::memory::changed(&c, &p, &project::locate_checkout(cwd).root)?);
+    Ok(text)
 }
 
 pub fn mem_stale() -> anyhow::Result<String> {
@@ -676,6 +712,7 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             _ => {}
         }
     }
+    let cur = cur.map(|p| project::Project { root: project::locate_checkout(cwd).root, ..p });
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
     let mut served = served;
     let out = match served.as_mut() {

@@ -11,6 +11,15 @@
     ],
     "PreCompact": [
       {"hooks": [{"type": "command", "command": "\"$PLUGIN_ROOT/scripts/hook.sh\" pre-compact codex", "timeout": 5}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "apply_patch", "hooks": [{"type": "command", "command": "\"$PLUGIN_ROOT/scripts/hook.sh\" memory-pre-tool codex", "timeout": 5}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"$PLUGIN_ROOT/scripts/hook.sh\" memory-post-tool codex", "timeout": 5}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "\"$PLUGIN_ROOT/scripts/hook.sh\" stop codex", "timeout": 30}]}
     ]
   }
 }

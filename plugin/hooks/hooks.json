@@ -1,5 +1,5 @@
 {
-  "description": "fox-db: project brief at session and subagent start, subagent reports and handoff packets on the board. Never injects from tool or prompt hooks.",
+  "description": "fox-db project briefs, saved evidence and handoffs.",
   "hooks": {
     "SessionStart": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" session-start", "timeout": 5}]}
@@ -8,7 +8,8 @@
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-start", "timeout": 5}]}
     ],
     "PreToolUse": [
-      {"matcher": "StructuredOutput", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-report", "timeout": 30}]}
+      {"matcher": "StructuredOutput", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-report", "timeout": 30}]},
+      {"matcher": "Read|Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" memory-pre-tool", "timeout": 5}]}
     ],
     "PostToolUse": [
       {"matcher": "SubagentHandback", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" subagent-report", "timeout": 30}]}
@@ -18,6 +19,12 @@
     ],
     "PreCompact": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" pre-compact", "timeout": 5}]}
+    ],
+    "PostToolUseFailure": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" memory-tool-failure", "timeout": 5}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\" stop", "timeout": 30}]}
     ]
   }
 }

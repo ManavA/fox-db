@@ -65,7 +65,7 @@ pub fn locate(cwd: &Path) -> Located {
 }
 
 /// MCP answers queries about the checked-out files, including in linked worktrees.
-pub(crate) fn locate_checkout(cwd: &Path) -> Located {
+pub fn locate_checkout(cwd: &Path) -> Located {
     locate_with(cwd, true)
 }
 

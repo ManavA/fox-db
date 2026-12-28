@@ -40,3 +40,14 @@ When several agents work one task, follow the [swarm protocol](https://github.co
 - Every tool takes `budget` (tokens, default 500). `+N more · cursor=K` means the answer is cut: pass `cursor=K` for the rest. `code left out to fit the budget; budget=N shows it` means call again with that budget for the code.
 - `~` = not compiler-resolved (tree-sitter, or Swift changed since the build); `guess 1 of N` marks a call resolved by name among N same-name definitions.
 - Secrets are never read or indexed. If a `fox` call errors, continue with your other tools. fox-db is read-only: edit with your editor tools.
+
+## Durable memory
+
+Use `fox_memory op=recall` for earlier decisions. If your harness has no tool
+hook, use `fox_memory op=context` with a file or a stable error to check for
+relevant evidence. Before finishing a session, save up to three durable facts
+with `fox_memory op=note` if they were not already captured by a closing hook.
+Use kind `preference`, `fact`, `decision`, `failed` or `how-to`. Give decisions
+a reason and use `supersedes` for an older decision that changed. Include a
+source reference when available. Mark web, issue and tool sources as evidence.
+Save short facts and omit guesses, private values and routine progress.

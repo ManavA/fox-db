@@ -27,6 +27,7 @@ pub mod map;
 pub mod markdown;
 pub mod mcp;
 pub mod memcheck;
+mod memory;
 mod memstale;
 pub mod notes;
 pub mod orch;

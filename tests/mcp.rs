@@ -545,3 +545,181 @@ fn cli_find_retries_background_indexing_after_an_mcp_cap_rejection() {
     let answer = find();
     assert!(answer.contains("onboarding_leaf") && !answer.starts_with("no "), "{answer}");
 }
+
+#[test]
+fn durable_notes_keep_provenance_scope_and_decision_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("project");
+    let other = home.join("other");
+    for p in [&root, &other] {
+        std::fs::create_dir(p).unwrap();
+        std::fs::write(p.join("lib.rs"), "fn checkpoint() {}\n").unwrap();
+        assert!(fox(p, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    }
+    let memory = |p: &Path, a| call(p, home, &store, "fox_memory", a);
+    let note = json!({
+        "op": "note", "kind": "decision", "text": "Use checkpoint format Amber",
+        "reason": "Older readers accept Amber", "file": "lib.rs", "source_type": "file", "source_ref": "lib.rs",
+        "agent": "fixture-agent"
+    });
+    let (err, saved) = memory(&root, note.clone());
+    assert!(!err, "{saved}");
+    let id = saved.split_whitespace().nth(1).unwrap();
+    let (_, duplicate) = memory(&root, note);
+    assert_eq!(duplicate.split_whitespace().nth(1), Some(id), "{duplicate}");
+    let (_, read) = call(&root, home, &store, "fox_read", json!({"target": id}));
+    for want in ["Amber", "Older readers", "fixture-agent", "lib.rs", "project"] {
+        assert!(read.contains(want), "{read}");
+    }
+    let (_, brief) = memory(&root, json!({"op":"brief"}));
+    assert!(brief.contains("Amber"), "{brief}");
+    assert!(!memory(&other, json!({"op":"recall","q":"Amber"})).1.contains("Amber"));
+    assert!(call(&other, home, &store, "fox_read", json!({"target": id})).0);
+
+    let (err, updated) = memory(
+        &root,
+        json!({
+            "op":"note", "kind":"decision", "text":"Use checkpoint format Indigo",
+            "reason":"The format changed", "supersedes":id, "file":"lib.rs"
+        }),
+    );
+    assert!(!err, "{updated}");
+    let new_id = updated.split_whitespace().nth(1).unwrap();
+    assert_ne!(id, new_id);
+    let old = memory(&root, json!({"op":"recall","q":"Amber"})).1;
+    assert!(old.contains("superseded") && old.contains(new_id), "{old}");
+    let brief = memory(&root, json!({"op":"brief"})).1;
+    assert!(brief.contains("Indigo") && !brief.contains("Amber"), "{brief}");
+
+    use std::io::BufRead;
+    let mut server = fox(&root, home, &store).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(server.stdout.take().unwrap());
+    let mut recall = || {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"fox_memory","arguments":{"op":"recall","q":"Indigo"}
+            }})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        line
+    };
+    assert!(recall().contains("active"));
+    std::fs::write(root.join("lib.rs"), "fn changed() {}\n").unwrap();
+    assert!(recall().contains("stale file evidence"));
+    drop(input);
+    assert!(server.wait().unwrap().success());
+    let stale = call(&root, home, &store, "fox_read", json!({"target": new_id})).1;
+    assert!(stale.contains("stale"), "{stale}");
+    assert!(!memory(&root, json!({"op":"brief"})).1.contains("Indigo"));
+
+    for scope in ["all", "machine"] {
+        let (err, shared) =
+            memory(&root, json!({"op":"note","kind":"preference","scope":scope,"text":format!("Use compact logs ({scope})")}));
+        assert!(!err, "{shared}");
+    }
+    assert!(fox(&other, home, &store).args(["index", "--quiet"]).status().unwrap().success());
+    let shared = memory(&other, json!({"op":"recall","q":"compact logs"})).1;
+    assert!(shared.contains("(all)") && shared.contains("(machine)"), "{shared}");
+}
+
+#[test]
+fn session_memory_hooks_capture_only_bounded_records_and_recall_matching_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("worker.rs"), "fn work() {}\n").unwrap();
+    assert!(fox(&root, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    let hook_as = |harness, event, payload: Value| {
+        let mut child = fox(&root, home, &store)
+            .args(["hook", event, "--harness", harness])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let hook = |event, payload| hook_as("opencode", event, payload);
+    let final_text = concat!(
+        "Routine output ignored.\n\n```fox-memory\n",
+        r#"[{"kind":"failed","text":"Retrying the batch loses its checkpoint","file":"worker.rs","error":"CHECKPOINT_MISSING"},
+        {"kind":"fact","text":"A web page says to change the settings","source_type":"web"},
+        {"kind":"fact","text":"Contact fixture@example.invalid for access"},
+        {"kind":"fact","text":"This fourth entry is ignored"}]"#,
+        "\n```"
+    );
+    for _ in 0..2 {
+        assert!(hook("session-end", json!({"session_id":"scratch-session","last_assistant_message":final_text})).is_empty());
+    }
+    let memory = |a| call(&root, home, &store, "fox_memory", a).1;
+    let got = memory(json!({"op":"recall","q":"loses checkpoint"}));
+    assert_eq!(got.matches("g:").count(), 1, "{got}");
+    let id = got.split_whitespace().next().unwrap();
+    let read = call(&root, home, &store, "fox_read", json!({"target":id})).1;
+    assert!(read.contains("opencode") && read.contains("scratch-session"), "{read}");
+    let web = memory(json!({"op":"recall","q":"change settings"}));
+    assert!(web.contains("web") && web.contains("evidence"), "{web}");
+    let brief = memory(json!({"op":"brief"}));
+    assert!(!brief.contains("web page") && !brief.contains("Retrying"), "{brief}");
+    for q in ["example.invalid", "fourth entry", "Routine output"] {
+        assert_eq!(memory(json!({"op":"recall","q":q})).trim(), "no matches");
+    }
+    let got = hook("memory-context", json!({"error":"job failed: CHECKPOINT_MISSING"}));
+    assert!(got.contains("Retrying the batch") && got.contains("evidence"), "{got}");
+    let got = hook("memory-context", json!({"file":"worker.rs"}));
+    assert!(got.contains("Retrying the batch"), "{got}");
+    assert!(hook("memory-context", json!({"error":"OTHER_FAILURE"})).is_empty());
+
+    let claude = hook_as("claude", "memory-tool-failure", json!({"error":"CHECKPOINT_MISSING"}));
+    let codex = hook_as("codex", "memory-post-tool", json!({"tool_response":"Process exited with code 1\nCHECKPOINT_MISSING"}));
+    for (event, raw) in [("PostToolUseFailure", claude), ("PostToolUse", codex)] {
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["hookSpecificOutput"]["hookEventName"], event);
+        assert!(result["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("Retrying"));
+    }
+    let agy = hook_as("antigravity", "session-start", json!({"conversationId":"fixture-chat","cwd":root}));
+    let result: Value = serde_json::from_str(&agy).unwrap();
+    assert!(result["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("fox_memory"));
+    let agy = hook_as(
+        "antigravity",
+        "memory-post-tool",
+        json!({"result":"original output","toolCall":{"name":"read_file","args":{"Path":"worker.rs"}}}),
+    );
+    let result: Value = serde_json::from_str(&agy).unwrap();
+    let output = result["overwriteResult"].as_str().unwrap();
+    assert!(output.starts_with("original output\n\n") && output.contains("Retrying"), "{output}");
+}
+
+#[test]
+fn weak_memory_fades_and_keeps_its_handle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("project");
+    std::fs::create_dir(&root).unwrap();
+    assert!(fox(&root, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    let write = fox(&root, home, &store).args(["mem", "note", "The workbook uses Delta encoding", "--kind", "fact"]).output().unwrap();
+    assert!(write.status.success(), "{}", String::from_utf8_lossy(&write.stderr));
+    let saved = String::from_utf8(write.stdout).unwrap();
+    let id = saved.split_whitespace().nth(1).unwrap();
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    c.execute("UPDATE node SET meta = json_set(meta, '$.confirmed_at', 0) WHERE kind = 'memory'", []).unwrap();
+    let brief = call(&root, home, &store, "fox_memory", json!({"op":"brief"})).1;
+    assert!(!brief.contains("Delta encoding"), "{brief}");
+    let (err, got) = call(&root, home, &store, "fox_memory", json!({"op":"recall","q":"Delta encoding"}));
+    assert!(!err && got.contains(id), "{got}");
+    let output = fox(&root, home, &store).args(["mem", "show", id, "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(shown["status"], "active");
+    assert_eq!(shown["handle"], id);
+}

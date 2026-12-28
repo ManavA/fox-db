@@ -4,8 +4,8 @@ fox-db gives Claude Code, Codex and other coding agents a local code graph for
 finding callers and tracing change impact. Skip Fox when a known file or one grep answers the question.
 For a shared API, use `fox_graph` with `rel=callers` or `rel=impact`. After a
 signature change, run `fox check` before stopping to list untouched `certain` callers.
-Claude Code and Codex share project memory and handoffs through the same
-local store. [Command reference](docs/usage.md) · [Shared workflows](docs/multi-agent.md)
+Agents using the same fox-db store share durable memory and handoffs.
+See [shared memory](docs/shared-memory.md) for hooks and setup by harness. [Command reference](docs/usage.md) · [Shared workflows](docs/multi-agent.md)
 
 Follow this guide from top to bottom. Run the `sh` blocks as written except where
 a comment gives a substitution. `scripts/docs-test.sh` exercises those blocks in
@@ -274,9 +274,8 @@ Each is a command hook that prints nothing and exits 0 on any error or after 1.5
 | `SubagentStop` | Saves the helper's final message as a report on the board; prints nothing | Injects nothing |
 | `PreCompact` | Saves a handoff packet before compaction; for Claude Code, prints a few lines asking the compaction summary to keep each file's exact path with what was done or decided there, the symbols being edited, ruled-out leads and the packet handle | Injects no context: Claude Code hands the lines to the summariser as instructions; the following session start adds one line |
 
-By default fox-db never injects from `PreToolUse`, `PostToolUse` or `UserPromptSubmit`, which
-would rewrite the cached history or grow every turn; a test enforces this. The opt-in tool hooks
-below are the only exceptions, and they are off unless the user turns them on.
+The plugin can add saved evidence when a file or error matches a current note.
+The other tool and prompt hooks below are opt-in. See [shared memory setup](docs/shared-memory.md).
 
 ### Claude Code hooks
 
@@ -408,13 +407,12 @@ fox find "load config" --budget 100
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   | fox mcp | grep -o '"name":"fox_[a-z]*"' | sort -u
-echo '{"hook_event_name":"SessionStart","source":"startup","session_id":"setup-check"}' | fox hook session-start --harness claude | cut -c1-60
+echo '{"hook_event_name":"SessionStart","source":"startup","session_id":"setup-check"}' | fox hook session-start --harness claude | grep -oE '"hookEventName":"SessionStart"|foxdb · [^ ("]+'
 ```
 
 Expected: `fox 0.4.0`; the project with `*` and `indexed ... ago`; rows that start with a
 handle (`c:`, `f:`, `d:` …) and end in `path:line`; exactly four tool names (`fox_find`,
-`fox_graph`, `fox_memory`, `fox_read`); and a JSON line starting
-`{"hookSpecificOutput":{"additionalContext":"foxdb · `.
+`fox_graph`, `fox_memory`, `fox_read`); and the startup hook's `SessionStart` event and `foxdb · my-app` brief heading.
 
 ```sh runnable needs=claude
 claude mcp list | grep foxdb

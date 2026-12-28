@@ -358,6 +358,14 @@ pub fn brief(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -
     // an agent may have no shell for the CLI.
     out.line(BRIEF_TOOLS_LINE);
 
+    let memory = crate::memory::brief(c, p, &p.root)?;
+    if !memory.is_empty() {
+        out.line("Saved evidence. Verify before using.");
+        for line in memory {
+            out.line(&line);
+        }
+    }
+
     // Current gate: pinned milestone-log section, first 3 meaningful lines.
     let gate: Option<(i64, String, i64, i64)> =
         c.query_row(BRIEF_NODE_SQL[3], [p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok();

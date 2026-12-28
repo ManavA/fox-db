@@ -786,7 +786,7 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
         }
     }
     let mut q =
-        c.prepare("SELECT key, id, size, mtime, json_type(meta, '$.text') = 'text' FROM node WHERE project_id = ?1 AND kind = 'memory'")?;
+        c.prepare("SELECT key, id, size, mtime, json_type(meta, '$.text') = 'text' FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'import'")?;
     let existing: HashMap<String, (i64, i64, i64, Option<bool>)> =
         q.query_map([g.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?.flatten().collect();
     drop(q);
