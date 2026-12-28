@@ -1339,7 +1339,12 @@ fn find_inner(
                 return row;
             }
             if matches!(h.kind.as_str(), "session" | "memory") && o.kind == "recall" {
-                return crate::recall::row(c, h, &terms);
+                let mut row = crate::recall::row(c, h, &terms);
+                if h.kind == "session" {
+                    row.full = crate::redact::redact(&row.full);
+                    row.skeleton = crate::redact::redact(&row.skeleton);
+                }
+                return row;
             }
             Row { full: render(h, show_project), skeleton: render_skeleton(h, show_project), id: render_id(h) }
         })
@@ -1349,7 +1354,10 @@ fn find_inner(
         rows.push(Row { full: none.clone(), skeleton: none.clone(), id: none });
     }
     let live_memory = hits.iter().any(|hit| hit.kind == "memory");
-    Ok((tiered(&rows, o.offset, o.budget, o.limit).0, live_memory))
+    let reserve = if live_memory { crate::memory::HEADING.len().div_ceil(4) + 1 } else { 0 };
+    let output = tiered(&rows, o.offset, o.budget.saturating_sub(reserve), o.limit).0;
+    let output = if live_memory && o.budget >= reserve { format!("{}\n{output}", crate::memory::HEADING) } else { output };
+    Ok((output, live_memory || hits.iter().any(|hit| hit.kind == "session")))
 }
 
 /// Ranked hits for `q`, best first, without rendering (`fox eval` reads these). The first
@@ -1429,11 +1437,16 @@ fn ranked(
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
     let memory_showing = crate::memory::showing(crate::config::get(), c, refs.viewer);
+    let parent = crate::handoff::parent_project(c)
+        .and_then(|id| crate::project::by_id(c, id))
+        .filter(|p| crate::memory::showing(crate::config::get(), c, Some(p)));
     let mut scored: Vec<(Hit, f64)> = top
         .into_iter()
         .filter_map(|(id, s)| hits.remove(&id).map(|h| (h, s)))
-        .filter(|(h, _)| h.kind != "session" || !crate::memory::empty_session())
-        .filter(|(h, _)| (h.kind != "memory" || memory_showing) && crate::memory::visible(h, refs.viewer))
+        .filter(|(h, _)| {
+            h.kind != "session" || (memory_showing && [refs.viewer, parent.as_ref()].into_iter().flatten().any(|p| p.name == h.project))
+        })
+        .filter(|(h, _)| (h.kind != "memory" || memory_showing) && crate::memory::visible(c, h, refs.viewer))
         .map(|(h, s)| {
             let b = feature_boost(&h, q, ident.as_deref());
             (h, s * b)

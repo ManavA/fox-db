@@ -190,8 +190,11 @@ fn rows_of(h: &Hit) -> Vec<Decision> {
 /// Render session and note hits without exposing their storage paths.
 pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
     let id = handle(&h.kind, h.id);
-    let title = safe_text(&h.name);
-    let head = format!("{id} {} {}", h.kind, clip(&title, 70));
+    let excerpt = |text: &str, limit| {
+        let clipped = clip(&safe_text(text), limit);
+        if h.kind == "memory" { crate::memory::quote(&clipped) } else { clipped }
+    };
+    let head = format!("{id} {} {}", h.kind, excerpt(&h.name, 70));
     let found = matching(rows_of(h), terms);
     let Some(best) = found.first() else {
         return Row { full: head.clone(), skeleton: head, id };
@@ -200,9 +203,9 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
     let ev: Vec<String> = found.iter().take(FULL_ROWS).map(|d| evidence(c, pid, d)).collect();
     let mut full = head;
     for (d, e) in found.iter().zip(&ev) {
-        full += &format!("\n  {}: {}{}", safe_text(&d.kind), clip(&safe_text(&d.text), FULL_TEXT), safe_text(e));
+        full += &format!("\n  {}: {}{}", safe_text(&d.kind), excerpt(&d.text, FULL_TEXT), safe_text(e));
     }
-    let skeleton = format!("{id} {}: {}{}", safe_text(&best.kind), clip(&safe_text(&best.text), SKELETON_TEXT), safe_text(&ev[0]));
+    let skeleton = format!("{id} {}: {}{}", safe_text(&best.kind), excerpt(&best.text, SKELETON_TEXT), safe_text(&ev[0]));
     Row { full, skeleton, id }
 }
 

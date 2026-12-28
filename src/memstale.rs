@@ -1,10 +1,10 @@
 //! Check imported auto-memory against the same project's indexed files and code.
 
-use crate::memcheck::{Cite, claude_dir_name, indexed_cites, segments};
+use crate::memcheck::{Cite, indexed_cites, segments};
 use crate::tsindex::{case_word, flag_word};
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -119,29 +119,19 @@ impl<'a> Code<'a> {
     }
 }
 
-pub(crate) fn report(c: &Connection) -> Result<String> {
-    let mut q = c.prepare("SELECT id, root FROM project WHERE kind != 'global' AND indexed_at IS NOT NULL")?;
-    let mut projects = HashMap::new();
-    for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))))? {
-        let (id, root) = row?;
-        projects.entry(claude_dir_name(&root)).and_modify(|entry| *entry = None).or_insert(Some((id, root)));
-    }
-
+pub(crate) fn report(c: &Connection, project: &crate::project::Project) -> Result<String> {
     let mut q = c.prepare(
-        "SELECT id, path, json_extract(meta, '$.claude_project'), json_extract(meta, '$.text')
-         FROM node WHERE kind = 'memory' AND source = 'import' ORDER BY path, id",
+        "SELECT id, path, json_extract(meta, '$.text')
+         FROM node WHERE kind = 'memory' AND source = 'import'
+         AND json_extract(meta, '$.claude_project') IN (SELECT tag FROM claude_import_scope WHERE project_id = ?1)
+         ORDER BY path, id",
     )?;
-    let notes =
-        q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))?;
-    let (mut checked, mut stale, mut no_project, mut no_text) = (0, 0, 0, 0);
-    let mut code = HashMap::new();
+    let notes = q.query_map([project.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    let (mut checked, mut stale, mut no_text) = (0, 0, 0);
+    let index = Code::new(c, project.id, project.root.clone())?;
     let mut rows = String::new();
     for row in notes {
-        let (id, path, project, text) = row?;
-        let Some(Some((project_id, root))) = projects.get(&project) else {
-            no_project += 1;
-            continue;
-        };
+        let (id, path, text) = row?;
         let Some(text) = text else {
             no_text += 1;
             continue;
@@ -152,10 +142,6 @@ pub(crate) fn report(c: &Connection) -> Result<String> {
         if citations_by_line.is_empty() {
             continue;
         }
-        let index = match code.entry(*project_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Code::new(c, *project_id, root.clone())?),
-        };
         for (line, text, citations) in citations_by_line {
             let missing = citations.iter().map(|cite| index.missing(cite)).collect::<Result<Vec<_>>>()?;
             let missing: Vec<_> = missing.into_iter().flatten().collect();
@@ -169,9 +155,6 @@ pub(crate) fn report(c: &Connection) -> Result<String> {
     }
 
     let mut out = format!("{stale} of {checked} indexed auto-memory notes cite missing code\n");
-    if no_project > 0 {
-        let _ = writeln!(out, "notes without a matching indexed project: {no_project}");
-    }
     if no_text > 0 {
         let _ = writeln!(out, "notes awaiting text refresh: {no_text} (run `fox index`)");
     }

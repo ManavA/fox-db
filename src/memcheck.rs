@@ -81,15 +81,19 @@ pub fn display_path(path: &Path) -> String {
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
 
 fn sources(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
-    let mut out = claude_memory(p);
+    let mut out = claude_memory(c, p);
     out.extend(instructions(c, p)?);
     out.extend(notes(c, p)?);
     Ok(out)
 }
 
-fn claude_memory(p: &crate::project::Project) -> Vec<Source> {
+fn claude_memory(c: &Connection, p: &crate::project::Project) -> Vec<Source> {
     let mut out = vec![];
-    let mem = crate::inventory::claude_projects_root().join(claude_dir_name(&p.root)).join("memory");
+    let tag = claude_dir_name(&p.root);
+    if !crate::memory::owns_import(c, p.id, &tag) {
+        return out;
+    }
+    let mem = crate::inventory::claude_projects_root().join(tag).join("memory");
     let mem = mem.canonicalize().unwrap_or(mem);
     if let Ok(rd) = std::fs::read_dir(&mem) {
         let mut files: Vec<PathBuf> = rd
@@ -633,7 +637,9 @@ pub(crate) fn check_with(
 ) -> Result<(Report, Vec<Vec<Cite>>)> {
     let mut srcs = sources(c, p)?;
     if let Some(main) = main {
-        srcs.extend(claude_memory(main));
+        if crate::config::get().memory.share_imports {
+            srcs.extend(claude_memory(c, main));
+        }
         srcs.extend(notes(c, main)?);
     }
     let bins = own_bins(&p.root);

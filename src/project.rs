@@ -76,7 +76,12 @@ fn git_dirs_at(root: &Path) -> Option<(PathBuf, PathBuf)> {
     } else {
         let content = std::fs::read_to_string(&dotgit).ok()?;
         let path = content.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
-        canon(&root.join(path.trim()))
+        let git_dir = canon(&root.join(path.trim()));
+        let backlink = std::fs::read_to_string(git_dir.join("gitdir")).ok()?;
+        if canon(&git_dir.join(backlink.trim())) != dotgit {
+            return None;
+        }
+        git_dir
     };
     // Ignore stray .git entries that lack a Git directory's HEAD.
     if !git_dir.join("HEAD").exists() {
@@ -142,58 +147,125 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
 }
 const COLS: &str = "id, name, root, kind, indexed_at";
 
-pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
-    let by_key = |key: &Path| -> Result<Option<Project>> {
-        let p = c
-            .query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [key.to_string_lossy().as_ref()], row)
-            .optional()?;
-        if loc.git_dir.as_deref() == Some(key)
-            && let (Some(root), Some(p)) = (&loc.linked_root, &p)
-            && p.root != *root
-        {
-            anyhow::bail!("this checkout moved since it was indexed; use Grep and Read in the current checkout");
-        }
-        Ok(p)
-    };
-    let key = loc.key();
-    // CLI queries and explicit refreshes use a checkout's own index once it has one.
-    if let Some(git_dir) = loc.git_dir.as_deref().filter(|git_dir| *git_dir != key)
-        && let Some(p) = by_key(git_dir)?
+// The directory's file identity survives a rename and needs no changes to Git.
+pub(crate) fn directory_identity(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let birth = meta.created().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}:{}", meta.dev(), meta.ino(), birth.map_or(0, |time| time.as_nanos())))
+    }
+    #[cfg(not(unix))]
+    birth.map(|time| time.as_nanos().to_string())
+}
+
+fn matching(c: &Connection, key: &Path) -> Result<Option<Project>> {
+    let Some(id) = directory_identity(key) else { return Ok(None) };
+    Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE identity = ?1"), [&id], row).optional()?)
+}
+
+pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
+    let key = loc.key();
+    if let Some(git_dir) = loc.git_dir.as_deref().filter(|git_dir| *git_dir != key)
+        && let Some(mut p) = matching(c, git_dir)?
+    {
+        if let Some(root) = &loc.linked_root {
+            p.root.clone_from(root);
+        }
         return Ok(Some(p));
     }
-    by_key(key)
+    let mut found = matching(c, key)?;
+    if found.is_none() {
+        // Old stores recorded home directories as name-only projects.
+        found = c
+            .query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1 AND kind = 'huge'"), [key.to_string_lossy()], row)
+            .optional()?;
+    }
+    if let Some(p) = &mut found {
+        p.root.clone_from(&loc.root);
+    }
+    Ok(found)
 }
 
-/// The project of the repository's main checkout.
+/// The repository's main checkout.
 pub(crate) fn main_checkout(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     let Some(common) = &loc.common_dir else { return Ok(None) };
-    Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE git_common_dir = ?1"), [common.to_string_lossy()], row).optional()?)
+    let mut found = matching(c, common)?;
+    if let Some(p) = &mut found {
+        p.root = loc.repo_root().to_path_buf();
+    }
+    Ok(found)
 }
 
+fn bind_imports(c: &Connection, pid: i64, root: &Path) -> Result<()> {
+    c.execute(
+        "INSERT INTO claude_import_scope(tag, project_id) VALUES (?1, ?2)
+         ON CONFLICT(tag) DO UPDATE SET project_id = NULL
+         WHERE project_id IS NOT excluded.project_id",
+        params![crate::memcheck::claude_dir_name(root), pid],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn adopt_existing(c: &Connection) -> Result<()> {
+    let mut rows = c.prepare("SELECT id, git_common_dir, created_at, root FROM project WHERE kind NOT IN ('global', 'huge')")?;
+    let rows = rows
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, key, registered, root) in rows {
+        bind_imports(c, id, Path::new(&root))?;
+        let Some(key) = key else { continue };
+        let key = Path::new(&key);
+        let birth = std::fs::metadata(key).and_then(|m| m.created()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        if birth.is_none_or(|time| time.as_secs() >= registered as u64) {
+            continue;
+        }
+        if let Some(identity) = directory_identity(key) {
+            let repo = key.parent().filter(|p| p.ends_with("worktrees")).and_then(Path::parent).and_then(directory_identity);
+            c.execute(
+                "UPDATE OR IGNORE project SET identity = ?1, repo_identity = ?2 WHERE id = ?3 AND identity IS NULL",
+                params![identity, repo, id],
+            )?;
+        }
+    }
+    Ok(())
+}
 pub fn by_name(c: &Connection, name: &str) -> Result<Option<Project>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE name = ?1"), [name], row).optional()?)
 }
 
+pub(crate) fn by_id(c: &Connection, id: i64) -> Option<Project> {
+    c.query_row(&format!("SELECT {COLS} FROM project WHERE id = ?1"), [id], row).ok()
+}
+
 pub(crate) fn indexed_ancestor(c: &Connection, workspace: &Path) -> Result<Option<Project>> {
-    let mut query = c.prepare(&format!(
+    for ancestor in workspace.ancestors() {
+        let loc = locate_checkout(ancestor);
+        if let Some(p) = find(c, &loc)?.filter(|p| p.indexed_at.is_some()) {
+            return Ok(Some(p));
+        }
+        if loc.linked_root.is_some() || (loc.kind == "huge" && git_dirs_at(ancestor).is_some_and(|(git, common)| git != common)) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn indexed_ancestor_legacy(c: &Connection, workspace: &Path) -> Result<Option<Project>> {
+    let mut q = c.prepare(&format!(
         "SELECT {COLS} FROM project WHERE root = ?1 AND kind != 'global' AND indexed_at IS NOT NULL ORDER BY indexed_at DESC, id LIMIT 1"
     ))?;
     for ancestor in workspace.ancestors() {
-        if ancestor.join(".git").is_file()
-            && let Some((git_dir, common_dir)) = git_dirs_at(ancestor)
-            && git_dir != common_dir
-        {
-            return Ok(c
-                .query_row(
-                    &format!("SELECT {COLS} FROM project WHERE root = ?1 AND git_common_dir = ?2 AND indexed_at IS NOT NULL"),
-                    params![ancestor.to_string_lossy(), git_dir.to_string_lossy()],
-                    row,
-                )
-                .optional()?);
+        if git_dirs_at(ancestor).is_some_and(|(git, common)| git != common) {
+            return Ok(None);
         }
-        if let Some(project) = query.query_row([ancestor.to_string_lossy().as_ref()], row).optional()? {
-            return Ok(Some(project));
+        let p = q.query_row([ancestor.to_string_lossy()], row).optional()?;
+        if p.is_some() {
+            return Ok(p);
         }
     }
     Ok(None)
@@ -201,33 +273,68 @@ pub(crate) fn indexed_ancestor(c: &Connection, workspace: &Path) -> Result<Optio
 
 /// Find or register the project for `loc`.
 pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
-    if let Some(p) = find(c, loc)? {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let found = find(&tx, loc)?;
+    let key = if found.is_some() && loc.linked_root.is_some() && loc.git_dir.as_deref() != Some(loc.key()) {
+        // A linked checkout can resolve to its own index or to the main checkout.
+        let git = loc.git_dir.as_deref().unwrap_or(loc.key());
+        if matching(&tx, git)?.is_some() { git } else { loc.key() }
+    } else {
+        loc.key()
+    };
+    let identity = directory_identity(key).ok_or_else(|| anyhow::anyhow!("cannot identify project directory"))?;
+    if let Some(p) = found.as_ref().filter(|p| p.kind == "huge") {
+        tx.commit()?;
+        return Ok(p.clone());
+    }
+    let repo = loc.common_dir.as_deref().filter(|p| *p != key).and_then(directory_identity);
+    let path = key.to_string_lossy();
+    tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND identity IS NOT ?2", params![path, identity])?;
+    if let Some(p) = found {
+        tx.execute(
+            "UPDATE project SET root = ?1, git_common_dir = ?2 WHERE id = ?3
+             AND (root IS NOT ?1 OR git_common_dir IS NOT ?2)",
+            params![p.root.to_string_lossy(), path, p.id],
+        )?;
+        if p.kind != "huge" {
+            bind_imports(&tx, p.id, &p.root)?;
+        }
+        tx.commit()?;
         return Ok(p);
     }
-    let key = loc.key().to_string_lossy().into_owned();
     let base = loc.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
     let mut name = base.clone();
     let mut i = 2;
     loop {
-        c.execute(
-            "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
-            params![name, loc.root.to_string_lossy(), key, loc.kind, crate::db::now()],
+        let added = tx.execute(
+            "INSERT INTO project(id, name, root, git_common_dir, kind, created_at, identity, repo_identity)
+             VALUES (MAX(COALESCE((SELECT MAX(id) FROM project), 0),
+                         COALESCE((SELECT v FROM meta WHERE k = 'project_high_water'), 0)) + 1,
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+            params![name, loc.root.to_string_lossy(), path, loc.kind, crate::db::now(), identity, repo],
         )?;
-        if let Some(p) = find(c, loc)? {
+        if added != 0 {
+            let p = matching(&tx, key)?.ok_or_else(|| anyhow::anyhow!("project directory changed during registration"))?;
+            if p.kind != "huge" {
+                bind_imports(&tx, p.id, &p.root)?;
+            }
+            tx.commit()?;
             return Ok(p);
         }
         name = format!("{base}-{i}");
         i += 1;
     }
 }
-
 /// The global project (cross-project memory: ~/.claude/projects/*/memory).
 pub fn global(c: &Connection) -> Result<Project> {
     if let Some(p) = by_name(c, "~global")? {
         return Ok(p);
     }
     c.execute(
-        "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES ('~global', ?1, '~global', 'global', ?2)",
+        "INSERT INTO project(id, name, root, git_common_dir, kind, created_at)
+         VALUES (MAX(COALESCE((SELECT MAX(id) FROM project), 0),
+                     COALESCE((SELECT v FROM meta WHERE k = 'project_high_water'), 0)) + 1,
+                 '~global', ?1, '~global', 'global', ?2) ON CONFLICT DO NOTHING",
         params![crate::db::home().to_string_lossy(), crate::db::now()],
     )?;
     Ok(by_name(c, "~global")?.expect("just inserted"))

@@ -119,6 +119,10 @@ pub(crate) fn context(event: &str, text: String) -> String {
 }
 
 fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_only: bool) -> Result<String> {
+    if h == Harness::Antigravity {
+        // This startup hook exposes only a system-message channel.
+        return Ok(String::new());
+    }
     let loc = project::locate_checkout(&cwd_of(input));
     let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
     if reviewer_env(&c) || skip_memory_agent(cfg, input) {
@@ -137,7 +141,7 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         cap_marked(&query::brief_with(cfg, &c, &p, branch.as_deref(), room)?, h.cap_chars())
     };
     // After a compaction, point at the packet PreCompact saved for this session.
-    if input["source"] == "compact"
+    if crate::memory::showing(cfg, &c, Some(&p)) && input["source"] == "compact"
         && let Some(owner) = owner_of(input)
         && let Ok(id) = c.query_row(
             "SELECT id FROM handoff WHERE project_id = ?1 AND kind = 'packet' AND scope = 'compact' AND agent = ?2 ORDER BY id DESC LIMIT 1",
@@ -147,9 +151,6 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
     {
         let hs = crate::handoff::handle(id);
         text = cap_marked(&format!("{text}pre-compact packet {hs} (fox_read target={hs})\n"), h.cap_chars());
-    }
-    if h == Harness::Antigravity && !text.trim().is_empty() {
-        return Ok(json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]}).to_string());
     }
     Ok(context("SessionStart", text))
 }
@@ -260,12 +261,14 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     if skip_agent_with(cfg, agent_type, agent_id, Some(&cwd)) {
         return Ok(String::new());
     }
-    let loc = project::locate(&cwd);
+    let loc = project::locate_checkout(&cwd);
     let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
     if reviewer_env(&c) {
         return Ok(String::new());
     }
     let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
+    let showing = crate::memory::showing(cfg, &c, Some(&p));
+    let cache_session = format!("subagent:{}:{showing}:{agent_id}", p.id);
     let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
     let wrap = |prefix: &str, tail: &str| -> Result<String> {
         let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
@@ -279,9 +282,7 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     };
     let sent = |c: &Connection| -> Option<(String, String)> {
         let stored: String = c
-            .query_row("SELECT handle FROM seen WHERE session = ?1 AND hash = 'SubagentStartBase'", [format!("subagent:{agent_id}")], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT handle FROM seen WHERE session = ?1 AND hash = 'SubagentStartBase'", [&cache_session], |r| r.get(0))
             .ok()?;
         serde_json::from_str(&stored).ok()
     };
@@ -297,13 +298,14 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     // swarm_board`: in A/B runs it cost parallel subagents more and gained nothing) reads from
     // that snapshot on; the subagent carries its own cursor (`since=h:N`), since subagents call
     // through their parent's MCP server and share its identity.
-    let w = db::open_rw_hook().ok();
-    if let Some(w) = &w
+    let w = db::open_rw_hook_wait(Duration::from_millis(250)).ok();
+    if showing
+        && let Some(w) = &w
         && let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty())
     {
         let owner = owner_of(input).unwrap_or_else(|| sid.to_string());
         // Let concurrent siblings agree on one snapshot while keeping the wait within the hook budget.
-        if w.busy_timeout(Duration::from_millis(40)).is_ok() {
+        if w.busy_timeout(Duration::from_millis(250)).is_ok() {
             let snapshot = crate::handoff::snapshot(w, p.id, &format!("session:{sid}"), Some(&owner));
             let _ = w.busy_timeout(Duration::ZERO);
             if let Ok(id) = snapshot {
@@ -330,7 +332,7 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
         let base = serde_json::to_string(&(&prefix, &tail))?;
         let _ = w.execute(
             "INSERT OR IGNORE INTO seen(session, hash, handle, at) VALUES (?1, 'SubagentStartBase', ?2, ?3)",
-            rusqlite::params![format!("subagent:{agent_id}"), base, db::now()],
+            rusqlite::params![cache_session, base, db::now()],
         );
         if let Some((prefix, tail)) = sent(&w) {
             return wrap(&prefix, &tail);

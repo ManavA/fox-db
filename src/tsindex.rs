@@ -3382,7 +3382,7 @@ fn store_file(
 fn fill_rest(tx: &Connection, sink: &Sink, pid: i64, emitted: &HashSet<i64>) -> Result<()> {
     let mut q = tx.prepare(
         "SELECT id, kind, source, name, COALESCE(path, ''), COALESCE(sig, ''), json_extract(meta, '$.parent'), meta
-         FROM node WHERE project_id = ?1 AND kind IN ('symbol', 'session', 'memory')",
+         FROM node WHERE project_id = ?1 AND kind IN ('symbol', 'session')",
     )?;
     type Row = (i64, String, String, String, String, String, Option<String>, Option<String>);
     let rows: Vec<Row> = q
@@ -3413,11 +3413,6 @@ fn fill_rest(tx: &Connection, sink: &Sink, pid: i64, emitted: &HashSet<i64>) -> 
                 let title = if name == "(no prompt)" { "" } else { name.as_str() };
                 let body = crate::sessions::fts_body(title, &meta);
                 sink.put(tx, pid, TBL_NODE, id, &[&name, meta["harness"].as_str().unwrap_or(""), &path, &body])?;
-                sink.put(tx, pid, TBL_TRI, id, &[&path, &name])?;
-            }
-            ("memory", "note") => {
-                let text = meta["text"].as_str().unwrap_or("");
-                sink.put(tx, pid, TBL_NODE, id, &[&split, "note", &path, text])?;
                 sink.put(tx, pid, TBL_TRI, id, &[&path, &name])?;
             }
             _ => {}

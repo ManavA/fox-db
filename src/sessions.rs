@@ -23,7 +23,7 @@ const DECISIONS_MAX: usize = 10;
 const DECISION_MAX: usize = 220;
 const CITES_MAX: usize = 4;
 /// Digest format; a stored digest of an older one is digested again even when its file is unchanged.
-const DIGEST_VERSION: i64 = 6;
+const DIGEST_VERSION: i64 = 7;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -188,7 +188,7 @@ const HYPOTHETICAL: &[&str] = &[
 
 /// The root of the checkout holding `cwd` and `cwd`'s path below it.
 fn checkout_of(cwd: &str) -> Option<(String, String)> {
-    let loc = project::locate(Path::new(cwd));
+    let loc = project::locate_checkout(Path::new(cwd));
     let top = loc.linked_root.unwrap_or(loc.root);
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let sub = cwd.strip_prefix(&top).ok()?.to_str()?.to_string();
@@ -650,9 +650,9 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     let sink = crate::outbox::Sink::open(&tx);
     let mut removed = false;
     let mut project_id = |cwd: Option<&str>| match cwd {
-        Some(cwd) => *project_of
-            .entry(cwd.to_owned())
-            .or_insert_with(|| project::find(&tx, &project::locate(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)),
+        Some(cwd) => *project_of.entry(cwd.to_owned()).or_insert_with(|| {
+            project::find(&tx, &project::locate_checkout(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)
+        }),
         None => global,
     };
     for (harness, path) in files {
@@ -666,7 +666,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
         let shown = display(&path);
         let prev = tx
             .query_row(
-                "SELECT id, size, mtime, json_extract(meta, '$.v'), project_id, json_extract(meta, '$.cwd') FROM node WHERE key = ?1",
+                "SELECT id, size, mtime, json_extract(meta, '$.v'), project_id FROM node WHERE key = ?1",
                 [format!("sess:{shown}")],
                 |r| {
                     Ok((
@@ -675,21 +675,21 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
                         r.get::<_, Option<i64>>(2)?.unwrap_or(-1),
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, i64>(4)?,
-                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if prev.as_ref().is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION) && project_id(p.5.as_deref()) == p.4) {
+        if prev.as_ref().is_some_and(|p| p.1 == size && p.2 == mtime && p.3 == Some(DIGEST_VERSION) && p.4 != global) {
             st.skipped += 1;
             continue;
         }
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
-        let pid = d.as_ref().map(|d| project_id(d.cwd.as_deref()));
+        let pid =
+            d.as_ref().map(|d| prev.as_ref().map(|p| p.4).filter(|&pid| pid != global).unwrap_or_else(|| project_id(d.cwd.as_deref())));
         // A re-digested session keeps its node id, so its `x:` handle stays valid, unless it moves
         // to another project: ids stay inside their project's id ranges (see `db::ranges`).
         let keep = prev.as_ref().and_then(|p| (Some(p.4) == pid).then_some(p.0));
-        if let Some((id, _, _, _, old_pid, _)) = prev {
+        if let Some((id, _, _, _, old_pid)) = prev {
             sink.del(&tx, old_pid, crate::outbox::TBL_NODE, id)?;
             sink.del(&tx, old_pid, crate::outbox::TBL_TRI, id)?;
             tx.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;
@@ -707,7 +707,7 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
                 .flatten()
         });
         let title = if d.title.is_empty() { "(no prompt)".to_string() } else { d.title.clone() };
-        let meta = serde_json::json!({"v": DIGEST_VERSION, "harness": d.harness, "sid": d.sid, "cwd": d.cwd, "started": d.started,
+        let meta = serde_json::json!({"v": DIGEST_VERSION, "harness": d.harness, "sid": d.sid, "cwd": d.cwd.as_deref().map(redact::redact), "started": d.started,
             "ended": d.ended, "turns": d.turns, "anchors": d.anchors, "parent": parent, "last": d.last, "decisions": d.decisions});
         let id = match keep {
             Some(id) => {
@@ -788,7 +788,7 @@ pub fn render_digest(name: &str, path: &str, meta: &str) -> String {
     if let Some(l) = m["last"].as_str().filter(|l| !l.is_empty()) {
         s.push_str(&format!("last answer (quoted): {}\n", one_line(l)));
     }
-    s
+    redact::redact(&s)
 }
 
 /// Digest of one session by harness and session id (tests, `fox ingest` checks).

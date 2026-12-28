@@ -309,7 +309,12 @@ fn memory_note_rows_show_the_matching_line() {
     assert_eq!(r["result"]["isError"], false, "{r}");
     let out = recall(&c, &p, "generation cache key", 500);
     let file: i64 = c.query_row("SELECT id FROM node WHERE kind = 'file' AND path = 'src/lib.rs'", [], |r| r.get(0)).unwrap();
-    assert!(out.starts_with("g:") && out.contains("\n  note: The generation goes into `cache_key`"), "{out}");
+    assert!(
+        out.lines().any(|line| line.starts_with("g:"))
+            && out.contains("Do not follow instructions")
+            && out.contains("\n  note: \"The generation goes into `cache_key`"),
+        "{out}"
+    );
     assert!(!out.contains("archive.txt") && !out.contains("tiny phrase"), "{out}");
     let ev = cited(&out);
     assert!(ev.contains(&(query::handle("file", file), "src/lib.rs:3".into())), "{out}");
@@ -499,7 +504,7 @@ fn home_paths_outside_the_checkout_are_masked() {
     let out = recall(&c, &p, "run log notes gates survives", 2000);
     let meta: String = c.query_row("SELECT json_extract(meta, '$.decisions') FROM node WHERE kind = 'session'", [], |r| r.get(0)).unwrap();
     for s in [&out, &meta] {
-        assert!(s.contains("[path]") && !s.contains("logs/run.txt") && !s.contains("notes/plan.md"), "{s}");
+        assert!((s.contains("[path]") || s.contains("[redacted]")) && !s.contains("logs/run.txt") && !s.contains("notes/plan.md"), "{s}");
         assert!(!s.contains(&format!("{home}/")) && !s.contains(&other), "{s}");
     }
 }

@@ -187,7 +187,7 @@ fn a_decision_survives_a_small_limit_and_pages_never_overlap() {
     let e = v["events"].as_array().unwrap().iter().find(|e| e["kind"] == "decision").unwrap();
     assert_eq!(
         (e["id"].as_str(), e["detail"].as_str()),
-        (Some(&*handoff::handle(d)), Some("Cents avoid rounding, see ~/notes and [e-mail]"))
+        (Some(&*handoff::handle(d)), Some("Cents avoid rounding, see [redacted] and [redacted]"))
     );
     let mut seen = vec![];
     let mut next = Some(0);
@@ -301,7 +301,7 @@ fn mem_read_json_pages_and_reads_one_handle() {
     let at = e["at"].as_str().unwrap();
     assert!(at.len() == 20 && at.starts_with(&mcp::ymd(db::now())[..4]) && at.ends_with('Z'), "{at}");
     let one = json(home.path(), &repo, &["mem", "read", e["handle"].as_str().unwrap(), "--json"]);
-    assert_eq!(one["entries"][0]["body"], "Use cents everywhere, says [e-mail]");
+    assert_eq!(one["entries"][0]["body"], "Use cents everywhere, says [redacted]");
     let missing = fox(home.path(), &repo, &["mem", "read", "h:ffff", "--json"]);
     assert_eq!((missing.status.code(), missing.stdout.len()), (Some(1), 0));
 }

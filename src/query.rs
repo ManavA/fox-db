@@ -248,11 +248,11 @@ fn render_raw(h: &Hit, show_project: bool) -> String {
             };
             format!("{mark}{hd} {} {}  {}:{}{}{}{}", k, clip(&disp, 90), path, h.line.unwrap_or(0), refs, tag, proj)
         }
-        "memory" => format!("{} memory {}  {}:1", handle(&h.kind, h.id), clip(&h.name, 60), path),
+        "memory" => format!("{} memory {}  {}:1", handle(&h.kind, h.id), crate::memory::quote(&clip(&h.name, 60)), path),
         "session" => {
             let day = meta["started"].as_str().map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default();
             let who = meta["harness"].as_str().unwrap_or("");
-            format!("{} session {day} {who} {}  {}:1{}", handle(&h.kind, h.id), clip(&h.name, 70), path, proj)
+            crate::redact::redact(&format!("{} session {day} {who} {}  {}:1{}", handle(&h.kind, h.id), clip(&h.name, 70), path, proj))
         }
         _ => {
             let t = match h.tier {
@@ -464,14 +464,7 @@ fn render_brief(
         }
     }
     if memory_config.is_some_and(|cfg| crate::memory::showing(cfg, c, Some(p))) {
-        let mem: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM node n JOIN project p ON p.id = n.project_id WHERE p.name = '~global' AND n.kind = 'memory'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        out.line(&format!("fox_find also covers {mem} global memory notes (kind=memory); fox status lists indexed projects."));
+        out.line("Search saved memory with fox_find (kind=memory).");
         // Recorded by the last index run; absent (silent) when no memory line cites gone code.
         if let Some(l) = crate::memcheck::brief_line(c, p.id) {
             out.line(&l);

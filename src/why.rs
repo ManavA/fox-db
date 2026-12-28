@@ -71,11 +71,11 @@ pub(crate) fn clean(text: &str) -> String {
             regex::Regex::new(r"/(?:home|Users)/[^/\s:'\x22`]+").unwrap(),
         )
     });
-    let mut t = crate::redact::redact(text);
+    let mut t = crate::redact::redact(&mail.replace_all(text, "[e-mail]"));
     if let Some(h) = std::env::var("HOME").ok().filter(|h| h.len() > 1) {
         t = t.replace(&h, "~");
     }
-    home.replace_all(&mail.replace_all(&t, "[e-mail]"), "~").into_owned()
+    home.replace_all(&t, "~").into_owned()
 }
 
 fn one_line(s: &str, n: usize) -> String {

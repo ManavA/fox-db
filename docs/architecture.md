@@ -197,7 +197,7 @@ trails FTS5's on the kubernetes eval sets): with `backend = "auto"` a project of
 million, kubernetes about 270,000), and `backend = "tantivy"` gives one to any project. SQLite stays the only system of record; the index is derived and can
 be thrown away at any time.
 
-1. **One index per project**, at `$FOXDB_HOME/tantivy/<project id>/`. Each full-text row (of
+1. **One index per project**, at `$FOXDB_HOME/tantivy-v2/<project id>/`. Each full-text row (of
    `fts_node`, `fts_trigram` and `fts_body`) is one document keyed by node id and table, with the
    node id as a fast field. It stores no content: hits go back to SQLite for display. Each arm
    reads its own fields, so no query needs a filter.

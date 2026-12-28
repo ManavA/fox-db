@@ -14,10 +14,15 @@ fn write(root: &Path, rel: &str, body: &str) {
     fs::write(p, body).unwrap();
 }
 
-fn run_stale(home: &Path) -> String {
+fn run_stale(home: &Path, repo: &Path) -> String {
+    run_stale_session(home, repo, false)
+}
+
+fn run_stale_session(home: &Path, repo: &Path, empty: bool) -> String {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fox"))
         .args(["mem", "stale"])
-        .current_dir(home)
+        .current_dir(repo)
+        .env("FOXDB_MEMORY_EMPTY", if empty { "1" } else { "0" })
         .env("HOME", home)
         .env("FOXDB_HOME", home)
         .output()
@@ -275,9 +280,8 @@ fn stale_uses_indexed_memory_and_code() {
     write(fx.claude_note.parent().unwrap(), "helpers.md", live_memory);
     let generation = db::generation(&fx.c);
     drop(fx.c);
-    let out = run_stale(fx._home.path());
+    let out = run_stale(fx._home.path(), fx.repo.path());
     assert!(out.contains("1 of 1 indexed auto-memory notes"), "{out}");
-    assert!(out.contains("notes without a matching indexed project: 1"), "{out}");
     assert!(out.contains(&query::handle("memory", handle)), "{out}");
     assert_eq!(db::generation(&db::open_ro().unwrap()), generation);
     assert_eq!(fs::read_to_string(&fx.claude_note).unwrap(), live_memory);
@@ -319,7 +323,7 @@ fn stale_report_for(mut fx: Fx, note: &str) -> String {
     fs::write(&fx.claude_note, note).unwrap();
     inventory::index_global(&mut fx.c).unwrap();
     drop(fx.c);
-    run_stale(fx._home.path())
+    run_stale(fx._home.path(), fx.repo.path())
 }
 
 #[test]
@@ -372,7 +376,7 @@ fn stale_answers_beside_an_open_store_and_leaves_it_untouched() {
     let (path, wal, shm) = (home.join("fox.db"), home.join("fox.db-wal"), home.join("fox.db-shm"));
     let unchanged = || {
         let before = (fs::read(&path).unwrap(), fs::read(&wal).ok());
-        assert!(run_stale(home).contains("indexed auto-memory notes"));
+        assert!(run_stale(home, fx.repo.path()).contains("indexed auto-memory notes"));
         assert!((fs::read(&path).unwrap(), fs::read(&wal).ok()) == before);
     };
     assert!(fs::metadata(&wal).unwrap().len() > 0);
@@ -390,7 +394,7 @@ fn stale_answers_beside_an_open_store_and_leaves_it_untouched() {
     assert!(!shm.exists() && !wal.exists());
     // A log without its index: only a writer can apply it.
     fs::write(&wal, "left over").unwrap();
-    assert!(run_stale(home).contains("`fox daemon stop`"));
+    assert!(run_stale(home, fx.repo.path()).contains("`fox daemon stop`"));
     assert!(!shm.exists());
 }
 
@@ -407,7 +411,7 @@ fn stale_reads_a_store_at_a_non_utf8_path() {
     let home = fx._home.path().join(std::ffi::OsStr::from_bytes(b"store-\xff%?#"));
     fs::create_dir(&home).unwrap();
     fs::copy(fx._home.path().join("fox.db"), home.join("fox.db")).unwrap();
-    let out = run_stale(&home);
+    let out = run_stale(&home, fx.repo.path());
     assert!(out.lines().any(|row| row.ends_with("| `./src/missing.rs` (certain)")), "{out}");
 }
 
@@ -430,8 +434,33 @@ fn stale_repeated_notes() {
     .unwrap();
     drop(fx.c);
     let start = std::time::Instant::now();
-    let report = run_stale(fx._home.path());
+    let report = run_stale(fx._home.path(), fx.repo.path());
     let elapsed = start.elapsed();
     assert!(report.starts_with("1500 of 1500 indexed auto-memory notes"));
     assert!(elapsed < std::time::Duration::from_secs(5), "repeated-note report took {elapsed:?}");
+}
+
+#[test]
+fn stale_stays_in_the_current_project_and_honors_memory_switches() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fx = setup();
+    let other = tempfile::tempdir().unwrap();
+    write(other.path(), "lib.rs", "pub fn demo() {}");
+    let project = project::ensure(&fx.c, &project::locate(other.path())).unwrap();
+    inventory::index_project(&mut fx.c, &project).unwrap();
+    write(
+        &fx._home.path().join("claude-projects").join(memcheck::claude_dir_name(&project.root)),
+        "memory/other.md",
+        "Other project only. See ./src/ibis.rs.",
+    );
+    inventory::index_global(&mut fx.c).unwrap();
+    let home = fx._home.path();
+    let local = run_stale(home, fx.repo.path());
+    assert!(local.contains("old_helper_fn"), "{local}");
+    assert!(!local.contains("ibis.rs"), "{local}");
+    assert!(run_stale(home, other.path()).contains("ibis.rs"));
+    assert!(run_stale_session(home, other.path(), true).is_empty());
+
+    fx.c.execute("INSERT INTO meta(k, v) VALUES ('memory:show:0', 0) ON CONFLICT(k) DO UPDATE SET v = excluded.v", []).unwrap();
+    assert!(run_stale(home, other.path()).is_empty());
 }

@@ -73,10 +73,12 @@ pub(crate) fn post_at(w: &Connection, p: &Post, id: Option<i64>) -> Result<i64> 
         Some(e) if swarm => Some(attachments(w, p.project_id, e, true)?).filter(|e| !e.is_empty()),
         e => e.map(redact::redact),
     };
-    let topic = p.topic.map(|t| t.trim().chars().take(40).collect::<String>()).filter(|t| !t.is_empty());
+    let topic = p.topic.map(|t| redact::redact(t.trim()).chars().take(40).collect::<String>()).filter(|t| !t.is_empty());
     let changed = w.execute(
         "INSERT INTO handoff(project_id, kind, title, body, scope, harness, session, agent, evidence, created_at, topic, parent_id, id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+          COALESCE(?13, MAX(COALESCE((SELECT MAX(id) FROM handoff), 0),
+            COALESCE((SELECT v FROM meta WHERE k = 'handoff_high_water'), 0)) + 1))
          ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body, evidence = excluded.evidence
          WHERE title IS NOT excluded.title OR body IS NOT excluded.body OR evidence IS NOT excluded.evidence",
         params![p.project_id, p.kind, title, text, p.scope, p.harness, p.session, p.agent, ev, db::now(), topic, p.parent, id],
@@ -182,12 +184,12 @@ fn row_line(r: &rusqlite::Row) -> rusqlite::Result<String> {
     if SWARM_KINDS.contains(&kind.as_str()) {
         // A swarm entry is short: its whole text on one line, and its handles in full.
         let body: String = r.get(8)?;
-        let _ = write!(l, "  {}", body.split_whitespace().collect::<Vec<_>>().join(" "));
+        let _ = write!(l, "  {}", redact::redact(&body).split_whitespace().collect::<Vec<_>>().join(" "));
         if let Some(e) = ev.filter(|e| !e.is_empty()) {
             let _ = write!(l, "  @{e}");
         }
     } else {
-        let _ = write!(l, "  {}", query::clip(&title, 90));
+        let _ = write!(l, "  {}", query::clip(&redact::redact(&title), 90));
         if let Some(e) = ev.filter(|e| !e.is_empty()) {
             let _ = write!(l, "  @{}", query::clip(&e, 60));
         }
@@ -355,17 +357,25 @@ fn first_page(
 /// What a handle names: `f:1a file lib.rs src/lib.rs:1`, or `h:2 fact <title>`. None when the
 /// text is not a handle or names nothing.
 pub fn resolve(c: &Connection, h: &str) -> Option<String> {
+    resolve_in(c, h, None)
+}
+
+fn resolve_in(c: &Connection, h: &str, pid: Option<i64>) -> Option<String> {
     let (pfx, hex) = h.split_once(':')?;
     let id = i64::from_str_radix(hex, 16).ok()?;
     match pfx {
         "h" => c
-            .query_row("SELECT kind, title FROM handoff WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_row("SELECT kind, title FROM handoff WHERE id = ?1 AND (?2 IS NULL OR project_id = ?2)", params![id, pid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .ok()
             .map(|(k, t)| format!("{h} {k} {}", query::clip(&t, 80))),
         p if p.len() == 1 && "sfcdmagx".contains(p) => c
-            .query_row("SELECT kind, name, COALESCE(path, ''), COALESCE(line, 0) FROM node WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
-            })
+            .query_row(
+                "SELECT kind, name, COALESCE(path, ''), COALESCE(line, 0) FROM node WHERE id = ?1 AND (?2 IS NULL OR project_id = ?2)",
+                params![id, pid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+            )
             .ok()
             .map(|(k, n, p, l)| match (p.is_empty(), l > 0) {
                 (true, _) => format!("{h} {k} {n}"),
@@ -398,7 +408,7 @@ pub fn attachments(c: &Connection, pid: i64, raw: &str, strict: bool) -> Result<
         // `F:1A` is the handle `f:1a`.
         let lower = tok.to_ascii_lowercase();
         let t = if looks_like_handle(&lower) {
-            if resolve(c, &lower).is_none() {
+            if resolve_in(c, &lower, Some(pid)).is_none() {
                 if strict {
                     bail!("unknown handle {tok}: attach handles from fox_find, fox_graph or fox_read rows");
                 }
@@ -435,15 +445,76 @@ fn looks_like_path(t: &str) -> bool {
 
 /// Child handoffs (reports for a task, packets that continue a packet).
 pub fn children(c: &Connection, id: i64) -> Vec<(i64, String)> {
-    let Ok(mut s) = c.prepare_cached("SELECT id, kind FROM handoff WHERE parent_id = ?1 ORDER BY id") else { return vec![] };
+    let Ok(mut s) = c.prepare_cached(
+        "SELECT id, kind FROM handoff WHERE parent_id = ?1 AND project_id = (SELECT project_id FROM handoff WHERE id = ?1) ORDER BY id",
+    ) else {
+        return vec![];
+    };
     s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+}
+
+pub(crate) fn parent_project(c: &Connection) -> Option<i64> {
+    let id = crate::agents::ancestry_identity(c)?;
+    c.query_row(
+        "SELECT parent.project_id
+         FROM agent child JOIN agent parent ON parent.id = child.parent
+         WHERE child.id = ?1 AND child.role IN ('worker', 'writer') AND child.status = 'running'",
+        [id],
+        |r| r.get(0),
+    )
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn allowed_project(c: &Connection, viewer: Option<&crate::project::Project>, pid: i64) -> bool {
+    if !crate::memory::showing(crate::config::get(), c, viewer) {
+        return false;
+    }
+    viewer.is_some_and(|p| p.id == pid)
+        || (parent_project(c) == Some(pid)
+            && crate::project::by_id(c, pid).is_some_and(|p| crate::memory::showing(crate::config::get(), c, Some(&p))))
+}
+
+pub(crate) fn require_access(c: &Connection, id: i64, viewer: Option<&crate::project::Project>) -> Result<()> {
+    let pid = c.query_row("SELECT project_id FROM handoff WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+    let allowed = pid.is_some_and(|pid| {
+        allowed_project(c, viewer, pid)
+            || (crate::memory::showing(crate::config::get(), c, viewer)
+                && crate::project::by_id(c, pid).is_some_and(|p| crate::memory::showing(crate::config::get(), c, Some(&p)))
+                && crate::agents::ancestry_identity(c).is_some_and(|agent| {
+                    c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM dispatch_handoff d JOIN agent a ON a.id = d.agent_id
+                         WHERE d.agent_id = ?1 AND d.handoff_id = ?2 AND a.status = 'running')",
+                        params![agent, id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                }))
+    });
+    anyhow::ensure!(allowed, "no visible handoff {}", handle(id));
+    Ok(())
+}
+
+pub(crate) fn delete(c: &Connection, id: i64, project: &crate::project::Project) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("INSERT INTO meta(k, v) VALUES ('handoff_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
+    let removed = tx.execute("DELETE FROM handoff WHERE id = ?1 AND project_id = ?2", params![id, project.id])?;
+    anyhow::ensure!(removed == 1, "no handoff {} in this project", handle(id));
+    tx.execute("UPDATE handoff SET parent_id = NULL WHERE parent_id = ?1", [id])?;
+    tx.execute("UPDATE agent SET report = NULL WHERE report = ?1", [id])?;
+    tx.execute("DELETE FROM dispatch_handoff WHERE handoff_id = ?1", [id])?;
+    db::bump_generation(&tx)?;
+    db::mark_memory_purge(&tx)?;
+    tx.commit()?;
+    anyhow::ensure!(db::finish_memory_purge(c)?, "handoff removed; close other store readers and reopen the store to finish cleanup");
+    Ok(())
 }
 
 /// Full text of one handoff.
 pub fn show(c: &Connection, id: i64) -> Result<String> {
     let r = c
         .query_row(
-            "SELECT kind, title, body, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, session, parent_id, lease_until, topic
+            "SELECT kind, title, body, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, session, parent_id, lease_until, topic, project_id
              FROM handoff WHERE id = ?1",
             [id],
             |r| {
@@ -459,17 +530,18 @@ pub fn show(c: &Connection, id: i64) -> Result<String> {
                     r.get::<_, Option<i64>>(8)?,
                     r.get::<_, Option<i64>>(9)?,
                     r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             },
         )
         .optional()?;
-    let Some((kind, title, body, at, who, claimed, ev, session, parent, lease, topic)) = r else { bail!("no handoff {}", handle(id)) };
+    let Some((kind, title, body, at, who, claimed, ev, session, parent, lease, topic, pid)) = r else { bail!("no handoff {}", handle(id)) };
     let (who, topic) = (query::one_line(&who).into_owned(), topic.map(|t| query::one_line(&t).into_owned()));
     let mut s = format!("{} {kind} {} {}", handle(id), crate::mcp::ymd(at), if who.is_empty() { "-" } else { &who });
     if let Some(t) = topic {
         let _ = write!(s, " #{t}");
     }
-    let _ = writeln!(s, "  {}", query::one_line(&title));
+    let _ = writeln!(s, "  {}", query::one_line(&redact::redact(&title)));
     if let Some(p) = parent {
         let _ = writeln!(s, "parent: {}", handle(p));
     }
@@ -480,7 +552,7 @@ pub fn show(c: &Connection, id: i64) -> Result<String> {
     }
     if let Some(e) = ev {
         let _ = writeln!(s, "evidence: {e}");
-        let found: Vec<String> = e.split_whitespace().filter_map(|h| resolve(c, h)).collect();
+        let found: Vec<String> = e.split_whitespace().filter_map(|h| resolve_in(c, h, Some(pid))).collect();
         if !found.is_empty() {
             let _ = writeln!(s, "attached (fox_read target=<handle>):");
             for f in found {
@@ -502,7 +574,7 @@ pub fn show(c: &Connection, id: i64) -> Result<String> {
         }
     }
     let _ = writeln!(s, "--- text posted by {}, quoted ---", if who.is_empty() { "-" } else { &who });
-    s.push_str(&query::strip_controls(&body));
+    s.push_str(&query::strip_controls(&redact::redact(&body)));
     s.push('\n');
     Ok(s)
 }
@@ -666,7 +738,7 @@ pub fn brief_lines(c: &Connection, pid: i64, n: usize) -> Vec<String> {
         return vec![];
     };
     s.query_map(params![pid, n as i64], |r| {
-        Ok(format!("  {} {} {}", handle(r.get(0)?), r.get::<_, String>(1)?, query::clip(&r.get::<_, String>(2)?, 100)))
+        Ok(format!("  {} {} {}", handle(r.get(0)?), r.get::<_, String>(1)?, query::clip(&redact::redact(&r.get::<_, String>(2)?), 100)))
     })
     .map(|it| it.flatten().collect())
     .unwrap_or_default()

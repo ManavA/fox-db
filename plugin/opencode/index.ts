@@ -18,25 +18,26 @@ function hook(event: string, input: object): Promise<string> {
 export default Plugin.define({
   id: "foxdb",
   async setup(ctx) {
-    const pending = new Map<string, string>()
-    const brief = new Map<string, string>()
     const started = new Set<string>()
+
     async function directory(sessionID: string) {
       const session = await ctx.session.get({ sessionID }).catch(() => undefined)
       return session?.location.directory
     }
+
     async function remember(sessionID: string, trigger: { file?: unknown, error?: unknown }) {
       const file = typeof trigger.file === "string" ? trigger.file : undefined
       const error = typeof trigger.error === "string" ? trigger.error : undefined
       if (!file && !error) return
       const cwd = await directory(sessionID)
       if (!cwd) return
-      const evidence = await hook("memory-context", { cwd, session_id: sessionID, file, error })
-      if (evidence) pending.set(sessionID, evidence)
+      const text = await hook("memory-context", { cwd, session_id: sessionID, file, error })
+      if (text) void ctx.session.synthetic({ sessionID, text }).catch(() => {})
     }
 
     const registrations = await Promise.all([
-      ctx.session.hook("prompt", async ({ sessionID }) => {
+      ctx.session.hook("prompt", async (event) => {
+        const { sessionID } = event
         if (started.has(sessionID)) return
         const cwd = await directory(sessionID)
         if (!cwd) return
@@ -47,17 +48,10 @@ export default Plugin.define({
           if (typeof context === "string") {
             if (started.size >= 256) started.clear()
             started.add(sessionID)
-            brief.set(sessionID, context)
+            event.prompt.text += "\n\n" + context
           }
         } catch {
-          // A malformed advisory response can be skipped.
-        }
-      }),
-      ctx.session.hook("context", ({ sessionID, system }) => {
-        for (const queue of [brief, pending]) {
-          const context = queue.get(sessionID)
-          if (context) system.push({ type: "text", text: context })
-          queue.delete(sessionID)
+          // Skip an unreadable hook response.
         }
       }),
       ctx.tool.hook("execute.before", async (event) => {
@@ -69,6 +63,7 @@ export default Plugin.define({
         if (event.status === "error") await remember(event.sessionID, { error: event.error.message })
       }),
     ])
+
     return async () => {
       await Promise.all(registrations.map((registration) => registration.dispose()))
     }

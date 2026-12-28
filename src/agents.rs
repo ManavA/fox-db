@@ -444,18 +444,20 @@ pub(crate) fn registered_identity(c: Option<&Connection>) -> Option<String> {
             return Some(v.trim().to_string());
         }
     }
-    let up = ancestors();
-    if let Some(c) = c
-        && let Ok(mut s) = c.prepare_cached(
+    c.and_then(ancestry_identity)
+}
+
+pub(crate) fn ancestry_identity(c: &Connection) -> Option<String> {
+    let mut s = c
+        .prepare_cached(
             "SELECT id, pid_start FROM agent WHERE pid = ?1 AND status = 'running' ORDER BY started_at DESC, rowid DESC LIMIT 1",
         )
-    {
-        for &pid in &up {
-            if let Ok(Some((id, start))) = s.query_row([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))).optional()
-                && alive(pid, start)
-            {
-                return Some(id);
-            }
+        .ok()?;
+    for pid in ancestors() {
+        if let Ok(Some((id, start))) = s.query_row([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))).optional()
+            && alive(pid, start)
+        {
+            return Some(id);
         }
     }
     None

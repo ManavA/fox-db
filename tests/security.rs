@@ -128,8 +128,9 @@ fn read_still_reads_plain_and_nested() {
 fn memory_read_works_through_symlinked_claude_dir() {
     let r = Repo::new();
     let real = r.outside.join("dotclaude");
-    std::fs::create_dir_all(real.join("projects/proj/memory")).unwrap();
-    std::fs::write(real.join("projects/proj/memory/zebranote.md"), "# Zebranote\nzebranote body text\n").unwrap();
+    let memory = real.join("projects").join(foxdb::memcheck::claude_dir_name(&r.root)).join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("zebranote.md"), "# Zebranote\nzebranote body text\n").unwrap();
     link(&real, &r.home.join(".claude"));
     r.index();
     let query = json!({"q": "zebranote", "kind": "memory"});

@@ -136,6 +136,16 @@ fn filled_index_answers_like_fts5_and_follows_saves() {
     }
     let _ = Scope::default();
 
+    // Removable memory is searchable with the backend enabled, with no terms in its files.
+    let note = "tangerinegrebeledger";
+    foxdb::mcp::save_note(&e.c, e.p.id, note).unwrap();
+    w.drain(&e.c).unwrap();
+    assert!(reads_tantivy(&e));
+    assert!(names(&e, note).contains(&note.to_string()));
+    for file in fs::read_dir(tantivy_index::dir(e.p.id)).unwrap().flatten().filter(|file| file.path().is_file()) {
+        let bytes = fs::read(file.path()).unwrap();
+        assert!(!bytes.windows(note.len()).any(|window| window == note.as_bytes()), "{}", file.path().display());
+    }
     // A save: logged in the same transaction, served by FTS5 until applied, then by tantivy.
     write(e.repo.path(), "src/net/retry.rs", "pub fn zebraCrossingSignal() {}\n");
     e.p = index(&mut e.c, e.repo.path());

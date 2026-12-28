@@ -383,6 +383,12 @@ fn node_by_handle(c: &Connection, h: &str) -> Result<Option<NodeRow>> {
             },
         )
         .optional()?;
+    if node
+        .as_ref()
+        .is_some_and(|n| h.as_bytes()[0] != query::handle(&n.kind, id).as_bytes()[0] && !(n.kind == "symbol" && h.starts_with("c:")))
+    {
+        return Ok(None);
+    }
     if let Some(n) = &node
         && n.project.kind == "repo"
         && let Some(key) = n.project_key.as_deref().map(std::path::Path::new)
@@ -524,16 +530,23 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
             };
             let mode = arg_s(a, "mode").unwrap_or("");
             let range = arg_s(a, "lines").and_then(parse_range);
-            if let Some(id) = handoff {
-                return crate::handoff::show(&c, id);
-            }
-            if let Some(id) = session
-                && let Ok((name, path, meta)) =
-                    c.query_row("SELECT name, path, meta FROM node WHERE id = ?1 AND kind = 'session'", [id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-                    })
-            {
-                return Ok(crate::sessions::render_digest(&name, &path, &meta));
+            if handoff.is_some() || session.is_some() {
+                let loc = project::locate_checkout(&std::env::current_dir()?);
+                let viewer = project::find(&c, &loc)?;
+                if let Some(id) = handoff {
+                    crate::handoff::require_access(&c, id, viewer.as_ref())?;
+                    return crate::handoff::show(&c, id);
+                }
+                if let Some(id) = session
+                    && let Ok((pid, name, path, meta)) =
+                        c.query_row("SELECT project_id, name, path, meta FROM node WHERE id = ?1 AND kind = 'session'", [id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                        })
+                    && crate::handoff::allowed_project(&c, viewer.as_ref(), pid)
+                {
+                    return Ok(crate::sessions::render_digest(&name, &path, &meta));
+                }
+                return Ok(String::new());
             }
             if let Some(n) = node_by_handle(&c, t)?
                 && !t.starts_with("s:")
@@ -578,7 +591,8 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                         } else {
                             let home = crate::inventory::claude_projects_root();
                             let home = home.canonicalize().unwrap_or(home);
-                            file_lines(&home, &rel, f, e, a, "memory".into())
+                            let text = file_lines(&home, &rel, f, e, a, "memory".into())?;
+                            Ok(format!("{}\n{}\n", crate::memory::HEADING, crate::memory::quote(&text)))
                         }
                     }
                     k => Ok(format!("{}\n", query::one_line(&format!("{t}: {k} {} {}:{}", n.name, rel, n.line)))),
@@ -641,7 +655,8 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
 fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) -> Result<String> {
     {
         let op = arg_s(a, "op").unwrap_or("brief");
-        if crate::memory::empty_session() && matches!(op, "brief" | "recall" | "context" | "check" | "read" | "pickup" | "packet") {
+        if crate::memory::empty_session() && matches!(op, "brief" | "recall" | "context" | "check" | "read" | "pickup" | "take" | "packet")
+        {
             return Ok(String::new());
         }
         match op {
@@ -748,6 +763,9 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "read" => {
                 let Some(c) = ro else { bail!("no store yet") };
                 let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
+                if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
+                    return Ok(String::new());
+                }
                 match arg_s(a, "since") {
                     Some(s) => {
                         let w = db::open_rw()?;
@@ -768,11 +786,15 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let w = db::open_rw()?;
                 let by = agent_id(a).unwrap_or_else(|| "agent".into());
                 let lease = (op == "take").then_some(TAKE_LEASE_SECS);
+                let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
+                crate::handoff::require_access(&w, id, viewer.as_ref())?;
                 crate::handoff::take(&w, id, &by, lease)
             }
             "packet" => {
                 if let Some(id) = arg_s(a, "id").and_then(crate::handoff::parse_handle) {
                     let Some(c) = ro else { bail!("no store yet") };
+                    let viewer = project::find(&c, &project::locate_checkout(&std::env::current_dir()?))?;
+                    crate::handoff::require_access(&c, id, viewer.as_ref())?;
                     return crate::packet::render(&c, id, crate::packet::cap_for(harness_of_client().as_deref(), arg_n(a, "budget")));
                 }
                 let w = db::open_rw()?;
@@ -886,12 +908,6 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
         params![id, crate::inventory::split_ident(&title), format!("~note/{date}"), text],
     )?;
     tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
-    let sink = crate::outbox::Sink::open(&tx);
-    if sink.on(pid) {
-        let path = format!("~note/{date}");
-        sink.put(&tx, pid, crate::outbox::TBL_NODE, id, &[&crate::inventory::split_ident(&title), "note", &path, text])?;
-        sink.put(&tx, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
-    }
     crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;

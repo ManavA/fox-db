@@ -38,9 +38,9 @@ use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STRING, Schema, T
 use tantivy::tokenizer::{AsciiFoldingFilter, LowerCaser, SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
-/// `$FOXDB_HOME/tantivy`: absent in a store where no project has an index.
+/// `$FOXDB_HOME/tantivy-v2`: absent in a store where no project has an index.
 pub fn root() -> PathBuf {
-    crate::db::home().join("tantivy")
+    crate::db::home().join("tantivy-v2")
 }
 
 pub fn dir(pid: i64) -> PathBuf {
@@ -872,6 +872,10 @@ impl Tantivy<'_> {
     fn rest(&self, s: &Scope) -> Option<Scope> {
         (!self.rest.projects.is_empty()).then(|| Scope { projects: self.rest.projects.clone(), ..s.clone() })
     }
+
+    fn memory(&self, s: &Scope) -> Option<Scope> {
+        (s.kinds.is_empty() || s.kinds.iter().any(|kind| kind == "memory")).then(|| Scope { kinds: vec!["memory".into()], ..self.mine(s) })
+    }
 }
 
 /// The inner window before the scope check, as the FTS5 queries use.
@@ -898,6 +902,9 @@ impl SearchBackend for Tantivy<'_> {
             }
             mine = in_scope(self.c, top(h, q, fs, WINDOW)?, &self.mine(s), k)?;
         }
+        if let Some(memory) = self.memory(s) {
+            mine = interleave(mine, crate::search::Sqlite::new(self.c).keyword(t, field, &memory, k)?, k);
+        }
         match self.rest(s) {
             Some(r) => Ok(interleave(mine, crate::search::Sqlite::new(self.c).keyword(t, field, &r, k)?, k)),
             None => Ok(mine),
@@ -923,6 +930,9 @@ impl SearchBackend for Tantivy<'_> {
                 fs.push(filter(kind_is(h, &s.kinds)));
             }
             mine = in_scope(self.c, top(h, q, fs, 500)?, &self.mine(s), k)?;
+        }
+        if let Some(memory) = self.memory(s) {
+            mine = interleave(mine, crate::search::Sqlite::new(self.c).substring(needle, &memory, k)?, k);
         }
         match self.rest(s) {
             Some(r) => Ok(interleave(mine, crate::search::Sqlite::new(self.c).substring(needle, &r, k)?, k)),

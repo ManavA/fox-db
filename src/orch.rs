@@ -213,7 +213,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     if let Some(parent) = d.parent {
         guard(&w, parent, d.writer)?;
     }
-    let loc = project::locate(&repo);
+    let loc = project::locate_checkout(&repo);
     let p = project::ensure(&w, &loc)?;
     let id = agents::next_id(&w, prefix)?;
     let reviewer = d.reviewer || hook::skip_agent_with(crate::config::get(), d.label.unwrap_or(""), &id, Some(&repo));
@@ -221,6 +221,11 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
         bail!("a reviewer cannot hold the writer lease");
     }
     let task_h = handoff::parse_handle(d.task);
+    let packet_h = d.packet.map(|h| handoff::parse_handle(h).context("packet needs h:ID")).transpose()?;
+    let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
+    for h in task_h.into_iter().chain(packet_h) {
+        handoff::require_access(&w, h, viewer.as_ref())?;
+    }
     let task_text = match task_h {
         Some(h) => {
             let shown = handoff::show(&w, h)?;
@@ -278,6 +283,9 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
             ..Default::default()
         },
     )?;
+    for h in task_h.into_iter().chain(packet_h) {
+        w.execute("INSERT OR IGNORE INTO dispatch_handoff(agent_id, handoff_id) VALUES (?1, ?2)", rusqlite::params![id, h])?;
+    }
     let key = agents::repo_key(&repo);
     if d.writer
         && let Err(holder) = agents::lease_take(&w, &key, &id, None)?
@@ -577,14 +585,14 @@ enum Target {
 }
 
 /// One status line per target: (finished, finished without a good report, line).
-fn check(c: &Connection, t: &Target) -> Result<(bool, bool, String)> {
+fn check(c: &Connection, t: &Target, viewer: Option<&project::Project>) -> Result<(bool, bool, String)> {
     match t {
         Target::Agent(id) => {
             let Some(a) = agents::get(c, id) else { bail!("no agent {id}") };
             let fin = a.status != "running";
             let bad = fin && a.status != "done";
             let mut l = format!("{id} {}", a.status);
-            if let Some(r) = a.report {
+            if let Some(r) = a.report.filter(|&r| handoff::require_access(c, r, viewer).is_ok()) {
                 let (title, body): (String, String) =
                     c.query_row("SELECT title, body FROM handoff WHERE id = ?1", [r], |x| Ok((x.get(0)?, x.get(1)?))).unwrap_or_default();
                 let n = body.lines().filter(|l| l.starts_with("check: ")).count();
@@ -598,12 +606,14 @@ fn check(c: &Connection, t: &Target) -> Result<(bool, bool, String)> {
             Ok((fin, bad, l))
         }
         Target::Handoff(h) => {
-            let r: Option<(i64, String, String)> = handoff::done_report(c, *h)?.and_then(|id| {
-                c.query_row("SELECT id, COALESCE(agent, harness, '-'), title FROM handoff WHERE id = ?1", [id], |x| {
-                    Ok((x.get(0)?, x.get(1)?, x.get(2)?))
-                })
-                .ok()
-            });
+            handoff::require_access(c, *h, viewer)?;
+            let r: Option<(i64, String, String)> =
+                handoff::done_report(c, *h)?.filter(|&r| handoff::require_access(c, r, viewer).is_ok()).and_then(|id| {
+                    c.query_row("SELECT id, COALESCE(agent, harness, '-'), title FROM handoff WHERE id = ?1", [id], |x| {
+                        Ok((x.get(0)?, x.get(1)?, x.get(2)?))
+                    })
+                    .ok()
+                });
             if let Some((id, who, title)) = r {
                 return Ok((
                     true,
@@ -652,6 +662,7 @@ pub fn wait(targets: &[String], any: bool, timeout: Duration) -> Result<Waited> 
     let ts: Vec<Target> =
         targets.iter().map(|t| handoff::parse_handle(t).map(Target::Handoff).unwrap_or_else(|| Target::Agent(t.clone()))).collect();
     let w = db::open_rw()?;
+    let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
     let dir = agents_dir();
     let _ = std::fs::create_dir_all(&dir);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -677,7 +688,7 @@ pub fn wait(targets: &[String], any: bool, timeout: Duration) -> Result<Waited> 
         let elapsed = start.elapsed();
         if dirty || elapsed >= timeout {
             dirty = false;
-            let rs: Vec<(bool, bool, String)> = ts.iter().map(|t| check(&w, t)).collect::<Result<_>>()?;
+            let rs: Vec<(bool, bool, String)> = ts.iter().map(|t| check(&w, t, viewer.as_ref())).collect::<Result<_>>()?;
             let done = rs.iter().filter(|r| r.0).count();
             let met = if any { done > 0 } else { done == rs.len() };
             if met || elapsed >= timeout {
@@ -771,7 +782,12 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
     }
     let w = db::open_rw()?;
     let agent_id = s.agent.map(String::from).or_else(|| std::env::var("FOXDB_AGENT").ok().filter(|x| !x.is_empty()));
-    let agent = agent_id.as_deref().and_then(|id| agents::get(&w, id));
+    let loc = project::locate_checkout(s.cwd);
+    let viewer = project::find(&w, &loc)?;
+    let agent = agent_id
+        .as_deref()
+        .and_then(|id| agents::get(&w, id))
+        .filter(|agent| agent.project_id.is_some_and(|pid| handoff::allowed_project(&w, viewer.as_ref(), pid)));
     let digest = s.transcript.and_then(packet::digest);
     let from: Option<String> = s
         .from
@@ -802,10 +818,12 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
             return Ok(SwitchCmd { env: vec![], argv, text });
         }
     }
-    let loc = project::locate(s.cwd);
     let p = project::ensure(&w, &loc)?;
     let (h, created) = match s.handoff.and_then(handoff::parse_handle) {
-        Some(h) => (h, false),
+        Some(h) => {
+            handoff::require_access(&w, h, Some(&p))?;
+            (h, false)
+        }
         None => {
             let tx = s.transcript.map(PathBuf::from).or_else(|| agent.as_ref().and_then(|a| a.transcript.clone()).map(PathBuf::from));
             let spec =

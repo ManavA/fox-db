@@ -31,6 +31,8 @@ pub struct Config {
 /// Controls durable memory. A global off setting applies to every project.
 #[derive(Debug, Default, Deserialize)]
 pub struct Memory {
+    #[serde(default)]
+    pub share_imports: bool,
     pub capture: Option<bool>,
     pub show: Option<bool>,
     #[serde(default)]

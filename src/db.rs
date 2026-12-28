@@ -258,12 +258,26 @@ pub fn open_rw() -> Result<Connection> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o700));
     }
-    let c = Connection::open(db_path())?;
+    let path = db_path();
+    let c = Connection::open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        for suffix in ["-wal", "-shm"] {
+            match std::fs::set_permissions(sidecar(&path, suffix), std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
     // Writers (background indexers of different projects) may queue behind each other.
     c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT as i64)?;
     c.pragma_update(None, "synchronous", "NORMAL")?;
     c.pragma_update(None, "foreign_keys", "OFF")?;
+    c.pragma_update(None, "secure_delete", "ON")?;
     let is_wal = |c: &Connection| -> Result<bool> {
         let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
         Ok(mode.eq_ignore_ascii_case("wal"))
@@ -284,6 +298,7 @@ pub fn open_rw() -> Result<Connection> {
             migrate(&c)?;
         }
     }
+    finish_memory_purge(&c)?;
     Ok(c)
 }
 
@@ -737,6 +752,48 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 47;"
         ))?;
     }
+    if v < 48 {
+        // Contentless FTS5 deletes leave tombstones. Drop their old terms before
+        // VACUUM copies the remaining live pages. The old schema stays retryable.
+        if v > 0 {
+            in_tx(c, || {
+                for table in MERGE_TABLES {
+                    c.execute(&format!("INSERT INTO {table}({table}) VALUES ('optimize')"), [])?;
+                }
+                if crate::outbox::exists(c) {
+                    c.execute_batch("DELETE FROM search_outbox; UPDATE search_index SET state = 'fill', fill_seq = 0")?;
+                }
+                Ok(())
+            })?;
+            c.execute_batch("VACUUM")?;
+            anyhow::ensure!(truncate_wal(c)?, "memory cleanup needs other store readers to finish");
+            let old_index = home().join("tantivy");
+            match std::fs::remove_dir_all(old_index) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        c.pragma_update(None, "user_version", 48)?;
+    }
+    if v < 49 {
+        in_tx(c, || {
+            add_column(c, "project", "identity", "TEXT")?;
+            add_column(c, "project", "repo_identity", "TEXT")?;
+            c.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS project_identity ON project(identity);
+                 CREATE TABLE IF NOT EXISTS dispatch_handoff(agent_id TEXT, handoff_id INTEGER, PRIMARY KEY(agent_id, handoff_id)) WITHOUT ROWID;
+                 CREATE TABLE IF NOT EXISTS claude_import_scope(tag TEXT PRIMARY KEY, project_id INTEGER) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS memory_evidence_file ON node(project_id, json_extract(meta, '$.file'))
+                    WHERE kind = 'memory' AND source = 'note' AND json_valid(meta);
+                 CREATE INDEX IF NOT EXISTS memory_evidence_error ON node(project_id)
+                    WHERE kind = 'memory' AND source = 'note' AND json_valid(meta) AND json_extract(meta, '$.error') IS NOT NULL;",
+            )?;
+            crate::project::adopt_existing(c)?;
+            c.pragma_update(None, "user_version", 49)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1040,7 +1097,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 47;
+pub const LATEST: i64 = 49;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
@@ -1052,11 +1109,40 @@ pub(crate) fn open_ro_ready() -> Option<Connection> {
 
 /// Hooks only write to ready stores and skip the write if another writer holds the lock.
 pub(crate) fn open_rw_hook() -> Result<Connection> {
+    open_rw_hook_wait(Duration::ZERO)
+}
+
+pub(crate) fn open_rw_hook_wait(wait: Duration) -> Result<Connection> {
     let c = Connection::open_with_flags(db_path(), OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    c.busy_timeout(std::time::Duration::ZERO)?;
+    c.busy_timeout(wait)?;
     let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    c.pragma_update(None, "secure_delete", "ON")?;
     anyhow::ensure!(version == LATEST, "store is not ready");
     Ok(c)
+}
+
+fn truncate_wal(c: &Connection) -> Result<bool> {
+    Ok(c.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))? == 0)
+}
+
+pub(crate) fn mark_memory_purge(c: &Connection) -> Result<()> {
+    c.execute(
+        "INSERT INTO meta(k, v) VALUES ('memory_purge', ?1)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        [generation(c)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn finish_memory_purge(c: &Connection) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let pending: Option<i64> = c.query_row("SELECT v FROM meta WHERE k = 'memory_purge'", [], |r| r.get(0)).optional()?;
+    let Some(pending) = pending else { return Ok(true) };
+    if !truncate_wal(c)? {
+        return Ok(false);
+    }
+    c.execute("DELETE FROM meta WHERE k = 'memory_purge' AND v = ?1", [pending])?;
+    Ok(true)
 }
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.
@@ -1091,10 +1177,9 @@ fn open_ro_with_migration(migrate: bool) -> Option<Connection> {
         if !migrate {
             return None;
         }
-        if open_rw().is_ok() {
-            c = ro()?;
-            c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
-        }
+        open_rw().ok()?;
+        c = ro()?;
+        c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
     }
     // Map the file: pages come straight from the OS page cache, shared by every reader process,
     // instead of being copied into each connection's private cache.

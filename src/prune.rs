@@ -27,12 +27,11 @@ fn is_gone(root: &Path, git_dir: &Path) -> bool {
 /// Drop the rows of every deleted linked worktree of `p`'s repository. Returns how many.
 pub(crate) fn deleted_worktrees(c: &Connection, p: &Project) -> Result<usize> {
     let Some(common) = project::locate(&p.root).common_dir else { return Ok(0) };
-    let prefix = format!("{}/", common.join("worktrees").display());
-    let mut q = c.prepare(
-        "SELECT id, root, git_common_dir FROM project WHERE id != ?1 AND kind = 'repo' AND substr(git_common_dir, 1, length(?2)) = ?2",
-    )?;
+    let Some(identity) = project::directory_identity(&common) else { return Ok(0) };
+    let mut q =
+        c.prepare("SELECT id, root, git_common_dir FROM project WHERE id != ?1 AND repo_identity = ?2 AND git_common_dir IS NOT NULL")?;
     let found: Vec<(i64, PathBuf, PathBuf)> = q
-        .query_map(params![p.id, prefix], |r| {
+        .query_map(params![p.id, identity], |r| {
             Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?), PathBuf::from(r.get::<_, String>(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -40,8 +39,7 @@ pub(crate) fn deleted_worktrees(c: &Connection, p: &Project) -> Result<usize> {
     if gone.is_empty() {
         return Ok(0);
     }
-    let main: Option<i64> =
-        c.query_row("SELECT id FROM project WHERE git_common_dir = ?1", [common.to_string_lossy()], |r| r.get(0)).optional()?;
+    let main: Option<i64> = c.query_row("SELECT id FROM project WHERE identity = ?1", [identity], |r| r.get(0)).optional()?;
     let mut dropped = 0;
     for id in gone {
         let Some(_lock) = crate::bg::try_lock_index_run(id) else { continue };
@@ -90,6 +88,8 @@ fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
     {
         outbox::request_fill(&tx, heir, &backend)?;
     }
+    tx.execute("UPDATE claude_import_scope SET project_id = NULL WHERE project_id = ?1", [id])?;
+    tx.execute("INSERT INTO meta(k, v) VALUES ('project_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
     tx.execute("DELETE FROM project WHERE id = ?1", [id])?;
     tx.commit()?;
     for file in [

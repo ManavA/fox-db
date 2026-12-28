@@ -56,7 +56,8 @@ multi-agent:
   fox agent register [--id ID] [--harness H] [--role R] [--parent P] [--model M] [--pid N] [--transcript PATH] [--session S]
   fox agent heartbeat|done [ID] [--status failed] [--report h:ID]          (ID defaults to $FOXDB_AGENT)
   fox handoff create [--goal G] [--state S] [--next N] [--question Q] [--parent h:ID] [--agent A] [--transcript PATH]
-  fox handoff render h:ID [--for claude|codex|t3|dsh|plain] [--budget TOKENS]     fox handoff take h:ID [--by A] [--lease SECS]
+  fox handoff render h:ID [--for claude|codex|t3|dsh|plain] [--budget TOKENS]
+  fox handoff take h:ID [--by A] [--lease SECS]     fox handoff delete h:ID
   fox swarm run <plan.toml> [--no-wait] [--timeout SECS]    fox swarm status <swarm>
   fox crew up <plan.toml|N> [--harness claude|codex] [--backend herdr|tmux] [--model M]   native sessions in worktrees and panes
   fox crew ls | attach <name> | down [<name>] [--prune]
@@ -169,7 +170,11 @@ pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
     let (schema, project, stale_files) = if path.try_exists()? {
         db::read_stable_snapshot(&path, |c| {
             let schema: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let project = if schema > 0 { project::indexed_ancestor(c, &workspace)? } else { None };
+            let project = match schema {
+                0 => None,
+                1..49 => project::indexed_ancestor_legacy(c, &workspace)?,
+                _ => project::indexed_ancestor(c, &workspace)?,
+            };
             let stale_files = project
                 .as_ref()
                 .map(|p| {
@@ -217,7 +222,14 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let handle = || memory::prior(argument()?);
     let loc = project::locate_checkout(cwd);
     if matches!(verb, "show" | "list" | "export") {
-        let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet"))?;
+        let c = match db::open_ro_without_migration() {
+            Some(c) => c,
+            None if db::db_path().exists() && !db::rw_forbidden() => {
+                db::open_rw()?;
+                db::open_ro_without_migration().ok_or_else(|| anyhow::anyhow!("cannot read memory store"))?
+            }
+            None => anyhow::bail!("no readable memory store"),
+        };
         let p = project::find(&c, &loc)?;
         let person = crate::agents::memory_agent(&c).is_none() && !a.harness_set && !a.opt.contains_key("agent");
         if verb == "show" {
@@ -282,11 +294,20 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 /// `fox mem post|read|pickup`: the handoff board for agents that use the CLI (Codex, scripts).
 pub fn board(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let w = db::open_rw()?;
-    let Some(p) = project::find(&w, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = project::find(&w, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     let rest = a.pos.get(2..).map(|v| v.join(" ")).unwrap_or_default();
     let kind = (a.kind != "any").then_some(a.kind.as_str());
     let json = a.flags.contains("json");
-    match a.pos.get(1).map(String::as_str) {
+    let verb = a.pos.get(1).map(String::as_str);
+    if matches!(verb, Some("read" | "pickup")) && !crate::memory::showing(crate::config::get(), &w, Some(&p)) {
+        return Ok(String::new());
+    }
+    if matches!(verb, Some("read" | "pickup"))
+        && let Some(id) = crate::handoff::parse_handle(&rest)
+    {
+        crate::handoff::require_access(&w, id, Some(&p))?;
+    }
+    match verb {
         Some("post") => {
             let id = crate::handoff::post(
                 &w,
@@ -410,16 +431,26 @@ pub fn agent(a: &Args) -> anyhow::Result<String> {
     }
 }
 
-/// `fox handoff create|render|take`.
+/// `fox handoff create|render|take|delete`.
 pub fn handoff_cmd(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let w = db::open_rw()?;
     let target = a.pos.get(2).and_then(|h| crate::handoff::parse_handle(h));
-    match a.pos.get(1).map(String::as_str) {
+    let verb = a.pos.get(1).map(String::as_str);
+    if matches!(verb, Some("render" | "take"))
+        && let Some(id) = target
+    {
+        let viewer = project::find(&w, &project::locate_checkout(cwd))?;
+        crate::handoff::require_access(&w, id, viewer.as_ref())?;
+    }
+    match verb {
         Some("create") => {
-            let loc = project::locate(cwd);
+            let loc = project::locate_checkout(cwd);
             let p = project::ensure(&w, &loc)?;
             let who = opt(a, "agent").map(String::from).or_else(|| Some(whoami(&w)));
-            let reg = who.as_deref().and_then(|id| crate::agents::get(&w, id));
+            let reg = who
+                .as_deref()
+                .and_then(|id| crate::agents::get(&w, id))
+                .filter(|agent| agent.project_id.is_some_and(|pid| crate::handoff::allowed_project(&w, Some(&p), pid)));
             let tx = opt(a, "transcript")
                 .map(std::path::PathBuf::from)
                 .or_else(|| reg.as_ref().and_then(|r| r.transcript.clone()).map(Into::into));
@@ -451,7 +482,14 @@ pub fn handoff_cmd(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             };
             crate::handoff::take(&w, id, &by, lease)
         }
-        _ => anyhow::bail!("usage: fox handoff create|render|take"),
+        Some("delete") => {
+            let id = target.ok_or_else(|| anyhow::anyhow!("delete needs h:ID"))?;
+            anyhow::ensure!(crate::agents::memory_agent(&w).is_none(), "handoff deletion requires a person at the CLI");
+            let viewer = project::find(&w, &project::locate_checkout(cwd))?.ok_or_else(|| anyhow::anyhow!("not in a project"))?;
+            crate::handoff::delete(&w, id, &viewer)?;
+            Ok(format!("deleted {}\n", crate::handoff::handle(id)))
+        }
+        _ => anyhow::bail!("usage: fox handoff create|render|take|delete"),
     }
 }
 
@@ -556,8 +594,18 @@ pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     Ok(text)
 }
 
-pub fn mem_stale() -> anyhow::Result<String> {
-    Ok(db::read_checkpointed(&db::db_path(), crate::memstale::report)?.unwrap_or_else(|| {
+pub fn mem_stale(cwd: &Path) -> anyhow::Result<String> {
+    if crate::memory::empty_session() {
+        return Ok(String::new());
+    }
+    let loc = project::locate_checkout(cwd);
+    Ok(db::read_checkpointed(&db::db_path(), |c| {
+        let Some(p) = project::find(c, &loc)? else { return Ok(String::new()) };
+        if !crate::memory::showing(crate::config::get(), c, Some(&p)) {
+            return Ok(String::new());
+        }
+        crate::memstale::report(c, &p)
+    })?.unwrap_or_else(|| {
         "The store needs a stable snapshot with a cleared write-ahead log. Close other fox processes, run `fox daemon stop` if the daemon is running, then retry `fox mem stale`.\n".into()
     }))
 }
@@ -758,12 +806,13 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             _ => {}
         }
     }
-    let cur = cur.map(|p| project::Project { root: project::locate_checkout(cwd).root, ..p });
+    let viewer = project::find(c, &project::locate_checkout(cwd))?;
+    let cur = if matches!(a.kind.as_str(), "memory" | "recall") { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
     let mut served = served;
     let out = match served.as_mut() {
-        Some(s) => crate::search::find_warm(s.warm, c, cur.as_ref(), &q, &opts)?,
-        None => query::find(c, cur.as_ref(), &q, &opts)?,
+        Some(s) => crate::search::find_warm_for(s.warm, c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
+        None => crate::search::find_warm_for(&mut crate::search::Warm::default(), c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
     };
     Ok(account(&served, cur.as_ref().map(|p| p.id), "find", out))
 }

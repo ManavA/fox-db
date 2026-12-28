@@ -157,11 +157,18 @@ pub fn create(w: &Connection, p: &project::Project, s: &Spec) -> Result<i64> {
     let d = s.transcript.and_then(digest);
     // A registered agent (a dispatched worker has no transcript) still says what it was doing:
     // its task, its last output and its status.
-    let reg = s.agent.and_then(|a| crate::agents::get(w, a));
+    let reg = s
+        .agent
+        .and_then(|a| crate::agents::get(w, a))
+        .filter(|agent| agent.project_id.is_some_and(|pid| handoff::allowed_project(w, Some(p), pid)));
     let task_h = reg.as_ref().and_then(|r| r.task.as_deref()).and_then(handoff::parse_handle);
     let reg_goal = reg.as_ref().and_then(|r| r.task.clone()).map(|t| match handoff::parse_handle(&t) {
         Some(h) => {
-            let title: String = w.query_row("SELECT title FROM handoff WHERE id = ?1", [h], |r| r.get(0)).unwrap_or_default();
+            let title: String = if handoff::require_access(w, h, Some(p)).is_ok() {
+                w.query_row("SELECT title FROM handoff WHERE id = ?1", [h], |r| r.get(0)).unwrap_or_default()
+            } else {
+                String::new()
+            };
             format!("{} {title}", handoff::handle(h))
         }
         None => t,

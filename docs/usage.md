@@ -804,7 +804,7 @@ in the store. `foxd` builds the index from that log and from then on applies eac
 about a second. Searches of that project read the index whenever it has applied every logged
 change, and read SQLite FTS5 otherwise, so a save is never missing from an answer: without a
 running `foxd` a project simply keeps using FTS5 after its next save. SQLite stays the system of
-record and FTS5 is kept in full; the index lives in `~/.foxdb/tantivy/<project id>/` and can be
+record and FTS5 is kept in full; the index lives in `~/.foxdb/tantivy-v2/<project id>/` and can be
 deleted at any time: FTS5 serves meanwhile, and the next `fox index` fills it again. A missing,
 truncated or damaged segment file is found by its checksum when `foxd` opens the index or `fox
 status` looks at it (searches then use FTS5 until `foxd` has rebuilt it), and a panic inside

@@ -8,7 +8,7 @@ from the handoff board's `h:` handles.
 |---|---|---|
 | Claude Code | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, file and failure hooks |
 | Codex | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, patch and shell-result hooks |
-| OpenCode | MCP notes and recall in chat or CLI | Register MCP and load the optional server plugin in `plugin/opencode`. It adds startup and tool context. The agent saves durable facts through MCP before finishing |
+| OpenCode | MCP notes and recall in chat or CLI | Register MCP and load the optional server plugin in `plugin/opencode`. It adds quoted context to prompts and synthetic messages. The agent saves durable facts through MCP before finishing |
 | DeepSeek Harness | MCP notes and recall, startup via its experimental Claude hook bridge | Enable the same bridge and load the foxdb skill. The agent uses MCP for file and error context and saves durable facts before finishing |
 | Antigravity | No repo setup | Register stdio MCP in Antigravity or with `agy mcp add foxdb -- fox mcp`. Merge `plugin/antigravity/hooks.json` into workspace `.agents/hooks.json` or global `~/.gemini/config/hooks.json`, with `fox` on PATH. The agent saves durable facts through MCP before finishing |
 
@@ -48,7 +48,7 @@ instructions in `skill/SKILL.md` can also be used without hooks.
 - Choose a distinctive error marker with at least four characters and three
   letters or digits. Match the first diagnostic line after the command status.
 
-Hooks add saved notes under the heading “Saved notes are for reference only.”
+Hooks quote saved notes and mark them as reference data.
 Shared-memory hooks never save notes from answers, prompts, files, pages or tool
 output. Make a direct note to retain something. Durable records created before
 direct writes were distinguished from hook capture are available to the owner via
@@ -61,8 +61,17 @@ without confirmation or a match. Notes attributed to web pages, issues or tools
 stay in recall. Project memory keeps up to 200 agent notes, evicting the oldest
 unused notes first. Notes by the person have no retention limit.
 
-A text-only MCP note keeps the multiline recall format. Include a `kind` for
-automatic context.
+Text-only MCP notes stay in recall. Include `kind` to allow automatic context.
+
+Claude's imported memory is visible from its matching checkout by default,
+including when searching all projects. Set `share_imports = true` under
+`[memory]` in `config.toml` to share imports across checkouts. `fox mem stale`
+always checks only the current checkout. Ambiguous import folder names stay
+hidden unless sharing is enabled.
+
+Antigravity startup memory is available through `fox_memory op=brief`.
+Its tool hook can add quoted notes to tool results. A saved agent preference
+enters automatic context after a person confirms it with `fox mem edit`.
 
 ## Manage notes
 
@@ -91,6 +100,33 @@ under the same operating-system account.
 
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.
+
+## Project identity and removal
+
+An indexed checkout keeps its identity when renamed on the same filesystem.
+Clones and replacement directories have their own identity. An upgrade binds
+legacy records when the directory at the registered path is demonstrably older
+than the registration. Ambiguous legacy records stay in the store and are
+available in an owner export. Keep a snapshot from before the upgrade if you plan to roll back
+to a build that cannot read the current memory schema.
+
+Linked worktrees have separate memory. When a removed worktree is pruned,
+its board posts, notes and session digests move to the main checkout. A
+`.git` pointer needs Git's backlink to the checkout. Project identity works with read-only Git directories. Git layouts with a
+pointer and no backlink are treated as standalone folders. Dispatched workers can read their
+parent project's handoffs and session digests and their assigned handoff.
+
+`fox handoff delete h:…` removes a handoff from the current project. To remove
+an imported note, delete its source file and run `fox index`.
+
+The first store upgrade compacts SQLite and replaces the derived search index.
+Close older fox processes before upgrading. Editing and deleting notes
+remove old full-text entries and truncate the WAL. If a reader holds it open,
+close that reader and reopen the store to finish cleanup. Exports, copied packet text and filesystem
+snapshots are outside note removal. On Unix the store file is private to its owner.
+
+The person check is a workflow guard. Processes running under the same
+operating-system account can access the store directly.
 
 ## Sync design
 

@@ -25,9 +25,11 @@ fn patterns() -> &'static [Regex] {
             r"(?i)https?://(?:hooks\.slack(?:-gov)?\.com/(?:services|workflows)/|(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/)[^\s]+",
             r"(?i)\bauthorization\s*:\s*(?:basic|bearer)\s+[A-Za-z0-9+/=_~.-]+",
             r#"(?i)\bcurl\b[^\r\n]*?(?:\s-u\s*|\s--user[=\s]+)["']?[^:\s"']+:[^\s"']+"#,
-            // key = value, key: value, "key": "value". The key may carry a prefix or suffix
-            // (DB_PASSWORD, OPENAI_API_KEY, SECRET_KEY, client_secret) or be camelCase (apiKey).
-            r#"(?i)\b(?:[a-z0-9]+[_-])*(pass(word|wd)?|secret|api[_-]?key|auth[_-]?key)(?:[_-][a-z0-9]+)*\b["'`]?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
+            r"\b(?:hf_|dop_v1_|SG\.|ya29\.|GOCSPX-|xapp-|pypi-)[A-Za-z0-9_.-]{8,}",
+            r"\b[0-9]{8,12}:[A-Za-z0-9_-]{25,}\b",
+            r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
+            r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
+            r"(?i)[?&](?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
         ]
         .iter()
         .map(|p| Regex::new(p).unwrap())
@@ -165,91 +167,200 @@ fn is_name(m: &str) -> bool {
     flips * 4 < bare.len() && !m.split(['_', '-']).any(switches_often) && rough(m) < ROUGH
 }
 
-/// A note is refused as a whole so partial redaction cannot publish the rest of a credential.
+struct Rule {
+    name: &'static str,
+    pattern: Regex,
+}
+
+fn private_rules() -> &'static [Rule] {
+    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        [
+            ("credential assignment", concat!(
+                r#"(?i)\b(?:[a-z0-9]+[_-])*(?:p[aа]ssword|passwd|pwd|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
+                r#"(?:[_-][a-z0-9]+)*["'\x60]?[ \t]*(?:[:=]|->)[ \t]*"#,
+                r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|[^\s"',;]+)"#,
+            )),
+            ("credential statement", concat!(
+                r#"(?i)\b(?:p[aа]ssword|passwd|pwd|passphrase|secret|(?:api|access|auth) key|token|creds|(?:door|safe) PIN)"#,
+                r#"(?:(?:\s+for\s+[^\r\n:]{1,60})?\s+(?P<verb>is|was|equals|should be)\s+|\s+)"#,
+                r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|[^\s"',;]+)"#,
+            )),
+            ("credential", r"(?i)\b(?:DB_PASS\s*=\s*[^\s]+|PIN:\s*[0-9]{4,8}\b|passphrase\s+[a-z]+\s+[a-z]+\b)"),
+            ("credential identifier", r"(?i)\b(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b|\b(?:api|access|deploy) key\s+[0-9a-f]{16,64}\b"),
+            ("email address", r"(?i)[\w.+-]+(?:@|%40)(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\b[\w.+-]+[ \t]+at[ \t]+[\w-]+(?:[ \t]+dot[ \t]+[\w-]+)+\b"),
+            ("home path", r#"(?i)(?:%2f(?:home|users|media)%2f[^\s"'\x60]+|(?:~[\w.-]*[/\\]|\$\{?HOME\}?[/\\]|/(?:home|users|media)/|/root(?:/|\b)|[a-z]:[/\\]+users[/\\]+|\\{2}[\w.-]+\\)[^\s"'\x60,;]*)"#),
+            ("identity number", r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b"),
+            ("phone number", r"(?i)(?:\+\d(?:[ .-]?\d){8,14}\b|\b(?:call|phone)\s+(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4}\b|\b(?:[2-9]\d{2}[.-][2-9]\d{2}[.-]\d{4}|[2-9]\d{2}[2-9]\d{6})\b)"),
+            ("payment number", r"\b[0-9](?:[ -]?[0-9]){12,18}\b|\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]){11,30}\b"),
+            ("IP address", r"(?i)\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}"),
+        ].into_iter().map(|(name, pattern)| Rule { name, pattern: Regex::new(pattern).expect("valid privacy rule") }).collect()
+    })
+}
+
+fn credential_value(hit: &regex::Captures<'_>, spoken: bool) -> bool {
+    let raw = &hit["value"];
+    let value = raw.trim_matches(['"', '\'', '\x60', '.', '!', '?', ':']).to_ascii_lowercase();
+    if matches!(
+        value.as_str(),
+        "null"
+            | "nil"
+            | "none"
+            | "no"
+            | "string"
+            | "optional"
+            | "identifier"
+            | "refreshed"
+            | "rotates"
+            | "rotated"
+            | "redacted"
+            | "removed"
+            | "hidden"
+            | "masked"
+            | "empty"
+            | "required"
+            | "missing"
+            | "stored"
+            | "hashed"
+            | "validated"
+            | "valid"
+            | "invalid"
+            | "loaded"
+            | "enabled"
+            | "disabled"
+            | "expired"
+            | "set"
+            | "read"
+            | "never"
+            | "normally"
+            | "a"
+            | "an"
+            | "the"
+            | "it"
+            | "x"
+    ) || value.starts_with("option<")
+    {
+        return raw.starts_with(['"', '\'', '\x60']) && (value == "invalid" || value == "x");
+    }
+    let label = hit.get(0).expect("match").as_str();
+    if label.to_ascii_lowercase().starts_with("token_budget") {
+        return false;
+    }
+    !spoken
+        || hit.name("verb").is_some()
+        || raw.starts_with(['"', '\'', '\x60'])
+        || value.chars().any(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_' | ':' | '&'))
+}
+
+fn is_card(value: &str) -> bool {
+    let digits: Vec<_> = value.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+    digits.len() >= 13
+        && digits
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, &digit)| {
+                let double = if i % 2 == 1 { digit * 2 } else { digit };
+                u32::from(if double > 9 { double - 9 } else { double })
+            })
+            .sum::<u32>()
+            .is_multiple_of(10)
+}
+
+fn is_iban(value: &str) -> bool {
+    let bytes: Vec<_> = value.bytes().filter(|&b| b != b' ').collect();
+    if !(15..=34).contains(&bytes.len()) || !bytes[..2].iter().all(u8::is_ascii_uppercase) {
+        return false;
+    }
+    bytes[4..].iter().chain(&bytes[..4]).fold(0u32, |n, &b| {
+        if b.is_ascii_digit() { (10 * n + u32::from(b - b'0')) % 97 } else { (100 * n + u32::from(b - b'A') + 10) % 97 }
+    }) == 1
+}
+
+fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
+    let found = hit.get(0).expect("match");
+    let value = found.as_str();
+    match rule.name {
+        "credential assignment" => credential_value(hit, false),
+        "credential statement" => credential_value(hit, true),
+        "credential identifier" => {
+            let earlier = &text[..found.start()];
+            !(earlier.trim_end().to_ascii_lowercase().ends_with("primary key")
+                || (earlier.ends_with('/') && text[found.end()..].starts_with('/')))
+        }
+        "home path" => {
+            let path_component = text[..found.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | '_' | '-' | '.'));
+            let public_path = [concat!("/home/", "runner/work"), concat!("/home/", "node/app"), "~/.cargo", "~/.config"]
+                .iter()
+                .any(|prefix| value.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+            !(public_path || value.starts_with('/') && path_component)
+        }
+        "email address" => {
+            let prefix = &text[..found.start()];
+            let version = value.split_once('@').is_some_and(|(_, host)| {
+                let parts: Vec<_> = host.split('.').collect();
+                parts.len() >= 3
+                    && parts[0].parse::<u32>().is_ok()
+                    && parts[1].parse::<u32>().is_ok()
+                    && (parts.len() == 3 || parts[2..].iter().all(|p| p.parse::<u32>().is_ok()) || parts[2].starts_with("0-rc"))
+            });
+            let glob = prefix.rsplit_once(char::is_whitespace).is_some_and(|(_, last)| last.contains(['*', '?']));
+            !(glob || version && (prefix.ends_with('/') || prefix.trim_end().to_ascii_lowercase().ends_with("pin")))
+        }
+        "phone number" => !text[..found.start()].trim_end().to_ascii_lowercase().ends_with("invoice"),
+        "payment number" => {
+            if value.as_bytes()[0].is_ascii_digit() {
+                is_card(value)
+            } else {
+                is_iban(value)
+            }
+        }
+        "IP address" => value.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified()),
+        _ => true,
+    }
+}
+
+fn without_invisible(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        .collect()
+}
+
 pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
-    static PRIVATE: OnceLock<Vec<Regex>> = OnceLock::new();
-    static SPOKEN: OnceLock<Regex> = OnceLock::new();
-    static EMAIL: OnceLock<Regex> = OnceLock::new();
-    let patterns = PRIVATE.get_or_init(|| [
-        r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase|pass|secret|api[_-]?key|auth[_-]?key|token|pin)(?:[_-][a-z0-9]+)*\b["'`]?\s*=\s*["'`]?[^\s"'`]"#,
-        r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase|api[_-]?key|client[_-]?secret|(?:access|refresh|auth)[_-]?token|pin)\b["'`]?\s*:\s*["'`]?[^\s"'`]"#,
-        r#"(?im)\b(?:[a-z0-9]+[_-])*token(?:[_-][a-z0-9]+)*\b["'`]?\s*:\s*(?:["'`][^\s"'`]|[a-z0-9_-]*[0-9_-][a-z0-9_-]{5,}|[a-z0-9_-]{12,}|[a-z0-9_-]{2,}[0-9][a-z0-9_-]{1,}|[a-z0-9_-]{3,}[0-9]\b|[a-z0-9_-]+[.,;!?]?[ \t]*$)"#,
-        r"(?i)\b(?:access key|api key|[a-z]+ key)\s+(?:[0-9a-f]{16,64}\b|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|[A-Za-z0-9+/]{32,}={0,2})",
-        r"(?i)(?:[?&])(?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
-        r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b",
-        r"(?:\+[0-9]{1,3}[ -])?(?:[0-9]{3}[- ]|\([0-9]{3}\) )[0-9]{3}[- ][0-9]{4}\b|\+[0-9]{1,3} [0-9]{4} [0-9]{6}\b",
-        r"(?i)(?:~/|/(?:home|users)/|[a-z]:[/\\]users[/\\])[^/\\\s]+[/\\]",
-    ].into_iter().map(|p| Regex::new(p).unwrap()).collect());
-    let spoken = SPOKEN.get_or_init(|| Regex::new(
-        r#"(?i)\b(?:password|passphrase|passcode|PIN|(?:API|access|auth) key|token)(?:\s+for\s+[^\r\n:]{1,60})?\s+(?:is|was)\s+(["'`]?)([^\s"'`,.;!?]+)"#
-    ).unwrap());
-    let has_spoken = spoken.captures_iter(text).any(|capture| {
-        !capture[1].is_empty()
-            || !matches!(
-                capture[2].to_ascii_lowercase().as_str(),
-                "a" | "an"
-                    | "the"
-                    | "required"
-                    | "optional"
-                    | "missing"
-                    | "invalid"
-                    | "expired"
-                    | "stored"
-                    | "set"
-                    | "redacted"
-                    | "empty"
-                    | "enabled"
-                    | "disabled"
-                    | "rotated"
-                    | "read"
-                    | "never"
-                    | "normally"
-            )
-    });
-    let email = EMAIL.get_or_init(|| Regex::new(r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}(?:[\s.,!?;:)\]>"'`}]|$)"#).unwrap());
-    anyhow::ensure!(
-        redact_secrets(text) == text
-            && !has_spoken
-            && !patterns.iter().any(|pattern| pattern.is_match(text))
-            && (!email.is_match(text) || !email.is_match(&without_at_notation(text))),
-        "memory field contains private data (possible credential, contact detail, or home path)"
-    );
+    let text = without_invisible(text);
+    for rule in private_rules() {
+        if rule.pattern.captures_iter(&text).any(|hit| private_match(rule, &text, &hit)) {
+            anyhow::bail!("memory field contains private data ({})", rule.name);
+        }
+    }
+    if patterns().iter().any(|re| re.is_match(&text)) || long_run().find_iter(&text).any(|hit| !is_name(hit.as_str())) {
+        anyhow::bail!("memory field contains private data (credential or opaque token)");
+    }
     Ok(())
 }
 
-fn without_at_notation(text: &str) -> std::borrow::Cow<'_, str> {
-    static NOTATION: OnceLock<Regex> = OnceLock::new();
-    NOTATION
-        .get_or_init(|| {
-            Regex::new(concat!(
-                r"(?i)\bssh(?:://|\s+(?:-p\s+[0-9]+\s+)?)[\w.-]+@|\bgit@[a-z0-9.-]+:(?:[\w.-]*/[\w./-]+|[\w.-]+\.git)",
-                r#"|(?:\b(?:pin|install)\s+[`"']?|@[\w.-]+/)[\w.-]+@[0-9]+\.[0-9]+\."#,
-                r#"|\b(?:glob|match|filter)\s+[`"']?[\w.+-]*[?*][\w.+?*-]*@"#,
-            ))
-            .unwrap()
-        })
-        .replace_all(text, " ")
-}
-
 pub fn redact(text: &str) -> String {
-    static TOKEN_LABEL: OnceLock<Regex> = OnceLock::new();
-    let label = TOKEN_LABEL.get_or_init(|| {
-        Regex::new(concat!(
-            r#"(?i)\b(?:[a-z0-9]+[_-])*token(?:[_-][a-z0-9]+)*\b["'`]?\s*"#,
-            r#"(?:[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
-            r#"|=\s*["'`]?[^\s"'`]+)"#,
-        ))
-        .unwrap()
-    });
-    label.replace_all(&redact_secrets(text), "[redacted]").into_owned()
-}
-
-fn redact_secrets(text: &str) -> String {
-    let mut t = text.to_string();
-    for re in patterns() {
-        t = re.replace_all(&t, "[redacted]").into_owned();
+    let mut text = without_invisible(text);
+    for pattern in patterns() {
+        text = pattern.replace_all(&text, "[redacted]").into_owned();
     }
-    long_run().replace_all(&t, |c: &regex::Captures| if is_name(&c[0]) { c[0].to_string() } else { "[redacted]".to_string() }).into_owned()
+    for rule in private_rules() {
+        text = rule
+            .pattern
+            .replace_all(
+                &text,
+                |hit: &regex::Captures<'_>| {
+                    if private_match(rule, &text, hit) { "[redacted]".to_owned() } else { hit[0].to_owned() }
+                },
+            )
+            .into_owned();
+    }
+    long_run()
+        .replace_all(&text, |hit: &regex::Captures<'_>| if !is_name(&hit[0]) { "[redacted]".to_owned() } else { hit[0].to_owned() })
+        .into_owned()
 }
 
 #[cfg(test)]

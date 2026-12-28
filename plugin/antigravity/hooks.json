@@ -1,10 +1,16 @@
 {
   "foxdb": {
-    "SessionStart": [
-      {"type": "command", "command": "fox hook session-start --harness antigravity", "timeout": 5}
-    ],
     "PostToolUse": [
-      {"matcher": "run_command|read_file|write_file|edit_file", "hooks": [{"type": "command", "command": "fox hook memory-post-tool --harness antigravity", "timeout": 5}]}
+      {
+        "matcher": "run_command|read_file|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "fox hook memory-post-tool --harness antigravity",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

@@ -254,7 +254,7 @@ fn codex_hook_without_an_install_adds_context_only() {
 fn antigravity_hook_entries_use_native_event_shapes() {
     let h = json("plugin/antigravity/hooks.json");
     let hooks = &h["foxdb"];
-    assert_eq!(hooks["SessionStart"][0]["command"], "fox hook session-start --harness antigravity");
+    assert!(hooks.get("SessionStart").is_none());
     assert_eq!(hooks["PostToolUse"][0]["matcher"], "run_command|read_file|write_file|edit_file");
     assert_eq!(hooks["PostToolUse"][0]["hooks"][0]["command"], "fox hook memory-post-tool --harness antigravity");
 }

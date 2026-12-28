@@ -453,7 +453,7 @@ fn main() -> ExitCode {
                 cli::durable_memory(&a, &cwd())
             }
             Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("post" | "read" | "pickup")) => cli::board(&a, &cwd()),
-            Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(),
+            Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(&cwd()),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),
             Some("drift" | "pack") => cli::docref(&a, &cwd()),
             Some("notes") => cli::notes(&a, &cwd()),
