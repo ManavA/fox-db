@@ -184,6 +184,40 @@ fn short_prefix_shows_another_file_on_first_page() {
 }
 
 #[test]
+fn common_prefix_shows_matching_symbols_from_other_files() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        let mut many = String::new();
+        for i in 0..90 {
+            many.push_str(&format!("int work_{i:03}(void) {{ return 0; }}\n"));
+        }
+        write(root, "aa_many.c", &many);
+        write(root, "yy_other.c", "int work_secondary(void) { return 0; }\n");
+        write(root, "zz_other.c", "int work_tertiary(void) { return 0; }\n");
+    });
+    let out = find(&e, "work_", "symbol");
+    assert!(rank(&out, "yy_other.c:1").is_some_and(|i| i < 3), "{out}");
+    assert!(rank(&out, "zz_other.c:1").is_some_and(|i| i < 3), "{out}");
+}
+
+#[test]
+fn file_diversity_keeps_exact_hits_ahead_of_prefix_matches() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        let mut main = String::from("def render(): pass\n\nclass View:\n    def render(self): pass\n");
+        for i in 0..12 {
+            main.push_str(&format!("def render_{i:03}(): pass\n"));
+        }
+        write(root, "a.py", &main);
+        write(root, "b.py", "def render_secondary(): pass\n");
+    });
+    let out = find(&e, "render", "symbol");
+    let exact = rank(&out, "a.py:4").expect("second exact match");
+    let longer = rank(&out, "b.py:1").expect("longer match in another file");
+    assert!(exact < longer, "{out}");
+}
+
+#[test]
 fn every_row_has_an_exact_path_and_line() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = setup();

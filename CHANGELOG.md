@@ -4,7 +4,7 @@
 
 - Large-repository indexing parses and stores files in bounded batches and streams C source-only proofs
   in parallel two-pass batches. `fox find` ranks exact names ahead of longer matches and definitions
-  ahead of same-name prototypes. Prefix matches get a lift while repeated files and names are damped.
+  ahead of same-name prototypes. Crowded prefix searches show matches from more files on the first page.
 - `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” The verb and its past form count as one clue.
 - `fox context` counts a verb and its inflected form once. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.

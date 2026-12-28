@@ -490,10 +490,23 @@ impl SearchBackend for Sqlite<'_> {
         let f = self.filter(s);
         // A NOCASE range scan on the name index: [ident, ident + U+10FFFF).
         let hi = format!("{ident}\u{10FFFF}");
-        let sql = format!(
-            "SELECT n.id FROM node n INDEXED BY node_name WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}
-             ORDER BY length(n.name), n.id LIMIT {k}",
+        let filter = format!(
+            "FROM node n INDEXED BY node_name WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}",
             f.kind_sql, f.scope_sql
+        );
+        let mut st = self.c.prepare_cached(&format!("SELECT n.id {filter} ORDER BY length(n.name), n.id LIMIT {}", k.saturating_add(1)))?;
+        let ids: Vec<_> = st.query_map([ident, hi.as_str()], |r| r.get(0))?.flatten().collect();
+        if ids.len() <= k {
+            return Ok(ids);
+        }
+        // A full window can be all from one file. Take one match per file before repeats.
+        let sql = format!(
+            "SELECT id FROM (
+                 SELECT n.id, length(n.name) AS len,
+                        row_number() OVER (PARTITION BY n.project_id, n.path ORDER BY length(n.name), n.id) AS file_rank
+                 {filter}
+             )
+             ORDER BY file_rank, len, id LIMIT {k}"
         );
         let mut st = self.c.prepare_cached(&sql)?;
         let ids = st.query_map([ident, hi.as_str()], |r| r.get(0))?.flatten().collect();
@@ -1083,41 +1096,76 @@ fn damp_same_file(
         .into_iter()
         .map(|(h, s)| {
             let matched = h.kind == "symbol" && pattern.is_some_and(|p| p.is_match(&h.name));
-            (h, s, matched)
+            let name = (h.kind == "symbol" && !ident.is_some_and(|i| h.name.eq_ignore_ascii_case(i))).then(|| h.name.to_lowercase());
+            let longer = prefix.is_some_and(|p| name_has_prefix(&h.name, p));
+            (h, s, matched, name, longer)
         })
         .collect();
     let mut out = Vec::with_capacity(v.len());
     let mut per_file: HashMap<String, i32> = HashMap::new();
     let mut per_name: HashMap<String, i32> = HashMap::new();
-    let name_key = |h: &Hit| (h.kind == "symbol" && !ident.is_some_and(|i| h.name.eq_ignore_ascii_case(i))).then(|| h.name.to_lowercase());
     let exact = |h: &Hit| ident.is_some_and(|name| h.name.eq_ignore_ascii_case(name));
-    let mut exact_left = v.iter().filter(|(h, _, _)| exact(h)).count();
+    let mut exact_left = v.iter().filter(|(h, ..)| exact(h)).count();
     while !v.is_empty() {
         let (mut best, mut best_s) = (0, (false, f64::MIN));
-        for (i, (h, s, matched)) in v.iter().enumerate() {
-            let longer = prefix.is_some_and(|p| name_has_prefix(&h.name, p));
-            if longer && exact_left > 0 {
+        for (i, (h, s, matched, name, longer)) in v.iter().enumerate() {
+            if *longer && exact_left > 0 {
                 continue;
             }
             let n = h.path.as_ref().map(|p| per_file.get(p).copied().unwrap_or(0)).unwrap_or(0)
-                + name_key(h).and_then(|k| per_name.get(&k).copied()).unwrap_or(0);
-            let adj = (*matched, s * if longer { DAMP_PREFIX } else { damp }.powi(n));
+                + name.as_ref().and_then(|k| per_name.get(k).copied()).unwrap_or(0);
+            let adj = (*matched, s * if *longer { DAMP_PREFIX } else { damp }.powi(n));
             if adj > best_s {
                 best = i;
                 best_s = adj;
             }
         }
-        let (h, _, _) = v.remove(best);
+        let (h, _, _, name, _) = v.remove(best);
         exact_left -= usize::from(exact(&h));
         if let Some(p) = &h.path {
             *per_file.entry(p.clone()).or_default() += 1;
         }
-        if let Some(k) = name_key(&h) {
+        if let Some(k) = name {
             *per_name.entry(k).or_default() += 1;
         }
         out.push(h);
     }
     out
+}
+
+/// Give each file a slot when prefix retrieval fills its window or one file takes half the first ten rows.
+/// Keep the winner and the score order within both groups.
+fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window: bool) -> Vec<Hit> {
+    const FIRST_PAGE: usize = 10;
+    if hits.len() < FIRST_PAGE {
+        return hits;
+    }
+    let file_key = |h: &Hit| h.path.as_ref().map(|p| (h.project.clone(), p.clone()));
+    let mut counts = HashMap::new();
+    for key in hits.iter().take(FIRST_PAGE).filter_map(file_key) {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    if !full_prefix_window && counts.values().all(|&n| n < FIRST_PAGE / 2) {
+        return hits;
+    }
+    let keep =
+        exact.and_then(|name| hits.iter().rposition(|h| h.kind == "symbol" && h.name.eq_ignore_ascii_case(name))).map_or(0, |i| i + 1);
+    if keep >= FIRST_PAGE {
+        return hits;
+    }
+    let mut seen = HashSet::new();
+    let mut head = Vec::new();
+    let mut rest = Vec::new();
+    for (i, hit) in hits.into_iter().enumerate() {
+        let new_file = file_key(&hit).is_none_or(|key| seen.insert(key));
+        if i < keep || head.len() < FIRST_PAGE && new_file {
+            head.push(hit);
+        } else {
+            rest.push(hit);
+        }
+    }
+    head.extend(rest);
+    head
 }
 
 type ArmFn<'a> = Box<dyn FnOnce(&Connection) -> Result<Vec<i64>> + Send + 'a>;
@@ -1430,6 +1478,7 @@ fn ranked(
     let exact = ident.as_deref().or(exact_regex);
     let prefix = ident.as_deref().or(regex_prefix.filter(|p| p.len() >= 4)).or(exact_regex);
     let route = route(q);
+    let spread = route != Route::Text && pattern.is_none();
 
     let mut arms: Vec<(f64, ArmFn)> = vec![];
     {
@@ -1477,9 +1526,10 @@ fn ranked(
     let ranked = run_arms(c, pool, arms);
     trace("search arms", t0);
 
+    let full_prefix_window = ranked.iter().any(|(weight, ids)| *weight == W_NAME && ids.len() == ARM_K);
     let fused = fuse(&ranked);
-    let want = show * 3 + 30;
-    let top: Vec<(i64, f64)> = fused.into_iter().take(want.max(90)).collect();
+    // File promotion looks past the requested page, so every cursor needs the same candidates.
+    let top = if spread { fused } else { fused.into_iter().take((show * 3 + 30).max(90)).collect() };
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
     let mut scored: Vec<(Hit, f64)> = top
@@ -1504,6 +1554,9 @@ fn ranked(
         && hits.iter().any(|h| h.kind == "symbol" && h.name.eq_ignore_ascii_case(id))
     {
         hits = drop_padding(c, hits, id);
+    }
+    if spread {
+        hits = spread_crowded_files(hits, exact, full_prefix_window);
     }
     for h in hits.iter_mut().take(show).filter(|h| h.kind == "symbol") {
         h.refs = c
