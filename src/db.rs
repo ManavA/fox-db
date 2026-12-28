@@ -221,7 +221,10 @@ pub fn open_rw() -> Result<Connection> {
     };
     let need = |c: &Connection| -> Result<bool> {
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        Ok(v < LATEST || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'node_sym_name'", [], |r| r.get::<_, i64>(0))? == 0)
+        Ok(v < LATEST
+            || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('node_sym_name', 'ts_file_parser_revision')", [], |r| {
+                r.get::<_, i64>(0)
+            })? != 2)
     };
     if !is_wal(&c)? || need(&c)? {
         // Serialize first-time WAL setup and schema changes. Competing journal mode upgrades can
@@ -649,6 +652,19 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 44;",
         )?;
     }
+    if v < 45 {
+        // Reparse TypeScript files to pick up type aliases and module constants.
+        c.execute_batch(
+            "UPDATE ts_file SET hash = '', size = -1 WHERE lang IN ('typescript', 'tsx');
+             INSERT OR REPLACE INTO meta(k, v)
+               SELECT DISTINCT 'rescore:' || project_id, 1 FROM ts_file WHERE lang IN ('typescript', 'tsx');
+             PRAGMA user_version = 45;",
+        )?;
+    }
+    // Readers use the same schema version. Older writers omit this column when
+    // replacing a parsed file row, so the replacement gets revision zero.
+    add_column(c, "ts_file", "parser_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    c.execute_batch("CREATE INDEX IF NOT EXISTS ts_file_parser_revision ON ts_file(project_id, lang, parser_revision);")?;
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -950,7 +966,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 44;
+pub const LATEST: i64 = 45;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

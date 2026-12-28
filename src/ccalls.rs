@@ -13,8 +13,9 @@ pub(crate) fn applies(path: &str) -> bool {
     lang::for_path(path).is_some_and(|l| matches!(l.name, "c" | "cpp"))
 }
 
-pub(crate) fn has_files(db: &Connection, pid: i64) -> rusqlite::Result<bool> {
-    db.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp') LIMIT 1")?.exists([pid])
+pub(crate) fn indexed_files(db: &Connection, pid: i64) -> rusqlite::Result<HashMap<String, String>> {
+    let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
+    q.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
 fn compile_database(root: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -42,35 +43,45 @@ pub(crate) struct CallProofs {
     targets: HashMap<String, SiteTargets>,
 }
 
-impl CallProofs {
-    pub(crate) fn load(db: &Connection, pid: i64) -> anyhow::Result<Self> {
-        let mut targets = HashMap::<String, SiteTargets>::new();
-        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
-        let root = Path::new(&root);
+pub(crate) struct Prepared {
+    fingerprint: Option<String>,
+    proofs: Proofs,
+}
+
+impl Prepared {
+    pub(crate) fn new(root: &Path, files: HashMap<String, String>) -> Self {
         let Ok(database) = compile_database(root) else {
-            db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
-            return Ok(Self { targets });
+            return Self { fingerprint: None, proofs: Proofs::new() };
         };
-        db.execute(
-            "INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)",
-            params![pid, compile_fingerprint(database.as_deref())],
-        )?;
-        let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
-        let mut files = Vec::new();
-        for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (path, hash) = row?;
-            let Ok(src) = std::fs::read(root.join(&path)) else { return Ok(Self { targets }) };
-            if tsindex::content_hash(&src) != hash {
-                return Ok(Self { targets });
-            }
-            files.push((path, src));
-        }
+        let fingerprint = Some(compile_fingerprint(database.as_deref()));
+        let files: Vec<_> = files.into_iter().collect();
         let proofs = match database {
-            Some(database) => clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
-            None => fallback::proofs(&files),
+            Some(database) => {
+                // Clang reads the files it needs. Verify them against the index first.
+                if files
+                    .iter()
+                    .all(|(path, expected)| std::fs::read(root.join(path)).is_ok_and(|src| tsindex::content_hash(&src) == *expected))
+                {
+                    clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default()
+                } else {
+                    Proofs::new()
+                }
+            }
+            None => fallback::proofs(root, &files),
         };
+        Self { fingerprint, proofs }
+    }
+
+    pub(crate) fn store(self, db: &Connection, pid: i64) -> anyhow::Result<CallProofs> {
+        let Self { fingerprint, proofs } = self;
+        if let Some(fingerprint) = fingerprint {
+            db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)", params![pid, fingerprint])?;
+        } else {
+            db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
+        }
+        let mut targets = HashMap::<String, SiteTargets>::new();
         if proofs.is_empty() {
-            return Ok(Self { targets });
+            return Ok(CallProofs { targets });
         }
         let mut sites = db.prepare_cached(
             "SELECT COUNT(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND name = ?4 AND kind = 'call'",
@@ -97,9 +108,11 @@ impl CallProofs {
                 targets.entry(path).or_default().entry(line).or_default().insert(key.2, id);
             }
         }
-        Ok(Self { targets })
+        Ok(CallProofs { targets })
     }
+}
 
+impl CallProofs {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         self.targets.keys().map(String::as_str)
     }

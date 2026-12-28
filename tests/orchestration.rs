@@ -146,7 +146,17 @@ fn handle_in(s: &str) -> String {
 }
 
 fn log(e: &Env, name: &str) -> String {
-    fs::read_to_string(e.log.path().join(name)).unwrap_or_else(|_| panic!("stub log {name} missing"))
+    // Dispatch returns before the stub has started.
+    let path = e.log.path().join(name);
+    for _ in 0..200 {
+        if let Ok(text) = fs::read_to_string(&path)
+            && !text.is_empty()
+        {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("stub log {name} missing")
 }
 
 #[test]

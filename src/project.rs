@@ -208,7 +208,7 @@ pub fn global(c: &Connection) -> Result<Project> {
         return Ok(p);
     }
     c.execute(
-        "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES ('~global', ?1, '~global', 'global', ?2)",
+        "INSERT INTO project(name, root, git_common_dir, kind, created_at) VALUES ('~global', ?1, '~global', 'global', ?2) ON CONFLICT(name) DO NOTHING",
         params![crate::db::home().to_string_lossy(), crate::db::now()],
     )?;
     Ok(by_name(c, "~global")?.expect("just inserted"))

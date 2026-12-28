@@ -1,6 +1,7 @@
 //! `fox` CLI: find, status, index, mem brief.
 //! Fail-open: `mem brief` never prints errors and always exits 0.
 
+use anyhow::Context;
 use foxdb::{
     bg::{lock_path, spawn_background_index},
     codanna, config, db, hook, inventory, project, query, savings, swiftimport, tsindex, watch,
@@ -117,30 +118,25 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
     let st = res?;
     let g = g?;
     let sw = if a.no_swift || p.kind == "huge" || swiftimport::discover_stores(&p.root).is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
-        match swiftimport::import_project(c, p) {
-            Ok(s) => format!(
+        swiftimport::import_project(c, p).context("swift import failed").map(|s| {
+            format!(
                 "; swift: {} stores, {}/{} units changed, {} records read, {} symbols, {} occurrences, {} edges, {} stale files, {} ms",
                 s.stores, s.units_changed, s.units_seen, s.records_read, s.symbols, s.occurrences, s.edges, s.stale_files, s.ms
-            ),
-            Err(e) => format!("; swift import failed: {e:#}"),
-        }
+            )
+        })
     };
     let ts = if p.kind == "huge" {
         inventory::mark_indexed(c, p)?;
         String::new()
     } else {
-        match tsindex::index_project_with(c, p, delta.as_ref()) {
-            Ok(s) => {
-                inventory::mark_indexed(c, p)?;
-                format!(
-                    "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
-                    s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
-                )
-            }
-            Err(e) => format!("; tree-sitter index failed: {e:#}"),
-        }
+        let s = tsindex::index_project_with(c, p, delta.as_ref()).context("tree-sitter index failed")?;
+        inventory::mark_indexed(c, p)?;
+        format!(
+            "; tree-sitter: {} files, {} parsed, {} unchanged, {} removed, {} symbols, {} refs ({} scored, {} resolved), {} ms",
+            s.files, s.parsed, s.unchanged, s.removed, s.symbols, s.refs, s.rescored, s.resolved, s.ms
+        )
     };
     let vx = vectors_after_index(c, p);
     // Count memory lines that cite gone code, for the brief. Best effort.
@@ -153,6 +149,8 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
             Err(e) => format!("; codanna sync failed: {e:#}"),
         }
     };
+    // The other languages are stored by now, so a broken Swift store costs only Swift.
+    let sw = sw?;
     Ok(format!(
         "{}: {} files seen, {} changed, {} removed, {} sections ({} milestone), {} summary dirs{} in {} ms; global memory notes: {}{sw}{ts}{cn}",
         p.name,

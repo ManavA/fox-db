@@ -6,7 +6,7 @@ use crate::outbox::{self, Sink, TBL_BODY, TBL_NODE, TBL_TRI};
 use crate::project::Project;
 use crate::tiers::{self, Overrides, Tier};
 use crate::{db, guard};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use rusqlite::{Connection, Transaction, params};
 use std::collections::{HashMap, HashSet};
@@ -127,6 +127,7 @@ pub fn mark_indexed(c: &Connection, p: &Project) -> Result<()> {
 }
 
 fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<Stats> {
+    drop(std::fs::read_dir(&p.root).with_context(|| format!("cannot read project root {}", p.root.display()))?);
     let t0 = std::time::Instant::now();
     let mut st = Stats::default();
     if p.kind == "huge" {
@@ -137,7 +138,6 @@ fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<St
     st.ms = t0.elapsed().as_millis();
     c.execute("UPDATE project SET index_ms = ?1, truncated = ?2 WHERE id = ?3", params![st.ms as i64, st.truncated as i64, p.id])?;
     if st.files_changed + st.files_removed + st.summaries > 0 {
-        db::bump_project(c, p.id)?;
         db::optimize(c, false);
         trace("inventory optimize", t0);
     }
@@ -152,7 +152,7 @@ fn trace(what: &str, t0: std::time::Instant) {
 
 /// Home directory or `/`: top-level names only, never descend, never open.
 fn index_huge(c: &mut Connection, p: &Project, st: &mut Stats) -> Result<()> {
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let sink = Sink::open(&tx);
     for t in [TBL_NODE, TBL_TRI, TBL_BODY] {
         sink.del_where(&tx, p.id, t, "SELECT id FROM node WHERE project_id = ?1", &[&p.id])?;
@@ -263,7 +263,15 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         {
             auto_walk_limit()?;
         }
-        let Ok(e) = r else { continue };
+        let e = match r {
+            Ok(e) => e,
+            Err(err) => {
+                if err.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    eprintln!("fox: skipped {err}");
+                }
+                continue;
+            }
+        };
         if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
             dirs.push(rel_of(root, e.path()));
             continue;
@@ -271,7 +279,15 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(md) = e.metadata() else { continue };
+        let md = match e.metadata() {
+            Ok(md) => md,
+            Err(err) => {
+                if err.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    eprintln!("fox: skipped {err}");
+                }
+                continue;
+            }
+        };
         let rel = rel_of(root, e.path());
         if let Some(max_files) = max_files {
             let tier = tiers::classify_file(&rel, md.len(), ov);
@@ -391,7 +407,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         })
         .collect::<Result<_>>()?;
 
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut sink = Sink::open(&tx);
     // A derived search index's fill starts here: a reset, then every row written again (files as
     // if changed; the tree-sitter pass of this run writes the symbols and finishes the fill).
@@ -490,9 +506,12 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     if delta.is_some() {
         st.delta = Some(Delta { filegen, paths: changed_paths });
     }
+    if files_moved || st.summaries > 0 || fill {
+        db::bump_project(&tx, p.id)?;
+    }
+    let now = if recorded { crate::walkcache::filegen(&tx, p.id) } else { 0 };
     tx.commit()?;
     trace("inventory store", t0);
-    let now = if recorded { crate::walkcache::filegen(c, p.id) } else { 0 };
     crate::walkcache::save(&scan, &root, now, files_moved);
     Ok(())
 }
@@ -784,7 +803,7 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     let existing: HashMap<String, (i64, i64, i64, Option<bool>)> =
         q.query_map([g.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?.flatten().collect();
     drop(q);
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let sink = Sink::open(&tx);
     let mut seen = HashSet::new();
     for (proj, name, abs, size, mtime) in &files {

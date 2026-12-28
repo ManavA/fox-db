@@ -10,11 +10,13 @@ use crate::db;
 use crate::lang::{self, Lang};
 use crate::outbox::{self, Sink, TBL_BODY, TBL_NODE, TBL_TRI};
 use crate::project::Project;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, QueryCursor};
 
@@ -23,7 +25,7 @@ pub(crate) mod python_calls;
 
 pub const MAX_FILE: u64 = 2 << 20;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Def {
     pub kind: String,
     pub name: String,
@@ -65,10 +67,14 @@ pub struct Def {
     pub inline_ns: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+// Serde would treat a spelled-out &str field as borrowed from the input.
+type RefKind = &'static str;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Ref {
-    /// call | ref | import
-    pub kind: &'static str,
+    /// call | ref | import | impl
+    #[serde(deserialize_with = "read_reference_kind")]
+    pub kind: RefKind,
     pub name: String,
     pub line: u32,
     /// Innermost definition containing the reference.
@@ -91,7 +97,17 @@ pub struct Ref {
     pos: usize,
 }
 
-#[derive(Debug, Default)]
+fn read_reference_kind<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<RefKind, D::Error> {
+    match <&str>::deserialize(de)? {
+        "call" => Ok("call"),
+        "import" => Ok("import"),
+        "impl" => Ok("impl"),
+        "ref" => Ok("ref"),
+        kind => Err(serde::de::Error::unknown_variant(kind, &["call", "import", "impl", "ref"])),
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Parsed {
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
@@ -2678,11 +2694,11 @@ pub struct Stats {
     pub ms: u128,
 }
 
+#[derive(Deserialize, Serialize)]
 enum Work {
     Touch(String, i64, i64),
     Parse {
         path: String,
-        lang: &'static str,
         hash: String,
         size: i64,
         mtime: i64,
@@ -2762,6 +2778,33 @@ pub(crate) fn is_indexable(path: &str, size: u64) -> bool {
     lang::for_path(path).is_some() && size <= MAX_FILE && !crate::tiers::is_denied_path(path)
 }
 
+// Bump the affected languages when extraction changes for unchanged source.
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 1), ("tsx", 1)];
+
+fn parser_revision(lang: &str) -> i64 {
+    PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)
+}
+
+struct IndexedFile {
+    hash: String,
+    size: i64,
+    mtime: i64,
+    parser_outdated: bool,
+}
+
+fn read_indexed_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, IndexedFile)> {
+    let lang: String = row.get(4)?;
+    Ok((
+        row.get(0)?,
+        IndexedFile {
+            hash: row.get(1)?,
+            size: row.get(2)?,
+            mtime: row.get(3)?,
+            parser_outdated: row.get::<_, i64>(5)? < parser_revision(&lang),
+        },
+    ))
+}
+
 /// Incrementally (re)index the project's code files from the inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     index_project_with(c, p, None)
@@ -2771,20 +2814,42 @@ pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
 /// walk record). It then reads only those, when it is known to have taken every earlier change
 /// (see `walkcache::filegen`) and owes no backfill, re-score or fill; otherwise it reads all.
 pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate::inventory::Delta>) -> Result<Stats> {
+    for attempt in 0..3 {
+        if let Some(stats) = try_index_project(c, p, if attempt == 0 { delta } else { None })? {
+            return Ok(stats);
+        }
+    }
+    anyhow::bail!("project changed repeatedly while preparing its code index")
+}
+
+fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inventory::Delta>) -> Result<Option<Stats>> {
+    // A caller can run inventory or another index for this project while we parse.
+    // Once we can write, check that the plan still describes this project's rows.
+    let generation = db::project_generation(c, p.id);
     let t0 = std::time::Instant::now();
     let mut st = Stats::default();
     // The file generation this run takes (trees with a walk record only).
     let filegen: Option<i64> = c.query_row("SELECT v FROM meta WHERE k = 'files:' || ?1", [p.id], |r| r.get(0)).ok();
-    let only: Option<&Vec<String>> = delta
+    let mut only: Option<&Vec<String>> = delta
         .filter(|d| {
             let taken: Option<i64> = c.query_row("SELECT v FROM meta WHERE k = 'tsfiles:' || ?1", [p.id], |r| r.get(0)).ok();
             taken == Some(d.filegen)
+                && filegen == Some(d.filegen + i64::from(!d.paths.is_empty()))
                 && !db::reindex_pending(c, p.id)
                 && !db::rescore_pending(c, p.id)
                 && outbox::state(c, p.id).is_none_or(|s| s.1 != "filling")
                 && c.query_row("SELECT 1 FROM swift_unit WHERE project_id = ?1 LIMIT 1", [p.id], |_| Ok(())).is_err()
         })
         .map(|d| &d.paths);
+    if only.is_some() {
+        let mut q = c.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang = ?2 AND parser_revision < ?3")?;
+        for &(lang, revision) in PARSER_REVISIONS {
+            if q.exists(params![p.id, lang, revision])? {
+                only = None;
+                break;
+            }
+        }
+    }
     // Inventory code files (tier 3) with a known grammar. Swift files the index store covers are skipped.
     let files: Vec<(String, i64, i64)> = if let Some(paths) = only {
         let mut q = c.prepare_cached(
@@ -2809,16 +2874,17 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     // break ties between same-score candidates, so the answer is the same on every filesystem.
     let mut files = files;
     files.sort();
-    let old: HashMap<String, (String, i64, i64)> = if let Some(paths) = only {
-        let mut q = c.prepare_cached("SELECT path, hash, size, mtime FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
+    let old: HashMap<String, IndexedFile> = if let Some(paths) = only {
+        let mut q =
+            c.prepare_cached("SELECT path, hash, size, mtime, lang, parser_revision FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
         let mut m = HashMap::new();
         for path in paths {
-            m.extend(q.query_map(params![p.id, path], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.flatten());
+            m.extend(q.query_map(params![p.id, path], read_indexed_file)?.flatten());
         }
         m
     } else {
-        let mut q = c.prepare("SELECT path, hash, size, mtime FROM ts_file WHERE project_id = ?1")?;
-        q.query_map([p.id], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.flatten().collect()
+        let mut q = c.prepare("SELECT path, hash, size, mtime, lang, parser_revision FROM ts_file WHERE project_id = ?1")?;
+        q.query_map([p.id], read_indexed_file)?.flatten().collect()
     };
     st.files = files.len();
     let now: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
@@ -2829,54 +2895,131 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     // symbol's rows to its log. Only a fill the inventory pass of this run started counts.
     let fill = outbox::state(c, p.id).is_some_and(|s| s.1 == "filling");
     let reindex = db::reindex_pending(c, p.id) || fill;
-    // Files an upgrade asked to parse again (empty hash): when they are most of the project, the
+    // Files an upgrade asked to parse again: when they are most of the project, the
     // rewrite leaves many full-text segments behind, merged once at the end.
-    let forced = old.values().filter(|o| o.0.is_empty()).count();
-    let todo: Vec<&(String, i64, i64)> =
-        files.iter().filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.1 != *size || o.2 != *mtime)).collect();
-    let root = p.root.clone();
-    let work: Vec<Work> = todo
-        .par_iter()
-        .filter_map(|(path, size, mtime)| {
-            let l = lang::for_path(path)?;
-            let bytes = std::fs::read(root.join(path)).ok()?;
-            let hash = content_hash(&bytes);
-            let same = old.get(path).is_some_and(|o| o.0 == hash);
-            if same && !reindex {
-                return Some(Work::Touch(path.clone(), *size, *mtime));
-            }
-            let parsed = extract(l, &bytes);
-            let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
-            let words = file_words(&bytes);
-            if same {
-                return Some(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
-            }
-            Some(Work::Parse { path: path.clone(), lang: l.name, hash, size: *size, mtime: *mtime, parsed, texts, words })
-        })
+    let forced = old.values().filter(|o| o.hash.is_empty() || o.parser_outdated).count();
+    let todo: Vec<&(String, i64, i64)> = files
+        .iter()
+        .filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.parser_outdated || o.size != *size || o.mtime != *mtime))
         .collect();
-    trace("ts parse", t0);
-    let tx = c.transaction()?;
+    // Keep one batch in memory and stage the rest in an anonymous file. Every
+    // source read and parse happens before we take the store's write lock.
+    const PARSE_BATCH: usize = 256;
+    let mut failed = 0;
+    let mut parse = |chunk: &[&(String, i64, i64)]| -> Vec<Work> {
+        chunk
+            .par_iter()
+            .map(|(path, size, mtime)| -> Result<Work> {
+                let l = lang::for_path(path).context("missing grammar for code file")?;
+                let bytes = std::fs::read(p.root.join(path)).with_context(|| format!("cannot read {path}"))?;
+                let hash = content_hash(&bytes);
+                let same = old.get(path).is_some_and(|o| !o.parser_outdated && o.hash == hash);
+                if same && !reindex {
+                    return Ok(Work::Touch(path.clone(), *size, *mtime));
+                }
+                let parsed = extract(l, &bytes);
+                let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
+                let words = file_words(&bytes);
+                if same {
+                    return Ok(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
+                }
+                Ok(Work::Parse { path: path.clone(), hash, size: *size, mtime: *mtime, parsed, texts, words })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|result| {
+                result
+                    .inspect_err(|err| {
+                        eprintln!("fox: {err:#}");
+                        failed += 1;
+                    })
+                    .ok()
+            })
+            .collect()
+    };
+    let full = old.is_empty() && only.is_none();
+    let batches = todo.len().div_ceil(PARSE_BATCH);
+    let mut chunks = todo.chunks(PARSE_BATCH);
+    let mut first = chunks.next().map_or_else(Vec::new, &mut parse);
+    let mut spill = if batches > 1 {
+        let dir = c.path().and_then(|path| std::path::Path::new(path).parent()).filter(|dir| !dir.as_os_str().is_empty());
+        let file = match dir {
+            Some(dir) => tempfile::tempfile_in(dir),
+            None => tempfile::tempfile(),
+        }
+        .context("create temporary code index")?;
+        Some(BufWriter::new(file))
+    } else {
+        None
+    };
+    let mut work_count = first.len();
+    let mut replaced = Vec::new();
+    let mut c_files = crate::ccalls::indexed_files(c, p.id)?;
+    for path in &removed {
+        c_files.remove(path);
+    }
+    let mut record = |work: &[Work]| {
+        for w in work {
+            if let Work::Parse { path, hash, .. } = w {
+                if old.contains_key(path) {
+                    replaced.push(path.clone());
+                }
+                if crate::ccalls::applies(path) {
+                    c_files.insert(path.clone(), hash.clone());
+                }
+            }
+        }
+    };
+    record(&first);
+    if let Some(spill) = &mut spill {
+        for chunk in chunks {
+            let work = parse(chunk);
+            record(&work);
+            work_count += work.len();
+            serde_json::to_writer(&mut *spill, &work)?;
+            spill.write_all(b"\n")?;
+        }
+    }
+    if failed > 0 && work_count == 0 {
+        let unchanged = if only.is_some() {
+            let indexed: i64 = c.query_row("SELECT COUNT(*) FROM ts_file WHERE project_id = ?1", [p.id], |r| r.get(0))?;
+            indexed as usize > old.len()
+        } else {
+            st.files > failed
+        };
+        anyhow::ensure!(unchanged, "could not read any code files");
+    }
+    let mut spill = spill
+        .map(|writer| -> Result<_> {
+            let mut file = writer.into_inner()?;
+            file.rewind()?;
+            Ok(BufReader::new(file))
+        })
+        .transpose()?;
+    let proofs = (!c_files.is_empty()).then(|| crate::ccalls::Prepared::new(&p.root, c_files));
+    let bulk = work_count > 5000 && (old.is_empty() || replaced.len() > old.len() / 2);
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if db::project_generation(&tx, p.id) != generation
+        || outbox::state(&tx, p.id).is_some_and(|s| s.1 == "filling") != fill
+        || (db::reindex_pending(&tx, p.id) || fill) != reindex
+    {
+        return Ok(None);
+    }
     let sink = Sink::open(&tx);
     let mut emitted: HashSet<i64> = HashSet::new();
-    // A big cold run builds the name index once at the end: a sort, not millions of random inserts.
-    // So does a run that re-parses most of a big project (an upgrade that re-parses a language).
-    let reparsed = work.iter().filter(|w| matches!(w, Work::Parse { path, .. } if old.contains_key(path))).count();
-    let bulk = work.len() > 5000 && (old.is_empty() || reparsed * 2 > old.len());
     if bulk {
         tx.execute_batch("DROP INDEX IF EXISTS ts_ref_name; DROP INDEX IF EXISTS ts_ref_rtype;")?;
-    }
-    // Re-parsing most of a big project: drop the old rows of every re-parsed file in one pass
-    // per table, not file by file (the resolution after it is a full one).
-    let pre_dropped = bulk && !old.is_empty();
-    if pre_dropped {
-        let paths: Vec<&str> =
-            work.iter().filter_map(|w| if let Work::Parse { path, .. } = w { Some(path.as_str()) } else { None }).collect();
-        drop_files_bulk(&tx, &sink, p.id, &paths)?;
+        if !old.is_empty() {
+            let paths: Vec<_> = replaced.iter().map(String::as_str).collect();
+            drop_files_bulk(&tx, &sink, p.id, &paths)?;
+        }
     }
     // Scope for incremental resolution: changed paths, and names defined there before or after.
     let mut sc_paths: HashSet<String> = HashSet::new();
     let mut sc_names: HashSet<String> = HashSet::new();
-    let full = old.is_empty() && only.is_none();
+    // A full or bulk run resolves every reference and never reads these sets; skipping them
+    // also avoids holding every indexed symbol name on a cold kernel-sized tree.
+    let scoped = !full && !bulk;
     let old_names = |path: &str, out: &mut HashSet<String>| -> Result<()> {
         let mut q =
             tx.prepare_cached("SELECT name FROM node WHERE project_id = ?1 AND path = ?2 AND kind = 'symbol' AND source = 'treesitter'")?;
@@ -2887,62 +3030,96 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let is_c = |path: &str| lang::for_path(path).is_some_and(|l| l.family == "c") || is_header(path);
     let is_py = |path: &str| lang::for_path(path).is_some_and(|l| l.family == "python");
     for path in &removed {
-        old_names(path, &mut sc_names)?;
-        sc_paths.insert(path.clone());
+        if scoped {
+            old_names(path, &mut sc_names)?;
+            sc_paths.insert(path.clone());
+        }
         if !full && !bulk && is_py(path) {
             py_old_classes(&tx, p.id, path, &mut cchange)?;
         }
         if !full && !bulk && is_c(path) {
             cchange.add(&c_type_rows_stored(&tx, p.id, path)?, &HashSet::new());
         }
-        sc_names.extend(drop_file(&tx, &sink, p.id, path)?);
+        let dropped = drop_file(&tx, &sink, p.id, path)?;
+        if scoped {
+            sc_names.extend(dropped);
+        }
         tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, path])?;
         st.removed += 1;
     }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
     let mut words_rows: Vec<(String, String)> = Vec::new();
-    for w in work {
-        match w {
-            Work::Touch(path, size, mtime) => {
-                tx.execute(
-                    "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
-                    params![p.id, path, size, mtime],
-                )?;
-                st.unchanged += 1;
-            }
-            Work::Body { path, size, mtime, texts, words } => {
-                tx.execute(
-                    "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
-                    params![p.id, path, size, mtime],
-                )?;
-                store_bodies(&tx, &sink, p.id, &path, &texts, fill.then_some(&mut emitted))?;
-                words_rows.push((path, words));
-                st.unchanged += 1;
-            }
-            Work::Parse { path, lang, hash, size, mtime, parsed, texts, words } => {
-                if !full && !bulk && is_py(&path) {
-                    py_old_classes(&tx, p.id, &path, &mut cchange)?;
+    let mut buffer = Vec::new();
+    for batch in 0..batches {
+        let work = if batch == 0 {
+            std::mem::take(&mut first)
+        } else {
+            buffer.clear();
+            anyhow::ensure!(spill.as_mut().unwrap().read_until(b'\n', &mut buffer)? > 0, "missing staged index batch");
+            serde_json::from_slice(&buffer)?
+        };
+        for w in work {
+            match w {
+                Work::Touch(path, size, mtime) => {
+                    tx.execute(
+                        "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
+                        params![p.id, path, size, mtime],
+                    )?;
+                    st.unchanged += 1;
                 }
-                if old.contains_key(&path) && !pre_dropped {
-                    old_names(&path, &mut sc_names)?;
-                    if !full && !bulk && is_c(&path) {
-                        cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &c_type_rows(&parsed, is_cpp_path(&path)));
+                Work::Body { path, size, mtime, texts, words } => {
+                    tx.execute(
+                        "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
+                        params![p.id, path, size, mtime],
+                    )?;
+                    store_bodies(&tx, &sink, p.id, &path, &texts, fill.then_some(&mut emitted))?;
+                    words_rows.push((path, words));
+                    st.unchanged += 1;
+                }
+                Work::Parse { path, hash, size, mtime, parsed, texts, words } => {
+                    let lang = lang::for_path(&path).context("missing grammar for staged file")?.name;
+                    if !full && !bulk && is_py(&path) {
+                        py_old_classes(&tx, p.id, &path, &mut cchange)?;
                     }
-                    sc_names.extend(drop_file(&tx, &sink, p.id, &path)?);
-                } else if !full && !bulk && is_c(&path) {
-                    cchange.add(&HashSet::new(), &c_type_rows(&parsed, is_cpp_path(&path)));
+                    if old.contains_key(&path) && !bulk {
+                        if scoped {
+                            old_names(&path, &mut sc_names)?;
+                        }
+                        if !full && !bulk && is_c(&path) {
+                            cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &c_type_rows(&parsed, is_cpp_path(&path)));
+                        }
+                        let dropped = drop_file(&tx, &sink, p.id, &path)?;
+                        if scoped {
+                            sc_names.extend(dropped);
+                        }
+                    } else if !full && !bulk && is_c(&path) {
+                        cchange.add(&HashSet::new(), &c_type_rows(&parsed, is_cpp_path(&path)));
+                    }
+                    if scoped {
+                        sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
+                        sc_paths.insert(path.clone());
+                    }
+                    store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![
+                            p.id,
+                            path,
+                            lang,
+                            hash,
+                            size,
+                            mtime,
+                            py_writes(&parsed),
+                            parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?,
+                            parser_revision(lang)
+                        ],
+                    )?;
+                    words_rows.push((path, words));
+                    st.parsed += 1;
+                    st.symbols += parsed.defs.len();
+                    st.refs += parsed.refs.len();
                 }
-                sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
-                sc_paths.insert(path.clone());
-                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![p.id, path, lang, hash, size, mtime, py_writes(&parsed), parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
-                )?;
-                words_rows.push((path, words));
-                st.parsed += 1;
-                st.symbols += parsed.defs.len();
-                st.refs += parsed.refs.len();
             }
         }
     }
@@ -2960,10 +3137,10 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     trace("ts parse+store", t0);
     // A store upgraded past the ambiguity column re-scores every reference once.
     let rescore = db::rescore_pending(&tx, p.id);
-    let c_calls = crate::ccalls::has_files(&tx, p.id)?;
     let mut call_proofs_changed = false;
-    if st.parsed > 0 || st.removed > 0 || rescore || c_calls {
-        let r = resolve_scoped_c(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange)?;
+    if st.parsed > 0 || st.removed > 0 || rescore || proofs.is_some() {
+        let proofs = proofs.map(|proofs| proofs.store(&tx, p.id)).transpose()?;
+        let r = resolve_with_proofs(&tx, p.id, (!full && !rescore && !bulk).then_some((&sc_paths, &sc_names)), &cchange, proofs.as_ref())?;
         (st.rescored, st.resolved) = (r.rescored, r.resolved);
         call_proofs_changed = r.call_proofs_changed;
     }
@@ -2974,10 +3151,13 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         fill_rest(&tx, &sink, p.id, &emitted)?;
         outbox::fill_done(&tx, p.id)?;
     }
-    if reindex {
+    if reindex && failed == 0 {
         db::reindex_done(&tx, p.id)?;
     }
-    if let Some(fg) = filegen {
+    if failed > 0 {
+        // A file whose metadata is already in the inventory must still be retried.
+        tx.execute("DELETE FROM meta WHERE k = 'tsfiles:' || ?1", [p.id])?;
+    } else if let Some(fg) = filegen {
         // Every file change up to this generation is taken (see `index_project_with`).
         tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('tsfiles:' || ?1, ?2)", params![p.id, fg])?;
     }
@@ -2999,7 +3179,7 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         trace("ts fts optimize after an upgrade", t0);
     }
     st.ms = t0.elapsed().as_millis();
-    Ok(st)
+    Ok(Some(st))
 }
 
 pub(crate) fn trace(what: &str, t0: std::time::Instant) {
@@ -4949,7 +5129,14 @@ pub fn resolve(tx: &Connection, pid: i64) -> Result<Resolved> {
 /// those references, their files' imports and their names' candidates are read, so the cost
 /// follows the change, not the project. Scoring runs in parallel.
 pub fn resolve_scoped(tx: &Connection, pid: i64, scope: Option<(&HashSet<String>, &HashSet<String>)>) -> Result<Resolved> {
-    resolve_scoped_c(tx, pid, scope, &CChange::default())
+    let files = crate::ccalls::indexed_files(tx, pid)?;
+    let proofs = if files.is_empty() {
+        None
+    } else {
+        let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        Some(crate::ccalls::Prepared::new(std::path::Path::new(&root), files).store(tx, pid)?)
+    };
+    resolve_with_proofs(tx, pid, scope, &CChange::default(), proofs.as_ref())
 }
 
 /// What changed in the C types of the files a run re-parsed or removed, so a scoped resolution
@@ -5171,17 +5358,6 @@ fn c_typedef_members(tx: &Connection, pid: i64, paths: Option<&HashSet<String>>)
         }
     }
     Ok(())
-}
-
-/// [`resolve_scoped`], also re-scoring the C references whose type path `c` touches.
-pub(crate) fn resolve_scoped_c(
-    tx: &Connection,
-    pid: i64,
-    scope: Option<(&HashSet<String>, &HashSet<String>)>,
-    c: &CChange,
-) -> Result<Resolved> {
-    let call_proofs = crate::ccalls::has_files(tx, pid)?.then(|| crate::ccalls::CallProofs::load(tx, pid)).transpose()?;
-    resolve_with_proofs(tx, pid, scope, c, call_proofs.as_ref())
 }
 
 fn resolve_with_proofs(

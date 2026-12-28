@@ -4,7 +4,23 @@ fox-db is one Rust crate with two binaries: `fox` (CLI, MCP server over stdio, h
 
 ## Indexing
 
-`fox index` walks a project (honouring `.gitignore` and the per-project tiers), stores files, directories, Markdown sections and milestone entries as rows of `node`, parses changed code files with tree-sitter [2] in parallel (or reads Xcode index stores for Swift) and resolves call references by name with scope awareness. Unchanged files are skipped by size, mtime and content hash. Secrets are never read. The CLI registers projects by their Git common directory by default. MCP gives linked worktrees their own index, which subsequent CLI calls also use.
+`fox index` walks a project (honouring `.gitignore` and the per-project tiers), stores files, directories, Markdown sections and milestone entries as rows of `node`, parses changed code files with tree-sitter [2] in parallel (or reads Xcode index stores for Swift) and resolves call references by name with scope awareness. It skips unchanged files by size, mtime and content hash. Secrets are never read. The CLI registers projects by their Git common directory by default. MCP gives linked worktrees their own index, which subsequent CLI calls also use.
+
+TypeScript and TSX extraction includes type aliases and top-level constants. Each parsed file
+records the revision of its parser in `ts_file`. An older writer replacing a file row leaves
+revision zero. An index run checks for stale revisions before using a changed-path list and
+reparses those files even when their contents are unchanged.
+
+Code parsing and preparation of C call proofs happen before the SQLite write lock. Parsed
+batches beyond the first are staged in a temporary file. The publisher checks that the project
+generation is still current, then stores the batches and resolves references in one transaction.
+File word rows are collected across the run and sorted by rowid before insertion. Source-only
+C call proofs use parallel batches in two passes, first building the declaration context and
+then checking call sites. A failed Swift import is reported after the other languages are stored.
+
+An unreadable directory below the root is reported and skipped, and the rest of the project is
+indexed. A code file that fails to read is reported and remains eligible for retry. If every code file that
+needs indexing fails to read and the run has no unchanged code, the command exits 1.
 
 **C member calls.** A C function-pointer member (`void (*irq_mask)(struct irq_data *)`) is a
 method of its struct. So is a member declared through a typedef of a function pointer (`op_fn
@@ -74,7 +90,7 @@ sequences of edits.
 
 **Change detection on big trees** (`walkcache`). A tree of at least 50,000 files keeps its last
 walk in `$FOXDB_HOME/walk/<project id>`: the directories it entered with their modification
-times (nanoseconds), the files in each with size and mtime, the notes on directories it left out,
+and change times (nanoseconds), the files in each with size and mtime, the notes on directories it left out,
 the ignore files it obeyed with their stamps, and the project's file generation (`meta
 files:<id>`, moved in the same transaction as every change to the project's file rows). The next
 run stats every recorded directory and ignore file in parallel; directories whose time moved
@@ -146,13 +162,19 @@ a question in words reads body text instead; mixing the two hurt both in the ret
    identifier-split, plus doc sections and notes (at most 12 terms, words found in over a tenth
    of the store left out);
 3. trigram substring over paths and names, for a single token;
-4. name prefix (an index range scan), for an identifier;
+4. name prefix for an identifier, from one range scan of the SQLite name index. A small
+   result set is ordered by name length and id. A crowded window gives each project and
+   path one match before taking repeats, using the same order within each group;
 5. call-graph neighbours of the exact matches, for an identifier.
 
 The fused list is then re-ranked: the definition of the queried name (or a heading whose title
 is the query) x3, a file whose stem is the query x1.5, test paths x0.3, vendored and generated
 code x0.3, and each further hit from a file already shown counts half as much again (a twentieth
 less for questions, whose answer often sits beside a sibling).
+Definitions rank above same-name prototypes, and exact names precede longer prefix matches.
+Crowded prefixes promote the first hit from each file after the exact matches. A regex with
+a literal leading anchor also ranks matching symbols ahead of approximate hits. An exact
+anchored name uses the same exact-name ordering.
 
 A question in words is then expanded over the call graph (lexically anchored, after LARGER [6]):
 its five best symbol hits that are not tests or vendored code, each scoring at least 0.3 of the
@@ -244,7 +266,7 @@ Queries mirror the FTS5 ones. Keyword search over names and over body text weigh
 10, 4, 2, 1 as `bm25(...)` does; a prefix is expanded through the term dictionary (at most 128
 terms per field) and each match scores the prefix's own IDF, as FTS5 scores a prefix as one term.
 Substring search is a phrase of trigrams over paths and names, which is exactly FTS5's trigram
-semantics. Name prefixes stay on SQLite's name index, which is already a range scan. Hits are
+semantics. SQLite also serves the file-aware name prefix arm. Hits are
 checked against SQLite (scope, kind, existence) before they are ranked or cut; the global notes
 in a project's scope are searched in FTS5 and interleaved.
 
