@@ -1235,7 +1235,8 @@ fn editing_and_deleting_memory_erases_the_raw_store() {
 #[test]
 fn imported_memory_is_private_to_its_checkout_unless_shared() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path();
+    // macOS temp folders are links, and imports are named after the real path.
+    let home = &tmp.path().canonicalize().unwrap();
     let store = home.join("store");
     let local = home.join("orchard");
     let other = home.join("pasture");
