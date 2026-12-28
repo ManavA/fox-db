@@ -118,13 +118,14 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
     let st = res?;
     let g = g?;
     let sw = if a.no_swift || p.kind == "huge" || swiftimport::discover_stores(&p.root).is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
-        let s = swiftimport::import_project(c, p).context("swift import failed")?;
-        format!(
-            "; swift: {} stores, {}/{} units changed, {} records read, {} symbols, {} occurrences, {} edges, {} stale files, {} ms",
-            s.stores, s.units_changed, s.units_seen, s.records_read, s.symbols, s.occurrences, s.edges, s.stale_files, s.ms
-        )
+        swiftimport::import_project(c, p).context("swift import failed").map(|s| {
+            format!(
+                "; swift: {} stores, {}/{} units changed, {} records read, {} symbols, {} occurrences, {} edges, {} stale files, {} ms",
+                s.stores, s.units_changed, s.units_seen, s.records_read, s.symbols, s.occurrences, s.edges, s.stale_files, s.ms
+            )
+        })
     };
     let ts = if p.kind == "huge" {
         inventory::mark_indexed(c, p)?;
@@ -148,6 +149,8 @@ fn index_once(a: &Args, c: &mut rusqlite::Connection, p: &project::Project) -> a
             Err(e) => format!("; codanna sync failed: {e:#}"),
         }
     };
+    // The other languages are stored by now, so a broken Swift store costs only Swift.
+    let sw = sw?;
     Ok(format!(
         "{}: {} files seen, {} changed, {} removed, {} sections ({} milestone), {} summary dirs{} in {} ms; global memory notes: {}{sw}{ts}{cn}",
         p.name,

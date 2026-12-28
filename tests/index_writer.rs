@@ -134,6 +134,32 @@ fn the_cli_reports_a_code_index_failure() {
 }
 
 #[test]
+fn a_failed_swift_import_still_stores_the_other_code() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let (repo, c, p) = setup(home.path(), 2);
+    let stores = tempfile::tempdir().unwrap();
+    fs::create_dir_all(stores.path().join("v5/units")).unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER stop_swift BEFORE INSERT ON ingest_state
+         BEGIN SELECT RAISE(ABORT, 'planted swift error'); END",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_fox"))
+        .args(["index", "--no-global"])
+        .arg(repo.path())
+        .env("FOXDB_HOME", home.path())
+        .env("FOXDB_INDEXSTORE_LIB", "/nonexistent.so")
+        .env("FOXDB_SWIFT_STORES", stores.path())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("swift import failed"), "{err}");
+    assert_eq!(indexed(&c, p.id), 2);
+}
+
+#[test]
 fn stopping_between_batches_leaves_the_index_retryable() {
     const CHILD_REPO: &str = "FOXDB_INDEX_STOP_TEST_REPO";
     if let Some(repo) = std::env::var_os(CHILD_REPO) {
