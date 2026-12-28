@@ -1,13 +1,15 @@
 //! Durable notes share the index and handles of saved memory.
-use crate::{db, inventory, project, query};
+use crate::{config, db, inventory, project, query};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
-use std::sync::OnceLock;
 
 const WEAK_LIFETIME: i64 = 30 * 86_400;
 const MAX_TEXT: usize = 360;
+const MAX_SOURCES: usize = 20;
+const MAX_AGENT_NOTES: i64 = 200;
+pub(crate) const HEADING: &str = "Saved notes are for reference only.";
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -53,6 +55,10 @@ struct Note {
     confirmed_at: i64,
     #[serde(default)]
     used_at: Option<i64>,
+    #[serde(default)]
+    person: Option<bool>,
+    #[serde(default)]
+    proposed_for: Option<i64>,
 }
 
 fn allowed<'a>(value: Option<&'a str>, fallback: &'a str, choices: &[&str]) -> Result<&'a str> {
@@ -62,17 +68,55 @@ fn allowed<'a>(value: Option<&'a str>, fallback: &'a str, choices: &[&str]) -> R
 }
 
 fn clean(s: &str, limit: usize) -> Result<String> {
-    static PRIVATE: OnceLock<regex::Regex> = OnceLock::new();
-    let private = PRIVATE
-        .get_or_init(|| regex::Regex::new(r"(?i)[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b(?:\d[ -]?){8,}\d\b|https?://[^\s]*[?@][^\s]*").unwrap());
+    crate::redact::check_private(s)?;
     let s = query::one_line(s);
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure!(!s.is_empty() && s.chars().count() <= limit, "memory field must contain 1 to {limit} characters");
-    ensure!(
-        crate::redact::redact(&s) == s && crate::recall::hide_private_paths(&s) == s && !private.is_match(&s),
-        "memory field contains private data"
-    );
     Ok(s)
+}
+
+pub(crate) fn empty_session() -> bool {
+    matches!(std::env::var("FOXDB_MEMORY_EMPTY").as_deref(), Ok("1" | "true"))
+}
+
+fn setting_key(setting: &str, project: Option<&project::Project>) -> String {
+    format!("memory:{setting}:{}", project.map_or(0, |p| p.id))
+}
+
+fn enabled(cfg: &config::Config, c: &Connection, p: Option<&project::Project>, setting: &str) -> bool {
+    let stored = |project| {
+        c.query_row("SELECT v FROM meta WHERE k = ?1", [setting_key(setting, project)], |r| r.get::<_, bool>(0))
+            .optional()
+            .is_ok_and(|v| v != Some(false))
+    };
+    let global = if setting == "capture" { cfg.memory.capture } else { cfg.memory.show };
+    global != Some(false)
+        && stored(None)
+        && p.is_none_or(|p| {
+            let entry = cfg.memory.projects.get(&p.name);
+            let local = entry.and_then(|entry| if setting == "capture" { entry.capture } else { entry.show });
+            local != Some(false) && stored(Some(p))
+        })
+}
+
+pub(crate) fn showing(cfg: &config::Config, c: &Connection, p: Option<&project::Project>) -> bool {
+    !empty_session() && enabled(cfg, c, p, "show")
+}
+
+pub(crate) fn check_capture(c: &Connection, p: &project::Project) -> Result<()> {
+    ensure!(!empty_session() && enabled(config::get(), c, Some(p), "capture"), "memory saving is off");
+    Ok(())
+}
+
+pub(crate) fn set_enabled(c: &Connection, p: Option<&project::Project>, setting: &str, on: bool) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    tx.execute("INSERT INTO meta(k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![setting_key(setting, p), on])?;
+    if setting == "show" && !on {
+        tx.execute("DELETE FROM seen WHERE hash = 'SubagentStart'", [])?;
+    }
+    db::bump_generation(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn file_ref(file: &str) -> Result<String> {
@@ -97,10 +141,19 @@ pub(crate) fn prior(handle: &str) -> Result<i64> {
     Ok(i64::from_str_radix(hex, 16)?)
 }
 
-pub(crate) fn save(c: &Connection, p: &project::Project, root: &Path, draft: Draft, author: &str, session: Option<&str>) -> Result<i64> {
+pub(crate) fn save(
+    c: &Connection,
+    p: &project::Project,
+    root: &Path,
+    draft: Draft,
+    author: &str,
+    session: Option<&str>,
+    person: bool,
+) -> Result<i64> {
     ensure!(p.kind != "huge", "not in a project");
     let kind = allowed(draft.kind.as_deref(), "fact", &["preference", "fact", "decision", "failed", "how-to"])?;
     let scope = allowed(draft.scope.as_deref(), "project", &["project", "all", "machine"])?;
+    ensure!(person || scope == "project", "agents can save only to project scope");
     let source = allowed(draft.source_type.as_deref(), "session", &["session", "commit", "file", "web", "issue", "tool"])?;
     let external = matches!(source, "web" | "issue" | "tool");
     let text = clean(&draft.text, MAX_TEXT)?;
@@ -121,19 +174,42 @@ pub(crate) fn save(c: &Connection, p: &project::Project, root: &Path, draft: Dra
     ensure!(source != "file" || file.is_some(), "file source needs a path");
     let fingerprint = file.as_deref().and_then(|file| fingerprint(root, file));
     let error = draft.error.as_deref().map(|s| clean(s, 120)).transpose()?;
-    let supersedes = draft.supersedes.as_deref().map(prior).transpose()?;
+    ensure!(
+        error.as_deref().is_none_or(|s| s.chars().count() >= 4 && s.chars().filter(|c| c.is_alphanumeric()).count() >= 3),
+        "memory error marker needs at least four characters and three letters or digits"
+    );
+    let mut supersedes = draft.supersedes.as_deref().map(prior).transpose()?;
     let now = db::now();
     let date = crate::mcp::ymd(now);
     let evidence = Source {
         kind: source.into(),
         reference,
-        session: session.and_then(|s| clean(s, 100).ok()),
-        author: clean(author, 100).unwrap_or_else(|_| "agent".into()),
+        session: session.map(|s| clean(s, 100)).transpose()?,
+        author: clean(author, 100)?,
         date: date.clone(),
         project: p.name.clone(),
     };
     let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    check_capture(&tx, p)?;
     let pid = if scope == "project" { p.id } else { project::global(&tx)?.id };
+    let mut proposed_for = None;
+    if let Some(old) = supersedes {
+        let (owner, previous) = load(&tx, old)?.context("unknown durable memory handle")?;
+        ensure!(
+            kind == "decision"
+                && previous.kind == "decision"
+                && owner == pid
+                && previous.scope == scope
+                && !previous.external
+                && !external
+                && previous.proposed_for.is_none(),
+            "replacement needs a decision of the same scope"
+        );
+        if !person && previous.person != Some(false) {
+            ensure!(previous.superseded_by.is_none(), "proposal needs an active decision");
+            proposed_for = supersedes.take();
+        }
+    }
     let mut note = Note {
         durable: true,
         text,
@@ -151,6 +227,8 @@ pub(crate) fn save(c: &Connection, p: &project::Project, root: &Path, draft: Dra
         external,
         confirmed_at: now,
         used_at: None,
+        person: Some(person),
+        proposed_for,
     };
     let key_body = serde_json::to_vec(&(
         scope,
@@ -158,76 +236,256 @@ pub(crate) fn save(c: &Connection, p: &project::Project, root: &Path, draft: Dra
         note.text.to_lowercase(),
         note.reason.as_ref().map(|s| s.to_lowercase()),
         &note.file,
-        &note.fingerprint,
         &note.error,
-        supersedes,
+        proposed_for,
+        person,
         external,
         note.file.as_ref().map(|_| p.id),
     ))?;
     let key = format!("durable:{pid}:{}", crate::tsindex::content_hash(&key_body));
+    // IDs distinguish decisions restored after a replacement from their older versions.
+    let branch_key = format!("{key}:{}", supersedes.unwrap_or_default());
     if let Some((id, mut existing)) = tx
-        .query_row("SELECT id, meta FROM node WHERE key = ?1", [&key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .query_row(
+            "SELECT id, meta FROM node WHERE (key = ?1 OR (?2 IS NULL AND key GLOB ?3))
+             AND json_extract(meta, '$.superseded_by') IS NULL AND (key = ?1 OR json_extract(meta, '$.supersedes') IS NOT NULL)
+             ORDER BY id DESC LIMIT 1",
+            params![branch_key, supersedes, format!("{key}:*")],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
         .optional()?
         .map(|(id, meta)| -> Result<_> { Ok((id, serde_json::from_str::<Note>(&meta)?)) })
         .transpose()?
     {
         if !existing.sources.contains(&evidence) {
+            if existing.sources.len() >= MAX_SOURCES {
+                existing.sources.remove(1);
+            }
             existing.sources.push(evidence);
         }
+        existing.fingerprint = note.fingerprint;
         existing.confirmed_at = now;
         tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![serde_json::to_string(&existing)?, id])?;
+        trim_agent_notes(&tx, pid, (!person).then_some(id))?;
         db::bump_generation(&tx)?;
         tx.commit()?;
         return Ok(id);
     }
     if let Some(old) = supersedes {
-        let old_note = load(&tx, old)?.context("unknown durable memory handle")?;
-        ensure!(
-            kind == "decision"
-                && old_note.1.kind == "decision"
-                && old_note.0 == pid
-                && old_note.1.scope == scope
-                && !old_note.1.external
-                && !external
-                && old_note.1.superseded_by.is_none(),
-            "replacement needs an active decision of the same scope"
-        );
+        let (_, previous) = load(&tx, old)?.context("unknown durable memory handle")?;
+        ensure!(previous.superseded_by.is_none(), "replacement needs an active decision");
+    } else if kind == "decision"
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM node WHERE key GLOB ?1 AND json_extract(meta, '$.superseded_by') IS NOT NULL)",
+            [format!("{key}:*")],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        bail!("this decision was replaced; specify the active decision with --supersedes");
     }
+    let unique_key = if tx.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE key=?1)", [&branch_key], |r| r.get::<_, bool>(0))? {
+        bail!("this decision was already replaced; specify the active decision with --supersedes");
+    } else {
+        branch_key
+    };
     note.sources.push(evidence);
-    let title = query::clip(&note.text, 70);
-    let path = format!("~note/{date}");
-    let terms =
-        [note.text.as_str(), note.reason.as_deref().unwrap_or(""), note.error.as_deref().unwrap_or(""), note.file.as_deref().unwrap_or("")]
-            .join(" ");
     tx.execute(
         "INSERT INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at)
          VALUES (?1,'memory',?2,?3,NULL,1,2,'note',?4,?5)",
-        params![pid, key, title, serde_json::to_string(&note)?, now],
+        params![pid, unique_key, query::clip(&note.text, 70), serde_json::to_string(&note)?, now],
     )?;
     let id = tx.last_insert_rowid();
-    let names = inventory::split_ident(&title);
-    tx.execute("INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1,?2,?3,?4,?5)", params![id, names, kind, path, terms])?;
-    tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, path, title])?;
-    let sink = crate::outbox::Sink::open(&tx);
-    sink.put(&tx, pid, crate::outbox::TBL_NODE, id, &[&names, kind, &path, &terms])?;
-    sink.put(&tx, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
+    index_note(&tx, pid, id, &note, &date)?;
     if let Some(old) = supersedes {
         tx.execute("UPDATE node SET meta = json_set(meta, '$.superseded_by', ?1) WHERE id = ?2", params![id, old])?;
     }
+    trim_agent_notes(&tx, pid, (!person).then_some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;
     Ok(id)
 }
 
+fn index_note(c: &Connection, pid: i64, id: i64, note: &Note, date: &str) -> Result<()> {
+    let title = query::clip(&note.text, 70);
+    let path = format!("~note/{date}");
+    let names = inventory::split_ident(&title);
+    let terms =
+        [note.text.as_str(), note.reason.as_deref().unwrap_or(""), note.error.as_deref().unwrap_or(""), note.file.as_deref().unwrap_or("")]
+            .join(" ");
+    c.execute("INSERT INTO fts_node(rowid, name, sig, path, body) VALUES (?1,?2,?3,?4,?5)", params![id, names, note.kind, path, terms])?;
+    c.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, path, title])?;
+    let sink = crate::outbox::Sink::open(c);
+    sink.put(c, pid, crate::outbox::TBL_NODE, id, &[&names, &note.kind, &path, &terms])?;
+    sink.put(c, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
+    Ok(())
+}
+
+fn clear_index(c: &Connection, pid: i64, id: i64) -> Result<()> {
+    c.execute("DELETE FROM fts_node WHERE rowid = ?1", [id])?;
+    c.execute("DELETE FROM fts_trigram WHERE rowid = ?1", [id])?;
+    if crate::outbox::exists(c) {
+        c.execute(
+            "DELETE FROM search_outbox WHERE project_id = ?1 AND rowid = ?2 AND op = ?3 AND tbl IN (?4, ?5)",
+            params![pid, id, crate::outbox::OP_UPSERT, crate::outbox::TBL_NODE, crate::outbox::TBL_TRI],
+        )?;
+    }
+    let sink = crate::outbox::Sink::open(c);
+    sink.del(c, pid, crate::outbox::TBL_NODE, id)?;
+    sink.del(c, pid, crate::outbox::TBL_TRI, id)?;
+    Ok(())
+}
+
+fn remove(c: &Connection, pid: i64, id: i64) -> Result<()> {
+    clear_index(c, pid, id)?;
+    c.execute("DELETE FROM node WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub(crate) fn trim_agent_notes(c: &Connection, pid: i64, protected: Option<i64>) -> Result<()> {
+    let mut statement = c.prepare_cached(
+        "SELECT id FROM node WHERE project_id = ?1 AND kind = 'memory' AND json_extract(meta, '$.person') = 0
+         AND (?3 IS NULL OR id != ?3)
+         ORDER BY COALESCE(json_extract(meta, '$.used_at'), 0) DESC, id DESC LIMIT -1 OFFSET ?2",
+    )?;
+    let expired = statement
+        .query_map(params![pid, MAX_AGENT_NOTES - i64::from(protected.is_some()), protected], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    if !expired.is_empty() {
+        db::sync_ranges_tx(c)?;
+    }
+    for id in expired {
+        remove(c, pid, id)?;
+    }
+    Ok(())
+}
+
+fn owner_note(c: &Connection, p: &project::Project, id: i64) -> Result<(i64, Note)> {
+    let (pid, note) = load(c, id)?.context("unknown durable memory handle")?;
+    ensure!(p.id == pid || note.scope != "project", "memory belongs to another project");
+    Ok((pid, note))
+}
+
+pub(crate) fn edit(c: &Connection, p: &project::Project, id: i64, text: &str) -> Result<()> {
+    let text = clean(text, MAX_TEXT)?;
+    let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    check_capture(&tx, p)?;
+    let (pid, mut note) = owner_note(&tx, p, id)?;
+    let date = crate::mcp::ymd(db::now());
+    if note.person.is_none() {
+        note.sources.clear();
+        note.reason = note.reason.as_deref().map(|reason| clean(reason, MAX_TEXT)).transpose()?;
+        note.error = note.error.as_deref().map(|error| clean(error, 120)).transpose()?;
+    }
+    note.durable = true;
+    if note.project.is_empty() {
+        note.project.clone_from(&p.name);
+    }
+    note.text = text;
+    note.person = Some(true);
+    note.confirmed_at = db::now();
+    note.sources.push(Source {
+        kind: "session".into(),
+        reference: None,
+        session: None,
+        author: "person".into(),
+        date: date.clone(),
+        project: p.name.clone(),
+    });
+    if note.sources.len() > MAX_SOURCES {
+        note.sources.drain(1..note.sources.len() - MAX_SOURCES + 1);
+    }
+    // Free the original deduplication key when the content changes.
+    tx.execute(
+        "UPDATE node SET key=?1, name=?2, meta=?3, updated_at=?4, path=NULL WHERE id=?5",
+        params![format!("durable:edited:{id}"), query::clip(&note.text, 70), serde_json::to_string(&note)?, db::now(), id],
+    )?;
+    clear_index(&tx, pid, id)?;
+    index_note(&tx, pid, id, &note, &date)?;
+    db::bump_generation(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn delete(c: &Connection, p: &project::Project, id: i64) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let (pid, _) = owner_note(&tx, p, id)?;
+    db::sync_ranges_tx(&tx)?;
+    remove(&tx, pid, id)?;
+    tx.execute("DELETE FROM seen WHERE hash = 'SubagentStart'", [])?;
+    db::bump_generation(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn list(c: &Connection, p: Option<&project::Project>, cwd: &Path, all: bool, export: bool) -> Result<String> {
+    let mut stmt = c.prepare(
+        "SELECT id, project_id, meta FROM node WHERE kind = 'memory' AND source = 'note'
+         AND (?1 OR project_id = ?2 OR project_id IN (SELECT id FROM project WHERE name = '~global'))
+         ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query(params![all, p.map(|p| p.id)])?;
+    let mut out = String::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let pid = row.get(1)?;
+        let note = decode_note(&row.get::<_, String>(2)?, pid)?;
+        if export {
+            let mut value = serde_json::to_value(&note)?;
+            value["handle"] = query::handle("memory", id).into();
+            out.push_str(&serde_json::to_string(&value)?);
+        } else {
+            let root = source_root(c, pid, &note, cwd);
+            out.push_str(&headline(id, &note, root.as_deref()));
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub(crate) fn is_proposal(c: &Connection, id: i64) -> Result<bool> {
+    Ok(load(c, id)?.is_some_and(|(_, note)| note.proposed_for.is_some()))
+}
+
 fn load(c: &Connection, id: i64) -> Result<Option<(i64, Note)>> {
     let row: Option<(i64, String)> = c
-        .query_row(
-            "SELECT project_id, meta FROM node WHERE id = ?1 AND kind = 'memory' AND json_extract(meta, '$.durable') = 1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT project_id, meta FROM node WHERE id = ?1 AND kind = 'memory' AND source = 'note'", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    row.map(|(pid, meta)| Ok((pid, serde_json::from_str(&meta)?))).transpose()
+    row.map(|(pid, meta)| Ok((pid, decode_note(&meta, pid)?))).transpose()
+}
+
+fn decode_note(meta: &str, pid: i64) -> Result<Note> {
+    let value: serde_json::Value = serde_json::from_str(meta)?;
+    if value["durable"] == true {
+        return Ok(serde_json::from_value(value)?);
+    }
+    let text = value["text"].as_str().context("memory note lacks text")?.into();
+    Ok(Note {
+        durable: false,
+        text,
+        project: String::new(),
+        kind: "fact".into(),
+        scope: "project".into(),
+        origin: pid,
+        reason: None,
+        sources: vec![],
+        file: None,
+        fingerprint: None,
+        error: None,
+        supersedes: None,
+        superseded_by: None,
+        external: false,
+        confirmed_at: value["ts"].as_i64().unwrap_or(0),
+        used_at: None,
+        person: Some(false),
+        proposed_for: None,
+    })
+}
+
+pub(crate) fn can_read(c: &Connection, id: i64, cwd: &Path) -> Result<bool> {
+    let p = project::find(c, &project::locate_checkout(cwd))?;
+    Ok(showing(config::get(), c, p.as_ref()) && load(c, id)?.is_none_or(|(_, note)| note.person.is_some()))
 }
 
 fn stale(note: &Note, root: Option<&Path>) -> bool {
@@ -237,6 +495,9 @@ fn stale(note: &Note, root: Option<&Path>) -> bool {
 fn status(note: &Note, root: Option<&Path>) -> String {
     if let Some(id) = note.superseded_by {
         return format!("superseded by {}", query::handle("memory", id));
+    }
+    if let Some(id) = note.proposed_for {
+        return format!("proposal for {}", query::handle("memory", id));
     }
     if stale(note, root) { "stale file evidence".into() } else { "active".into() }
 }
@@ -254,16 +515,43 @@ fn source_root(c: &Connection, pid: i64, note: &Note, cwd: &Path) -> Option<std:
 }
 
 fn headline(id: i64, note: &Note, root: Option<&Path>) -> String {
-    let trust = if note.external { format!("{} evidence", note.sources[0].kind) } else { "evidence".into() };
+    let trust = source_label(note);
     format!("{} {} ({}) · {} · {}: {}", query::handle("memory", id), note.kind, note.scope, status(note, root), trust, note.text)
 }
 
+fn source_label(note: &Note) -> String {
+    let author = match note.person {
+        Some(true) => "person",
+        Some(false) => "agent",
+        None => "unverified",
+    };
+    note.sources.first().map_or_else(|| author.into(), |s| format!("{author} {} evidence", s.kind))
+}
+
 pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: usize, json: bool) -> Result<Option<String>> {
-    let Some((pid, note)) = load(c, id)? else { return Ok(None) };
-    if note.scope == "project" && project::find(c, &project::locate_checkout(cwd))?.is_none_or(|p| p.id != pid) {
+    let Some((pid, mut note)) = load(c, id)? else { return Ok(None) };
+    let current = project::find(c, &project::locate_checkout(cwd))?;
+    if note.scope == "project" && current.as_ref().is_none_or(|p| p.id != pid) {
         bail!("memory belongs to another project");
     }
+    let local = current.as_ref().is_some_and(|p| p.id == note.origin);
+    if !local {
+        note.project.clear();
+        note.file = None;
+        for source in &mut note.sources {
+            source.reference = None;
+            source.project.clear();
+            source.session = None;
+            source.author = match note.person {
+                Some(true) => "person",
+                Some(false) => "agent",
+                None => "unverified",
+            }
+            .into();
+        }
+    }
     let root = source_root(c, pid, &note, cwd);
+    let proposals = proposals(c, pid, id)?;
     if json {
         let mut record = serde_json::to_value(&note)?;
         let end = cursor.saturating_add((budget / 80).clamp(1, 10)).min(note.sources.len());
@@ -274,6 +562,14 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
         record["status"] = status(&note, root.as_deref()).into();
         record["supersedes"] = note.supersedes.map(|id| query::handle("memory", id)).into();
         record["superseded_by"] = note.superseded_by.map(|id| query::handle("memory", id)).into();
+        record["proposed_for"] = note.proposed_for.map(|id| query::handle("memory", id)).into();
+        record["proposals"] = serde_json::to_value(&proposals)?;
+        if !local {
+            record.as_object_mut().expect("note object").remove("project");
+            for source in record["sources"].as_array_mut().expect("sources") {
+                source.as_object_mut().expect("source object").remove("project");
+            }
+        }
         for internal in ["durable", "origin", "fingerprint", "used_at", "confirmed_at"] {
             record.as_object_mut().expect("note object").remove(internal);
         }
@@ -293,11 +589,16 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     if let Some(error) = &note.error {
         out.line(&format!("Error: {error}"));
     }
-    out.line(&format!("Project: {}", note.project));
+    if local {
+        out.line(&format!("Project: {}", note.project));
+    }
     for source in note.sources.iter().skip(cursor).take(10) {
         let reference = source.reference.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
         let session = source.session.as_deref().map(|s| format!(" · session {s}")).unwrap_or_default();
         out.line(&format!("{} · {} · {}{reference}{session}", source.date, source.author, source.kind));
+    }
+    for (handle, proposal) in &proposals {
+        out.line(&format!("{handle} proposal (agent evidence): {proposal}"));
     }
     let more = cursor.saturating_add(10);
     if more < note.sources.len() {
@@ -306,12 +607,29 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     Ok(Some(out.finish_fit("")))
 }
 
-pub(crate) fn visible(h: &query::Hit, current: Option<&project::Project>) -> bool {
-    h.kind != "memory"
-        || current.is_some_and(|p| p.name == h.project)
-        || h.meta.as_deref().and_then(|meta| serde_json::from_str::<Note>(meta).ok()).is_none_or(|note| note.scope != "project")
+fn proposals(c: &Connection, pid: i64, id: i64) -> Result<Vec<(String, String)>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT id, json_extract(meta, '$.text') FROM node WHERE project_id = ?1
+         AND kind = 'memory' AND json_extract(meta, '$.proposed_for') = ?2
+         AND json_extract(meta, '$.superseded_by') IS NULL ORDER BY id DESC LIMIT 3",
+    )?;
+    let rows = stmt.query_map(params![pid, id], |r| Ok((query::handle("memory", r.get(0)?), query::clip(&r.get::<_, String>(1)?, 150))))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn visible(h: &query::Hit, current: Option<&project::Project>) -> bool {
+    if h.kind != "memory" {
+        return true;
+    }
+    let local = current.is_some_and(|p| p.name == h.project);
+    let Some(meta) = h.meta.as_deref() else { return true };
+    if let Ok(note) = serde_json::from_str::<Note>(meta) {
+        return note.person.is_some() && (local || note.scope != "project");
+    }
+    local
+        || serde_json::from_str::<serde_json::Value>(meta)
+            .is_ok_and(|v| v.get("text").is_none() || (h.project == "~global" && v["claude_project"].is_string()))
+}
 pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::Project>) -> Option<crate::spare::Row> {
     let meta = h.meta.as_deref()?;
     let note: Note = serde_json::from_str(meta).ok()?;
@@ -340,35 +658,48 @@ fn active(c: &Connection, p: &project::Project, file: Option<&str>, error: Optio
          WHERE n.project_id IN (?1, (SELECT id FROM project WHERE name = '~global')) AND n.kind = 'memory'
            AND json_extract(n.meta, '$.durable') = 1 AND json_extract(n.meta, '$.external') = 0
            AND json_extract(n.meta, '$.superseded_by') IS NULL
+           AND json_extract(n.meta, '$.person') IS NOT NULL
+           AND json_extract(n.meta, '$.proposed_for') IS NULL
            AND ((?2 IS NULL AND ?3 IS NULL AND json_extract(n.meta, '$.kind') != 'failed'
                  AND (json_extract(n.meta, '$.kind') IN ('preference','decision')
                       OR MAX(json_extract(n.meta, '$.confirmed_at'), COALESCE(json_extract(n.meta, '$.used_at'), 0)) >= ?4))
                 OR (?2 = json_extract(n.meta, '$.file') AND (n.project_id = ?1 OR json_extract(n.meta, '$.origin') = ?1))
-                OR (?3 IS NOT NULL AND instr(?3, json_extract(n.meta, '$.error')) > 0))
-         ORDER BY n.id DESC LIMIT 15",
+                OR (?3 IS NOT NULL AND length(json_extract(n.meta, '$.error')) >= 4 AND instr(?3, json_extract(n.meta, '$.error')) > 0))
+         ORDER BY (json_extract(n.meta, '$.kind') = 'preference') DESC,
+                  CASE WHEN json_extract(n.meta, '$.kind') = 'preference' THEN json_extract(n.meta, '$.person') END DESC,
+                  n.id DESC",
     )?;
     let rows =
         stmt.query_map(params![p.id, file, error, db::now() - WEAK_LIFETIME], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     Ok(rows.flatten().filter_map(|(id, meta)| Some((id, serde_json::from_str::<Note>(&meta).ok()?))).collect())
 }
 
-pub(crate) fn brief(c: &Connection, p: &project::Project, root: &Path) -> Result<Vec<String>> {
-    Ok(active(c, p, None, None)?
+pub(crate) fn brief_with(cfg: &config::Config, c: &Connection, p: &project::Project, root: &Path) -> Result<Vec<String>> {
+    if !showing(cfg, c, Some(p)) {
+        return Ok(vec![]);
+    }
+    let notes: Vec<_> = active(c, p, None, None)?
         .into_iter()
-        .filter_map(|(id, note)| {
-            let evidence_root = (note.origin == p.id || note.scope == "project").then_some(root);
-            (!stale(&note, evidence_root))
-                .then(|| format!("{} {}: {}", query::handle("memory", id), note.kind, query::clip(&note.text, 150)))
-        })
+        .filter(|(_, note)| !stale(note, (note.origin == p.id || note.scope == "project").then_some(root)))
         .take(3)
-        .collect())
+        .collect();
+    mark_used(notes.iter().map(|(id, _)| *id));
+    Ok(notes.iter().map(|(id, note)| context_line(*id, note, 150, note.origin == p.id)).collect())
 }
 
+fn context_line(id: i64, note: &Note, limit: usize, local: bool) -> String {
+    let source = source_label(note);
+    let reference = local.then(|| note.sources.first().and_then(|s| s.reference.as_deref()).or(note.file.as_deref())).flatten();
+    let reference = reference.map(|reference| format!(" {}", query::clip(reference, 50))).unwrap_or_default();
+    format!("{} {} ({source}{reference}): {}", query::handle("memory", id), note.kind, query::clip(&note.text, limit))
+}
 pub(crate) fn changed(c: &Connection, p: &project::Project, root: &Path) -> Result<String> {
     let mut stmt = c.prepare_cached(
         "SELECT id, meta FROM node WHERE project_id IN (?1, (SELECT id FROM project WHERE name = '~global'))
          AND kind = 'memory' AND json_extract(meta, '$.durable') = 1 AND json_extract(meta, '$.file') IS NOT NULL
          AND json_extract(meta, '$.superseded_by') IS NULL
+           AND json_extract(meta, '$.person') IS NOT NULL AND json_extract(meta, '$.external') = 0
+           AND json_extract(meta, '$.proposed_for') IS NULL
          AND (project_id = ?1 OR json_extract(meta, '$.origin') = ?1)
          ORDER BY id DESC LIMIT 100",
     )?;
@@ -385,37 +716,71 @@ pub(crate) fn changed(c: &Connection, p: &project::Project, root: &Path) -> Resu
 }
 
 pub(crate) fn relevant(c: &Connection, p: &project::Project, cwd: &Path, file: Option<&str>, error: Option<&str>) -> Result<String> {
-    let file = file.filter(|s| !s.is_empty());
-    let error = error.filter(|s| !s.is_empty() && s.len() <= 4096);
-    if file.is_none() && error.is_none() {
+    if !showing(config::get(), c, Some(p)) {
         return Ok(String::new());
     }
-    let mut out = String::new();
-    let mut used = vec![];
-    for (id, note) in active(c, p, file, error)?
-        .into_iter()
-        .filter(|(_, note)| {
-            let root = (note.origin == p.id || note.scope == "project").then_some(cwd);
-            !stale(note, root)
-        })
-        .take(2)
+    relevant_many(c, p, cwd, file, error)
+}
+
+pub(crate) fn relevant_many<'a>(
+    c: &Connection,
+    p: &project::Project,
+    cwd: &Path,
+    files: impl IntoIterator<Item = &'a str>,
+    error: Option<&str>,
+) -> Result<String> {
+    let error = error.and_then(error_line);
+    let mut lines = Vec::new();
+    let mut used = Vec::new();
+    for (file, error) in
+        files.into_iter().filter(|s| !s.is_empty()).map(|file| (Some(file), None)).chain(error.map(|error| (None, Some(error))))
     {
-        if out.is_empty() {
-            out.push_str("Saved evidence. Verify before using.\n");
+        for (id, note) in active(c, p, file, error)?
+            .into_iter()
+            .filter(|(id, note)| !used.contains(id) && !stale(note, (note.origin == p.id || note.scope == "project").then_some(cwd)))
+            .take(2)
+            .collect::<Vec<_>>()
+        {
+            lines.push(context_line(id, &note, 180, note.origin == p.id));
+            used.push(id);
         }
-        out.push_str(&format!("  {} {}: {}\n", query::handle("memory", id), note.kind, query::clip(&note.text, 180)));
-        used.push(id);
-    }
-    if !used.is_empty()
-        && let Ok(w) = db::open_rw()
-    {
-        for id in used {
-            let _ = w.execute(
-                "UPDATE node SET meta = json_set(meta, '$.used_at', ?1) WHERE id = ?2
-                 AND COALESCE(json_extract(meta, '$.used_at'), 0) < ?1",
-                params![db::now().div_euclid(86_400) * 86_400, id],
-            );
+        if used.len() >= 4 {
+            break;
         }
     }
-    Ok(out)
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    mark_used(used);
+    Ok(format!("{HEADING}\n{}\n", lines.join("\n")))
+}
+
+pub(crate) fn error_line(output: &str) -> Option<&str> {
+    output.lines().map(str::trim).find(|line| {
+        !(line.is_empty()
+            || crate::hook::exit_code(line).is_some()
+            || line.starts_with("Chunk ID:")
+            || line.starts_with("Wall time:")
+            || line.starts_with("Output tokens:")
+            || line.starts_with("Original token count:")
+            || matches!(*line, "Output:" | "Final output:" | "Original output:"))
+    })
+}
+
+fn mark_used(ids: impl IntoIterator<Item = i64>) {
+    let mut ids = ids.into_iter().peekable();
+    if ids.peek().is_none() {
+        return;
+    }
+    let Ok(w) = db::open_rw_hook() else { return };
+    let Ok(tx) = rusqlite::Transaction::new_unchecked(&w, TransactionBehavior::Immediate) else { return };
+    let day = db::now().div_euclid(86_400) * 86_400;
+    for id in ids {
+        let _ = tx.execute(
+            "UPDATE node SET meta = json_set(meta, '$.used_at', ?1) WHERE id = ?2
+             AND COALESCE(json_extract(meta, '$.used_at'), 0) < ?1",
+            params![day, id],
+        );
+    }
+    let _ = tx.commit();
 }

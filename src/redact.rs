@@ -8,7 +8,7 @@ fn patterns() -> &'static [Regex] {
     P.get_or_init(|| {
         [
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
-            r"AKIA[0-9A-Z]{16}",
+            r"(?:AKIA|ASIA)[0-9A-Z]{16}",
             r"\bsk-[A-Za-z0-9_\-]{16,}",
             r"\b[sr]k_(live|test)_[A-Za-z0-9]{16,}",
             r"\bglpat-[A-Za-z0-9_\-]{20,}",
@@ -16,9 +16,18 @@ fn patterns() -> &'static [Regex] {
             r"\bxox[abprs]-[A-Za-z0-9\-]{10,}",
             r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
             r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}",
+            r"\b(?:github_pat_|npm_)[A-Za-z0-9_-]{16,}",
+            r"\bAIza[A-Za-z0-9_-]{30,}",
+            r"(?i)\b(?:https?|ftp|sftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|ssh):(?://)[^\s/@:]*:[^\s/@]+@",
+            r"(?i)\bhttps?://[^\s/@]+@",
+            r"(?i)https?://(?:[a-z0-9.-]+\.)?webhook\.office\.com/[^\s]+|https?://outlook\.office\.com/webhook/[^\s]+",
+            r"//[^\s/@:]+:[^\s/@]+@",
+            r"(?i)https?://(?:hooks\.slack(?:-gov)?\.com/(?:services|workflows)/|(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/)[^\s]+",
+            r"(?i)\bauthorization\s*:\s*(?:basic|bearer)\s+[A-Za-z0-9+/=_~.-]+",
+            r#"(?i)\bcurl\b[^\r\n]*?(?:\s-u\s*|\s--user[=\s]+)["']?[^:\s"']+:[^\s"']+"#,
             // key = value, key: value, "key": "value". The key may carry a prefix or suffix
             // (DB_PASSWORD, OPENAI_API_KEY, SECRET_KEY, client_secret) or be camelCase (apiKey).
-            r#"(?i)\b(?:[a-z0-9]+[_-])*(pass(word|wd)?|secret|token|api[_-]?key|auth[_-]?key)(?:[_-][a-z0-9]+)*\b["'`]?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
+            r#"(?i)\b(?:[a-z0-9]+[_-])*(pass(word|wd)?|secret|api[_-]?key|auth[_-]?key)(?:[_-][a-z0-9]+)*\b["'`]?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
         ]
         .iter()
         .map(|p| Regex::new(p).unwrap())
@@ -156,7 +165,86 @@ fn is_name(m: &str) -> bool {
     flips * 4 < bare.len() && !m.split(['_', '-']).any(switches_often) && rough(m) < ROUGH
 }
 
+/// A note is refused as a whole so partial redaction cannot publish the rest of a credential.
+pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
+    static PRIVATE: OnceLock<Vec<Regex>> = OnceLock::new();
+    static SPOKEN: OnceLock<Regex> = OnceLock::new();
+    static EMAIL: OnceLock<Regex> = OnceLock::new();
+    let patterns = PRIVATE.get_or_init(|| [
+        r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase|pass|secret|api[_-]?key|auth[_-]?key|token|pin)(?:[_-][a-z0-9]+)*\b["'`]?\s*=\s*["'`]?[^\s"'`]"#,
+        r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase|api[_-]?key|client[_-]?secret|(?:access|refresh|auth)[_-]?token|pin)\b["'`]?\s*:\s*["'`]?[^\s"'`]"#,
+        r#"(?im)\b(?:[a-z0-9]+[_-])*token(?:[_-][a-z0-9]+)*\b["'`]?\s*:\s*(?:["'`][^\s"'`]|[a-z0-9_-]*[0-9_-][a-z0-9_-]{5,}|[a-z0-9_-]{12,}|[a-z0-9_-]{2,}[0-9][a-z0-9_-]{1,}|[a-z0-9_-]{3,}[0-9]\b|[a-z0-9_-]+[.,;!?]?[ \t]*$)"#,
+        r"(?i)\b(?:access key|api key|[a-z]+ key)\s+(?:[0-9a-f]{16,64}\b|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|[A-Za-z0-9+/]{32,}={0,2})",
+        r"(?i)(?:[?&])(?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
+        r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b",
+        r"(?:\+[0-9]{1,3}[ -])?(?:[0-9]{3}[- ]|\([0-9]{3}\) )[0-9]{3}[- ][0-9]{4}\b|\+[0-9]{1,3} [0-9]{4} [0-9]{6}\b",
+        r"(?i)(?:~/|/(?:home|users)/|[a-z]:[/\\]users[/\\])[^/\\\s]+[/\\]",
+    ].into_iter().map(|p| Regex::new(p).unwrap()).collect());
+    let spoken = SPOKEN.get_or_init(|| Regex::new(
+        r#"(?i)\b(?:password|passphrase|passcode|PIN|(?:API|access|auth) key|token)(?:\s+for\s+[^\r\n:]{1,60})?\s+(?:is|was)\s+(["'`]?)([^\s"'`,.;!?]+)"#
+    ).unwrap());
+    let has_spoken = spoken.captures_iter(text).any(|capture| {
+        !capture[1].is_empty()
+            || !matches!(
+                capture[2].to_ascii_lowercase().as_str(),
+                "a" | "an"
+                    | "the"
+                    | "required"
+                    | "optional"
+                    | "missing"
+                    | "invalid"
+                    | "expired"
+                    | "stored"
+                    | "set"
+                    | "redacted"
+                    | "empty"
+                    | "enabled"
+                    | "disabled"
+                    | "rotated"
+                    | "read"
+                    | "never"
+                    | "normally"
+            )
+    });
+    let email = EMAIL.get_or_init(|| Regex::new(r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}(?:[\s.,!?;:)\]>"'`}]|$)"#).unwrap());
+    anyhow::ensure!(
+        redact_secrets(text) == text
+            && !has_spoken
+            && !patterns.iter().any(|pattern| pattern.is_match(text))
+            && (!email.is_match(text) || !email.is_match(&without_at_notation(text))),
+        "memory field contains private data (possible credential, contact detail, or home path)"
+    );
+    Ok(())
+}
+
+fn without_at_notation(text: &str) -> std::borrow::Cow<'_, str> {
+    static NOTATION: OnceLock<Regex> = OnceLock::new();
+    NOTATION
+        .get_or_init(|| {
+            Regex::new(concat!(
+                r"(?i)\bssh(?:://|\s+(?:-p\s+[0-9]+\s+)?)[\w.-]+@|\bgit@[a-z0-9.-]+:(?:[\w.-]*/[\w./-]+|[\w.-]+\.git)",
+                r#"|(?:\b(?:pin|install)\s+[`"']?|@[\w.-]+/)[\w.-]+@[0-9]+\.[0-9]+\."#,
+                r#"|\b(?:glob|match|filter)\s+[`"']?[\w.+-]*[?*][\w.+?*-]*@"#,
+            ))
+            .unwrap()
+        })
+        .replace_all(text, " ")
+}
+
 pub fn redact(text: &str) -> String {
+    static TOKEN_LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = TOKEN_LABEL.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)\b(?:[a-z0-9]+[_-])*token(?:[_-][a-z0-9]+)*\b["'`]?\s*"#,
+            r#"(?:[:=]\s*(?:"(?:\\.|[^"\\\r\n]){6,}"?|'(?:\\.|[^'\\\r\n]){6,}'?|`[^`\r\n]{6,}`?|[^\s"'`]{6,})"#,
+            r#"|=\s*["'`]?[^\s"'`]+)"#,
+        ))
+        .unwrap()
+    });
+    label.replace_all(&redact_secrets(text), "[redacted]").into_owned()
+}
+
+fn redact_secrets(text: &str) -> String {
     let mut t = text.to_string();
     for re in patterns() {
         t = re.replace_all(&t, "[redacted]").into_owned();
@@ -183,6 +271,9 @@ mod tests {
             assert!(!r.contains("AKIAIOSFODNN7EXAMPLE") && !r.contains("hunter2") && !r.contains("MIIEvQ"), "{r}");
         }
         assert_eq!(redact("plain note about OrderQueueController"), "plain note about OrderQueueController");
+        for text in ["token: sampleword", "token: 'sample value'", "token: 'abc123 and more'", "token: Bearer abcdefghijklmnop1234"] {
+            assert_eq!(redact(text), "[redacted]", "{text}");
+        }
     }
 
     /// The forms transcripts actually carry: prefixed env-var names and JSON-quoted keys.

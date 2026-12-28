@@ -1260,13 +1260,24 @@ pub fn find(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Res
     let t0 = std::time::Instant::now();
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
     trace("search pool", t0);
-    Ok(find_inner(c, &mut pool, None, None, cur, q, o)?.0)
+    Ok(find_inner(c, &mut pool, SearchRefs::new(cur), None, cur, q, o)?.0)
 }
 
 /// Warm search: graph and connections from `w`, and the generation-keyed result cache.
 pub fn find_warm(w: &mut Warm, c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Result<String> {
+    find_warm_for(w, c, cur, q, o, cur)
+}
+
+pub(crate) fn find_warm_for(
+    w: &mut Warm,
+    c: &Connection,
+    cur: Option<&Project>,
+    q: &str,
+    o: &FindOpts,
+    viewer: Option<&Project>,
+) -> Result<String> {
     w.refresh(c)?;
-    let key = format!("{:?}|{}|{q}|{}|{}|{}|{}", cur.map(|p| p.id), o.kind, o.all, o.budget, o.limit, o.offset);
+    let key = format!("{:?}|{:?}|{}|{q}|{}|{}|{}|{}", cur.map(|p| p.id), viewer.map(|p| p.id), o.kind, o.all, o.budget, o.limit, o.offset);
     if let Some(hit) = w.cache.get(&key) {
         w.hits += 1;
         return Ok(hit.clone());
@@ -1284,8 +1295,8 @@ pub fn find_warm(w: &mut Warm, c: &Connection, cur: Option<&Project>, q: &str, o
         _ => false,
     };
     let Warm { graphs, pool, derived, .. } = w;
-    let warm = WarmRefs { graph: cur.filter(|_| current).and_then(|p| graphs.get(&p.id)).map(|x| &x.1) };
-    let (out, live_memory) = find_inner(c, pool, Some(warm), Some(derived), cur, q, o)?;
+    let refs = SearchRefs { graph: cur.filter(|_| current).and_then(|p| graphs.get(&p.id)).map(|x| &x.1), viewer };
+    let (out, live_memory) = find_inner(c, pool, refs, Some(derived), cur, q, o)?;
     if !live_memory {
         if w.cache.len() >= CACHE_MAX {
             w.cache.clear();
@@ -1296,20 +1307,27 @@ pub fn find_warm(w: &mut Warm, c: &Connection, cur: Option<&Project>, q: &str, o
 }
 
 #[derive(Clone, Copy)]
-struct WarmRefs<'a> {
+struct SearchRefs<'a> {
     graph: Option<&'a Graph>,
+    viewer: Option<&'a Project>,
+}
+
+impl<'a> SearchRefs<'a> {
+    fn new(viewer: Option<&'a Project>) -> Self {
+        Self { graph: None, viewer }
+    }
 }
 
 fn find_inner(
     c: &Connection,
     pool: &mut [Connection],
-    warm: Option<WarmRefs<'_>>,
+    refs: SearchRefs<'_>,
     derived: Option<&mut DerivedCache>,
     cur: Option<&Project>,
     q: &str,
     o: &FindOpts,
 ) -> Result<(String, bool)> {
-    let hits = ranked(c, pool, warm, derived, cur, q, o, o.offset + o.limit.max(1))?;
+    let hits = ranked(c, pool, refs, derived, cur, q, o, o.offset + o.limit.max(1))?;
     let show_project = o.all || cur.is_none();
     let terms: Vec<String> = if o.kind == "recall" { terms(q).iter().map(|t| t.to_lowercase()).collect() } else { vec![] };
     let mut rows: Vec<Row> = hits
@@ -1338,14 +1356,14 @@ fn find_inner(
 /// `show` symbols carry their reference counts.
 pub fn hits(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts, show: usize) -> Result<Vec<Hit>> {
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
-    ranked(c, &mut pool, None, None, cur, q, o, show)
+    ranked(c, &mut pool, SearchRefs::new(cur), None, cur, q, o, show)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn ranked(
     c: &Connection,
     pool: &mut [Connection],
-    warm: Option<WarmRefs<'_>>,
+    refs: SearchRefs<'_>,
     derived: Option<&mut DerivedCache>,
     cur: Option<&Project>,
     q: &str,
@@ -1383,7 +1401,7 @@ fn ranked(
     if let (Some(id), Some(p)) = (ident.clone(), cur)
         && matches!(o.kind, "any" | "symbol")
     {
-        let g = warm.and_then(|w| w.graph);
+        let g = refs.graph;
         let pid = p.id;
         arms.push((W_GRAPH, Box::new(move |c: &Connection| graph_arm(c, g, &id, pid, 20))));
     }
@@ -1410,10 +1428,12 @@ fn ranked(
     let top: Vec<(i64, f64)> = fused.into_iter().take(want.max(90)).collect();
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
+    let memory_showing = crate::memory::showing(crate::config::get(), c, refs.viewer);
     let mut scored: Vec<(Hit, f64)> = top
         .into_iter()
         .filter_map(|(id, s)| hits.remove(&id).map(|h| (h, s)))
-        .filter(|(h, _)| crate::memory::visible(h, cur))
+        .filter(|(h, _)| h.kind != "session" || !crate::memory::empty_session())
+        .filter(|(h, _)| (h.kind != "memory" || memory_showing) && crate::memory::visible(h, refs.viewer))
         .map(|(h, s)| {
             let b = feature_boost(&h, q, ident.as_deref());
             (h, s * b)

@@ -85,15 +85,15 @@ pub fn tools() -> Value {
     let cursor = json!({"type": "integer", "description": "from a '+N more · cursor=K' footer"});
     json!([
         {"name": "fox_find",
-         "description": "Where is X? What do docs say on X? Finds a function, type, field, file or doc section by name or words; rows end in path:line. Use for ambiguous names or scattered docs. For a literal string, error message or config value, use Grep. Earlier decisions: fox_memory op=recall. Handles: s/c symbol, f file, d doc, m milestone, a dir, g memory, x session. ~ = not compiler-resolved (tree-sitter, or Swift changed since the build).",
+         "description": "Where is X? Finds symbols, files and docs. For a literal string, error message or config value, use Grep. Earlier decisions: fox_memory op=recall. ~ = not compiler-resolved (tree-sitter, or Swift changed since the build).",
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["q"], "properties": {
-            "q": {"type": "string", "description": "name, substring or words"},
+            "q": {"type": "string"},
             "kind": {"type": "string", "enum": ["any", "symbol", "file", "dir", "doc", "milestone", "memory"]},
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X, and what breaks if X changes? Includes Rust trait implementors. Tree-sitter callers, refs and impact show source lines. Use for cross-file changes or a behavior question that needs source excerpts. target: handle, name, Type.member or pkg.Name. Impact without a target uses the git diff. For packet, use target=question.",
+         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question.",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
@@ -101,7 +101,7 @@ pub fn tools() -> Value {
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read",
-         "description": "What does X say? A symbol's body, a file's declarations with line ranges, a doc section, a handoff (h:) or a session digest (x:). Use it to read one symbol or section instead of a whole file.",
+         "description": "What does X say? Read a symbol, file range, doc section, note (g:), handoff (h:) or session digest (x:).",
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["target"], "properties": {
             "target": {"type": "string", "description": "handle, symbol name or repo path"},
@@ -109,7 +109,7 @@ pub fn tools() -> Value {
             "lines": {"type": "string", "description": "a-b, for files"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_memory",
-         "description": "What was decided or found before? recall searches notes, memory files, milestones and past sessions. Also: brief; context (notes for a file or error); note; check (memory lines citing code that is gone); post a fact/failed approach/question/decision; read the board (since=me: what is new to you; subagents add agent=<name>); pickup or take (leased) a handoff; packet: create (text=goal) or render id=h:; agents: the agent tree; dispatch a codex/claude worker (text=task); wait for agents or h: (bounded, call again).",
+         "description": "What was decided? Recall notes, milestones and sessions. Get file or error context, save a note or check stale evidence. Use the board for handoffs and packets (text=goal, id=h:). List, dispatch or wait for agents.",
          "inputSchema": {"type": "object", "required": ["op"], "properties": {
             "op": {"type": "string", "enum": ["brief", "recall", "context", "note", "check", "post", "read", "pickup", "take", "packet", "agents", "dispatch", "wait"]},
             "q": {"type": "string", "description": "recall or read filter"},
@@ -119,11 +119,11 @@ pub fn tools() -> Value {
             "source_type": {"enum": ["session", "commit", "file", "web", "issue", "tool"]},
             "source_ref": {"type": "string"},
             "file": {"type": "string", "description": "source file to watch"},
-            "error": {"type": "string", "description": "error text that recalls it"},
+            "error": {"type": "string"},
             "supersedes": {"type": "string", "description": "g: handle it replaces"},
             "kind": {"type": "string", "enum": ["fact", "failed", "question", "finding", "claim", "request", "decision", "report", "packet", "preference", "how-to"]},
             "topic": {"type": "string", "description": "board topic, for post and read"},
-            "since": {"type": "string", "description": "'me' or h:"},
+            "since": {"type": "string", "description": "'me' for unread or h:"},
             "agent": {"type": "string"},
             "evidence": {"type": "string", "description": "handles or paths"},
             "next": {"type": "string", "description": "packet next steps"},
@@ -477,7 +477,9 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
             let all = arg_s(a, "project") == Some("all") || cur.is_none();
             let o = query::FindOpts { kind: arg_s(a, "kind").unwrap_or("any"), all, budget, limit: FIND_ROWS, offset: cursor };
             let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
-            Ok(while_indexing(cur.as_ref(), crate::search::find_warm(&mut w, &c, cur.as_ref(), q, &o)?))
+            let loc = project::locate_checkout(&std::env::current_dir()?);
+            let viewer = project::find(&c, &loc).ok().flatten();
+            Ok(while_indexing(cur.as_ref(), crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref())?))
         }
         "fox_graph" => {
             let rel = arg_s(a, "rel").unwrap_or("callers");
@@ -506,6 +508,9 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
             let t = normalize_code_handle(arg_s(a, "target").ok_or_else(|| anyhow::anyhow!("target is required"))?);
             let handoff = crate::handoff::parse_handle(t);
             let session = t.strip_prefix("x:").and_then(|h| i64::from_str_radix(h, 16).ok());
+            if crate::memory::empty_session() && (t.starts_with("g:") || handoff.is_some() || session.is_some()) {
+                return Ok(String::new());
+            }
             let ro = handle_store(ro, handoff.is_some() || node_handle_id(t).is_some())?;
             if ro.is_none() && (handoff.is_some() || session.is_some()) {
                 bail!("no store yet; run `fox index`");
@@ -560,15 +565,13 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
                         file_lines(&n.project.root, &rel, f, e, a, "file".into())
                     }
                     "memory" => {
+                        let id = node_handle_id(t).expect("resolved handle");
+                        let cwd = std::env::current_dir()?;
+                        if !crate::memory::can_read(&c, id, &cwd)? {
+                            return Ok(String::new());
+                        }
                         let (f, e) = range.unwrap_or((1, 60));
-                        if let Some(text) = crate::memory::read(
-                            &c,
-                            node_handle_id(t).expect("resolved handle"),
-                            &std::env::current_dir()?,
-                            budget,
-                            cursor,
-                            mode == "json",
-                        )? {
+                        if let Some(text) = crate::memory::read(&c, id, &cwd, budget, cursor, mode == "json")? {
                             Ok(text)
                         } else if rel.starts_with("~note") {
                             Ok(format!("{}\n", n.name))
@@ -638,6 +641,9 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
 fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) -> Result<String> {
     {
         let op = arg_s(a, "op").unwrap_or("brief");
+        if crate::memory::empty_session() && matches!(op, "brief" | "recall" | "context" | "check" | "read" | "pickup" | "packet") {
+            return Ok(String::new());
+        }
         match op {
             "brief" => {
                 let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
@@ -670,6 +676,9 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let Some(c) = ro else { bail!("no store yet") };
                 let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
+                if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
+                    return Ok(String::new());
+                }
                 let changed = crate::memory::changed(&c, &p, &loc.root)?;
                 let legacy = crate::memcheck::render_capped(&crate::memcheck::check(&c, &p)?, budget * 4);
                 Ok(crate::hook::cap_lines(&format!("{changed}{legacy}"), budget * 4))
@@ -682,17 +691,19 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 if let Some(args) = a.as_object()
                     && args.keys().all(|key| matches!(key.as_str(), "op" | "text" | "budget"))
                 {
-                    let text = crate::recall::hide_private_paths(&crate::redact::redact(&draft.text));
+                    crate::redact::check_private(&draft.text)?;
+                    let text = draft.text;
                     let text: String = text.chars().take(2000).collect();
-                    let id = save_note(&w, p.id, &text)?;
+                    let id = save_note_with_capture(&w, p.id, &text, Some(&p))?;
                     return Ok(saved_note(id, &text));
                 }
                 let client = client_name().unwrap_or_else(|| "mcp".into());
                 let author = arg_s(a, "agent").unwrap_or(&client);
                 let session = agent_id(&Value::Null);
-                let redacted = crate::redact::redact(&draft.text);
-                let id = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref())?;
-                Ok(saved_note(id, &redacted))
+                let len = draft.text.chars().count();
+                let id = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref(), false)?;
+                let suffix = if crate::memory::is_proposal(&w, id)? { "; proposal" } else { "" };
+                Ok(format!("saved {} ({len} chars{suffix})\n", query::handle("memory", id)))
             }
             "post" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for post"))?;
@@ -846,22 +857,28 @@ fn harness_of_client() -> Option<String> {
 }
 
 fn saved_note(id: i64, text: &str) -> String {
-    let hidden = if text.contains("[redacted]") { ", secrets redacted" } else { "" };
-    format!("saved {} ({} chars){hidden}\n", query::handle("memory", id), text.chars().count())
+    format!("saved {} ({} chars)\n", query::handle("memory", id), text.chars().count())
 }
 
 pub fn save_note(w: &Connection, pid: i64, text: &str) -> Result<i64> {
+    save_note_with_capture(w, pid, text, None)
+}
+
+fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<&project::Project>) -> Result<i64> {
     let now = db::now();
     let date = crate::mcp::ymd(now);
     let title: String = text.lines().next().unwrap_or("").chars().take(70).collect();
     let key = format!("note:{pid}:{}", crate::tsindex::content_hash(text.as_bytes()));
     let tx = rusqlite::Transaction::new_unchecked(w, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(project) = project {
+        crate::memory::check_capture(&tx, project)?;
+    }
     if let Some(id) = tx.query_row("SELECT id FROM node WHERE key = ?1", [&key], |r| r.get(0)).optional()? {
         return Ok(id);
     }
     tx.execute(
         "INSERT INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at) VALUES (?1,'memory',?2,?3,?4,1,2,'note',?5,?6)",
-        params![pid, key, title, format!("~note/{date}"), json!({"text": text, "ts": now}).to_string(), now],
+        params![pid, key, title, format!("~note/{date}"), json!({"text": text, "ts": now, "person": false}).to_string(), now],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(
@@ -875,6 +892,7 @@ pub fn save_note(w: &Connection, pid: i64, text: &str) -> Result<i64> {
         sink.put(&tx, pid, crate::outbox::TBL_NODE, id, &[&crate::inventory::split_ident(&title), "note", &path, text])?;
         sink.put(&tx, pid, crate::outbox::TBL_TRI, id, &[&path, &title])?;
     }
+    crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;
     Ok(id)

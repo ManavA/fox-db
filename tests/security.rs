@@ -33,6 +33,8 @@ impl Repo {
             .env("HOME", &self.home)
             .env("FOXDB_HOME", self.home.join("store"))
             .env("FOXDB_NO_DAEMON", "1")
+            .env_remove("FOXDB_NO_GLOBAL")
+            .env_remove("FOXDB_MEMORY_EMPTY")
             .env("FOXDB_CLAUDE_PROJECTS", self.home.join(".claude/projects"));
         command
     }
@@ -130,10 +132,16 @@ fn memory_read_works_through_symlinked_claude_dir() {
     std::fs::write(real.join("projects/proj/memory/zebranote.md"), "# Zebranote\nzebranote body text\n").unwrap();
     link(&real, &r.home.join(".claude"));
     r.index();
-    let (_, found) = r.call("fox_find", json!({"q": "zebranote", "kind": "memory"}));
+    let query = json!({"q": "zebranote", "kind": "memory"});
+    let (error, found) = r.call("fox_find", query.clone());
+    assert!(!error, "{found}");
     let handle = found.split_whitespace().find(|w| w.starts_with("g:")).unwrap_or_else(|| panic!("no g: handle in {found}"));
     let out = r.call("fox_read", json!({"target": handle, "lines": "1-5"})).1;
     assert!(out.contains("zebranote body text"), "{out}");
+    std::fs::write(r.home.join("store/config.toml"), "[memory]\nshow = false\n").unwrap();
+    let (error, hidden) = r.call("fox_find", query);
+    assert!(!error && !hidden.contains(handle), "{hidden}");
+    assert!(!r.read(handle).contains("zebranote body text"));
 }
 
 impl Repo {

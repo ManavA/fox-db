@@ -513,7 +513,9 @@ impl Gather<'_> {
         let dirs: Vec<String> = self.roots.iter().map(|r| crate::memcheck::claude_dir_name(r)).collect();
         let mut q = self.c.prepare(
             "SELECT n.id, n.name, n.mtime, n.meta FROM node n JOIN project p ON p.id = n.project_id
-             WHERE n.kind = 'memory' AND (n.source = 'note' AND n.project_id IN (SELECT value FROM json_each(?1))
+             WHERE n.kind = 'memory' AND (n.source = 'note'
+                    AND (json_extract(n.meta, '$.durable') IS NULL OR (json_extract(n.meta, '$.person') IS NOT NULL AND json_extract(n.meta, '$.external') = 0))
+                    AND n.project_id IN (SELECT value FROM json_each(?1))
                 OR p.kind = 'global' AND json_extract(n.meta, '$.claude_project') IN (SELECT value FROM json_each(?2)))
              ORDER BY n.key",
         )?;
@@ -664,9 +666,13 @@ pub fn run(c: &Connection, p: &Project, cwd: &Path, what: &str, limit: usize, bu
         ));
     }
     g.commits()?;
-    g.sessions()?;
-    g.board()?;
-    g.notes()?;
+    if !crate::memory::empty_session() {
+        g.sessions()?;
+        g.board()?;
+        if crate::memory::showing(crate::config::get(), c, Some(p)) {
+            g.notes()?;
+        }
+    }
     g.docs()?;
     if g.ordinary > 0 {
         let (n, use_it) = if g.ordinary == 1 { ("1 text", "uses") } else { (&*format!("{} texts", g.ordinary), "use") };

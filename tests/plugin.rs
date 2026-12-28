@@ -76,7 +76,6 @@ fn claude_hooks_register_memory_without_rewriting_tools() {
         ("SessionStart", "session-start", None),
         ("SubagentStart", "subagent-start", None),
         ("PreToolUse", "subagent-report", Some("StructuredOutput")),
-        ("PreToolUse", "memory-pre-tool", Some("Read|Edit|Write|MultiEdit")),
         ("PostToolUse", "subagent-report", Some("SubagentHandback")),
         ("PostToolUseFailure", "memory-tool-failure", None),
         ("SubagentStop", "subagent-stop", None),
@@ -93,6 +92,7 @@ fn claude_hooks_register_memory_without_rewriting_tools() {
             "{event} {arg}"
         );
     }
+    assert_eq!(events["PreToolUse"].as_array().unwrap().len(), 1);
 }
 #[test]
 fn wrappers_are_executable() {
@@ -226,7 +226,6 @@ fn codex_hooks_use_the_codex_harness() {
         ("SubagentStop", "subagent-stop"),
         ("PreCompact", "pre-compact"),
         ("Stop", "stop"),
-        ("PreToolUse", "memory-pre-tool"),
         ("PostToolUse", "memory-post-tool"),
     ] {
         let hooks = events[event][0]["hooks"].as_array().unwrap();
@@ -234,6 +233,7 @@ fn codex_hooks_use_the_codex_harness() {
         assert_eq!(hooks[0]["command"], format!("\"$PLUGIN_ROOT/scripts/hook.sh\" {arg} codex"), "{event}");
         assert_eq!(hooks[0]["timeout"], if matches!(event, "SubagentStop" | "Stop") { 30 } else { 5 }, "{event}");
     }
+    assert!(!events.contains_key("PreToolUse"));
     let home = home_with_fox(0);
     let o = run("plugin/scripts/hook.sh", &["pre-compact", "codex"], home.path());
     assert_eq!(stdout(&o), "stub fox hook pre-compact --harness codex\n");

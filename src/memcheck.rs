@@ -141,7 +141,8 @@ fn instructions(c: &Connection, p: &crate::project::Project) -> Result<Vec<Sourc
 fn notes(c: &Connection, p: &crate::project::Project) -> Result<Vec<Source>> {
     let mut out = vec![];
     let mut q = c.prepare_cached(
-        "SELECT id, json_extract(meta, '$.text') FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'note' ORDER BY id",
+        "SELECT id, json_extract(meta, '$.text') FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'note'
+         AND (json_extract(meta, '$.durable') IS NULL OR (json_extract(meta, '$.person') IS NOT NULL AND json_extract(meta, '$.external') = 0)) ORDER BY id",
     )?;
     for (id, text) in q.query_map([p.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?.flatten() {
         if let Some(text) = text {

@@ -436,17 +436,12 @@ pub fn harness_pid() -> Option<i64> {
     ancestors().into_iter().find(|p| comm_ppid(*p).is_some_and(|(c, _)| !SHELLS.contains(&c.as_str())))
 }
 
-/// Who this process speaks for. `FOXDB_AGENT` first; else Claude Code's session id (set for the
-/// commands it runs, and the id its hooks register); else a running agent registered with an
-/// ancestor's pid (a hook-registered session, for its MCP server and shell commands); else
-/// `<prefix>-<parent pid>`, unique per harness process or shell, so two sessions never share a
-/// take or a read cursor.
-pub fn ambient_id(c: Option<&Connection>, prefix: &str) -> String {
+pub(crate) fn registered_identity(c: Option<&Connection>) -> Option<String> {
     for var in ["FOXDB_AGENT", "CLAUDE_CODE_SESSION_ID"] {
         if let Ok(v) = std::env::var(var)
             && !v.trim().is_empty()
         {
-            return v.trim().to_string();
+            return Some(v.trim().to_string());
         }
     }
     let up = ancestors();
@@ -459,10 +454,40 @@ pub fn ambient_id(c: Option<&Connection>, prefix: &str) -> String {
             if let Ok(Some((id, start))) = s.query_row([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))).optional()
                 && alive(pid, start)
             {
-                return id;
+                return Some(id);
             }
         }
     }
+    None
+}
+
+pub(crate) fn memory_agent(c: &Connection) -> Option<String> {
+    registered_identity(Some(c))
+        .or_else(|| std::env::var("FOXDB_HARNESS").ok().filter(|value| !value.is_empty()))
+        .or_else(|| {
+            ["FOXDB_SESSION", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID"]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        })
+        .or_else(|| matches!(std::env::var("CLAUDECODE").as_deref(), Ok("1")).then(|| "claude".into()))
+        .or_else(|| {
+            ancestors()
+                .into_iter()
+                .filter_map(|pid| comm_ppid(pid).map(|(name, _)| name))
+                .find(|name| matches!(name.as_str(), "codex" | "claude" | "opencode" | "agy" | "antigravity" | "dsh"))
+        })
+}
+
+/// Who this process speaks for. `FOXDB_AGENT` first; else Claude Code's session id (set for the
+/// commands it runs, and the id its hooks register); else a running agent registered with an
+/// ancestor's pid (a hook-registered session, for its MCP server and shell commands); else
+/// `<prefix>-<parent pid>`, unique per harness process or shell, so two sessions never share a
+/// take or a read cursor.
+pub fn ambient_id(c: Option<&Connection>, prefix: &str) -> String {
+    if let Some(id) = registered_identity(c) {
+        return id;
+    }
+    let up = ancestors();
     let prefix: String = prefix.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
     format!("{}-{}", if prefix.is_empty() { "agent" } else { &prefix }, up.first().copied().unwrap_or(0))
 }

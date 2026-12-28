@@ -46,7 +46,7 @@ When several agents work one task, follow the [swarm protocol](https://github.co
 Use `fox_memory op=recall` for earlier decisions. If your harness has no tool
 hook, use `fox_memory op=context` with a file or a stable error to check for
 relevant evidence. Before finishing a session, save up to three durable facts
-with `fox_memory op=note` if they were not already captured by a closing hook.
+with `fox_memory op=note`. Keep notes in project scope and omit private data.
 Use kind `preference`, `fact`, `decision`, `failed` or `how-to`. Give decisions
 a reason and use `supersedes` for an older decision that changed. Include a
 source reference when available. Mark web, issue and tool sources as evidence.

@@ -338,6 +338,27 @@ pub const BRIEF_NODE_SQL: [&str; 4] = [
 ];
 
 pub fn brief(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -> Result<String> {
+    brief_with(crate::config::get(), c, p, branch, budget)
+}
+
+pub(crate) fn brief_with(cfg: &crate::config::Config, c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -> Result<String> {
+    render_brief(c, p, branch, budget, Some(cfg))
+}
+
+pub(crate) fn brief_without_memory(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -> Result<String> {
+    render_brief(c, p, branch, budget, None)
+}
+
+fn render_brief(
+    c: &Connection,
+    p: &Project,
+    branch: Option<&str>,
+    budget: usize,
+    memory_config: Option<&crate::config::Config>,
+) -> Result<String> {
+    if crate::memory::empty_session() {
+        return Ok(String::new());
+    }
     let mut out = Out::new(budget);
     let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [p.id], |r| r.get(0))?) };
     let (files, docs) = (count(BRIEF_NODE_SQL[0])?, count(BRIEF_NODE_SQL[1])?);
@@ -358,11 +379,13 @@ pub fn brief(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -
     // an agent may have no shell for the CLI.
     out.line(BRIEF_TOOLS_LINE);
 
-    let memory = crate::memory::brief(c, p, &p.root)?;
-    if !memory.is_empty() {
-        out.line("Saved evidence. Verify before using.");
-        for line in memory {
-            out.line(&line);
+    if let Some(cfg) = memory_config {
+        let memory = crate::memory::brief_with(cfg, c, p, &p.root)?;
+        if !memory.is_empty() {
+            out.line(crate::memory::HEADING);
+            for line in memory {
+                out.line(&line);
+            }
         }
     }
 
@@ -440,17 +463,19 @@ pub fn brief(c: &Connection, p: &Project, branch: Option<&str>, budget: usize) -
             )));
         }
     }
-    let mem: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM node n JOIN project p ON p.id = n.project_id WHERE p.name = '~global' AND n.kind = 'memory'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    out.line(&format!("fox_find also covers {mem} global memory notes (kind=memory); fox status lists indexed projects."));
-    // Recorded by the last index run; absent (silent) when no memory line cites gone code.
-    if let Some(l) = crate::memcheck::brief_line(c, p.id) {
-        out.line(&l);
+    if memory_config.is_some_and(|cfg| crate::memory::showing(cfg, c, Some(p))) {
+        let mem: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM node n JOIN project p ON p.id = n.project_id WHERE p.name = '~global' AND n.kind = 'memory'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        out.line(&format!("fox_find also covers {mem} global memory notes (kind=memory); fox status lists indexed projects."));
+        // Recorded by the last index run; absent (silent) when no memory line cites gone code.
+        if let Some(l) = crate::memcheck::brief_line(c, p.id) {
+            out.line(&l);
+        }
     }
     // Volatile part last, so a change here only invalidates the cache from this line on.
     if let Some(l) = crate::savings::brief_line(c) {

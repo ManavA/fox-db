@@ -48,3 +48,13 @@ tantivy_min_docs = 1000000
 
 [search.projects]
 # linux = "tantivy"
+
+
+# Control shared memory for the entire store. Both default to true.
+# [memory]
+# capture = true
+# show = true
+#
+# [memory.projects."my-project"]
+# capture = false
+# show = false

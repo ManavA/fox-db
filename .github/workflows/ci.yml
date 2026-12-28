@@ -49,3 +49,13 @@ jobs:
         run: cargo fmt --check
       - name: docs test
         run: bash scripts/docs-test.sh
+
+  opencode-plugin:
+    runs-on: ubuntu-latest
+    container: node:24-bookworm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --prefix plugin/opencode
+      - run: npm test --prefix plugin/opencode

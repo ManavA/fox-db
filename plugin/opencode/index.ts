@@ -23,7 +23,7 @@ export default Plugin.define({
     const started = new Set<string>()
     async function directory(sessionID: string) {
       const session = await ctx.session.get({ sessionID }).catch(() => undefined)
-      return session?.directory
+      return session?.location.directory
     }
     async function remember(sessionID: string, trigger: { file?: unknown, error?: unknown }) {
       const file = typeof trigger.file === "string" ? trigger.file : undefined
@@ -62,8 +62,8 @@ export default Plugin.define({
       }),
       ctx.tool.hook("execute.before", async (event) => {
         if (!["read", "edit", "write"].includes(event.tool)) return
-        const input = event.input as { filePath?: unknown }
-        await remember(event.sessionID, { file: input?.filePath })
+        const input = event.input as { path?: unknown }
+        await remember(event.sessionID, { file: input?.path })
       }),
       ctx.tool.hook("execute.after", async (event) => {
         if (event.status === "error") await remember(event.sessionID, { error: event.error.message })

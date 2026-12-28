@@ -890,28 +890,30 @@ fn in_tx(c: &Connection, f: impl FnOnce() -> Result<()>) -> Result<()> {
 
 /// Append the ranges of ids written since the last sync. Called after index writes.
 pub fn sync_ranges(c: &Connection) -> Result<()> {
-    in_tx(c, || {
-        let runs = runs_after(c, range_max(c))?;
-        if runs.is_empty() {
-            return Ok(());
-        }
-        let mut ins = c.prepare_cached("INSERT INTO id_range(project_id, lo, hi) VALUES (?1, ?2, ?3)")?;
-        let last: Option<(i64, i64)> =
-            c.query_row("SELECT rowid, project_id FROM id_range ORDER BY hi DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
-        for (i, (p, lo, hi)) in runs.into_iter().enumerate() {
-            match last {
-                // The newest stored range continues: its owner wrote again before anyone else
-                // (the ids between are the old sentinel's and deleted rows).
-                Some((rowid, owner)) if i == 0 && owner == p => {
-                    c.execute("UPDATE id_range SET hi = ?2 WHERE rowid = ?1", [rowid, hi])?;
-                }
-                _ => {
-                    ins.execute([p, lo, hi])?;
-                }
+    in_tx(c, || sync_ranges_tx(c))
+}
+
+pub(crate) fn sync_ranges_tx(c: &Connection) -> Result<()> {
+    let runs = runs_after(c, range_max(c))?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let mut ins = c.prepare_cached("INSERT INTO id_range(project_id, lo, hi) VALUES (?1, ?2, ?3)")?;
+    let last: Option<(i64, i64)> =
+        c.query_row("SELECT rowid, project_id FROM id_range ORDER BY hi DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    for (i, (p, lo, hi)) in runs.into_iter().enumerate() {
+        match last {
+            // The newest stored range continues: its owner wrote again before anyone else
+            // (the ids between are the old sentinel's and deleted rows).
+            Some((rowid, owner)) if i == 0 && owner == p => {
+                c.execute("UPDATE id_range SET hi = ?2 WHERE rowid = ?1", [rowid, hi])?;
+            }
+            _ => {
+                ins.execute([p, lo, hi])?;
             }
         }
-        raise_sentinel(c)
-    })
+    }
+    raise_sentinel(c)
 }
 
 /// Rebuild `id_range` from `node`: one range per run of ids owned by one project.
@@ -1046,6 +1048,15 @@ pub(crate) fn open_ro_ready() -> Option<Connection> {
     c.busy_timeout(std::time::Duration::ZERO).ok()?;
     let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0)).ok()?;
     (version == LATEST).then_some(c)
+}
+
+/// Hooks only write to ready stores and skip the write if another writer holds the lock.
+pub(crate) fn open_rw_hook() -> Result<Connection> {
+    let c = Connection::open_with_flags(db_path(), OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    c.busy_timeout(std::time::Duration::ZERO)?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(version == LATEST, "store is not ready");
+    Ok(c)
 }
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.

@@ -27,7 +27,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Environment names a child's foxdb MCP server must see.
-pub const ENV_NAMES: &[&str] = &["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", crate::bg::NO_GLOBAL];
+pub const ENV_NAMES: &[&str] = &["FOXDB_AGENT", "FOXDB_PARENT", "FOXDB_HOME", "FOXDB_SESSION", crate::bg::NO_GLOBAL, "FOXDB_MEMORY_EMPTY"];
 
 pub fn agents_dir() -> PathBuf {
     db::home().join("agents")
@@ -393,6 +393,9 @@ fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
         }
         let home = db::home().to_string_lossy().into_owned();
         env.push(("FOXDB_HOME", &home));
+        if a.role.as_deref() == Some("reviewer") {
+            env.push(("FOXDB_MEMORY_EMPTY", "1"));
+        }
         if crate::bg::no_global() {
             env.push((crate::bg::NO_GLOBAL, "1"));
         }
@@ -438,6 +441,9 @@ pub fn supervise(id: &str) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(out)
         .stderr(err);
+    if a.role.as_deref() == Some("reviewer") {
+        cmd.env("FOXDB_MEMORY_EMPTY", "1");
+    }
     match &a.parent {
         Some(p) => cmd.env("FOXDB_PARENT", p),
         None => cmd.env_remove("FOXDB_PARENT"),

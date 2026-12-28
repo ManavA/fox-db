@@ -100,13 +100,12 @@ fn mcp_tool_definitions_are_frozen() {
     let instructions = init["result"]["instructions"].as_str().unwrap_or_default().to_string();
     let h = fnv_hex(&format!("{tools}\n{instructions}"));
     assert_eq!(h, FROZEN_TOOLS_HASH, "MCP tool definitions or instructions changed; if deliberate, update FROZEN_TOOLS_HASH");
-    // Small: tool definitions sit in every cached prefix, so keep them far below 1.5k tokens.
-    assert!((tools.len() + instructions.len()) / 4 < 1_500, "tool definitions grew to ~{} tokens", (tools.len() + instructions.len()) / 4);
+    assert!(tools.len() + instructions.len() <= 1_500 * 3, "tool context grew to {} bytes", tools.len() + instructions.len());
     // Byte-stable across calls (no maps with random order, no timestamps).
     assert_eq!(tools, mcp::tools().to_string());
 }
 
-const FROZEN_TOOLS_HASH: &str = "3c84e657b2e75d75";
+const FROZEN_TOOLS_HASH: &str = "821ce924b0d43143";
 
 fn fnv_hex(s: &str) -> String {
     // FNV-1a 64: dependency-free and stable across platforms; collisions are irrelevant here.
@@ -175,8 +174,8 @@ fn unmatched_hooks_only_inject_at_start() {
             || (l.contains("context(\"PreToolUse\"") && l.contains("cfg.hooks.fact_gate"))
             || (l.contains("context(\"PostToolUse\"") && l.contains("cfg.hooks.grep_context"))
             || (l.contains("context(\"UserPromptSubmit\"") && src.contains("if cfg.hooks.prompt_context || cfg.hooks.task_context"));
-        let memory = l.contains("memory_context(&input)")
-            && [r#""memory-pre-tool""#, r#""memory-tool-failure""#, r#""memory-post-tool""#].iter().any(|event| l.contains(event));
+        let memory = l.contains("memory_context(cfg, &input)")
+            && [r#""memory-tool-failure""#, r#""memory-post-tool""#].iter().any(|event| l.contains(event));
         assert!(ok || memory, "new context carrier: {l}");
     }
     // Each opt-in hook is wired exactly once, as a guarded match arm.
@@ -185,7 +184,7 @@ fn unmatched_hooks_only_inject_at_start() {
         ("\"post-tool-use\" if cfg.hooks.grep_context =>", "context(\"PostToolUse\""),
         ("\"user-prompt-submit\" if cfg.hooks.prompt_context || cfg.hooks.task_context =>", "context(\"UserPromptSubmit\""),
     ] {
-        let lines: Vec<&str> = src.lines().filter(|l| l.contains(carrier) && !l.contains("memory_context(&input)")).collect();
+        let lines: Vec<&str> = src.lines().filter(|l| l.contains(carrier) && !l.contains("memory_context(cfg, &input)")).collect();
         assert_eq!(lines.len(), 1, "{carrier} must appear once: {lines:?}");
         assert!(
             src.split_once(arm).is_some_and(|(_, rest)| rest

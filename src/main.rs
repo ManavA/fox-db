@@ -444,7 +444,14 @@ fn main() -> ExitCode {
             Some("packet") => cli::question_packet(&a, &cwd()),
             Some("map") if a.pos.len() == 1 => foxdb::map::cli(&a, &cwd()),
             Some("why") if a.pos.len() == 2 && !a.pos[1].starts_with("--") => foxdb::why::cli(&a, &cwd()),
-            Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("note" | "show")) => cli::durable_memory(&a, &cwd()),
+            Some("mem")
+                if matches!(
+                    a.pos.get(1).map(String::as_str),
+                    Some("note" | "show" | "list" | "export" | "edit" | "delete" | "forget" | "capture" | "showing")
+                ) =>
+            {
+                cli::durable_memory(&a, &cwd())
+            }
             Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("post" | "read" | "pickup")) => cli::board(&a, &cwd()),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(),
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),

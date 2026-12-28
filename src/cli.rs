@@ -35,6 +35,11 @@ pub const USAGE: &str = "usage:
   fox mem show g:ID [--json]
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
   fox mem read [query|h:ID] [--kind K] [--json]          fox mem pickup h:ID [--by NAME]
+  fox mem note <text> [--kind KIND] [--scope project|all|machine]
+  fox mem show HANDLE [--json]              fox mem list [--all]
+  fox mem edit HANDLE <text>               fox mem delete HANDLE
+  fox mem export [--all]                    export notes as JSON Lines
+  fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem check                            memory lines citing symbols, paths or flags that are gone
   fox mem stale                            indexed auto-memory references missing from indexed code
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
@@ -207,35 +212,73 @@ fn account(served: &Option<Served>, pid: Option<i64>, tool: &str, out: String) -
 
 pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     use crate::memory;
-    if a.pos.get(1).is_some_and(|verb| verb == "show") {
-        let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet"))?;
-        let id = memory::prior(a.pos.get(2).ok_or_else(|| anyhow::anyhow!("expected a g: memory handle"))?)?;
-        return memory::read(&c, id, cwd, a.budget.unwrap_or(DEFAULT_BUDGET), a.cursor, a.flags.contains("json"))?
-            .ok_or_else(|| anyhow::anyhow!("unknown durable memory handle"));
-    }
+    let verb = a.pos.get(1).map(String::as_str).unwrap_or("");
+    let argument = || a.pos.get(2).map(String::as_str).ok_or_else(|| anyhow::anyhow!("missing memory argument"));
+    let handle = || memory::prior(argument()?);
     let loc = project::locate_checkout(cwd);
-    anyhow::ensure!(loc.kind != "huge", "not in a project");
+    if matches!(verb, "show" | "list" | "export") {
+        let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet"))?;
+        let p = project::find(&c, &loc)?;
+        let person = crate::agents::memory_agent(&c).is_none() && !a.harness_set && !a.opt.contains_key("agent");
+        if verb == "show" {
+            let id = handle()?;
+            anyhow::ensure!(person || memory::can_read(&c, id, cwd)?, "memory is hidden");
+            return memory::read(&c, id, cwd, a.budget.unwrap_or(DEFAULT_BUDGET), a.cursor, a.flags.contains("json"))?
+                .ok_or_else(|| anyhow::anyhow!("unknown durable memory handle"));
+        }
+        anyhow::ensure!(person, "memory management requires a person at the CLI");
+        return memory::list(&c, p.as_ref(), cwd, a.all, verb == "export");
+    }
+    anyhow::ensure!(loc.kind != "huge" || (a.all && matches!(verb, "capture" | "showing")), "not in a project");
     let c = db::open_rw()?;
-    let p = project::ensure(&c, &loc)?;
     let opt = |name: &str| a.opt.get(name).cloned();
-    let note = memory::Draft {
-        text: a.pos[2..].join(" "),
-        kind: (a.kind != "any").then(|| a.kind.clone()),
-        scope: opt("scope"),
-        reason: opt("reason"),
-        source_type: opt("source-type"),
-        source_ref: opt("source-ref"),
-        file: opt("file"),
-        error: opt("error"),
-        supersedes: opt("supersedes"),
-    };
-    let author = opt("agent").or_else(|| std::env::var("FOXDB_AGENT").ok());
-    let harness = crate::hook::Harness::parse(&a.harness).name();
-    let author = author.as_deref().unwrap_or(if a.harness_set { harness } else { "cli" });
-    let id = memory::save(&c, &p, &loc.root, note, author, a.session.as_deref())?;
-    Ok(format!("saved {}\n", query::handle("memory", id)))
+    let author = crate::agents::memory_agent(&c)
+        .or_else(|| opt("agent"))
+        .or_else(|| a.harness_set.then(|| crate::hook::Harness::parse(&a.harness).name().into()));
+    let person = author.is_none();
+    if verb != "note" {
+        anyhow::ensure!(person, "memory management requires a person at the CLI");
+    }
+    if matches!(verb, "capture" | "showing") {
+        let on = match argument()? {
+            "on" => true,
+            "off" => false,
+            _ => anyhow::bail!("use on or off"),
+        };
+        let p = if a.all { None } else { Some(project::ensure(&c, &loc)?) };
+        memory::set_enabled(&c, p.as_ref(), if verb == "capture" { "capture" } else { "show" }, on)?;
+        return Ok(format!("memory {verb} {}\n", if on { "on" } else { "off" }));
+    }
+    let p = project::ensure(&c, &loc)?;
+    match verb {
+        "edit" => {
+            memory::edit(&c, &p, handle()?, &a.pos[3..].join(" "))?;
+            Ok(format!("edited {}\n", argument()?))
+        }
+        "delete" | "forget" => {
+            memory::delete(&c, &p, handle()?)?;
+            Ok(format!("deleted {}\n", argument()?))
+        }
+        "note" => {
+            let note = memory::Draft {
+                text: a.pos[2..].join(" "),
+                kind: (a.kind != "any").then(|| a.kind.clone()),
+                scope: opt("scope"),
+                reason: opt("reason"),
+                source_type: opt("source-type"),
+                source_ref: opt("source-ref"),
+                file: opt("file"),
+                error: opt("error"),
+                supersedes: opt("supersedes"),
+            };
+            let session = a.opt.get("session").or(a.session.as_ref()).map(String::as_str);
+            let id = memory::save(&c, &p, &loc.root, note, author.as_deref().unwrap_or("person"), session, person)?;
+            let label = if memory::is_proposal(&c, id)? { "saved proposal" } else { "saved" };
+            Ok(format!("{label} {}\n", query::handle("memory", id)))
+        }
+        _ => anyhow::bail!("unknown memory command"),
+    }
 }
-
 /// `fox mem post|read|pickup`: the handoff board for agents that use the CLI (Codex, scripts).
 pub fn board(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let w = db::open_rw()?;
@@ -505,6 +548,9 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
 pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
     let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
+        return Ok(String::new());
+    }
     let mut text = crate::memcheck::render(&crate::memcheck::check(&c, &p)?);
     text.push_str(&crate::memory::changed(&c, &p, &project::locate_checkout(cwd).root)?);
     Ok(text)

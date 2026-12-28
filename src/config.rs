@@ -24,8 +24,24 @@ pub struct Config {
     pub vectors: bool,
     #[serde(default)]
     pub notes: Notes,
+    #[serde(default)]
+    pub memory: Memory,
 }
 
+/// Controls durable memory. A global off setting applies to every project.
+#[derive(Debug, Default, Deserialize)]
+pub struct Memory {
+    pub capture: Option<bool>,
+    pub show: Option<bool>,
+    #[serde(default)]
+    pub projects: HashMap<String, MemoryProject>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MemoryProject {
+    pub capture: Option<bool>,
+    pub show: Option<bool>,
+}
 /// `[notes]` in config.toml: the folders, relative to each project root, whose Markdown files
 /// are project notes (`fox notes`). `"."` makes every Markdown file in the project a note.
 #[derive(Debug, Deserialize)]

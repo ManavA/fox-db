@@ -302,8 +302,7 @@ fn memory_note_rows_show_the_matching_line() {
     let repo = repo();
     let (_h, c, p) = store(repo.path());
     std::env::set_current_dir(repo.path()).unwrap();
-    let text = "Cache notes\nThe generation goes into `cache_key`, see src/lib.rs:3 and src/gone.rs:1. \
-        The generation archive is `/srv/private notes/archive.txt` with password='tiny phrase'.";
+    let text = "Cache notes\nThe generation goes into `cache_key`, see src/lib.rs:3 and src/gone.rs:1.";
     let r = foxdb::mcp::handle(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "fox_memory", "arguments": {"op": "note", "text": text}}}))
     .unwrap();

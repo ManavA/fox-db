@@ -322,9 +322,12 @@ fn mcp_protocol_budgets_cursor_and_notes() {
     assert!(!err && t.contains("Circle.area"), "{t}");
     let (t, err) = call("fox_read", json!({"target": h, "mode":"body"}));
     assert!(!err && t.contains("func render"), "{t}");
-    // memory: note (with redaction) then recall.
+    // Refuse the entire note when it contains a credential.
     let (t, err) = call("fox_memory", json!({"op":"note","text":"decided to cache Shape lookups; token=abcdef1234567890SECRET"}));
-    assert!(!err && t.contains("secrets redacted"), "{t}");
+    assert!(err && t.contains("private data"), "{t}");
+    let (t, _) = call("fox_memory", json!({"op":"recall","q":"cache Shape lookups"}));
+    assert!(!t.contains("cache Shape"), "{t}");
+    assert!(!call("fox_memory", json!({"op":"note","text":"decided to cache Shape lookups"})).1);
     let (t, _) = call("fox_memory", json!({"op":"recall","q":"cache Shape lookups"}));
     assert!(t.contains("cache Shape") && !t.contains("SECRET"), "{t}");
     assert!(!call("fox_memory", json!({"op":"recall","q":"zzzqq"})).1);

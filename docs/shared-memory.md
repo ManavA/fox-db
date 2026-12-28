@@ -6,8 +6,8 @@ from the handoff board's `h:` handles.
 
 | Agent | Read and write before this change | Setup for shared memory |
 |---|---|---|
-| Claude Code | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, file and failure hooks and captures a structured closing note on Stop |
-| Codex | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, patch and shell-result hooks and captures a structured closing note on Stop |
+| Claude Code | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, file and failure hooks |
+| Codex | MCP notes and recall, startup brief, handoffs | Plugin supplies startup, patch and shell-result hooks |
 | OpenCode | MCP notes and recall in chat or CLI | Register MCP and load the optional server plugin in `plugin/opencode`. It adds startup and tool context. The agent saves durable facts through MCP before finishing |
 | DeepSeek Harness | MCP notes and recall, startup via its experimental Claude hook bridge | Enable the same bridge and load the foxdb skill. The agent uses MCP for file and error context and saves durable facts before finishing |
 | Antigravity | No repo setup | Register stdio MCP in Antigravity or with `agy mcp add foxdb -- fox mcp`. Merge `plugin/antigravity/hooks.json` into workspace `.agents/hooks.json` or global `~/.gemini/config/hooks.json`, with `fox` on PATH. The agent saves durable facts through MCP before finishing |
@@ -33,39 +33,64 @@ instructions in `skill/SKILL.md` can also be used without hooks.
 - Use `file` for a checkout-relative file whose current contents support the note.
   Changing or removing the file makes the note stale. Give a failed attempt a
   stable literal `error` to match future failures.
-- Use `supersedes=g:…` to replace an active decision of the same scope. Each note
-  links to the other. Repeated saves of the same content merge their provenance.
-- Scope defaults to `project`. `all` is for cross-project knowledge. `machine`
-  is also visible across projects in this store and is reserved for facts that
-  apply only to this machine, such as a local build quirk. Keep local paths and
-  sensitive values out of note content.
+- Use `supersedes=g:…` when changing a decision. To return to a previous decision,
+  point to the current decision. If an agent proposes changing a person's
+  decision, the proposal appears in recall and the person's decision stays active.
+- Agents can save project notes. A person can use the CLI to save an `all` or
+  `machine` note. Both scopes are visible across projects in this store.
+  Use `machine` for facts that apply to this machine. In other projects, the
+  note omits its source project, file, source reference and session.
 - Use `fox_memory op=recall q=…` or `fox find … --kind recall` for history.
-  Read the full record with `fox_read target=g:…`, or get structured metadata
-  with `mode=json` or `fox mem show g:… --json`. Pass `next_cursor` as the
-  next `cursor` to page sources. `fox mem check` lists changed
-  file evidence. Use `fox_memory op=context file=…` or `error=…` if your harness
-  has no matching tool hook.
+  Open a `g:` handle with `fox_read target=g:…` or `fox mem show g:… --json`.
+  Pass `next_cursor` as the next `cursor` to page through sources.
+  `fox mem check` lists changed file evidence. A harness without file or failure
+  hooks can call `fox_memory op=context` with `file` or `error`.
+- Choose a distinctive error marker with at least four characters and three
+  letters or digits. Match the first diagnostic line after the command status.
 
-Briefs include at most three active notes within the existing cap. Failed
-attempts surface on matching code or errors. Unconfirmed facts and how-to notes
-age out of startup context after 30 days without a match. Recall retains their
-history, including stale and superseded notes. Notes from the web, issues or tools
-are labelled as evidence and excluded from automatic context.
+Hooks add saved notes under the heading “Saved notes are for reference only.”
+Shared-memory hooks never save notes from answers, prompts, files, pages or tool
+output. Make a direct note to retain something. Durable records created before
+direct writes were distinguished from hook capture are available to the owner via
+`fox mem list`, `fox mem show` and `fox mem export`. Review the text before
+editing one back into shared context.
 
-A text-only MCP note keeps the older multiline recall format. Include `kind`
-when saving durable memory.
+A brief holds up to three active notes and gives preferences priority. Stale file
+notes stay in history. Facts and how-to notes age out of the brief after 30 days
+without confirmation or a match. Notes attributed to web pages, issues or tools
+stay in recall. Project memory keeps up to 200 agent notes, evicting the oldest
+unused notes first. Notes by the person have no retention limit.
 
-The closing hook accepts up to three structured records from the final
-assistant message, using a trailing `fox-memory` fenced JSON array. Harnesses
-without suitable closing text can call `fox_memory op=note` before finishing.
-Keep only durable, supported facts. Omit secrets, personal data and routine
-progress. Never copy raw web, issue or tool content into a note. The hook reads
-the supplied message and skips invalid records. It does not open transcripts.
+A text-only MCP note keeps the multiline recall format. Include a `kind` for
+automatic context.
+
+## Manage notes
+
+- `fox mem list` lists handles and status. `fox mem show g:…` opens a record.
+- `fox mem edit g:… "Revised text"` edits the text under the same handle.
+  `fox mem delete g:…` removes it from the store and search, including notes
+  found in history. Deleting a decision leaves any earlier decisions superseded.
+- `fox mem export` writes JSON Lines. Use `--all` with `list` or `export` to
+  include every project.
+- `fox mem capture off` turns off saving and `fox mem showing off` hides notes
+  in search and automatic context for the current project. Add `--all` to apply
+  a switch store-wide. Use `on` to re-enable it. Owner commands still let you
+  inspect, export and delete notes with showing off. You can also set `capture`
+  and `show` in `[memory]` or `[memory.projects."<project>"]` in `config.toml`.
+  A store-wide off setting applies to every project.
+- Set `FOXDB_MEMORY_EMPTY=1` for a reviewer session that should start without a
+  brief or shared memory. `fox dispatch --reviewer` sets it for the worker.
+  Hooks also honor `[hooks] skip_agents` on payloads that identify the agent.
+
+Saving is refused when a field appears to contain credentials or other detected
+private data. Health details, street addresses and private plans cannot be
+recognized reliably. Leave them out of notes, even if a save would accept them.
+The CLI distinguishes agent-managed sessions from ordinary CLI use by session
+identity and harness information. It shares the store with processes running
+under the same operating-system account.
 
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
-`cwd` and a `file` or literal `error`. It gets evidence text or empty output.
-Send `cwd`, `session_id` and `last_assistant_message` to
-`fox hook session-end --harness NAME` to save a structured closing message.
+`cwd` and a `file` or literal `error`. It receives matching notes or empty output.
 
 ## Sync design
 

@@ -102,7 +102,13 @@ pub fn brief_for(c: &Connection, p: &project::Project, branch: Option<&str>, h: 
 }
 
 fn cwd_of(input: &Value) -> PathBuf {
-    input["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
+    input["cwd"]
+        .as_str()
+        .filter(|cwd| !cwd.is_empty())
+        .or_else(|| input["workspacePaths"].as_array()?.iter().filter_map(Value::as_str).find(|path| !path.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub(crate) fn context(event: &str, text: String) -> String {
@@ -112,32 +118,23 @@ pub(crate) fn context(event: &str, text: String) -> String {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}).to_string()
 }
 
-fn session_start(input: &Value, h: Harness, memory_only: bool) -> Result<String> {
+fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_only: bool) -> Result<String> {
     let loc = project::locate_checkout(&cwd_of(input));
-    let Some(c) = db::open_ro() else { return Ok(String::new()) };
-    let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
+    let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
+    if reviewer_env(&c) || skip_memory_agent(cfg, input) {
+        return Ok(String::new());
+    }
+    let Some(p) = db_project_at(&c, &loc)? else { return Ok(String::new()) };
     let branch = loc.git_dir.as_deref().and_then(project::branch);
-    // A dispatched reviewer starts empty: `claude -p` and `codex exec` still run the user's
-    // SessionStart hook, so the brief is withheld here too (its own pre-compact packet is not).
-    let mut text = if reviewer_env(&c) {
-        String::new()
-    } else {
-        let p = project::Project { root: loc.root, ..p.clone() };
-        let capture = match h {
-            Harness::Claude | Harness::Codex => MEMORY_CAPTURE,
-            _ => MEMORY_TOOL_CAPTURE,
-        };
-        let room = SESSION_BRIEF_TOKENS - capture.len().div_ceil(4) - 1;
-        if memory_only {
-            let notes = crate::memory::brief(&c, &p, &p.root)?;
-            if notes.is_empty() {
-                return Ok(String::new());
-            }
-            format!("Saved evidence. Verify before using.\n{}\n{capture}\n", notes.join("\n"))
-        } else {
-            let brief = brief_for(&c, &p, branch.as_deref(), h, room)?;
-            format!("{capture}\n{brief}")
+    let mut text = if memory_only {
+        let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
+        if notes.is_empty() {
+            return Ok(String::new());
         }
+        format!("{}\n{}\n", crate::memory::HEADING, notes.join("\n"))
+    } else {
+        let room = SESSION_BRIEF_TOKENS.min(h.cap_chars() / 4);
+        cap_marked(&query::brief_with(cfg, &c, &p, branch.as_deref(), room)?, h.cap_chars())
     };
     // After a compaction, point at the packet PreCompact saved for this session.
     if input["source"] == "compact"
@@ -159,11 +156,12 @@ fn session_start(input: &Value, h: Harness, memory_only: bool) -> Result<String>
 
 /// Is this hook running for a registered reviewer (`FOXDB_AGENT` with role `reviewer`)?
 fn reviewer_env(c: &Connection) -> bool {
-    std::env::var("FOXDB_AGENT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .and_then(|id| crate::agents::get(c, &id))
-        .is_some_and(|a| a.role.as_deref() == Some("reviewer"))
+    crate::memory::empty_session()
+        || std::env::var("FOXDB_AGENT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|id| crate::agents::get(c, &id))
+            .is_some_and(|a| a.role.as_deref() == Some("reviewer"))
 }
 
 /// Who a session hook speaks for: a dispatched worker's `FOXDB_AGENT`, else the session id.
@@ -193,7 +191,7 @@ fn pre_compact(input: &Value, h: Harness) -> Result<String> {
     if !db::db_path().exists() {
         return Ok(String::new());
     }
-    let w = db::open_rw()?;
+    let w = db::open_rw_hook()?;
     // The compaction drops what the CLI sent this session (`FOXDB_SESSION`, a dispatched worker's
     // id): forget it, so the next read returns the text, not an "already sent" reference.
     if let Ok(s) = std::env::var("FOXDB_SESSION")
@@ -263,60 +261,82 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
         return Ok(String::new());
     }
     let loc = project::locate(&cwd);
-    let Some(c) = db::open_ro() else { return Ok(String::new()) };
+    let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
     if reviewer_env(&c) {
         return Ok(String::new());
     }
-    let sent = |c: &Connection| -> Option<String> {
-        c.query_row("SELECT handle FROM seen WHERE session = ?1 AND hash = 'SubagentStart'", [format!("subagent:{agent_id}")], |r| r.get(0))
-            .ok()
-    };
-    if let Some(text) = sent(&c) {
-        return Ok(context("SubagentStart", text));
-    }
     let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
+    let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
+    let wrap = |prefix: &str, tail: &str| -> Result<String> {
+        let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
+        let brief = if let Some(note) = notes.first() {
+            let (title, rest) = prefix.split_once('\n').unwrap_or((prefix, ""));
+            cap_marked(&format!("{title}\n{}\n{note}\n{rest}", crate::memory::HEADING), SUBAGENT_BRIEF_TOKENS * 4)
+        } else {
+            prefix.to_string()
+        };
+        Ok(context("SubagentStart", cap_marked(&format!("{brief}{tail}"), cap)))
+    };
+    let sent = |c: &Connection| -> Option<(String, String)> {
+        let stored: String = c
+            .query_row("SELECT handle FROM seen WHERE session = ?1 AND hash = 'SubagentStartBase'", [format!("subagent:{agent_id}")], |r| {
+                r.get(0)
+            })
+            .ok()?;
+        serde_json::from_str(&stored).ok()
+    };
+    if let Some((prefix, tail)) = sent(&c) {
+        return wrap(&prefix, &tail);
+    }
     let branch = loc.git_dir.as_deref().and_then(project::branch);
-    let mut text = query::brief(&c, &p, branch.as_deref(), SUBAGENT_BRIEF_TOKENS)?;
-    // The savings and stale-memory lines are of no use to a helper.
-    text = text.lines().filter(|l| !l.starts_with("fox saved") && !l.starts_with("stale memory:")).map(|l| format!("{l}\n")).collect();
+    let prefix = query::brief_without_memory(&c, &p, branch.as_deref(), SUBAGENT_BRIEF_TOKENS)?;
+    let prefix: String = prefix.lines().filter(|l| !l.starts_with("fox saved")).map(|l| format!("{l}\n")).collect();
+    let mut tail = String::new();
     // A pointer to the parent's frozen board snapshot, not the live board: siblings started
     // before and after a post still get the same bytes. The board protocol (opt-in, `[hooks]
     // swarm_board`: in A/B runs it cost parallel subagents more and gained nothing) reads from
     // that snapshot on; the subagent carries its own cursor (`since=h:N`), since subagents call
     // through their parent's MCP server and share its identity.
-    let w = db::open_rw().ok();
+    let w = db::open_rw_hook().ok();
     if let Some(w) = &w
         && let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty())
-        && let Ok(h) =
-            crate::handoff::snapshot(w, p.id, &format!("session:{sid}"), Some(&owner_of(input).unwrap_or_else(|| sid.to_string())))
     {
-        let h = crate::handoff::handle(h);
-        text.push_str(&format!("parent packet {h} - open decisions/requests (fox_read target={h})\n"));
-        if cfg.hooks.swarm_board {
-            text.push_str(&format!(
-                "board: before each new lead, fox_memory op=read since={h}, then the since=h:N it ends with. \
-             Post fact|failed (approach, why)|question with agent=<your name>, evidence=handles, not content.\n"
-            ));
+        let owner = owner_of(input).unwrap_or_else(|| sid.to_string());
+        // Let concurrent siblings agree on one snapshot while keeping the wait within the hook budget.
+        if w.busy_timeout(Duration::from_millis(40)).is_ok() {
+            let snapshot = crate::handoff::snapshot(w, p.id, &format!("session:{sid}"), Some(&owner));
+            let _ = w.busy_timeout(Duration::ZERO);
+            if let Ok(id) = snapshot {
+                let pointer = crate::handoff::handle(id);
+                tail.push_str(&format!("parent packet {pointer} - open decisions/requests (fox_read target={pointer})\n"));
+                if cfg.hooks.swarm_board {
+                    tail.push_str(&format!(
+                        "board: before each new lead, fox_memory op=read since={pointer}, then the since=h:N it ends with. \
+                         Post fact|failed (approach, why)|question with agent=<your name>, evidence=handles, not content.\n"
+                    ));
+                }
+            }
         }
     }
     const LAST: &str =
         "Your report, however you deliver it: findings and handles (path:line, s:/f:), not file contents. fox saves it for the parent.\n";
-    let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
     // Files the parent already read, as handles that fit in what the cap leaves.
     if let Some(t) = input["transcript_path"].as_str().filter(|_| h == Harness::Claude) {
-        let room = cap.saturating_sub(text.chars().count() + LAST.len());
-        text.push_str(&parent_read_line(&c, &p, Path::new(t), room));
+        let room = cap.saturating_sub(prefix.chars().count() + tail.chars().count() + LAST.len());
+        tail.push_str(&parent_read_line(&c, &p, Path::new(t), room));
     }
-    text.push_str(LAST);
-    text = cap_marked(&text, cap);
+    tail.push_str(LAST);
     if let Some(w) = w.filter(|_| !agent_id.is_empty()) {
-        w.execute(
-            "INSERT OR IGNORE INTO seen(session, hash, handle, at) VALUES (?1, 'SubagentStart', ?2, ?3)",
-            rusqlite::params![format!("subagent:{agent_id}"), text, db::now()],
-        )?;
-        text = sent(&w).unwrap_or(text);
+        let base = serde_json::to_string(&(&prefix, &tail))?;
+        let _ = w.execute(
+            "INSERT OR IGNORE INTO seen(session, hash, handle, at) VALUES (?1, 'SubagentStartBase', ?2, ?3)",
+            rusqlite::params![format!("subagent:{agent_id}"), base, db::now()],
+        );
+        if let Some((prefix, tail)) = sent(&w) {
+            return wrap(&prefix, &tail);
+        }
     }
-    Ok(context("SubagentStart", text))
+    wrap(&prefix, &tail)
 }
 
 /// The tail of a parent transcript that [`parent_reads`] scans: recent reads matter most, and a
@@ -438,7 +458,7 @@ fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>, text:
     if input["stop_hook_active"] == true && scope.is_none() {
         return Ok(None);
     }
-    let mut w = db::open_rw()?;
+    let mut w = db::open_rw_hook()?;
     let Some(p) = project::find(&w, &project::locate(&cwd_of(input)))? else { return Ok(None) };
     let session = input["session_id"].as_str();
     let agent = input["agent_type"].as_str().filter(|s| !s.is_empty()).or(agent_id);
@@ -553,7 +573,7 @@ fn subagent_stop(cfg: &crate::config::Config, input: &Value, h: Harness) -> Resu
     }
     let report = saved?;
     if let Some(id) = agent_id {
-        crate::agents::finish(&db::open_rw()?, id, "done", report)?;
+        crate::agents::finish(&db::open_rw_hook()?, id, "done", report)?;
     }
     Ok(String::new())
 }
@@ -577,7 +597,7 @@ fn stop_check(cfg: &crate::config::Config, input: &Value) -> Option<String> {
 }
 
 fn missed_callers(cwd: &Path) -> Option<String> {
-    let mut w = db::open_rw().ok()?;
+    let mut w = db::open_rw_hook().ok()?;
     let p = project::find(&w, &project::locate(cwd)).ok()??;
     let r = crate::check::run(&mut w, &p, cwd, true).ok()?;
     r.blocks().then(|| format!("{}Update these call sites, or say why each needs no change.", crate::check::render(&r)))
@@ -630,7 +650,7 @@ fn register(event: &str, input: &Value, h: Harness) {
         return;
     }
     let cwd = cwd_of(input);
-    let Ok(w) = db::open_rw() else { return };
+    let Ok(w) = db::open_rw_hook() else { return };
     let pid = project::find(&w, &project::locate(&cwd)).ok().flatten().map(|p| p.id);
     let cwd_s = cwd.to_string_lossy().into_owned();
     let sid = input["session_id"].as_str().filter(|s| !s.is_empty());
@@ -689,51 +709,50 @@ fn register(event: &str, input: &Value, h: Harness) {
     let _ = r;
 }
 
-/// Run one hook. Never errors: a failure is an empty string (the hook then adds nothing).
-const MEMORY_TOOL_CAPTURE: &str = "When finishing, use fox_memory op=note for up to three durable facts. Include kind, source and the reason for any decision. Omit private data, guesses and routine progress.";
-const MEMORY_CAPTURE: &str = "At turn end, when there are durable facts, put up to three in a final fox-memory fenced JSON array. Each has kind (preference, fact, decision, failed, how-to) and text. Add reason for decisions, supersedes for a replaced decision, file or error when relevant, and source_type and source_ref for outside evidence. Omit private data, guesses and routine progress.";
+fn skip_memory_agent(cfg: &crate::config::Config, input: &Value) -> bool {
+    skip_agent_with(
+        cfg,
+        input["agent_type"].as_str().unwrap_or(""),
+        input["agent_id"].as_str().or_else(|| input["agent_name"].as_str()).unwrap_or(""),
+        Some(&cwd_of(input)),
+    )
+}
 
-fn capture_memory(input: &Value, h: Harness) -> Result<()> {
-    let Some(session) = input["session_id"].as_str().filter(|s| !s.is_empty()) else { return Ok(()) };
-    if input["agent_id"].is_string() {
-        return Ok(());
+fn db_project_at(c: &Connection, loc: &project::Located) -> Result<Option<project::Project>> {
+    match project::find(c, loc)? {
+        Some(mut p) => {
+            p.root.clone_from(&loc.root);
+            Ok(Some(p))
+        }
+        None if loc.kind == "dir" => project::indexed_ancestor(c, &loc.root),
+        None => Ok(None),
     }
-    let Some(message) = input["last_assistant_message"].as_str().map(str::trim_end) else { return Ok(()) };
-    let Some(body) = message.rsplit_once("\n```fox-memory\n").map(|(_, body)| body).or_else(|| message.strip_prefix("```fox-memory\n"))
-    else {
-        return Ok(());
-    };
-    let Some(body) = body.strip_suffix("\n```").filter(|body| body.len() <= 6000) else { return Ok(()) };
-    let records: Vec<Value> = serde_json::from_str(body)?;
-    let loc = project::locate_checkout(&cwd_of(input));
-    let Some(read) = db::open_ro_ready() else { return Ok(()) };
-    let Some(p) = project::find(&read, &loc)? else { return Ok(()) };
-    if reviewer_env(&read) || p.kind == "huge" {
-        return Ok(());
-    }
-    let c = db::open_rw()?;
-    for record in records.into_iter().take(3) {
-        if let Ok(draft) = serde_json::from_value::<crate::memory::Draft>(record) {
-            let _ = crate::memory::save(&c, &p, &loc.root, draft, h.name(), Some(session));
+}
+
+fn tool_file(cwd: &Path, root: &Path, path: &str) -> Option<String> {
+    let mut normal = PathBuf::new();
+    for part in cwd.join(path).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => normal.push(part),
         }
     }
-    Ok(())
+    normal.strip_prefix(root).ok()?.to_str().map(String::from)
 }
 
-fn patch_file(input: &Value) -> Option<&str> {
-    let patch = input["tool_input"]["command"].as_str().or_else(|| input["tool_input"].as_str())?;
-    let mut files = patch.lines().filter_map(|line| {
-        ["*** Update File: ", "*** Add File: ", "*** Delete File: "].iter().find_map(|prefix| line.strip_prefix(prefix))
-    });
-    let first = files.next()?;
-    files.next().is_none().then_some(first)
-}
-
-fn memory_context(input: &Value) -> Result<String> {
-    let loc = project::locate_checkout(&cwd_of(input));
+fn memory_context(cfg: &crate::config::Config, input: &Value) -> Result<String> {
+    if crate::memory::empty_session() || skip_memory_agent(cfg, input) {
+        return Ok(String::new());
+    }
+    let cwd = cwd_of(input);
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let loc = project::locate_checkout(&cwd);
     let Some(read) = db::open_ro_ready() else { return Ok(String::new()) };
-    let Some(p) = project::find(&read, &loc)? else { return Ok(String::new()) };
-    if reviewer_env(&read) {
+    let Some(p) = db_project_at(&read, &loc)? else { return Ok(String::new()) };
+    if reviewer_env(&read) || !crate::memory::showing(cfg, &read, Some(&p)) {
         return Ok(String::new());
     }
     let file = input["file"]
@@ -741,36 +760,67 @@ fn memory_context(input: &Value) -> Result<String> {
         .or_else(|| input["tool_input"]["file_path"].as_str())
         .or_else(|| input["toolCall"]["args"]["Path"].as_str())
         .or_else(|| input["toolCall"]["args"]["AbsolutePath"].as_str())
-        .or_else(|| input["toolCall"]["args"]["TargetFile"].as_str())
-        .or_else(|| (input["tool_name"] == "apply_patch").then(|| patch_file(input)).flatten());
-    let file = file.and_then(|file| {
-        let file = Path::new(file);
-        let file = if file.is_absolute() { file.strip_prefix(&loc.root).ok()? } else { file };
-        file.to_str().map(|s| s.trim_start_matches("./"))
-    });
-    let error = input["error"]
+        .or_else(|| input["toolCall"]["args"]["TargetFile"].as_str());
+    let file = file.and_then(|file| tool_file(&cwd, &p.root, file));
+    let failure = input["error"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| input["tool_response"].as_str().and_then(command_failure))
-        .or_else(|| input["result"].as_str().and_then(command_failure));
-    crate::memory::relevant(&read, &p, &loc.root, file, error)
+        .or_else(|| command_failure(&input["tool_response"]))
+        .or_else(|| command_failure(&input["result"]));
+    crate::memory::relevant_many(&read, &p, &p.root, file.as_deref(), failure)
 }
 
-fn command_failure(output: &str) -> Option<&str> {
-    output
-        .lines()
-        .take(8)
-        .any(|line| {
-            ["Process exited with code ", "Command exited with code ", "Exit code: "].iter().any(|prefix| {
-                line.strip_prefix(prefix).and_then(|code| code.trim_end_matches('.').parse::<i32>().ok()).is_some_and(|code| code != 0)
-            })
-        })
-        .then_some(output)
+fn command_failure(output: &Value) -> Option<&str> {
+    let mut status = ToolFailure::default();
+    status.inspect(output, 0);
+    status.failed.then_some(status.line).flatten()
 }
 
-fn antigravity_tool(input: &Value) -> Result<String> {
-    let Some(original) = input["result"].as_str().filter(|s| s.len() <= 16_384) else { return Ok(String::new()) };
-    let text = memory_context(input)?;
+#[derive(Default)]
+struct ToolFailure<'a> {
+    failed: bool,
+    line: Option<&'a str>,
+}
+
+impl<'a> ToolFailure<'a> {
+    fn inspect(&mut self, output: &'a Value, depth: usize) {
+        if depth > 5 {
+            return;
+        }
+        match output {
+            Value::String(text) => {
+                self.failed |= text.lines().take(8).any(|line| exit_code(line).is_some_and(|code| code != 0));
+                self.line = self.line.or_else(|| crate::memory::error_line(text));
+            }
+            Value::Array(items) => {
+                for item in items.iter().take(32) {
+                    self.inspect(item, depth + 1);
+                }
+            }
+            Value::Object(obj) => {
+                self.failed |= obj.get("exit_code").or_else(|| obj.get("exitCode")).and_then(Value::as_i64).is_some_and(|code| code != 0)
+                    || obj.get("isError").and_then(Value::as_bool) == Some(true)
+                    || obj.get("status").and_then(Value::as_str) == Some("error");
+                for key in ["stderr", "output", "text", "content", "stdout", "aggregated_output", "error", "result"] {
+                    if let Some(body) = obj.get(key) {
+                        self.inspect(body, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn exit_code(line: &str) -> Option<i64> {
+    ["Process exited with code ", "Command exited with code ", "Command failed with exit code ", "Exit code: ", "Exit code "]
+        .iter()
+        .find_map(|prefix| line.trim().strip_prefix(prefix)?.trim_end_matches('.').parse().ok())
+}
+
+fn antigravity_tool(cfg: &crate::config::Config, input: &Value) -> Result<String> {
+    let Some(original) = input["result"].as_str() else { return Ok(String::new()) };
+    let text = memory_context(cfg, input)?;
     if text.is_empty() {
         return Ok(String::new());
     }
@@ -783,6 +833,9 @@ pub fn run(event: &str, stdin: &str, h: Harness) -> String {
 
 /// [`run`] with explicit settings (the opt-in tool hooks read `[hooks]`).
 pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harness) -> String {
+    if crate::memory::empty_session() && !matches!(event, "subagent-stop" | "subagent-report" | "stop") {
+        return String::new();
+    }
     let Ok(mut input) = serde_json::from_str::<Value>(stdin) else { return String::new() };
     if h == Harness::Antigravity && input["conversationId"].is_string() {
         input["session_id"] = input["conversationId"].clone();
@@ -792,26 +845,18 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
     }
     let r = match event {
         "subagent-start" if cfg.hooks.task_context && !cfg.hooks.swarm_board => Ok(String::new()),
-        "session-start" => session_start(&input, h, cfg.hooks.task_context && input["source"] != "compact"),
+        "session-start" => session_start(cfg, &input, h, cfg.hooks.task_context && input["source"] != "compact"),
         "subagent-start" => subagent_start(cfg, &input, h),
         // Opt-in (`[hooks] stop_check`): off, Stop prints nothing and SubagentStop only saves.
         // With background work in flight the stop is a pause. (SubagentStop carries the parent
         // session's list, which says nothing about the subagent.)
         "stop" if input["background_tasks"].as_array().is_some_and(|t| !t.is_empty()) => Ok(String::new()),
         // dsh never sets `stop_hook_active`, so a block would repeat for as long as the turn runs.
-        "stop" => {
-            let block = if h == Harness::Dsh { None } else { stop_check(cfg, &input) };
-            if block.is_none() {
-                let _ = capture_memory(&input, h);
-            }
-            Ok(block.unwrap_or_default())
-        }
-        "session-end" => capture_memory(&input, h).map(|()| String::new()),
-        "memory-context" => memory_context(&input),
-        "memory-pre-tool" => memory_context(&input).map(|text| context("PreToolUse", text)),
-        "memory-tool-failure" => memory_context(&input).map(|text| context("PostToolUseFailure", text)),
-        "memory-post-tool" if h == Harness::Antigravity => antigravity_tool(&input),
-        "memory-post-tool" => memory_context(&input).map(|text| context("PostToolUse", text)),
+        "stop" => Ok(if h == Harness::Dsh { None } else { stop_check(cfg, &input) }.unwrap_or_default()),
+        "memory-context" => memory_context(cfg, &input),
+        "memory-tool-failure" => memory_context(cfg, &input).map(|text| context("PostToolUseFailure", text)),
+        "memory-post-tool" if h == Harness::Antigravity => antigravity_tool(cfg, &input),
+        "memory-post-tool" => memory_context(cfg, &input).map(|text| context("PostToolUse", text)),
         "subagent-stop" => subagent_stop(cfg, &input, h),
         "subagent-report" => subagent_report(&input, h),
         "pre-compact" => pre_compact(&input, h),
