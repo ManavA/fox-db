@@ -2,9 +2,16 @@
 
 ## Unreleased
 
-- Large-repository indexing parses and stores files in bounded batches and streams C source-only proofs
-  in parallel two-pass batches. `fox find` ranks exact names ahead of longer matches and definitions
-  ahead of same-name prototypes. Crowded prefix searches show matches from more files on the first page.
+- Large-repository indexing stages parsed files in batches before opening the SQLite write transaction.
+  C call proofs built from source also run in parallel batches.
+- TypeScript and TSX indexing finds type aliases and top-level constants. Files indexed by older
+  parsers are updated automatically.
+- `fox index` reports read and indexing errors. It exits 1 if the project root is unreadable or
+  all code reads fail and there is no unchanged code. A failed Swift import still allows the
+  other languages to be indexed.
+- `fox find` puts exact names ahead of longer names and definitions ahead of same-name prototypes.
+  Crowded prefixes show matches from more files on the first page. Anchored regex searches rank
+  matching symbols ahead of approximate hits when the query has a literal prefix.
 - `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” The verb and its past form count as one clue.
 - `fox context` counts a verb and its inflected form once. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.

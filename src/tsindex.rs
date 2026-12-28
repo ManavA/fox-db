@@ -2778,6 +2778,33 @@ pub(crate) fn is_indexable(path: &str, size: u64) -> bool {
     lang::for_path(path).is_some() && size <= MAX_FILE && !crate::tiers::is_denied_path(path)
 }
 
+// Bump the affected languages when extraction changes for unchanged source.
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 1), ("tsx", 1)];
+
+fn parser_revision(lang: &str) -> i64 {
+    PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)
+}
+
+struct IndexedFile {
+    hash: String,
+    size: i64,
+    mtime: i64,
+    parser_outdated: bool,
+}
+
+fn read_indexed_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, IndexedFile)> {
+    let lang: String = row.get(4)?;
+    Ok((
+        row.get(0)?,
+        IndexedFile {
+            hash: row.get(1)?,
+            size: row.get(2)?,
+            mtime: row.get(3)?,
+            parser_outdated: row.get::<_, i64>(5)? < parser_revision(&lang),
+        },
+    ))
+}
+
 /// Incrementally (re)index the project's code files from the inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     index_project_with(c, p, None)
@@ -2803,7 +2830,7 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
     let mut st = Stats::default();
     // The file generation this run takes (trees with a walk record only).
     let filegen: Option<i64> = c.query_row("SELECT v FROM meta WHERE k = 'files:' || ?1", [p.id], |r| r.get(0)).ok();
-    let only: Option<&Vec<String>> = delta
+    let mut only: Option<&Vec<String>> = delta
         .filter(|d| {
             let taken: Option<i64> = c.query_row("SELECT v FROM meta WHERE k = 'tsfiles:' || ?1", [p.id], |r| r.get(0)).ok();
             taken == Some(d.filegen)
@@ -2814,6 +2841,15 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                 && c.query_row("SELECT 1 FROM swift_unit WHERE project_id = ?1 LIMIT 1", [p.id], |_| Ok(())).is_err()
         })
         .map(|d| &d.paths);
+    if only.is_some() {
+        let mut q = c.prepare_cached("SELECT 1 FROM ts_file WHERE project_id = ?1 AND lang = ?2 AND parser_revision < ?3")?;
+        for &(lang, revision) in PARSER_REVISIONS {
+            if q.exists(params![p.id, lang, revision])? {
+                only = None;
+                break;
+            }
+        }
+    }
     // Inventory code files (tier 3) with a known grammar. Swift files the index store covers are skipped.
     let files: Vec<(String, i64, i64)> = if let Some(paths) = only {
         let mut q = c.prepare_cached(
@@ -2838,16 +2874,17 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
     // break ties between same-score candidates, so the answer is the same on every filesystem.
     let mut files = files;
     files.sort();
-    let old: HashMap<String, (String, i64, i64)> = if let Some(paths) = only {
-        let mut q = c.prepare_cached("SELECT path, hash, size, mtime FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
+    let old: HashMap<String, IndexedFile> = if let Some(paths) = only {
+        let mut q =
+            c.prepare_cached("SELECT path, hash, size, mtime, lang, parser_revision FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
         let mut m = HashMap::new();
         for path in paths {
-            m.extend(q.query_map(params![p.id, path], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.flatten());
+            m.extend(q.query_map(params![p.id, path], read_indexed_file)?.flatten());
         }
         m
     } else {
-        let mut q = c.prepare("SELECT path, hash, size, mtime FROM ts_file WHERE project_id = ?1")?;
-        q.query_map([p.id], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.flatten().collect()
+        let mut q = c.prepare("SELECT path, hash, size, mtime, lang, parser_revision FROM ts_file WHERE project_id = ?1")?;
+        q.query_map([p.id], read_indexed_file)?.flatten().collect()
     };
     st.files = files.len();
     let now: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
@@ -2858,39 +2895,52 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
     // symbol's rows to its log. Only a fill the inventory pass of this run started counts.
     let fill = outbox::state(c, p.id).is_some_and(|s| s.1 == "filling");
     let reindex = db::reindex_pending(c, p.id) || fill;
-    // Files an upgrade asked to parse again (empty hash): when they are most of the project, the
+    // Files an upgrade asked to parse again: when they are most of the project, the
     // rewrite leaves many full-text segments behind, merged once at the end.
-    let forced = old.values().filter(|o| o.0.is_empty()).count();
-    let todo: Vec<&(String, i64, i64)> =
-        files.iter().filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.1 != *size || o.2 != *mtime)).collect();
+    let forced = old.values().filter(|o| o.hash.is_empty() || o.parser_outdated).count();
+    let todo: Vec<&(String, i64, i64)> = files
+        .iter()
+        .filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.parser_outdated || o.size != *size || o.mtime != *mtime))
+        .collect();
     // Keep one batch in memory and stage the rest in an anonymous file. Every
     // source read and parse happens before we take the store's write lock.
     const PARSE_BATCH: usize = 256;
-    let parse = |chunk: &[&(String, i64, i64)]| -> Vec<Work> {
+    let mut failed = 0;
+    let mut parse = |chunk: &[&(String, i64, i64)]| -> Vec<Work> {
         chunk
             .par_iter()
-            .filter_map(|(path, size, mtime)| {
-                let l = lang::for_path(path)?;
-                let bytes = std::fs::read(p.root.join(path)).ok()?;
+            .map(|(path, size, mtime)| -> Result<Work> {
+                let l = lang::for_path(path).context("missing grammar for code file")?;
+                let bytes = std::fs::read(p.root.join(path)).with_context(|| format!("cannot read {path}"))?;
                 let hash = content_hash(&bytes);
-                let same = old.get(path).is_some_and(|o| o.0 == hash);
+                let same = old.get(path).is_some_and(|o| !o.parser_outdated && o.hash == hash);
                 if same && !reindex {
-                    return Some(Work::Touch(path.clone(), *size, *mtime));
+                    return Ok(Work::Touch(path.clone(), *size, *mtime));
                 }
                 let parsed = extract(l, &bytes);
                 let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
                 let words = file_words(&bytes);
                 if same {
-                    return Some(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
+                    return Ok(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
                 }
-                Some(Work::Parse { path: path.clone(), hash, size: *size, mtime: *mtime, parsed, texts, words })
+                Ok(Work::Parse { path: path.clone(), hash, size: *size, mtime: *mtime, parsed, texts, words })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|result| {
+                result
+                    .inspect_err(|err| {
+                        eprintln!("fox: {err:#}");
+                        failed += 1;
+                    })
+                    .ok()
             })
             .collect()
     };
     let full = old.is_empty() && only.is_none();
     let batches = todo.len().div_ceil(PARSE_BATCH);
     let mut chunks = todo.chunks(PARSE_BATCH);
-    let mut first = chunks.next().map_or_else(Vec::new, parse);
+    let mut first = chunks.next().map_or_else(Vec::new, &mut parse);
     let mut spill = if batches > 1 {
         let dir = c.path().and_then(|path| std::path::Path::new(path).parent()).filter(|dir| !dir.as_os_str().is_empty());
         let file = match dir {
@@ -2929,6 +2979,15 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
             serde_json::to_writer(&mut *spill, &work)?;
             spill.write_all(b"\n")?;
         }
+    }
+    if failed > 0 && work_count == 0 {
+        let unchanged = if only.is_some() {
+            let indexed: i64 = c.query_row("SELECT COUNT(*) FROM ts_file WHERE project_id = ?1", [p.id], |r| r.get(0))?;
+            indexed as usize > old.len()
+        } else {
+            st.files > failed
+        };
+        anyhow::ensure!(unchanged, "could not read any code files");
     }
     let mut spill = spill
         .map(|writer| -> Result<_> {
@@ -3042,9 +3101,20 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                     }
                     store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
                     tx.execute(
-                    "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![p.id, path, lang, hash, size, mtime, py_writes(&parsed), parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
-                )?;
+                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![
+                            p.id,
+                            path,
+                            lang,
+                            hash,
+                            size,
+                            mtime,
+                            py_writes(&parsed),
+                            parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?,
+                            parser_revision(lang)
+                        ],
+                    )?;
                     words_rows.push((path, words));
                     st.parsed += 1;
                     st.symbols += parsed.defs.len();
@@ -3081,10 +3151,13 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
         fill_rest(&tx, &sink, p.id, &emitted)?;
         outbox::fill_done(&tx, p.id)?;
     }
-    if reindex {
+    if reindex && failed == 0 {
         db::reindex_done(&tx, p.id)?;
     }
-    if let Some(fg) = filegen {
+    if failed > 0 {
+        // A file whose metadata is already in the inventory must still be retried.
+        tx.execute("DELETE FROM meta WHERE k = 'tsfiles:' || ?1", [p.id])?;
+    } else if let Some(fg) = filegen {
         // Every file change up to this generation is taken (see `index_project_with`).
         tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('tsfiles:' || ?1, ?2)", params![p.id, fg])?;
     }

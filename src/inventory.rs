@@ -6,7 +6,7 @@ use crate::outbox::{self, Sink, TBL_BODY, TBL_NODE, TBL_TRI};
 use crate::project::Project;
 use crate::tiers::{self, Overrides, Tier};
 use crate::{db, guard};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use rusqlite::{Connection, Transaction, params};
 use std::collections::{HashMap, HashSet};
@@ -127,6 +127,7 @@ pub fn mark_indexed(c: &Connection, p: &Project) -> Result<()> {
 }
 
 fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<Stats> {
+    drop(std::fs::read_dir(&p.root).with_context(|| format!("cannot read project root {}", p.root.display()))?);
     let t0 = std::time::Instant::now();
     let mut st = Stats::default();
     if p.kind == "huge" {
@@ -262,7 +263,15 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         {
             auto_walk_limit()?;
         }
-        let Ok(e) = r else { continue };
+        let e = match r {
+            Ok(e) => e,
+            Err(err) => {
+                if err.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    eprintln!("fox: skipped {err}");
+                }
+                continue;
+            }
+        };
         if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
             dirs.push(rel_of(root, e.path()));
             continue;
@@ -270,7 +279,15 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(md) = e.metadata() else { continue };
+        let md = match e.metadata() {
+            Ok(md) => md,
+            Err(err) => {
+                if err.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    eprintln!("fox: skipped {err}");
+                }
+                continue;
+            }
+        };
         let rel = rel_of(root, e.path());
         if let Some(max_files) = max_files {
             let tier = tiers::classify_file(&rel, md.len(), ov);

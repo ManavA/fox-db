@@ -18,7 +18,7 @@ use crate::query::{FindOpts, Hit, render, render_id, render_skeleton};
 use crate::spare::{Row, tiered};
 use anyhow::Result;
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// RRF constant (Cormack et al.).
 pub const RRF_K: f64 = 60.0;
@@ -490,27 +490,40 @@ impl SearchBackend for Sqlite<'_> {
         let f = self.filter(s);
         // A NOCASE range scan on the name index: [ident, ident + U+10FFFF).
         let hi = format!("{ident}\u{10FFFF}");
-        let filter = format!(
-            "FROM node n INDEXED BY node_name WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}",
+        let sql = format!(
+            "SELECT n.id, length(n.name), n.project_id, n.path FROM node n INDEXED BY node_name
+             WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}",
             f.kind_sql, f.scope_sql
         );
-        let mut st = self.c.prepare_cached(&format!("SELECT n.id {filter} ORDER BY length(n.name), n.id LIMIT {}", k.saturating_add(1)))?;
-        let ids: Vec<_> = st.query_map([ident, hi.as_str()], |r| r.get(0))?.flatten().collect();
-        if ids.len() <= k {
-            return Ok(ids);
-        }
-        // A full window can be all from one file. Take one match per file before repeats.
-        let sql = format!(
-            "SELECT id FROM (
-                 SELECT n.id, length(n.name) AS len,
-                        row_number() OVER (PARTITION BY n.project_id, n.path ORDER BY length(n.name), n.id) AS file_rank
-                 {filter}
-             )
-             ORDER BY file_rank, len, id LIMIT {k}"
-        );
         let mut st = self.c.prepare_cached(&sql)?;
-        let ids = st.query_map([ident, hi.as_str()], |r| r.get(0))?.flatten().collect();
-        Ok(ids)
+        let mut rows = st.query([ident, hi.as_str()])?;
+        // One name-index scan. A file's match below rank k cannot make the final
+        // window, so keep at most k candidates per file.
+        let mut files = HashMap::<(i64, Option<String>), BinaryHeap<(i64, i64)>>::new();
+        let mut count = 0;
+        while let Some(r) = rows.next()? {
+            let candidate = (r.get(1)?, r.get(0)?);
+            let file = files.entry((r.get(2)?, r.get(3)?)).or_default();
+            if file.len() < k {
+                file.push(candidate);
+            } else if let Some(mut worst) = file.peek_mut().filter(|worst| candidate < **worst) {
+                *worst = candidate;
+            }
+            count += 1;
+        }
+        let mut best = BinaryHeap::new();
+        let per_file = if files.len() >= k { 1 } else { k };
+        for file in files.into_values() {
+            for (rank, (len, id)) in file.into_sorted_vec().into_iter().take(per_file).enumerate() {
+                let candidate = (if count > k { rank } else { 0 }, len, id);
+                if best.len() < k {
+                    best.push(candidate);
+                } else if let Some(mut worst) = best.peek_mut().filter(|worst| candidate < **worst) {
+                    *worst = candidate;
+                }
+            }
+        }
+        Ok(best.into_sorted_vec().into_iter().map(|(_, _, id)| id).collect())
     }
 }
 

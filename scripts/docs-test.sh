@@ -134,7 +134,10 @@ if [ $status = 0 ]; then
         '"name":"fox_read"' '{"hookSpecificOutput":{"additionalContext":"foxdb · my-app'; do
         expect agents "$t" || status=1
     done
-    if command -v claude >/dev/null 2>&1; then expect agents "Connected" || status=1; fi
+    # Claude Code does not start MCP servers of a folder it was not told to trust.
+    if command -v claude >/dev/null 2>&1; then
+        expect agents "Connected" >/dev/null || expect agents "Not checked (folder not trusted" || status=1
+    fi
     if command -v jq >/dev/null 2>&1; then expect agents "SubagentStop" || status=1; fi
     [ ! -e "$scratch/agents/home/.foxdb" ] || { echo "FAIL AGENTS-SETUP.md: uninstall left ~/.foxdb"; status=1; }
 fi

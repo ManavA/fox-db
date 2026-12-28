@@ -4,7 +4,7 @@ use foxdb::{db, inventory, project, tsindex};
 use rusqlite::Connection;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -12,6 +12,73 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static SERIAL: Mutex<()> = Mutex::new(());
+
+fn cli_index(home: &Path, root: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fox")).env("FOXDB_HOME", home).args(["index", "--no-global"]).arg(root).output().unwrap()
+}
+
+#[test]
+fn a_missing_root_fails_with_a_diagnostic() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("missing-project");
+    let out = cli_index(home.path(), &root);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("missing-project"), "{err}");
+}
+
+#[test]
+fn an_unreadable_directory_is_reported_and_the_rest_is_indexed() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let locked = repo.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("inside.py"), "def inside(): pass\n").unwrap();
+    fs::write(repo.path().join("outside.py"), "def outside(): pass\n").unwrap();
+    let permissions = fs::metadata(&locked).unwrap().permissions();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&locked).is_ok();
+    let first = cli_index(home.path(), repo.path());
+    fs::set_permissions(&locked, permissions).unwrap();
+    if readable {
+        return;
+    }
+    let second = cli_index(home.path(), repo.path());
+
+    assert!(first.status.success(), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("locked"), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stdout).contains("1 parsed"), "{first:?}");
+    assert!(String::from_utf8_lossy(&second.stdout).contains("1 parsed"), "{second:?}");
+}
+
+#[test]
+fn unreadable_code_is_reported_and_retried() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path().join("unreadable.py");
+    fs::write(&path, "def unavailable(): pass\n").unwrap();
+    let permissions = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if File::open(&path).is_ok() {
+        fs::set_permissions(&path, permissions).unwrap();
+        return;
+    }
+
+    let all_failed = cli_index(home.path(), repo.path());
+    fs::write(repo.path().join("readable.py"), "def available(): pass\n").unwrap();
+    let partial = cli_index(home.path(), repo.path());
+    fs::set_permissions(&path, permissions).unwrap();
+    let recovered = cli_index(home.path(), repo.path());
+
+    assert_eq!(all_failed.status.code(), Some(1));
+    assert!(partial.status.success(), "{partial:?}");
+    for out in [all_failed, partial] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unreadable.py"), "{err}");
+    }
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("1 parsed"), "{recovered:?}");
+}
 
 fn setup(home: &Path, files: usize) -> (tempfile::TempDir, Connection, project::Project) {
     // SAFETY: the tests serialize their setup, before starting any index threads.
