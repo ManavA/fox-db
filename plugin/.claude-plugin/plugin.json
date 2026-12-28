@@ -1,7 +1,7 @@
 {
   "name": "foxdb",
   "displayName": "fox-db",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. Skip Fox when a known file or one grep answers the question. Share memory and handoffs with Codex. Install fox first with scripts/install.sh.",
   "author": {
     "name": "ManavA",

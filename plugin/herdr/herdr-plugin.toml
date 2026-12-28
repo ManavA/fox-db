@@ -3,7 +3,7 @@
 # Both commands run the `fox` on PATH as separate processes; see docs/crew.md.
 id = "foxdb.crew"
 name = "foxdb crew"
-version = "0.4.0"
+version = "0.4.1"
 min_herdr_version = "0.7.0"
 description = "Open Claude Code or Codex in its own indexed worktree. Find proven callers and share handoffs across sessions."
 platforms = ["linux", "macos"]
