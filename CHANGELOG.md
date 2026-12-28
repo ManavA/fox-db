@@ -3,11 +3,8 @@
 ## Unreleased
 
 - Large-repository indexing parses and stores files in bounded batches and streams C source-only proofs
-  in parallel two-pass batches, cutting the Linux kernel cold index from 298.6 s / 9.28 GB max RSS to
-  215.5 s / 5.42 GB (peak footprint 20.9 GB to 5.3 GB). `fox find` now ranks definitions above same-name
-  prototypes, lifts identifier-prefix matches (including anchored-regex literal prefixes), and keeps
-  prefix hits from being same-file damped; `linux-lexical` recall@5 rises from 0.733 to 0.867 and MRR
-  from 0.673 to 0.817.
+  in parallel two-pass batches. `fox find` ranks exact names ahead of longer matches and definitions
+  ahead of same-name prototypes. Prefix matches get a lift while repeated files and names are damped.
 - `fox context` can find identifiers such as `verified_identity` for questions such as “Where do we verify identity?” The verb and its past form count as one clue.
 - `fox context` counts a verb and its inflected form once. When a class and method point to the same statement, it keeps the definition covering more query terms, prefers the method on ties and skips the local reranker if that leaves only one result.
 - `fox check --json` writes the gate's answer as one JSON object (version 1): changed definitions, untouched certain callers and guessed callers without row caps, and `coverage` and `stale` fields that claim completeness or freshness only with proof. The text output is unchanged.

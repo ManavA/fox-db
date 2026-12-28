@@ -22,38 +22,43 @@ struct Env {
     p: project::Project,
 }
 
-fn setup() -> Env {
+fn setup_with(write_files: impl FnOnce(&Path)) -> Env {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     unsafe {
         std::env::set_var("FOXDB_HOME", home.path());
         std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
     }
-    let r = repo.path();
-    write(
-        r,
-        "app/src/main/kotlin/player/PlayerViewModel.kt",
-        "package player\n\nclass PlayerViewModel {\n    val title: String = \"\"\n    val state: Int = 0\n    val queue: Int = 0\n    fun play() { selectTrack() }\n    fun selectTrack() {}\n}\n",
-    );
-    write(
-        r,
-        "app/src/test/kotlin/player/PlayerViewModelTest.kt",
-        "package player\n\nclass PlayerViewModelTest {\n    fun plays() { PlayerViewModel().play() }\n}\n",
-    );
-    write(r, "vendor/media/PlayerViewModelShim.kt", "package media\n\nclass PlayerViewModelShim {\n}\n");
-    write(
-        r,
-        "app/src/main/kotlin/subtitle/SubtitleSelectionPolicy.kt",
-        "package subtitle\n\nobject SubtitleSelectionPolicy {\n    fun pickTrack(): Int = 0\n}\n",
-    );
-    write(r, "core/src/user.rs", "pub fn load_user_name() -> String {\n    String::new()\n}\n");
-    write(r, "docs/guide.md", "# Guide\n\n## Subtitle selection\n\nThe subtitle selection policy picks one track.\n");
+    write_files(repo.path());
     let mut c = db::open_rw().unwrap();
-    let p = project::ensure(&c, &project::locate(r)).unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
     inventory::index_project(&mut c, &p).unwrap();
     tsindex::index_project(&mut c, &p).unwrap();
-    let p = project::find(&c, &project::locate(r)).unwrap().unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
     Env { _home: home, repo, c, p }
+}
+
+fn setup() -> Env {
+    setup_with(|r| {
+        write(
+            r,
+            "app/src/main/kotlin/player/PlayerViewModel.kt",
+            "package player\n\nclass PlayerViewModel {\n    val title: String = \"\"\n    val state: Int = 0\n    val queue: Int = 0\n    fun play() { selectTrack() }\n    fun selectTrack() {}\n}\n",
+        );
+        write(
+            r,
+            "app/src/test/kotlin/player/PlayerViewModelTest.kt",
+            "package player\n\nclass PlayerViewModelTest {\n    fun plays() { PlayerViewModel().play() }\n}\n",
+        );
+        write(r, "vendor/media/PlayerViewModelShim.kt", "package media\n\nclass PlayerViewModelShim {\n}\n");
+        write(
+            r,
+            "app/src/main/kotlin/subtitle/SubtitleSelectionPolicy.kt",
+            "package subtitle\n\nobject SubtitleSelectionPolicy {\n    fun pickTrack(): Int = 0\n}\n",
+        );
+        write(r, "core/src/user.rs", "pub fn load_user_name() -> String {\n    String::new()\n}\n");
+        write(r, "docs/guide.md", "# Guide\n\n## Subtitle selection\n\nThe subtitle selection policy picks one track.\n");
+    })
 }
 
 fn find(e: &Env, q: &str, kind: &str) -> String {
@@ -93,23 +98,13 @@ fn definition_beats_test_and_vendor_copies() {
 #[test]
 fn definition_beats_prototype_declaration() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    let repo = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("FOXDB_HOME", home.path());
-        std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
-    }
-    write(repo.path(), "a.h", "int tcp_v4_connect(void);\n");
-    write(repo.path(), "z.c", "int tcp_v4_connect(void) { return 0; }\n");
-    let mut c = db::open_rw().unwrap();
-    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
-    inventory::index_project(&mut c, &p).unwrap();
-    tsindex::index_project(&mut c, &p).unwrap();
-    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
-    let o = query::FindOpts { kind: "symbol", all: false, budget: 800, limit: 10, offset: 0 };
-    let out = query::find(&c, Some(&p), "tcp_v4_connect", &o).unwrap();
+    let e = setup_with(|root| {
+        write(root, "a.h", "int tcp_v4_connect(void);\n");
+        write(root, "z.c", "int tcp_v4_connect(void) { return 0; }\n");
+    });
+    let out = find(&e, "tcp_v4_connect", "symbol");
     let def = rank(&out, "z.c:1").unwrap_or(usize::MAX);
-    let decl = rank(&out, "a.h:1").unwrap_or(usize::MAX);
+    let decl = rank(&out, "a.h:1").expect("prototype must appear in results");
     assert!(def < decl, "definition should rank above its prototype:\n{out}");
 }
 
@@ -121,6 +116,71 @@ fn repeat_hits_from_one_file_are_damped() {
     let top: Vec<&str> = rows(&out).into_iter().take(4).collect();
     let same = top.iter().filter(|l| l.contains("main/kotlin/player/PlayerViewModel.kt")).count();
     assert!(same <= 2, "one file floods the top rows:\n{out}");
+}
+
+#[test]
+fn anchored_exact_name_outranks_a_longer_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        write(root, "names.py", "def widget(): pass\ndef widget_more(): pass\n");
+    });
+    let out = find(&e, "^widget$", "symbol");
+    let exact = rank(&out, "names.py:1").expect("exact name");
+    let longer = rank(&out, "names.py:2").expect("longer name");
+    assert!(exact < longer, "{out}");
+}
+
+#[test]
+fn anchored_pattern_prefers_the_matching_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        write(root, "names.py", "def widget_a(): pass\ndef widget_z(): pass\n");
+    });
+    let out = find(&e, "^widget.*[zq]$", "symbol");
+    let matched = rank(&out, "names.py:2").expect("regex match");
+    let other = rank(&out, "names.py:1").expect("other prefix hit");
+    assert!(matched < other, "{out}");
+}
+
+#[test]
+fn union_definition_outranks_same_name_field() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        write(root, "a.c", "union WidgetCache { int item; } widget;\n");
+        write(root, "z.c", "struct Overlay { int WidgetCache; };\n");
+    });
+    let out = find(&e, "WidgetCache", "symbol");
+    let union = rank(&out, "a.c:1").expect("union definition");
+    let field = rank(&out, "z.c:1").expect("same-name field");
+    assert!(union < field, "{out}");
+}
+
+#[test]
+fn exact_prototype_remains_ahead_of_the_longer_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        write(root, "tests/api.h", "int connectPort(void);\n");
+        write(root, "prod.c", "int connectPortAlternate(void) { return 0; }\n");
+    });
+    let out = find(&e, "connectPort", "symbol");
+    let exact = rank(&out, "tests/api.h:1").expect("exact name");
+    let longer = rank(&out, "prod.c:1").expect("longer name");
+    assert!(exact < longer, "{out}");
+}
+
+#[test]
+fn short_prefix_shows_another_file_on_first_page() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|root| {
+        let mut many = String::new();
+        for i in 0..16 {
+            many.push_str(&format!("int x_source{i:03}(void) {{ return 0; }}\n"));
+        }
+        write(root, "aa_many.c", &many);
+        write(root, "zz_other.c", "int x_secondary(void) { return 0; }\n");
+    });
+    let out = find(&e, "x", "symbol");
+    assert!(out.contains("zz_other.c:1"), "{out}");
 }
 
 #[test]
