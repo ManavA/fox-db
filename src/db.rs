@@ -854,6 +854,7 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
                 repo = crate::project::REPO_IDENTITY,
             ))?;
             crate::memory::hook_indexes(c)?;
+            crate::project::bind_unmoved_legacy(c)?;
             c.pragma_update(None, "user_version", 50)?;
             Ok(())
         })?;

@@ -230,6 +230,41 @@ fn bind_legacy(c: &Connection, id: i64, key: &Path, root: &Path, identity: &str)
     Ok(())
 }
 
+/// Bind the records of a store that knew checkouts only by path, once, during its upgrade.
+/// Half of the files a record lists must still have their indexed size and time under its root:
+/// another project that took the path over does not get the notes.
+pub(crate) fn bind_unmoved_legacy(c: &Connection) -> Result<()> {
+    const SAMPLE: usize = 200;
+    let legacy: Vec<(i64, PathBuf, PathBuf)> = c
+        .prepare(
+            "SELECT id, root, git_common_dir FROM project
+             WHERE identity IS NULL AND git_common_dir IS NOT NULL AND kind NOT IN ('global', 'huge')",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?.into(), r.get::<_, String>(2)?.into())))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut files = c.prepare(
+        "SELECT path, size, mtime FROM node
+         WHERE project_id = ?1 AND kind = 'file' AND size > 0 AND mtime > 0 AND path IS NOT NULL LIMIT ?2",
+    )?;
+    for (id, root, key) in legacy {
+        let Some(identity) = directory_identity(&key) else { continue };
+        let (mut seen, mut same) = (0, 0);
+        let mut rows = files.query(params![id, SAMPLE as i64])?;
+        while let Some(row) = rows.next()? {
+            let (path, size, mtime): (String, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            seen += 1;
+            same += usize::from(
+                std::fs::symlink_metadata(root.join(path))
+                    .is_ok_and(|md| md.len() as i64 == size && crate::inventory::mtime_ms(&md) == mtime),
+            );
+        }
+        if same > 0 && same * 2 >= seen {
+            bind_legacy(c, id, &key, &root, &identity)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn attach_hint(c: &Connection, loc: &Located, current: Option<i64>) -> Result<Option<String>> {
     if loc.kind == "huge" {
         return Ok(None);

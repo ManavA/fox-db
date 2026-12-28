@@ -107,7 +107,9 @@ at another path. A clone or replacement directory gets its own record. A backup
 can preserve the project marker while changing the directory's filesystem
 identity. From the restored checkout, run `fox mem attach PROJECT` to reconnect
 its memory. An owner can find the original record with `fox mem list --all`.
-The same command applies to legacy records that only identify a checkout by path.
+Older stores identified a checkout only by its path. Their upgrade keeps a record
+connected when at least half of its indexed files are still there unchanged. The
+same command reconnects the other records.
 When the session brief finds a likely former record, it gives the command.
 Attach moves notes, session digests and board posts into the named record,
 keeps their handles and reports how many notes moved.

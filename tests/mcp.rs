@@ -1799,6 +1799,46 @@ fn memory_attach_after_subagent_start_preserves_both_sets_of_handles() {
 }
 
 #[test]
+fn a_store_upgrade_keeps_notes_only_where_the_indexed_files_are_still_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let run = |dir: &Path, args: &[&str]| {
+        let out = person_cli(dir, home, &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let write = |root: &Path, project: &str| {
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for i in 0..4 {
+            std::fs::write(root.join(format!("part{i}.py")), format!("def {project}_{i}():\n    return {i}\n")).unwrap();
+        }
+    };
+    let (kept, reused) = (home.join("kept"), home.join("reused"));
+    for (root, note) in [(&kept, "Plover kept note"), (&reused, "Tern former note")] {
+        write(root, "original");
+        run(root, &["index", "--quiet", "--no-global"]);
+        run(root, &["mem", "note", note]);
+        std::fs::remove_file(root.join(".git/.foxdb-project-id")).unwrap();
+    }
+    let db = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    db.execute_batch("UPDATE project SET identity = NULL, repo_identity = NULL, restore_key = NULL; PRAGMA user_version=47").unwrap();
+    drop(db);
+    std::fs::write(kept.join("part0.py"), "def edited_since_the_last_index():\n    return 0\n").unwrap();
+    std::fs::rename(&reused, home.join("archive")).unwrap();
+    write(&reused, "replacement");
+
+    // A read-only question may be the first call after an update.
+    run(&kept, &["status"]);
+    assert!(run(&kept, &["mem", "list"]).contains("Plover kept note"));
+    let list = run(&reused, &["mem", "list"]);
+    assert!(!list.contains("Tern former note"), "{list}");
+    run(&kept, &["index", "--quiet", "--no-global"]);
+    assert!(run(&kept, &["mem", "list"]).contains("Plover kept note"));
+}
+
+#[test]
 fn memory_legacy_path_reuse_does_not_adopt_the_previous_projects_notes() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
