@@ -1178,8 +1178,14 @@ pub const LATEST: i64 = 51;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
+    open_ro_ready_wait(Duration::ZERO)
+}
+
+/// Session and subagent starts wait briefly: another process may be checkpointing as it closes,
+/// and an empty brief would cost the whole session its context.
+pub(crate) fn open_ro_ready_wait(wait: Duration) -> Option<Connection> {
     let c = Connection::open_with_flags(db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    c.busy_timeout(std::time::Duration::ZERO).ok()?;
+    c.busy_timeout(wait).ok()?;
     let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0)).ok()?;
     if version < LATEST {
         eprintln!("fox: store upgrade pending; run fox mem list to upgrade or see what is blocking it");

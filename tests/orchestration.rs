@@ -821,6 +821,28 @@ fn snapshots_are_one_per_owner_under_concurrency() {
 }
 
 #[test]
+fn a_subagent_start_waits_for_a_briefly_locked_store() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    ok(&e, &["mem", "post", "Keep SQLite", "--kind", "decision"], &[]);
+    let lock = rusqlite::Connection::open(e.home.path().join("fx/fox.db")).unwrap();
+    lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; UPDATE meta SET v = v; COMMIT;").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(lock);
+    });
+    let mut c = env_cmd(&e, FOX, e.repo.path());
+    c.args(["hook", "subagent-start", "--harness", "claude"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let input =
+        json!({"hook_event_name": "SubagentStart", "session_id": "locked", "cwd": e.repo.path(), "agent_type": "impl", "agent_id": "k1"});
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.to_string().as_bytes()).unwrap();
+    let brief = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    release.join().unwrap();
+    assert!(brief.contains("additionalContext"), "no brief while the store was locked: {brief:?}");
+}
+
+#[test]
 fn a_writer_lives_while_its_child_runs_after_the_supervisor_dies() {
     let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
     let e = setup();

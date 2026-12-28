@@ -17,7 +17,7 @@
 - **Put definitions, callers and two-hop impact in one packet.** `fox packet` defaults to a budget of
   800 estimated tokens. [Packet command](CHANGELOG.md#commands-and-integrations)
 - **Run `fox check` before stopping after a signature change.** The check lists
-  untouched `certain` callers. The opt-in Stop hook gives the agent a chance to fix them.
+  untouched `certain` callers, and calls that still use a function you removed or renamed. The opt-in Stop hook gives the agent a chance to fix them.
   [Example and exit codes](docs/usage.md#edit-completeness-gate-fox-check)
 - **See whether parallel work fits together.** `fox radar` compares the checkouts of a repository
   and reports calls and definitions that can break even where Git merges cleanly. `fox tests` lists

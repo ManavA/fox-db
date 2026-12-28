@@ -124,7 +124,7 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         return Ok(String::new());
     }
     let loc = project::locate_checkout(&cwd_of(input));
-    let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
+    let Some(c) = db::open_ro_ready_wait(Duration::from_millis(500)) else { return Ok(String::new()) };
     if reviewer_env(&c) || skip_memory_agent(cfg, input) {
         return Ok(String::new());
     }
@@ -267,7 +267,7 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
         return Ok(String::new());
     }
     let loc = project::locate_checkout(&cwd);
-    let Some(c) = db::open_ro_ready() else { return Ok(String::new()) };
+    let Some(c) = db::open_ro_ready_wait(Duration::from_millis(500)) else { return Ok(String::new()) };
     if reviewer_env(&c) {
         return Ok(String::new());
     }
