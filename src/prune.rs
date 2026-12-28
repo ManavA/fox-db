@@ -96,7 +96,7 @@ pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<(
     }
     outbox::disable(tx, id)?;
     // The ids of the rows that moved lie in ranges that now hold nothing else.
-    for table in ["id_range", "handoff", "agent"] {
+    for table in ["id_range", "handoff", "agent", "dispatch_access"] {
         tx.execute(&format!("UPDATE {table} SET project_id = ?2 WHERE project_id = ?1"), [id, heir])?;
     }
     // The generation stays: a later project can get this id, and a warm cache keys on both.

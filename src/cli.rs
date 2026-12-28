@@ -240,6 +240,13 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
                 .ok_or_else(|| anyhow::anyhow!("unknown durable memory handle"));
         }
         anyhow::ensure!(person, "memory management requires a person at the CLI");
+        if verb == "list"
+            && !a.all
+            && p.is_none()
+            && let Some(hint) = project::attach_hint(&c, &loc, None)?
+        {
+            eprintln!("fox: {hint}");
+        }
         return memory::list(&c, p.as_ref(), cwd, a.all, verb == "export");
     }
     anyhow::ensure!(loc.kind != "huge" || (a.all && matches!(verb, "capture" | "showing")), "not in a project");
@@ -254,8 +261,9 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     }
     if verb == "attach" {
         let name = a.opt.get("project").map(String::as_str).map_or_else(argument, Ok)?;
-        project::attach(&c, &loc, name)?;
-        return Ok(format!("reattached project {name}\n"));
+        let moved = project::attach(&c, &loc, name)?;
+        let noun = if moved == 1 { "note" } else { "notes" };
+        return Ok(format!("reattached project {name}, moved {moved} {noun}\n"));
     }
     if matches!(verb, "capture" | "showing") {
         let on = match argument()? {

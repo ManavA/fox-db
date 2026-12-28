@@ -1759,3 +1759,76 @@ fn memory_linked_checkout_survives_parent_rename() {
 fn mcp_tool_definitions_fit_under_4500_bytes() {
     assert!(serde_json::to_vec(&foxdb::mcp::tools()).unwrap().len() <= 4_500);
 }
+
+#[test]
+fn memory_attach_after_subagent_start_preserves_both_sets_of_handles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    let moved = home.join("archive");
+    std::fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        let out = person_cli(&root, home, &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let old = run(&["mem", "note", "Plover archive note"]);
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(moved.join(".foxdb-project-id"), root.join(".foxdb-project-id")).unwrap();
+    run(&["index", "--quiet", "--no-global"]);
+    let mut hook = fox(&root, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    writeln!(hook.stdin.take().unwrap(), "{}", json!({"agent_id":"attach-worker","session_id":"attach-session"})).unwrap();
+    assert!(hook.wait().unwrap().success());
+    let new = run(&["mem", "note", "Tern current note"]);
+    let old_handle = old.split_whitespace().nth(1).unwrap();
+    let new_handle = new.split_whitespace().nth(1).unwrap();
+    let brief = run(&["mem", "brief", "--no-global"]);
+    assert!(!brief.contains("Plover archive note"));
+    let attach = run(&["mem", "attach", "--project", "workspace"]);
+    assert!(attach.contains("moved 1 note"), "{attach}");
+    assert_eq!(brief.lines().filter(|l| l.contains("fox mem attach --project workspace")).count(), 1, "{brief}");
+    let list = run(&["mem", "list"]);
+    for (note, handle) in [("Plover archive note", old_handle), ("Tern current note", new_handle)] {
+        assert_eq!(list.matches(note).count(), 1, "{list}");
+        assert!(run(&["mem", "show", handle]).contains(note));
+    }
+    assert!(run(&["mem", "attach", "--project", "workspace"]).contains("moved 0 notes"));
+    assert!(!run(&["mem", "brief", "--no-global"]).contains("fox mem attach"));
+}
+
+#[test]
+fn memory_legacy_path_reuse_does_not_adopt_the_previous_projects_notes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    let other = home.join("other");
+    for path in [&root, &other] {
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+    let run = |dir, args: &[&str]| {
+        let out = person_cli(dir, home, &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&root, &["mem", "note", "Plover workspace note"]);
+    run(&other, &["mem", "note", "Tern other note"]);
+    let db = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    db.execute_batch("UPDATE project SET identity = NULL, restore_key = NULL, created_at = unixepoch() + 2; PRAGMA user_version=48")
+        .unwrap();
+    for path in [&root, &other] {
+        std::fs::remove_file(path.join(".git/.foxdb-project-id")).unwrap();
+    }
+    std::fs::rename(&root, home.join("archive")).unwrap();
+    std::fs::rename(&other, &root).unwrap();
+    let list = run(&root, &["mem", "list"]);
+    assert!(!list.contains("Plover workspace note"), "{list}");
+    assert!(!list.contains("Tern other note"), "{list}");
+    run(&root, &["mem", "attach", "--project", "other"]);
+    assert!(run(&root, &["mem", "list"]).contains("Tern other note"));
+    assert!(!run(&root, &["mem", "list"]).contains("Plover workspace note"));
+    assert!(run(&root, &["mem", "list", "--all"]).contains("Plover workspace note"));
+}

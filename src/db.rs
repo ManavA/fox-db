@@ -828,7 +828,6 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
                  CREATE INDEX IF NOT EXISTS memory_evidence_error ON node(project_id)
                     WHERE kind = 'memory' AND source = 'note' AND json_valid(meta) AND json_extract(meta, '$.error') IS NOT NULL;",
             )?;
-            crate::project::adopt_existing(c)?;
             c.pragma_update(None, "user_version", 49)?;
             Ok(())
         })?;

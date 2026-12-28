@@ -195,6 +195,10 @@ pub(crate) fn save(
         project: p.name.clone(),
     };
     let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    ensure!(
+        project::find(&tx, &project::locate_checkout(root))?.is_some_and(|current| current.id == p.id),
+        "project changed while saving the note; retry"
+    );
     check_capture(&tx, p)?;
     let pid = if scope == "project" { p.id } else { project::global(&tx)?.id };
     let mut proposed_for = None;

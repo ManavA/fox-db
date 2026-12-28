@@ -663,7 +663,14 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "brief" => {
                 let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
-                let Some(mut p) = project::find(&c, &loc)? else { return Ok("foxdb: project not indexed yet\n".into()) };
+                let Some(mut p) = project::find(&c, &loc)? else {
+                    if crate::memory::showing(crate::config::get(), &c, None)
+                        && let Some(hint) = project::attach_hint(&c, &loc, None)?
+                    {
+                        return Ok(format!("{hint}\n"));
+                    }
+                    return Ok("foxdb: project not indexed yet\n".into());
+                };
                 p.root = loc.root;
                 query::brief(
                     &c,

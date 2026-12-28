@@ -192,11 +192,14 @@ fn restore_marker(key: &Path) -> Option<String> {
 fn record_marker(c: &Connection, key: &Path, id: i64) -> Result<()> {
     use std::io::Write;
     let existing: Option<String> = c.query_row("SELECT restore_key FROM project WHERE id = ?1", [id], |r| r.get(0))?;
-    if existing.is_some() {
+    let path = key.join(RESTORE_MARKER);
+    if path.exists() {
         return Ok(());
     }
-    let marker: String = c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-    let path = key.join(RESTORE_MARKER);
+    let marker = match existing {
+        Some(marker) => marker,
+        None => c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
+    };
     let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) else { return Ok(()) };
     if file.write_all(marker.as_bytes()).is_err() {
         let _ = std::fs::remove_file(path);
@@ -227,55 +230,54 @@ fn bind_legacy(c: &Connection, id: i64, key: &Path, root: &Path, identity: &str)
     Ok(())
 }
 
-fn warn_unmatched(c: &Connection, loc: &Located) -> Result<()> {
-    let marker = restore_marker(loc.key());
-    let prior: Option<String> = c
-        .query_row(
-            "SELECT p.name FROM project p WHERE p.kind = ?1 AND (p.root = ?2 OR p.restore_key = ?3)
-         AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory', 'session'))
-              OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))
-         ORDER BY (p.restore_key IS ?3) DESC, p.id DESC LIMIT 1",
-            params![loc.kind, loc.root.to_string_lossy(), marker],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(name) = prior {
-        let name = crate::orch::sh_quote(&crate::query::one_line(&name));
-        eprintln!("fox: memory stays with project {name}. From its checkout run fox mem attach --project {name}");
-    } else if loc.kind != "huge" {
-        let mut rows = c.prepare_cached(
-            "SELECT p.root FROM project p WHERE p.kind = ?1 AND p.identity IS NULL
-             AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory','session'))
-                  OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))",
-        )?;
-        let roots = rows.query_map([loc.kind], |r| r.get::<_, String>(0))?;
-        if roots.flatten().any(|root| !Path::new(&root).is_dir()) {
-            eprintln!(
-                "fox: unmatched memory stays in its old project. Run fox mem list --all, then fox mem attach --project PROJECT from its checkout"
-            );
-        }
+pub(crate) fn attach_hint(c: &Connection, loc: &Located, current: Option<i64>) -> Result<Option<String>> {
+    if loc.kind == "huge" {
+        return Ok(None);
     }
-    Ok(())
+    let marker = restore_marker(loc.key());
+    let mut stmt = c.prepare_cached(
+        "SELECT p.name, p.restore_key IS ?3 AND ?3 IS NOT NULL AS marked
+         FROM project p WHERE p.kind = ?1 AND p.id IS NOT ?4
+           AND (p.root = ?2 OR p.restore_key = ?3)
+           AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory', 'session'))
+                OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))
+         ORDER BY marked DESC LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![loc.kind, loc.root.to_string_lossy(), marker, current])?;
+    let Some(first) = rows.next()? else { return Ok(None) };
+    let name: String = first.get(0)?;
+    let marked: bool = first.get(1)?;
+    let ambiguous = rows.next()?.map(|r| r.get::<_, bool>(1)).transpose()? == Some(marked);
+    if ambiguous || crate::query::one_line(&name) != name {
+        return Ok(None);
+    }
+    Ok(Some(format!("Reconnect saved memory with fox mem attach --project {}", crate::orch::sh_quote(&name))))
 }
 
-pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<()> {
+pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<i64> {
     let key = loc.key();
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let p = by_name(&tx, name)?.ok_or_else(|| anyhow::anyhow!("unknown project {name:?}"))?;
     anyhow::ensure!(p.kind == loc.kind && p.kind != "huge", "project kind does not match this checkout");
     let identity = directory_identity(key).ok_or_else(|| anyhow::anyhow!("cannot identify project directory"))?;
-    let duplicate = matching(&tx, key)?.filter(|found| found.id != p.id);
+    let current = matching(&tx, key)?;
+    let _target_lock = if current.as_ref().is_some_and(|found| found.id == p.id) {
+        None
+    } else {
+        Some(crate::bg::try_lock_index_run(p.id).ok_or_else(|| anyhow::anyhow!("the named project is indexing; retry when it finishes"))?)
+    };
+    let duplicate = current.filter(|found| found.id != p.id);
+    let mut moved = 0;
+    let mut retired_marker: Option<String> = None;
     let _lock = if let Some(existing) = &duplicate {
-        let occupied: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM node WHERE project_id = ?1 AND kind IN ('memory', 'session'))
-                 OR EXISTS(SELECT 1 FROM handoff WHERE project_id = ?1)
-                 OR EXISTS(SELECT 1 FROM agent WHERE project_id = ?1 AND status = 'running')",
-            [existing.id],
-            |r| r.get(0),
-        )?;
-        anyhow::ensure!(!occupied, "this checkout already has its own memory or running agents");
         let lock = crate::bg::try_lock_index_run(existing.id)
             .ok_or_else(|| anyhow::anyhow!("this checkout is indexing; retry when it finishes"))?;
+        moved = tx.query_row("SELECT COUNT(*) FROM node WHERE project_id = ?1 AND kind = 'memory'", [existing.id], |r| r.get(0))?;
+        retired_marker = tx.query_row("SELECT restore_key FROM project WHERE id = ?1", [existing.id], |r| r.get(0))?;
+        tx.execute(
+            "UPDATE claude_import_scope SET project_id = ?2 WHERE project_id = ?1 AND tag = ?3",
+            params![existing.id, p.id, crate::memcheck::claude_dir_name(&loc.root)],
+        )?;
         crate::prune::drop_project_rows(&tx, existing.id, p.id)?;
         Some(lock)
     } else {
@@ -284,17 +286,35 @@ pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<()> {
     let repo = loc.common_dir.as_deref().filter(|path| *path != key).and_then(directory_identity);
     tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id != ?2", params![key.to_string_lossy(), p.id])?;
     tx.execute(
-        "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4 WHERE id = ?5",
+        &format!(
+            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4,
+         indexed_at = CASE WHEN ({IDENTITY}) IS ?3 THEN indexed_at ELSE NULL END WHERE id = ?5"
+        ),
         params![loc.root.to_string_lossy(), key.to_string_lossy(), identity, repo, p.id],
     )?;
     bind_imports(&tx, p.id, &loc.root)?;
-    record_marker(&tx, key, p.id)?;
+    let replace = retired_marker.is_some() && restore_marker(key) == retired_marker;
+    if replace {
+        tx.execute("UPDATE project SET restore_key = COALESCE(restore_key, ?1) WHERE id = ?2", params![retired_marker, p.id])?;
+    } else {
+        record_marker(&tx, key, p.id)?;
+    }
+    let marker: Option<String> =
+        if replace { tx.query_row("SELECT restore_key FROM project WHERE id = ?1", [p.id], |r| r.get(0))? } else { None };
     crate::db::bump_project(&tx, p.id)?;
     tx.commit()?;
+    if let Some(marker) = marker.filter(|marker| Some(marker) != retired_marker.as_ref()) {
+        use std::io::Write;
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(key)
+            && file.write_all(marker.as_bytes()).is_ok()
+        {
+            let _ = file.persist(key.join(RESTORE_MARKER));
+        }
+    }
     if let Some(existing) = duplicate {
         crate::prune::remove_project_files(existing.id);
     }
-    Ok(())
+    Ok(moved)
 }
 
 fn matching(c: &Connection, key: &Path) -> Result<Option<Project>> {
@@ -308,12 +328,14 @@ fn matching(c: &Connection, key: &Path) -> Result<Option<Project>> {
     drop(hits);
     drop(stmt);
     let path = key.to_string_lossy();
+    // A path and a birth time cannot prove which pre-upgrade checkout was registered there.
+    let Some(marker) = restore_marker(key) else { return Ok(None) };
     let legacy = c
         .query_row(
             &format!(
-                "SELECT {COLS}, created_at FROM project WHERE git_common_dir = ?1 AND identity IS NULL AND kind NOT IN ('global','huge')"
+                "SELECT {COLS}, created_at FROM project WHERE git_common_dir = ?1 AND identity IS NULL AND restore_key = ?2 AND kind NOT IN ('global','huge')"
             ),
-            [&path],
+            params![path, marker],
             |r| Ok((row(r)?, r.get::<_, i64>(5)?)),
         )
         .optional()?;
@@ -351,8 +373,6 @@ pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     }
     if let Some(p) = &mut found {
         p.root.clone_from(&loc.root);
-    } else {
-        warn_unmatched(c, loc)?;
     }
     Ok(found)
 }
@@ -377,22 +397,6 @@ fn bind_imports(c: &Connection, pid: i64, root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn adopt_existing(c: &Connection) -> Result<()> {
-    let mut rows = c.prepare("SELECT id, git_common_dir, created_at, root FROM project WHERE kind NOT IN ('global', 'huge')")?;
-    let rows = rows
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, key, registered, root) in rows {
-        let Some(key) = key else { continue };
-        let key = Path::new(&key);
-        if older_than_registration(key, registered)
-            && let Some(identity) = directory_identity(key)
-        {
-            bind_legacy(c, id, key, Path::new(&root), &identity)?;
-        }
-    }
-    Ok(())
-}
 pub fn by_name(c: &Connection, name: &str) -> Result<Option<Project>> {
     Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE name = ?1"), [name], row).optional()?)
 }

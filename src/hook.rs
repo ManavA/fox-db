@@ -128,14 +128,19 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
     if reviewer_env(&c) || skip_memory_agent(cfg, input) {
         return Ok(String::new());
     }
-    let Some(p) = db_project_at(&c, &loc)? else { return Ok(String::new()) };
+    let Some(p) = db_project_at(&c, &loc)? else {
+        let hint = if crate::memory::showing(cfg, &c, None) { project::attach_hint(&c, &loc, None)? } else { None };
+        return Ok(hint.map_or_else(String::new, |text| context("SessionStart", cap_marked(&text, h.cap_chars()))));
+    };
     let branch = loc.git_dir.as_deref().and_then(project::branch);
     let mut text = if memory_only {
         let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
-        if notes.is_empty() {
-            return Ok(String::new());
+        let hint = if crate::memory::showing(cfg, &c, Some(&p)) { project::attach_hint(&c, &loc, Some(p.id))? } else { None };
+        let mut text = hint.map_or_else(String::new, |line| format!("{line}\n"));
+        if !notes.is_empty() {
+            text.push_str(&format!("{}\n{}\n", crate::memory::HEADING, notes.join("\n")));
         }
-        format!("{}\n{}\n", crate::memory::HEADING, notes.join("\n"))
+        text
     } else {
         let room = SESSION_BRIEF_TOKENS.min(h.cap_chars() / 4);
         cap_marked(&query::brief_with(cfg, &c, &p, branch.as_deref(), room)?, h.cap_chars())

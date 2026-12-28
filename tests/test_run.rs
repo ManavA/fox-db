@@ -471,3 +471,66 @@ fn runs_a_real_crate() {
     assert_eq!(counts, [2, 1], "{v}");
     assert_eq!(v["run"]["status"], "passed");
 }
+
+#[test]
+fn runs_node_tests_for_a_diff_and_records_readiness() {
+    if !Command::new("node").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let repo = Repo::new(&[
+        ("package.json", r#"{"type":"module","scripts":{"test":"node --test --import ./setup.mjs tests/*.test.js"}}"#),
+        ("sum.js", "export function sum() { return 0; }\n"),
+        ("setup.mjs", "globalThis.fixtureLoaded = true;\n"),
+        (
+            "tests/sum.test.js",
+            "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { sum } from '../sum.js';\n\ntest('adds (1+1)', () => { assert.ok(globalThis.fixtureLoaded); assert.equal(sum(), 1); });\ntest('unrelated', () => assert.fail('must not run'));\n",
+        ),
+    ]);
+    repo.write("sum.js", "export function sum() { return 1; }\n");
+    let (v, code) = repo.json(&["diff", "--run", "--jobs", "1"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["run"]["results"][0]["tests"], 1, "{v}");
+    let args = argvs(&v["run"]["results"]);
+    assert_eq!(&args[0][..2], ["node", "--test"]);
+    assert!(args[0].iter().any(|arg| arg.starts_with("--test-name-pattern=")));
+    assert!(args[0].contains(&"--test-concurrency=1"));
+    assert!(repo.stored().is_some());
+    let ready = repo.fox(&["ready", "--json"]);
+    let ready: Value = serde_json::from_slice(&ready.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&ready.stderr)));
+    assert_eq!(ready["tests"]["status"], "passed", "{ready}");
+    repo.write("sum.js", "export function sum() { return 2; }\n");
+    assert_eq!(repo.json(&["diff", "--run"]).1, 4);
+}
+
+#[test]
+fn node_runs_unnamed_tests_by_file_and_does_not_count_empty_files() {
+    if !Command::new("node").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let repo = Repo::new(&[
+        ("package.json", r#"{"type":"module","scripts":{"test":"node --test"}}"#),
+        ("math.js", "export function missing() {}\nexport function unnamed() {}\nexport function slow() {}\n"),
+        (
+            "missing.test.js",
+            "import {test as nodeTest} from 'node:test';\nimport {missing} from './math.js';\nconsole.log('pass 1');\nconst test = (name, body) => nodeTest('renamed ' + name, body);\ntest('original', () => missing());\n",
+        ),
+        (
+            "unnamed.test.js",
+            "import {test} from 'node:test';\nimport {unnamed} from './math.js';\nconst title = 'chosen at runtime';\ntest(title, () => unnamed());\n",
+        ),
+        (
+            "slow.test.js",
+            "import {test} from 'node:test';\nimport {slow} from './math.js';\ntest('slow', async () => { slow(); await new Promise(resolve => setTimeout(resolve, 5000)); });\n",
+        ),
+    ]);
+    let (v, code) = repo.json(&["missing", "--run"]);
+    assert_eq!(code, 5, "{v}");
+    assert_eq!(v["run"]["results"][0]["tests"], 0, "{v}");
+    assert!(repo.stored().is_none());
+    let (v, code) = repo.json(&["unnamed", "--run"]);
+    assert_eq!(code, 0, "{v}");
+    let args = argvs(&v["run"]["results"]);
+    assert!(args[0].contains(&"unnamed.test.js"));
+    assert!(!args[0].iter().any(|arg| arg.starts_with("--test-name-pattern=")));
+    assert_eq!(repo.json(&["slow", "--run", "--timeout", "1"]).1, 6);
+}

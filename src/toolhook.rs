@@ -35,7 +35,7 @@ const MAX_FILES: usize = 64;
 // ---------------------------------------------------------------- shell words
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
+pub(crate) enum Tok {
     Word(String),
     /// An unquoted control operator or redirection: `|`, `||`, `&&`, `;`, `&`, `>`, `2>`, ...
     Op(String),
@@ -43,7 +43,7 @@ enum Tok {
 
 /// Split a command line into words and operators the way a POSIX shell would, for the subset
 /// this hook attributes. None on command substitution, unbalanced quotes, or a newline.
-fn shell_words(s: &str) -> Option<Vec<Tok>> {
+pub(crate) fn shell_words(s: &str) -> Option<Vec<Tok>> {
     let mut out = vec![];
     let mut cur = String::new();
     let mut in_word = false;

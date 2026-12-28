@@ -189,8 +189,8 @@ fn private_rules() -> &'static [Rule] {
         [
             ("credential assignment", concat!(
                 r#"(?i)\b(?P<label>(?:[a-z0-9]+[_-])*(?:p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
-                r#"(?:[_-][a-z0-9]+)*)["'\x60]?[ \t]*(?:[:=]|->)[ \t]*(?:set[ \t]+)?"#,
-                r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|[^\s"',;]+)"#,
+                r#"(?:[_-][a-z0-9]+)*)["'\x60]?[ \t]*(?P<separator>[:=]|->)[ \t]*(?:set[ \t]+)?"#,
+                r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|&(?:'[a-z_][a-z0-9_]*[ \t]+(?:mut[ \t]+)?|mut[ \t]+)(?:str|String)\b|[^\s"',;]+)"#,
             )),
             ("credential phrase", concat!(
                 r"(?i)\bpassphrase[ \t]+(?:(?:is|was|equals|should be)[ \t]+)?",
@@ -220,9 +220,36 @@ fn private_rules() -> &'static [Rule] {
     })
 }
 
-fn credential_value(hit: &regex::Captures<'_>, spoken: bool) -> bool {
+fn credential_reference(value: &str) -> bool {
+    let Some((object, field)) = value.rsplit_once('.') else { return false };
+    let field = field.to_ascii_lowercase().replace('_', "");
+    matches!(field.as_str(), "token" | "accesstoken" | "refreshtoken" | "password" | "secret" | "clientsecret" | "apikey")
+        && object.split('.').all(|part| {
+            let part = part.strip_suffix('?').unwrap_or(part);
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn credential_type(value: &str) -> bool {
+    static TYPE: OnceLock<Regex> = OnceLock::new();
+    TYPE.get_or_init(|| {
+        Regex::new(r"^(?:&(?:'[a-z_][a-z0-9_]*[ \t]+)?(?:mut[ \t]+)?(?:str|String)$|(?:Vec|Result|Option|Box|Arc)<(?:[A-Z][a-zA-Z0-9_]*|[ui][0-9]+|str|bool|usize|isize)>*$)")
+            .expect("source type")
+    })
+    .is_match(value)
+}
+
+fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
     let raw = &hit["value"];
     let quoted = raw.starts_with(['"', '\'', '\x60']);
+    if source
+        && !quoted
+        && let Some(separator) = hit.name("separator")
+        && (credential_reference(raw.trim_end_matches([')', '}', ']'])) || separator.as_str() == ":" && credential_type(raw))
+    {
+        return false;
+    }
     let value = raw.trim_matches(['"', '\'', '\x60', '.', '!', '?', ':']).to_ascii_lowercase();
     if !quoted && matches!(value.as_str(), "checked" | "moved" | "encrypted" | "true" | "false") {
         return false;
@@ -373,7 +400,7 @@ fn package_version(host: &str, before: &str) -> bool {
     let mut words = before.split_whitespace().rev();
     let command = words.next().filter(|word| !word.starts_with('@')).or_else(|| words.next());
     let package_command = command.is_some_and(|word| matches!(word.to_ascii_lowercase().as_str(), "pin" | "install" | "upgrade"));
-    parts.len() >= 3 && (parts.iter().all(|part| numeric(part)) || package_command)
+    parts.iter().all(|part| numeric(part)) || parts.len() >= 3 && package_command
 }
 
 fn private_ip(value: &str, before: &str, after: &str) -> bool {
@@ -423,12 +450,17 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
             let status_count = hit["label"].eq_ignore_ascii_case("pass")
                 && hit["value"].bytes().all(|byte| byte.is_ascii_digit())
                 && before.trim_end().ends_with("tests:");
-            !status_count && credential_value(hit, false)
+            let after = &text[found.end()..];
+            let source = hit["label"].bytes().any(|byte| byte.is_ascii_lowercase())
+                && !before.trim_end().ends_with("export")
+                && !before.ends_with(['?', '&'])
+                && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
+            !status_count && credential_value(hit, false, source)
         }
         "credential phrase" => {
-            !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false)
+            !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
         }
-        "credential statement" => credential_value(hit, true),
+        "credential statement" => credential_value(hit, true, false),
         "credential identifier" => !before.trim_end().to_ascii_lowercase().ends_with("primary"),
         "home path" => private_home_path(value, before),
         "email address" => {
@@ -491,6 +523,116 @@ pub fn redact(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{check_private, redact};
+
+    #[test]
+    fn source_and_credentials_in_board_posts() {
+        let source = [
+            "token = input.token",
+            "api_key: &str",
+            "tokio@1.40",
+            "let token = request.auth.token;",
+            "token = self.token;",
+            "token = this.token;",
+            "api_key = config.api_key",
+            "api_key = cfg.apiKey",
+            "token = req?.token",
+            "secret: credentials.secret",
+            "password = input.password",
+            "password = request.body.password",
+            "token: state.token,",
+            "token: process.env.ACCESS_TOKEN",
+            "secret = settings.client_secret",
+            "token = ctx.Token",
+            "token = input.token.unwrap()",
+            "token = read_token()",
+            "token = auth::read_token()",
+            "token = request.token()",
+            "token: &String",
+            "password: &'a str",
+            "api_key: &mut String",
+            "token: Vec<u8>",
+            "secret: Option<String>",
+            "api_key: Result<String, Error>",
+            "password: string",
+            "token: null",
+            "password: None",
+            "token_budget: 200",
+            "tokenizer = unicode61",
+            "serde@1.0",
+            "react@18.2.0",
+            "tool@v1.2",
+            "tokio@1.40.0",
+            "install vite@6.1",
+            "upgrade vue@3.5.1",
+            "pin @types/node@22.10",
+            "std::vec::Vec",
+            "git@example.invalid:team/repo.git",
+            "token = session.access_token",
+            "api_key = props.apiKey;",
+        ];
+        let secrets = [
+            ("token = sample91code", "sample91code"),
+            ("token = x4.y8.z2", "x4.y8.z2"),
+            ("export API_KEY=config.api_key", "config.api_key"),
+            ("https://example.invalid/?token=input.token", "input.token"),
+            ("api_key: \"demo.value\"", "demo.value"),
+            ("api_key: red-paper", "red-paper"),
+            ("API_KEY=config.api_key", "config.api_key"),
+            ("password: &str-trial", "&str-trial"),
+            ("password: &demo42", "&demo42"),
+            ("token: 935720", "935720"),
+            ("token = \"input.token\"", "input.token"),
+            ("token = \"config.api_key\"", "config.api_key"),
+            ("secret = 'cfg.secret'", "cfg.secret"),
+            ("password: \"tiny phrase\"", "tiny phrase"),
+            ("password: apple", "apple"),
+            ("API_KEY=zebra", "zebra"),
+            ("auth_key = test-4826", "test-4826"),
+            ("client_secret: demo-x2", "demo-x2"),
+            ("refresh_token = raw-demo", "raw-demo"),
+            ("export ACCESS_TOKEN=synth42", "synth42"),
+            ("let password = \"amber\";", "amber"),
+            ("token: `short-code`", "short-code"),
+            ("AccountKey=trial-secret", "trial-secret"),
+            ("passphrase is purple lantern", "purple lantern"),
+            ("password is check123", "check123"),
+            ("api key was amber77", "amber77"),
+            ("secret equals demo_phrase", "demo_phrase"),
+            ("door PIN is 4321", "4321"),
+            ("Authorization: Basic Zml4dHVyZTpwYXNz", "Zml4dHVyZTpwYXNz"),
+            ("Bearer abc/def+ghi~jkl=mno", "abc/def+ghi~jkl=mno"),
+            ("https://fixture:demo99@example.invalid/", "demo99"),
+            ("https://example.invalid/?token=fake-secret", "fake-secret"),
+            ("https://example.invalid/?api_key=quoted57", "quoted57"),
+            ("Cookie: session=mock57", "mock57"),
+            ("curl -u demo:sample99 https://example.invalid", "sample99"),
+            ("PIN: 6543", "6543"),
+            ("DB_PASS=sample88", "sample88"),
+            ("github_pat_1234567890DEMO123456", "github_pat_1234567890DEMO123456"),
+            ("npm_1234567890DEMO123456", "npm_1234567890DEMO123456"),
+            ("glpat-1234567890DEMO12345678", "glpat-1234567890DEMO12345678"),
+            ("sk-demo123456789012345678", "sk-demo123456789012345678"),
+            ("ghp_demo12345678901234567890", "ghp_demo12345678901234567890"),
+            ("password = 3cc4fd6a9b0e1d2c3f4f1b2a0c5d6e7f8a9b0c1d", "3cc4fd6a9b0e1d2c3f4f1b2a0c5d6e7f8a9b0c1d"),
+            ("token = 891204c6-e91a-453a-834b-994c34ce7237", "891204c6-e91a-453a-834b-994c34ce7237"),
+            ("safe PIN: 9870", "9870"),
+            ("login fixture/demo42", "demo42"),
+        ];
+        let mut failures = Vec::new();
+        for line in source {
+            let actual = redact(line);
+            if actual != line || check_private(line).is_err() {
+                failures.push(format!("{line:?} -> {actual:?}"));
+            }
+        }
+        for (line, secret) in secrets {
+            let actual = redact(line);
+            if actual.contains(secret) || check_private(line).is_ok() {
+                failures.push(format!("{line:?} -> {actual:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     #[test]
     fn developer_output_survives_privacy_filter() {

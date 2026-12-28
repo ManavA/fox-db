@@ -380,6 +380,11 @@ fn render_brief(
     out.line(BRIEF_TOOLS_LINE);
 
     if let Some(cfg) = memory_config {
+        if crate::memory::showing(cfg, c, Some(p))
+            && let Some(hint) = crate::project::attach_hint(c, &crate::project::locate_checkout(&p.root), Some(p.id))?
+        {
+            out.line(&hint);
+        }
         let memory = crate::memory::brief_with(cfg, c, p, &p.root)?;
         if !memory.is_empty() {
             out.line(crate::memory::HEADING);

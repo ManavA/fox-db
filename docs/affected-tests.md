@@ -90,8 +90,10 @@ listing Rust tests runs that command, which builds nothing.
 - Rust: `cargo test`, with the module path of each test.
 - Go: `go test -run`.
 - Python: `pytest`, through `uv run` or `poetry run` when the project locks with them.
-- JavaScript, TypeScript: Vitest or Jest, whichever `package.json` names, through the package
-  manager of the lockfile. Fox lists tests of other runners and has no command for them.
+- JavaScript, TypeScript: Vitest or Jest through the package manager from the lockfile.
+  A `package.json` test script starting with `node --test` uses Node directly when it is
+  on PATH. Fox runs the selected files with a name pattern when it can name the tests.
+  Fox lists tests for other runners and has no command for them.
 
 Fox passes names as separate arguments, never through a shell. It leaves out a test whose path or
 name starts with `-` and says so.
@@ -158,7 +160,7 @@ Fox keeps the last 4 KB of each command's output, with secrets and home paths re
 ```
 
 - `name` is the test's name in its file: `tests::adds`, `TestSum::test_two`, `group > title`.
-- `runner` is null for a JavaScript test without Vitest or Jest. `run` is null without `--run`.
+- `runner` is null for a JavaScript test without a supported runner. `run` is null without `--run`.
 - `run.status` is `passed`, `failed`, `timed_out` or `nothing_to_run`.
 - `memory_bytes` is null when nothing enforces it. `exit_code` is null when a signal or the time limit
   ended the command. `results[].tests` counts the tests the runner reports as passed or failed, and

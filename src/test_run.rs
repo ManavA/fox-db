@@ -10,7 +10,7 @@ use crate::test_selection::{self as selection, Certainty, Selection, Test, Uncov
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -399,8 +399,61 @@ fn package_json(root: &Path, dir: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&read(root, &join(dir, "package.json"))?).ok()
 }
 
+fn node_test_script(package: &serde_json::Value) -> bool {
+    package["scripts"]["test"].as_str().is_some_and(|script| {
+        let mut args = script.split_ascii_whitespace();
+        args.next() == Some("node") && args.next() == Some("--test")
+    })
+}
+
 /// A title as a pattern for `vitest -t` and `jest -t`: placeholders of generated tests match anything.
-fn title_pattern(parts: &[String]) -> String {
+fn node_test_prefix(package: &serde_json::Value) -> Option<Vec<String>> {
+    use crate::toolhook::{Tok, shell_words};
+    let script = package["scripts"]["test"].as_str()?;
+    let words = shell_words(script)?
+        .into_iter()
+        .map(|word| match word {
+            Tok::Word(word) => Some(word),
+            Tok::Op(_) => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut args = words.into_iter().skip(2);
+    let mut prefix = strings(&["node", "--test", "--test-reporter=tap"]);
+    while let Some(arg) = args.next() {
+        let (flag, attached) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, val)| (flag, Some(val)));
+        match flag {
+            "--" => break,
+            "--test-reporter" | "--test-concurrency" => {
+                if attached.is_none() {
+                    args.next()?;
+                }
+            }
+            "--import" | "--require" | "-r" | "--loader" | "--experimental-loader" | "--conditions" | "--test-timeout" => {
+                let value = attached.map(str::to_owned).or_else(|| args.next())?;
+                if value.starts_with('-') || value.contains(['$', '~', '*', '?']) {
+                    return None;
+                }
+                prefix.extend([flag.to_string(), value]);
+            }
+            "--enable-source-maps"
+            | "--no-warnings"
+            | "--experimental-strip-types"
+            | "--no-experimental-strip-types"
+            | "--experimental-transform-types"
+            | "--experimental-test-module-mocks"
+                if attached.is_none() =>
+            {
+                prefix.push(arg)
+            }
+            _ if !arg.starts_with('-') => {}
+            _ => return None,
+        }
+    }
+    Some(prefix)
+}
+
+/// The title pattern for each JS runner. Placeholders in generated tests match anything.
+fn title_pattern(parts: &[String], runner: &str) -> String {
     static HOLE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\$\{[^}]*\}|\$[A-Za-z_#][\w.]*|%[a-zA-Z#%$]").expect("pattern"));
     let part = |title: &String| {
@@ -414,7 +467,7 @@ fn title_pattern(parts: &[String]) -> String {
         out + &regex::escape(&title[from..])
     };
     // Vitest has joined titles with a space and with ` > `.
-    parts.iter().map(part).collect::<Vec<_>>().join(" (> )?")
+    parts.iter().map(part).collect::<Vec<_>>().join(if runner == "node" { " " } else { " (> )?" })
 }
 
 /// A quoted title whose escapes are not decoded cannot be matched by name.
@@ -501,12 +554,22 @@ impl<'a> Planner<'a> {
         if let Some(home) = self.js.get(&dir) {
             return home.clone();
         }
-        let home = upward(&dir).find_map(|d| {
-            let json = package_json(&self.root, d)?;
-            let has = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| json[k].get(name).is_some());
-            let runner = ["vitest", "jest"].into_iter().find(|r| has(r))?;
-            Some(JsHome { dir: d.to_string(), runner, exec: strings(package_manager(&self.root, d).1) })
-        });
+        let home = upward(&dir)
+            .find_map(|d| {
+                let json = package_json(&self.root, d)?;
+                // A declared Node test script wins over runner dependencies used elsewhere.
+                if node_test_script(&json) {
+                    return Some(node_test_prefix(&json).filter(|_| on_path("node")).map(|exec| JsHome {
+                        dir: d.to_string(),
+                        runner: "node",
+                        exec,
+                    }));
+                }
+                let has = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| json[k].get(name).is_some());
+                let runner = ["vitest", "jest"].into_iter().find(|r| has(r))?;
+                Some(Some(JsHome { dir: d.to_string(), runner, exec: strings(package_manager(&self.root, d).1) }))
+            })
+            .flatten();
         self.js.insert(dir, home.clone());
         home
     }
@@ -552,21 +615,27 @@ impl<'a> Planner<'a> {
                 }
                 _ => {
                     let Some(home) = self.js_home(&test.path) else {
-                        self.leave_out("no package.json above their file names vitest or jest");
+                        self.leave_out("no available vitest, jest or Node test runner in package.json");
                         continue;
                     };
                     let mut prefix = home.exec;
-                    prefix.push(home.runner.to_string());
+                    if home.runner != "node" {
+                        prefix.push(home.runner.to_string());
+                    }
                     let file = below(&test.path, &home.dir).to_string();
                     if file.starts_with('-') {
                         self.leave_out("a name that starts with `-` could be read as an option");
                         continue;
                     }
                     let mode = if selectable(test) { "titles" } else { "files" };
-                    (home.runner, home.dir, prefix, mode, format!("{file}\0{}", title_pattern(&test.parts)))
+                    (home.runner, home.dir, prefix, mode, format!("{file}\0{}", title_pattern(&test.parts, home.runner)))
                 }
             };
-            let key: Vec<String> = [cwd.clone(), mode.into()].into_iter().chain(prefix.iter().cloned()).collect();
+            let mut key: Vec<String> = [cwd.clone(), mode.into()].into_iter().chain(prefix.iter().cloned()).collect();
+            if runner == "node" {
+                // A name pattern applies to every file in the command.
+                key.push(name.split_once('\0').expect("JS test").0.to_string());
+            }
             let group = groups
                 .entry((test.certainty != Certainty::Certain, key))
                 .or_insert_with(|| (Planned { runner, cwd: shown_dir(&cwd), argv: prefix, tests: None, members: Vec::new() }, Vec::new()));
@@ -577,6 +646,16 @@ impl<'a> Planner<'a> {
         for ((_, key), (planned, names)) in groups {
             for (members, names) in planned.members.chunks(NAMES_MAX).zip(names.chunks(NAMES_MAX)) {
                 let mut argv = planned.argv.clone();
+                if planned.runner == "node" {
+                    if key[1] == "titles" {
+                        let titles: BTreeSet<_> = names.iter().filter_map(|name| name.split_once('\0').map(|pair| pair.1)).collect();
+                        let titles = titles.into_iter().collect::<Vec<_>>().join("|");
+                        argv.push(format!("--test-name-pattern=^({titles})$"));
+                    }
+                    argv.extend(["--".into(), key.last().expect("node test file").clone()]);
+                    out.push(Planned { argv, tests: Some(members.len()), members: members.to_vec(), ..planned.clone() });
+                    continue;
+                }
                 let titled = |argv: &mut Vec<String>| {
                     let pairs: Vec<(&str, &str)> = names.iter().filter_map(|n| n.split_once('\0')).collect();
                     let files: BTreeSet<&str> = pairs.iter().map(|p| p.0).collect();
@@ -723,7 +802,10 @@ pub(crate) fn full_suite(c: &Connection, p: &Project) -> Result<Vec<Planned>> {
 
 /// Whether `package.json` has a test script other than npm's placeholder.
 fn test_script(root: &Path, dir: &str) -> bool {
-    package_json(root, dir).is_some_and(|json| json["scripts"]["test"].as_str().is_some_and(|s| !s.contains("no test specified")))
+    package_json(root, dir).is_some_and(|json| {
+        (!node_test_script(&json) || on_path("node"))
+            && json["scripts"]["test"].as_str().is_some_and(|script| !script.contains("no test specified"))
+    })
 }
 
 // ---- running ----
@@ -789,6 +871,7 @@ fn with_workers(planned: &Planned, jobs: usize) -> Vec<String> {
             let verbose = planned.tests.map(|_| "-v".to_string());
             argv.splice(2..2, verbose.into_iter().chain(["-p".to_string(), n.clone(), "-parallel".to_string(), n])).for_each(drop);
         }
+        "node" => argv.insert(2, format!("--test-concurrency={n}")),
         "vitest" | "jest" => argv.push(format!("--maxWorkers={n}")),
         _ => {}
     }
@@ -822,6 +905,7 @@ struct Output {
     kept: Vec<u8>,
     cut: bool,
     count: Option<u64>,
+    node_passed: BTreeSet<String>,
 }
 
 /// Room for a secret to be whole before the tail is cut to [`TAIL`].
@@ -879,23 +963,97 @@ fn tests_in(line: &str) -> Option<u64> {
     (JS.is_match(line) || PYTEST.is_match(line)).then(|| COUNTS.captures_iter(line).filter_map(|c| c[1].parse::<u64>().ok()).sum())
 }
 
-fn read_output(mut from: impl Read + Send + 'static, into: Arc<Mutex<Output>>) -> std::thread::JoinHandle<()> {
+struct NodeOutput {
+    file: PathBuf,
+    cwd: PathBuf,
+    wanted: BTreeSet<String>,
+    parents: BTreeMap<usize, String>,
+    passed: BTreeSet<String>,
+    empty_files: u64,
+    tail: VecDeque<String>,
+}
+
+impl NodeOutput {
+    fn line(&mut self, line: &str) {
+        if !line.is_empty() {
+            if self.tail.len() == 8 {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(line.to_string());
+        }
+        let text = line.trim_start_matches(' ');
+        let indent = line.len() - text.len();
+        if let Some(name) = text.strip_prefix("# Subtest: ") {
+            self.parents.insert(indent, name.replace(r"\#", "#"));
+        } else if let Some((index, title)) = text.strip_prefix("ok ").and_then(|result| result.split_once(" - "))
+            && index.parse::<u64>().is_ok()
+            && !title.contains(" # ")
+        {
+            // Node reports a passing file when the filter matches none of its tests.
+            if indent == 0 && (Path::new(title) == self.file || self.cwd.join(title) == self.file) {
+                self.empty_files += 1;
+                return;
+            }
+            let title = title.replace(r"\#", "#");
+            let qualified = self
+                .parents
+                .range(..indent)
+                .map(|(_, parent)| parent.as_str())
+                .chain(std::iter::once(title.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if self.wanted.contains(&qualified) {
+                self.passed.insert(qualified);
+            }
+        }
+    }
+
+    fn count(&mut self) -> Option<u64> {
+        let [.., pass, fail, cancelled, skipped, todo, duration] = self.tail.make_contiguous() else { return None };
+        if !cancelled.starts_with("# cancelled ")
+            || !skipped.starts_with("# skipped ")
+            || !todo.starts_with("# todo ")
+            || !duration.starts_with("# duration_ms ")
+        {
+            return None;
+        }
+        let pass: u64 = pass.strip_prefix("# pass ")?.parse().ok()?;
+        let fail: u64 = fail.strip_prefix("# fail ")?.parse().ok()?;
+        Some(pass.saturating_add(fail).saturating_sub(self.empty_files))
+    }
+}
+
+fn read_output(
+    mut from: impl Read + Send + 'static,
+    into: Arc<Mutex<Output>>,
+    mut node: Option<NodeOutput>,
+    count_tests: bool,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         let mut line: Vec<u8> = Vec::new();
         while let Ok(n) = from.read(&mut buffer) {
             let mut counts = Vec::new();
+            let mut count_line = |bytes: &[u8]| {
+                let line = plain(&String::from_utf8_lossy(bytes));
+                let line = line.trim_end();
+                if let Some(node) = &mut node {
+                    node.line(line);
+                } else if count_tests {
+                    counts.extend(tests_in(line));
+                }
+            };
             for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
                 if line.len() < 8192 {
                     line.extend_from_slice(part);
                 }
                 if part.ends_with(b"\n") {
-                    counts.extend(tests_in(plain(&String::from_utf8_lossy(&line)).trim_end()));
+                    count_line(&line);
                     line.clear();
                 }
             }
             if n == 0 {
-                counts.extend(tests_in(plain(&String::from_utf8_lossy(&line)).trim_end()));
+                count_line(&line);
             }
             let mut out = into.lock().unwrap_or_else(|e| e.into_inner());
             out.add(&buffer[..n]);
@@ -903,12 +1061,15 @@ fn read_output(mut from: impl Read + Send + 'static, into: Arc<Mutex<Output>>) -
                 out.count = Some(out.count.unwrap_or(0) + counts.iter().sum::<u64>());
             }
             if n == 0 {
+                if let Some(mut node) = node {
+                    out.count = node.count();
+                    out.node_passed = node.passed;
+                }
                 return;
             }
         }
     })
 }
-
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn interrupt(_: libc::c_int) {
@@ -972,14 +1133,15 @@ impl Runner {
         (full, unit)
     }
 
-    fn run(&mut self, planned: &Planned, deadline: Instant) -> Result<(Ran, Ended)> {
+    fn run(&mut self, planned: &Planned, deadline: Instant, tests: &[Test]) -> Result<(Ran, Ended, BTreeSet<String>)> {
         let argv = with_workers(planned, self.limits.jobs);
         let started = Instant::now();
         let (full, unit) = self.wrap(&argv, deadline.saturating_duration_since(started));
         let mut command = Command::new(&full[0]);
+        let cwd = self.root.join(&planned.cwd);
         command
             .args(&full[1..])
-            .current_dir(self.root.join(&planned.cwd))
+            .current_dir(&cwd)
             .envs(worker_env(self.limits.jobs))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -999,9 +1161,27 @@ impl Runner {
         let mut child = command.spawn().with_context(|| format!("cannot run {}", full[0]))?;
         let group = child.id() as libc::pid_t;
         let output = Arc::new(Mutex::new(Output::default()));
+        let node = (planned.runner == "node").then(|| {
+            let cwd = cwd.canonicalize().unwrap_or(cwd);
+            NodeOutput {
+                file: cwd.join(argv.last().expect("node test file")),
+                cwd,
+                wanted: planned
+                    .members
+                    .iter()
+                    .map(|&i| &tests[i])
+                    .filter(|test| selectable(test))
+                    .map(|test| test.parts.join(" "))
+                    .collect(),
+                parents: BTreeMap::new(),
+                passed: BTreeSet::new(),
+                empty_files: 0,
+                tail: VecDeque::with_capacity(8),
+            }
+        });
         let readers = [
-            read_output(child.stdout.take().expect("piped stdout"), output.clone()),
-            read_output(child.stderr.take().expect("piped stderr"), output.clone()),
+            read_output(child.stdout.take().expect("piped stdout"), output.clone(), node, true),
+            read_output(child.stderr.take().expect("piped stderr"), output.clone(), None, planned.runner != "node"),
         ];
         let mut timed_out = false;
         while !has_ended(&child) {
@@ -1031,7 +1211,7 @@ impl Runner {
         while readers.iter().any(|r| !r.is_finished()) && Instant::now() < grace {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let output = output.lock().unwrap_or_else(|e| e.into_inner());
+        let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
         let ran = Ran {
             argv,
             exit_code: if timed_out { None } else { status.code() },
@@ -1039,12 +1219,12 @@ impl Runner {
             tests: output.count,
             output_tail: output.tail(&self.root),
         };
-        Ok((ran, if timed_out { Ended::TimedOut } else { Ended::Exited(status) }))
+        Ok((ran, if timed_out { Ended::TimedOut } else { Ended::Exited(status) }, std::mem::take(&mut output.node_passed)))
     }
 }
 
 fn is_js_runner(runner: &str) -> bool {
-    matches!(runner, "vitest" | "jest" | "npm" | "pnpm" | "yarn" | "bun")
+    matches!(runner, "node" | "vitest" | "jest" | "npm" | "pnpm" | "yarn" | "bun")
 }
 
 fn seconds(d: Duration) -> f64 {
@@ -1116,7 +1296,7 @@ fn execute(p: &Project, commands: &[Planned], tests: &[Test], wanted: Wanted) ->
             break;
         }
         let begun = Instant::now();
-        let (ran, ended) = runner.run(planned, deadline)?;
+        let (ran, ended, node_passed) = runner.run(planned, deadline, tests)?;
         slowest = slowest.max(begun.elapsed());
         let ids = || planned.members.iter().map(|&i| TestId { path: tests[i].path.clone(), name: tests[i].name.clone() });
         let count = ran.tests;
@@ -1138,9 +1318,23 @@ fn execute(p: &Project, commands: &[Planned], tests: &[Test], wanted: Wanted) ->
             }
             // pytest exits 5 when it collected nothing.
             Ended::Exited(exit) if exit.success() || planned.runner == "pytest" && exit.code() == Some(5) => {
-                let ran_any = exit.success() && count != Some(0);
+                let ran_any = exit.success() && count != Some(0) && (planned.runner != "node" || count.is_some());
                 if ran_any && status == Status::NothingToRun {
                     status = Status::Passed;
+                }
+                if planned.runner == "node" && ran_any {
+                    let verified: Vec<_> = planned
+                        .members
+                        .iter()
+                        .copied()
+                        .filter(|&i| node_passed.contains(&tests[i].parts.join(" ")))
+                        .map(|i| TestId { path: tests[i].path.clone(), name: tests[i].name.clone() })
+                        .collect();
+                    if verified.len() < planned.members.len() {
+                        notes.push(format!("`{shown}` confirmed {} of {} selected tests by name.", verified.len(), planned.members.len()));
+                    }
+                    passed.extend(verified);
+                    continue;
                 }
                 match (planned.tests, count) {
                     (Some(want), Some(got)) if got < want as u64 => notes.push(format!(
