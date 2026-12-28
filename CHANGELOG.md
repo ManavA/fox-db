@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-28)
 
 The store moves to schema 51. After the upgrade, Go, JavaScript, TypeScript, Java, Kotlin, Scala, C#, Swift, Dart, PHP, Ruby, Objective-C and Lua files are parsed again once.
 
