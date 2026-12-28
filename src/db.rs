@@ -291,15 +291,54 @@ pub fn open_rw() -> Result<Connection> {
         // fail even with a busy timeout when both connections try to promote a read lock.
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(h.join("fox.db.migrate.lock"))?;
         lock.lock()?;
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > 0 && version < LATEST {
+            let pages = u64::try_from(c.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))?)?;
+            let page_size = u64::try_from(c.pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))?)?;
+            upgrade_space(pages.saturating_mul(page_size), available_space(&h)?)?;
+        }
         if !is_wal(&c)? {
             c.pragma_update(None, "journal_mode", "WAL")?;
         }
-        if need(&c)? {
-            migrate(&c)?;
+        if need(&c)?
+            && let Err(error) = migrate(&c)
+        {
+            let busy = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error)
+                .is_some_and(|e| matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
+            if busy {
+                return Err(error.context("store upgrade is waiting for another process; close other fox processes and retry"));
+            }
+            return Err(error.context("store upgrade failed"));
         }
     }
     finish_memory_purge(&c)?;
     Ok(c)
+}
+
+fn upgrade_space(bytes: u64, available: u64) -> Result<()> {
+    let required = bytes.saturating_mul(2);
+    anyhow::ensure!(available >= required, "store upgrade needs {required} free bytes ({available} available); free disk space and retry");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn available_space(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs fills the structure on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((stats.f_bavail as u128 * stats.f_frsize as u128).min(u64::MAX as u128) as u64)
+}
+
+#[cfg(not(unix))]
+fn available_space(_path: &Path) -> Result<u64> {
+    anyhow::bail!("cannot measure free space for the store upgrade on this platform")
 }
 
 /// Schema migrations, oldest first. Callers hold the migration lock.
@@ -794,6 +833,26 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    if v < 50 {
+        in_tx(c, || {
+            add_column(c, "project", "restore_key", "TEXT")?;
+            c.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS project_file_identity ON project(({id}));
+                 CREATE INDEX IF NOT EXISTS project_repo_identity ON project(({repo}));
+                 CREATE INDEX IF NOT EXISTS project_restore_key ON project(restore_key) WHERE restore_key IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS project_root ON project(root);
+                 CREATE TABLE IF NOT EXISTS dispatch_access(
+                    agent_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, started INTEGER NOT NULL, project_id INTEGER
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS dispatch_access_pid ON dispatch_access(pid);",
+                id = crate::project::IDENTITY,
+                repo = crate::project::REPO_IDENTITY,
+            ))?;
+            crate::memory::hook_indexes(c)?;
+            c.pragma_update(None, "user_version", 50)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1097,13 +1156,16 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 49;
+pub const LATEST: i64 = 50;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
     let c = Connection::open_with_flags(db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(std::time::Duration::ZERO).ok()?;
     let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0)).ok()?;
+    if version < LATEST {
+        eprintln!("fox: store upgrade pending; run fox mem list to upgrade or see what is blocking it");
+    }
     (version == LATEST).then_some(c)
 }
 
@@ -1147,45 +1209,53 @@ pub(crate) fn finish_memory_purge(c: &Connection) -> Result<bool> {
 
 /// Read-only connection for the hot paths. None if the store does not exist yet.
 pub fn open_ro() -> Option<Connection> {
+    open_ro_checked().unwrap_or_else(|error| {
+        eprintln!("fox: {error:#}");
+        None
+    })
+}
+
+pub(crate) fn open_ro_checked() -> Result<Option<Connection>> {
     open_ro_with_migration(true)
 }
 
 /// Read a ready store without waiting for its migration lock.
 pub(crate) fn open_ro_without_migration() -> Option<Connection> {
-    open_ro_with_migration(false)
+    open_ro_with_migration(false).ok().flatten()
 }
 
-fn open_ro_with_migration(migrate: bool) -> Option<Connection> {
+fn open_ro_with_migration(migrate: bool) -> Result<Option<Connection>> {
     let p = db_path();
     if !p.exists() {
-        return None;
+        return Ok(None);
     }
     let ro = || Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok();
-    let mut c = ro()?;
+    let Some(mut c) = ro() else { return Ok(None) };
     // Agents share this store: a reader may meet a writer's checkpoint, so wait a little.
-    c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
+    c.busy_timeout(std::time::Duration::from_millis(500))?;
     // A WAL store needs a `-shm` file even to read. In a read-only sandbox (Codex's read-only and
     // workspace profiles) the first read then fails with "unable to open database file".
     if let Err(e) = c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
         && lockless_applies(&e)
     {
-        return open_lockless(&p);
+        return Ok(open_lockless(&p));
     }
     // A store from an older build: read-only callers (MCP-only harnesses have no hook that would
     // open it read-write) migrate it once, then read.
     if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v < LATEST) {
         if !migrate {
-            return None;
+            return Ok(None);
         }
-        open_rw().ok()?;
-        c = ro()?;
-        c.busy_timeout(std::time::Duration::from_millis(500)).ok()?;
+        open_rw()?;
+        let Some(reopened) = ro() else { return Ok(None) };
+        c = reopened;
+        c.busy_timeout(std::time::Duration::from_millis(500))?;
     }
     // Map the file: pages come straight from the OS page cache, shared by every reader process,
     // instead of being copied into each connection's private cache.
     let _ = c.pragma_update(None, "mmap_size", 1i64 << 30);
     let _ = c.pragma_update(None, "temp_store", "MEMORY");
-    Some(c)
+    Ok(Some(c))
 }
 
 pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl Fn(&Connection) -> Result<T>) -> Result<Option<T>> {
@@ -1409,4 +1479,13 @@ fn open_lockless(path: &std::path::Path) -> Option<Connection> {
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    #[test]
+    fn upgrade_requires_twice_the_store_in_free_space() {
+        assert!(super::upgrade_space(200, 399).unwrap_err().to_string().contains("400 free bytes"));
+        assert!(super::upgrade_space(200, 400).is_ok());
+    }
 }

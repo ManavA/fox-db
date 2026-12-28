@@ -23,6 +23,9 @@ for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; [ "$prev" = "--output-schema" 
 printf '%s\n' "$@" > "$STUB_LOG/codex-args-$FOXDB_AGENT"
 [ -n "$schema" ] && cp "$schema" "$STUB_LOG/codex-schema-$FOXDB_AGENT"
 cat > "$STUB_LOG/codex-prompt-$FOXDB_AGENT"
+if [ -n "$STUB_HANDOFF" ]; then
+  "$STUB_FOX" mem read "$STUB_HANDOFF" > "$STUB_LOG/codex-handoff-$FOXDB_AGENT" 2>&1
+fi
 env | grep '^FOXDB_' | sort > "$STUB_LOG/codex-env-$FOXDB_AGENT"
 echo '{"type":"thread.started","thread_id":"th-'"$FOXDB_AGENT"'"}'
 [ -n "$STUB_SLEEP" ] && sleep "$STUB_SLEEP"
@@ -1318,4 +1321,23 @@ fn for_t3_caps_the_packet_and_switch_prints_a_message_to_paste() {
     assert!(!sw.contains("--mcp-config") && !sw.contains("mcp_servers.foxdb"), "{sw}");
     let inline = ok(&e, &["switch", "--for", "t3", "--handoff", &pk, "--inline"], &[]);
     assert!(inline.contains("Ship the trigram arm") && inline.len() < plain.len() + 300, "{inline}");
+}
+
+#[test]
+fn dispatched_worker_can_read_its_parents_handoff_from_another_checkout() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup();
+    let other = tempfile::tempdir().unwrap();
+    ok(&e, &["agent", "register", "--id", "parent-session"], &[]);
+    let post = ok(&e, &["mem", "post", "Sandpiper board finding"], &[]);
+    let handle = handle_in(&post);
+    let env = [("STUB_HANDOFF", handle.as_str()), ("STUB_FOX", FOX), ("FOXDB_AGENT", "parent-session")];
+    let worker = first_word(&ok(
+        &e,
+        &["dispatch", "--harness", "codex", "--task", "Read board", "--repo", other.path().to_str().unwrap(), "--parent", "parent-session"],
+        &env,
+    ));
+    ok(&e, &["wait", &worker, "--timeout", "30"], &[]);
+    let read = log(&e, &format!("codex-handoff-{worker}"));
+    assert!(read.contains("Sandpiper board finding"), "{read}");
 }

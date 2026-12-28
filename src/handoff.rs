@@ -453,19 +453,27 @@ pub fn children(c: &Connection, id: i64) -> Vec<(i64, String)> {
     s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
-pub(crate) fn parent_project(c: &Connection) -> Option<i64> {
-    let id = crate::agents::ancestry_identity(c)?;
-    c.query_row(
-        "SELECT parent.project_id
-         FROM agent child JOIN agent parent ON parent.id = child.parent
-         WHERE child.id = ?1 AND child.role IN ('worker', 'writer') AND child.status = 'running'",
-        [id],
-        |r| r.get(0),
-    )
-    .ok()
-    .flatten()
+fn dispatch_access(c: &Connection) -> Option<(String, Option<i64>)> {
+    let mut query = c
+        .prepare_cached(
+            "SELECT d.agent_id, d.project_id, d.started FROM dispatch_access d
+         JOIN agent a ON a.id = d.agent_id WHERE d.pid = ?1 AND a.status = 'running'",
+        )
+        .ok()?;
+    for pid in crate::agents::ancestors() {
+        let access = query.query_row([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))).optional().ok()?;
+        if let Some((agent, project, started)) = access
+            && crate::agents::proc_start(pid) == Some(started)
+        {
+            return Some((agent, project));
+        }
+    }
+    None
 }
 
+pub(crate) fn parent_project(c: &Connection) -> Option<i64> {
+    dispatch_access(c)?.1
+}
 pub(crate) fn allowed_project(c: &Connection, viewer: Option<&crate::project::Project>, pid: i64) -> bool {
     if !crate::memory::showing(crate::config::get(), c, viewer) {
         return false;
@@ -481,7 +489,7 @@ pub(crate) fn require_access(c: &Connection, id: i64, viewer: Option<&crate::pro
         allowed_project(c, viewer, pid)
             || (crate::memory::showing(crate::config::get(), c, viewer)
                 && crate::project::by_id(c, pid).is_some_and(|p| crate::memory::showing(crate::config::get(), c, Some(&p)))
-                && crate::agents::ancestry_identity(c).is_some_and(|agent| {
+                && dispatch_access(c).is_some_and(|(agent, _)| {
                     c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM dispatch_handoff d JOIN agent a ON a.id = d.agent_id
                          WHERE d.agent_id = ?1 AND d.handoff_id = ?2 AND a.status = 'running')",
@@ -500,6 +508,18 @@ pub(crate) fn delete(c: &Connection, id: i64, project: &crate::project::Project)
     tx.execute("INSERT INTO meta(k, v) VALUES ('handoff_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
     let removed = tx.execute("DELETE FROM handoff WHERE id = ?1 AND project_id = ?2", params![id, project.id])?;
     anyhow::ensure!(removed == 1, "no handoff {} in this project", handle(id));
+    let entry = format!("{} ", handle(id));
+    let snapshots = {
+        let mut statement =
+            tx.prepare("SELECT id, body FROM handoff WHERE project_id = ?1 AND scope = 'snapshot' AND instr(body, ?2) > 0")?;
+        statement
+            .query_map(params![project.id, entry], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (snapshot, body) in snapshots {
+        let body = body.split_inclusive('\n').filter(|line| !line.trim_start().starts_with(&entry)).collect::<String>();
+        tx.execute("UPDATE handoff SET body = ?1 WHERE id = ?2", params![body, snapshot])?;
+    }
     tx.execute("UPDATE handoff SET parent_id = NULL WHERE parent_id = ?1", [id])?;
     tx.execute("UPDATE agent SET report = NULL WHERE report = ?1", [id])?;
     tx.execute("DELETE FROM dispatch_handoff WHERE handoff_id = ?1", [id])?;

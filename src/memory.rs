@@ -271,9 +271,13 @@ pub(crate) fn save(
         existing.fingerprint = note.fingerprint;
         existing.confirmed_at = now;
         tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![serde_json::to_string(&existing)?, id])?;
-        trim_agent_notes(&tx, pid, (!person).then_some(id))?;
+        let evicted = trim_agent_notes(&tx, pid, (!person).then_some(id))?;
         db::bump_generation(&tx)?;
-        tx.commit()?;
+        if evicted {
+            commit_erasure(tx, c)?;
+        } else {
+            tx.commit()?;
+        }
         return Ok(id);
     }
     if let Some(old) = supersedes {
@@ -304,9 +308,13 @@ pub(crate) fn save(
     if let Some(old) = supersedes {
         tx.execute("UPDATE node SET meta = json_set(meta, '$.superseded_by', ?1) WHERE id = ?2", params![id, old])?;
     }
-    trim_agent_notes(&tx, pid, (!person).then_some(id))?;
+    let evicted = trim_agent_notes(&tx, pid, (!person).then_some(id))?;
     db::bump_generation(&tx)?;
-    tx.commit()?;
+    if evicted {
+        commit_erasure(tx, c)?;
+    } else {
+        tx.commit()?;
+    }
     Ok(id)
 }
 
@@ -334,7 +342,7 @@ fn remove(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn trim_agent_notes(c: &Connection, pid: i64, protected: Option<i64>) -> Result<()> {
+pub(crate) fn trim_agent_notes(c: &Connection, pid: i64, protected: Option<i64>) -> Result<bool> {
     let mut statement = c.prepare_cached(
         "SELECT id FROM node WHERE project_id = ?1 AND kind = 'memory' AND json_extract(meta, '$.person') = 0
          AND (?3 IS NULL OR id != ?3)
@@ -343,13 +351,14 @@ pub(crate) fn trim_agent_notes(c: &Connection, pid: i64, protected: Option<i64>)
     let expired = statement
         .query_map(params![pid, MAX_AGENT_NOTES - i64::from(protected.is_some()), protected], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    if !expired.is_empty() {
-        db::sync_ranges_tx(c)?;
+    if expired.is_empty() {
+        return Ok(false);
     }
+    db::sync_ranges_tx(c)?;
     for id in expired {
         remove(c, id)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn owner_note(c: &Connection, p: &project::Project, id: i64) -> Result<(i64, Note)> {
@@ -415,7 +424,7 @@ pub(crate) fn delete(c: &Connection, p: &project::Project, id: i64) -> Result<()
     commit_erasure(tx, c)
 }
 
-fn commit_erasure(tx: rusqlite::Transaction<'_>, c: &Connection) -> Result<()> {
+pub(crate) fn commit_erasure(tx: rusqlite::Transaction<'_>, c: &Connection) -> Result<()> {
     for table in ["fts_node", "fts_trigram"] {
         tx.execute(&format!("INSERT INTO {table}({table}) VALUES ('optimize')"), [])?;
     }
@@ -674,7 +683,9 @@ pub(crate) fn visible(c: &Connection, h: &query::Hit, current: Option<&project::
 pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::Project>) -> Option<crate::spare::Row> {
     let meta = h.meta.as_deref()?;
     let note: Note = serde_json::from_str(meta).ok()?;
-    let root = if let Some(p) = current.filter(|p| p.id == note.origin || p.name == h.project) {
+    let root = if note.file.is_none() {
+        None
+    } else if let Some(p) = current.filter(|p| p.id == note.origin || (note.scope == "project" && p.name == h.project)) {
         Some(p.root.clone())
     } else {
         let p = project::by_id(c, note.origin).filter(|p| p.name == note.project);
@@ -696,6 +707,31 @@ pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::P
     Some(crate::spare::Row { full, skeleton, id })
 }
 
+const HOOK_NOTES: &str = "kind = 'memory' AND source = 'note' AND json_valid(meta)
+    AND json_extract(meta, '$.durable') = 1 AND json_extract(meta, '$.external') = 0
+    AND json_extract(meta, '$.superseded_by') IS NULL AND json_extract(meta, '$.proposed_for') IS NULL
+    AND json_extract(meta, '$.person') IS NOT NULL
+    AND (json_extract(meta, '$.kind') NOT IN ('preference', 'decision') OR json_extract(meta, '$.person') = 1)";
+const PREFERENCE: &str = "(json_extract(meta, '$.kind') = 'preference')";
+const FRESHNESS: &str = "MAX(json_extract(meta, '$.confirmed_at'), COALESCE(json_extract(meta, '$.used_at'), 0))";
+const BRIEF_NOTES: &str = "json_extract(meta, '$.kind') != 'failed'";
+const ERROR_NOTES: &str = "json_extract(meta, '$.error') IS NOT NULL";
+const FILE_NOTES: &str = "json_extract(meta, '$.file') IS NOT NULL";
+
+pub(crate) fn hook_indexes(c: &Connection) -> Result<()> {
+    c.execute_batch(&format!(
+        "DROP INDEX IF EXISTS memory_evidence_file;
+         DROP INDEX IF EXISTS memory_evidence_error;
+         CREATE INDEX IF NOT EXISTS memory_hook_file ON node(project_id, json_extract(meta, '$.file'), {PREFERENCE} DESC, id DESC)
+         WHERE {HOOK_NOTES} AND {FILE_NOTES};
+         CREATE INDEX IF NOT EXISTS memory_hook_error ON node(project_id, {PREFERENCE} DESC, id DESC, json_extract(meta, '$.error'))
+         WHERE {HOOK_NOTES} AND {ERROR_NOTES};
+         CREATE INDEX IF NOT EXISTS memory_hook_brief ON node(project_id, {PREFERENCE} DESC, id DESC, json_extract(meta, '$.kind'), {FRESHNESS})
+         WHERE {HOOK_NOTES} AND {BRIEF_NOTES};"
+    ))?;
+    Ok(())
+}
+
 fn active(
     c: &Connection,
     p: &project::Project,
@@ -704,27 +740,36 @@ fn active(
     limit: usize,
     mut keep: impl FnMut(i64, &Note) -> bool,
 ) -> Result<Vec<(i64, Note)>> {
-    let evidence = if file.is_some() {
-        "json_extract(n.meta, '$.file') = ?2 AND (n.project_id = ?1 OR json_extract(n.meta, '$.origin') = ?1)"
+    let (index, evidence) = if file.is_some() {
+        (
+            "file",
+            format!(
+                "{FILE_NOTES} AND json_extract(meta, '$.file') = ?2 AND
+         (project_id = ?1 OR json_extract(meta, '$.origin') = ?1)"
+            ),
+        )
     } else if error.is_some() {
-        "json_extract(n.meta, '$.error') IS NOT NULL AND length(json_extract(n.meta, '$.error')) >= 4
-         AND instr(?2, json_extract(n.meta, '$.error')) > 0"
+        (
+            "error",
+            format!(
+                "{ERROR_NOTES} AND length(json_extract(meta, '$.error')) >= 4
+         AND instr(?2, json_extract(meta, '$.error')) > 0"
+            ),
+        )
     } else {
-        "json_extract(n.meta, '$.kind') != 'failed'
-         AND (json_extract(n.meta, '$.kind') IN ('preference','decision')
-              OR MAX(json_extract(n.meta, '$.confirmed_at'), COALESCE(json_extract(n.meta, '$.used_at'), 0)) >= ?2)"
+        ("brief", format!("{BRIEF_NOTES} AND (json_extract(meta, '$.kind') IN ('preference', 'decision') OR {FRESHNESS} >= ?2)"))
+    };
+    // Both project scans stream in brief order, before checking file evidence.
+    let select = |project: &str| {
+        format!(
+            "SELECT id, meta, {PREFERENCE} AS preferred FROM node INDEXED BY memory_hook_{index}
+         WHERE project_id = {project} AND {HOOK_NOTES} AND ({evidence})"
+        )
     };
     let sql = format!(
-        "SELECT n.id, n.meta FROM node n
-         WHERE n.project_id IN (?1, (SELECT id FROM project WHERE name = '~global'))
-           AND n.kind = 'memory' AND n.source = 'note' AND json_valid(n.meta)
-           AND json_extract(n.meta, '$.durable') = 1 AND json_extract(n.meta, '$.external') = 0
-           AND json_extract(n.meta, '$.superseded_by') IS NULL
-           AND json_extract(n.meta, '$.person') IS NOT NULL
-           AND json_extract(n.meta, '$.proposed_for') IS NULL
-           AND (json_extract(n.meta, '$.kind') != 'preference' OR json_extract(n.meta, '$.person') = 1)
-           AND ({evidence})
-         ORDER BY (json_extract(n.meta, '$.kind') = 'preference') DESC, n.id DESC"
+        "{} UNION ALL {} ORDER BY preferred DESC, id DESC",
+        select("?1"),
+        select("(SELECT id FROM project WHERE name = '~global' AND id != ?1)")
     );
     let mut stmt = c.prepare_cached(&sql)?;
     let cutoff = db::now() - WEAK_LIFETIME;
@@ -748,8 +793,8 @@ pub(crate) fn brief_with(cfg: &config::Config, c: &Connection, p: &project::Proj
     if !showing(cfg, c, Some(p)) {
         return Ok(vec![]);
     }
-    let mut fingerprints = std::collections::HashMap::new();
-    let notes = active(c, p, None, None, 3, |_, note| !stale_for_context(c, p, root, note, &mut fingerprints))?;
+    let mut evidence = FileEvidence::default();
+    let notes = active(c, p, None, None, 3, |_, note| !evidence.stale(c, p, root, note))?;
     mark_used(notes.iter().map(|(id, _)| *id));
     Ok(notes.iter().map(|(id, note)| context_line(*id, note, 150, note.origin == p.id)).collect())
 }
@@ -792,19 +837,27 @@ pub(crate) fn relevant(c: &Connection, p: &project::Project, cwd: &Path, file: O
     relevant_many(c, p, cwd, file, error)
 }
 
-fn stale_for_context(
-    c: &Connection,
-    p: &project::Project,
-    cwd: &Path,
-    note: &Note,
-    fingerprints: &mut std::collections::HashMap<(std::path::PathBuf, String), Option<String>>,
-) -> bool {
-    let Some(file) = note.file.as_ref() else { return false };
-    let Some(saved) = note.fingerprint.as_deref() else { return true };
-    let root = if note.origin == p.id || note.scope == "project" { Some(cwd.to_path_buf()) } else { source_root(c, p.id, note, cwd) };
-    root.is_none_or(|root| {
-        fingerprints.entry((root.clone(), file.clone())).or_insert_with(|| fingerprint(&root, file)).as_deref() != Some(saved)
-    })
+#[derive(Default)]
+struct FileEvidence {
+    roots: std::collections::HashMap<i64, Option<std::path::PathBuf>>,
+    fingerprints: std::collections::HashMap<(i64, String), Option<String>>,
+}
+
+impl FileEvidence {
+    fn stale(&mut self, c: &Connection, p: &project::Project, cwd: &Path, note: &Note) -> bool {
+        let Some(file) = note.file.as_ref() else { return false };
+        let Some(saved) = note.fingerprint.as_deref() else { return true };
+        let origin = if note.scope == "project" { p.id } else { note.origin };
+        let actual = self.fingerprints.entry((origin, file.clone())).or_insert_with(|| {
+            let root = if origin == p.id {
+                Some(cwd)
+            } else {
+                self.roots.entry(origin).or_insert_with(|| source_root(c, p.id, note, cwd)).as_deref()
+            };
+            root.and_then(|root| fingerprint(root, file))
+        });
+        actual.as_deref() != Some(saved)
+    }
 }
 
 pub(crate) fn relevant_many<'a>(
@@ -817,13 +870,11 @@ pub(crate) fn relevant_many<'a>(
     let error = error.and_then(error_line);
     let mut lines = Vec::new();
     let mut used = Vec::new();
-    let mut fingerprints = std::collections::HashMap::new();
+    let mut evidence = FileEvidence::default();
     for (file, error) in
         files.into_iter().filter(|s| !s.is_empty()).map(|file| (Some(file), None)).chain(error.map(|error| (None, Some(error))))
     {
-        for (id, note) in
-            active(c, p, file, error, 2, |id, note| !used.contains(&id) && !stale_for_context(c, p, cwd, note, &mut fingerprints))?
-        {
+        for (id, note) in active(c, p, file, error, 2, |id, note| !used.contains(&id) && !evidence.stale(c, p, cwd, note))? {
             lines.push(context_line(id, &note, 180, note.origin == p.id));
             used.push(id);
         }

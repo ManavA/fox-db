@@ -1,6 +1,7 @@
 //! Best-effort secret redaction for text foxdb stores on purpose: memory notes, handoffs, subagent
 //! reports and session digests.
 use regex::Regex;
+use std::net::IpAddr;
 use std::sync::OnceLock;
 
 fn patterns() -> &'static [Regex] {
@@ -25,7 +26,7 @@ fn patterns() -> &'static [Regex] {
             r"(?i)https?://(?:hooks\.slack(?:-gov)?\.com/(?:services|workflows)/|(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/)[^\s]+",
             r"(?i)\bauthorization\s*:\s*(?:basic|bearer)\s+[A-Za-z0-9+/=_~.-]+",
             r#"(?i)\bcurl\b[^\r\n]*?(?:\s-u\s*|\s--user[=\s]+)["']?[^:\s"']+:[^\s"']+"#,
-            r"\b(?:hf_|dop_v1_|SG\.|ya29\.|GOCSPX-|xapp-|pypi-)[A-Za-z0-9_.-]{8,}",
+            r"\b(?:hf_|shpat_|lin_api_|dop_v1_|SG\.|ya29\.|GOCSPX-|xapp-|pypi-)[A-Za-z0-9_.-]{8,}",
             r"\b[0-9]{8,12}:[A-Za-z0-9_-]{25,}\b",
             r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
             r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
@@ -43,9 +44,17 @@ fn long_run() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"\b[A-Za-z0-9+/_\-]{40,}={0,2}").unwrap())
 }
 
-/// A git object id or content hash: 40 (SHA-1) or 64 (SHA-256) hex digits.
+/// A git object id or content hash in hexadecimal.
 fn is_hash(seg: &str) -> bool {
-    matches!(seg.len(), 40 | 64) && seg.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(seg.len(), 32 | 40 | 64) && seg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_uuid(seg: &str) -> bool {
+    let mut parts = seg.split('-');
+    [8, 4, 4, 4, 12]
+        .into_iter()
+        .all(|len| parts.next().is_some_and(|part| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())))
+        && parts.next().is_none()
 }
 
 /// Split a run into word chunks: letters split at case starts (`PlayerV2View` gives `Player`,
@@ -142,9 +151,9 @@ fn switches_often(seg: &str) -> bool {
 /// A path, identifier, commit id or hash rather than a token.
 ///
 /// - A run with `/` is a path when no component is a mixed-case random string (base64 is
-///   mixed-case; hashes in paths are single-case: hex, Nix base32, `agent-<hex>`) and at least two
-///   components read as words.
-/// - Otherwise the run is a name when it is a bare SHA-1/SHA-256, letters and digits do not
+///   mixed-case; hashes in paths are single-case: hex, Nix base32, `agent-<hex>`). Look for two
+///   word-like components, or a named directory with a hash or UUID.
+/// - Otherwise a bare hash survives. For other names, letters and digits do not
 ///   alternate, no `_`/`-` segment switches class like base64, and it is mostly word chunks.
 /// - `+` and trailing `=` are base64 only.
 fn is_name(m: &str) -> bool {
@@ -157,7 +166,9 @@ fn is_name(m: &str) -> bool {
             let mixed = p.bytes().any(|b| b.is_ascii_uppercase()) && p.bytes().any(|b| b.is_ascii_lowercase());
             mixed && p.len() >= 8 && (rough(p) >= ROUGH || p.split(['_', '-']).any(switches_often))
         };
-        return !parts.iter().any(mixed_random) && parts.iter().filter(|p| rough(p) < ROUGH).count() >= 2;
+        let word_parts = parts.iter().filter(|p| rough(p) < ROUGH).count();
+        return !parts.iter().any(mixed_random)
+            && (word_parts >= 2 || (word_parts == 1 && parts.iter().all(|p| rough(p) < ROUGH || is_hash(p) || is_uuid(p))));
     }
     if is_hash(m) {
         return true;
@@ -177,30 +188,45 @@ fn private_rules() -> &'static [Rule] {
     RULES.get_or_init(|| {
         [
             ("credential assignment", concat!(
-                r#"(?i)\b(?:[a-z0-9]+[_-])*(?:p[aа]ssword|passwd|pwd|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
-                r#"(?:[_-][a-z0-9]+)*["'\x60]?[ \t]*(?:[:=]|->)[ \t]*"#,
+                r#"(?i)\b(?P<label>(?:[a-z0-9]+[_-])*(?:p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
+                r#"(?:[_-][a-z0-9]+)*)["'\x60]?[ \t]*(?:[:=]|->)[ \t]*(?:set[ \t]+)?"#,
                 r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|[^\s"',;]+)"#,
+            )),
+            ("credential phrase", concat!(
+                r"(?i)\bpassphrase[ \t]+(?:(?:is|was|equals|should be)[ \t]+)?",
+                r"(?P<value>[a-z]+)[ \t]+[a-z]+\b",
             )),
             ("credential statement", concat!(
-                r#"(?i)\b(?:p[aа]ssword|passwd|pwd|passphrase|secret|(?:api|access|auth) key|token|creds|(?:door|safe) PIN)"#,
-                r#"(?:(?:\s+for\s+[^\r\n:]{1,60})?\s+(?P<verb>is|was|equals|should be)\s+|\s+)"#,
+                r#"(?i)\b(?:p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|passphrase|secret|(?:api|access|auth) key|token|creds|(?:door|safe) PIN)"#,
+                r#"(?:(?:[ \t]+for[ \t]+[^\r\n:]{1,60})?[ \t]+(?P<verb>is|was|equals|should be)[ \t]+|[ \t]+)"#,
                 r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|[^\s"',;]+)"#,
             )),
-            ("credential", r"(?i)\b(?:DB_PASS\s*=\s*[^\s]+|PIN:\s*[0-9]{4,8}\b|passphrase\s+[a-z]+\s+[a-z]+\b)"),
-            ("credential identifier", r"(?i)\b(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b|\b(?:api|access|deploy) key\s+[0-9a-f]{16,64}\b"),
+            ("credential", r#"(?i)\b(?:DB_PASS\s*=\s*[^\s]+|PIN:\s*[0-9]{4,8}\b|login[ \t]+[\w.-]+/[^\s"',;]+)"#),
+            ("credential identifier", concat!(
+                r"(?i)\b(?:key|token|credential)[ \t]+",
+                r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})\b",
+                r"|\b(?:api|access|deploy) key[ \t]+[0-9a-f]{16,64}\b",
+            )),
             ("email address", r"(?i)[\w.+-]+(?:@|%40)(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\b[\w.+-]+[ \t]+at[ \t]+[\w-]+(?:[ \t]+dot[ \t]+[\w-]+)+\b"),
-            ("home path", r#"(?i)(?:%2f(?:home|users|media)%2f[^\s"'\x60]+|(?:~[\w.-]*[/\\]|\$\{?HOME\}?[/\\]|/(?:home|users|media)/|/root(?:/|\b)|[a-z]:[/\\]+users[/\\]+|\\{2}[\w.-]+\\)[^\s"'\x60,;]*)"#),
+            ("home path", r#"(?i)(?:%2f(?:home|users|media)%2f[^\s"'\x60]+|(?:~[\w.-]*[/\\]|\$\{?HOME\}?[/\\]|/(?:mnt/[a-z]/users|var/home|run/media|home|users|media)/|/root(?:/|\b)|[a-z]:[/\\]+users[/\\]+|\\{2}[\w.-]+\\)[^\s"'\x60,;]*)"#),
             ("identity number", r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b"),
             ("phone number", r"(?i)(?:\+\d(?:[ .-]?\d){8,14}\b|\b(?:call|phone)\s+(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4}\b|\b(?:[2-9]\d{2}[.-][2-9]\d{2}[.-]\d{4}|[2-9]\d{2}[2-9]\d{6})\b)"),
             ("payment number", r"\b[0-9](?:[ -]?[0-9]){12,18}\b|\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]){11,30}\b"),
-            ("IP address", r"(?i)\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}"),
+            ("IP address", concat!(
+                r"(?i-u)[0-9a-f.]*:[0-9a-f:.]*:(?:[0-9a-f:.]*[0-9a-f:]|)",
+                r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+            )),
         ].into_iter().map(|(name, pattern)| Rule { name, pattern: Regex::new(pattern).expect("valid privacy rule") }).collect()
     })
 }
 
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool) -> bool {
     let raw = &hit["value"];
+    let quoted = raw.starts_with(['"', '\'', '\x60']);
     let value = raw.trim_matches(['"', '\'', '\x60', '.', '!', '?', ':']).to_ascii_lowercase();
+    if !quoted && matches!(value.as_str(), "checked" | "moved" | "encrypted" | "true" | "false") {
+        return false;
+    }
     if matches!(
         value.as_str(),
         "null"
@@ -240,16 +266,23 @@ fn credential_value(hit: &regex::Captures<'_>, spoken: bool) -> bool {
             | "x"
     ) || value.starts_with("option<")
     {
-        return raw.starts_with(['"', '\'', '\x60']) && (value == "invalid" || value == "x");
+        return quoted && (value == "invalid" || value == "x");
     }
-    let label = hit.get(0).expect("match").as_str();
-    if label.to_ascii_lowercase().starts_with("token_budget") {
+    if hit.name("label").is_some_and(|label| {
+        let label = label.as_str().to_ascii_lowercase();
+        label == "token_budget" || label.ends_with("_token_budget")
+    }) {
         return false;
     }
-    !spoken
-        || hit.name("verb").is_some()
-        || raw.starts_with(['"', '\'', '\x60'])
-        || value.chars().any(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_' | ':' | '&'))
+    if !quoted
+        && value.ends_with(')')
+        && value
+            .split_once('(')
+            .is_some_and(|(function, _)| !function.is_empty() && function.chars().all(|ch| ch.is_alphanumeric() || "_.:".contains(ch)))
+    {
+        return false;
+    }
+    !spoken || hit.name("verb").is_some() || quoted || value.chars().any(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_' | ':' | '&'))
 }
 
 fn is_card(value: &str) -> bool {
@@ -277,40 +310,132 @@ fn is_iban(value: &str) -> bool {
     }) == 1
 }
 
+fn private_home_path(path: &str, before: &str) -> bool {
+    if path.starts_with('/')
+        && before.chars().next_back().is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | '_' | '-' | '.'))
+    {
+        return false;
+    }
+    if path.split(['/', '\\']).any(|part| part == "..") {
+        return true;
+    }
+    let under = |path: &str, root: &str| path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if [concat!("/home/", "runner/work"), concat!("/home/", "node/app")].iter().any(|root| under(path, root)) {
+        return false;
+    }
+    if path.starts_with("/users/") || path.starts_with("/media/") {
+        let part = path[1..].split('/').nth(1).unwrap_or_default();
+        return !(before.trim_start().to_ascii_lowercase().starts_with("route ")
+            || before.split_whitespace().next_back().is_some_and(|word| matches!(word, "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+            || part.starts_with(':')
+            || (path.starts_with("/users/") && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+    }
+    let Some(relative) = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|root| path.strip_prefix(*root)) else {
+        return true;
+    };
+    if ["bin", ".cache", ".cargo"].iter().any(|root| under(relative, root)) {
+        return false;
+    }
+    !(relative == ".config"
+        || relative.strip_prefix(".config/").is_some_and(|rest| {
+            let (app, file) = rest.split_once('/').unwrap_or(("", rest));
+            !app.contains('/') && matches!(file, "config" | "config.toml" | "config.json")
+        }))
+}
+
+fn public_email_like_text(value: &str, before: &str, after: &str) -> bool {
+    let preceding = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+    if preceding.contains(['*', '?']) && !preceding.contains(['/', ':', '=', '&']) && !after.starts_with('*') {
+        return true;
+    }
+    let Some((user, host)) = value.split_once('@') else {
+        return false;
+    };
+    let Some(suffix) = after.split_whitespace().next().filter(|suffix| !suffix.is_empty()) else {
+        return package_version(host, before);
+    };
+    let remote = suffix.trim_end_matches([')', ']', '`', '"', '\'', ',', ';']);
+    let scp = remote.strip_prefix(':').is_some_and(|path| {
+        path.ends_with(".git") || path.split_once('/').is_some_and(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
+    });
+    let ssh = preceding.ends_with("ssh://") && remote.starts_with('/') && remote.ends_with(".git");
+    (user == "git" && (scp || ssh)) || package_version(host, before)
+}
+
+fn package_version(host: &str, before: &str) -> bool {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let version = host.split('-').next().unwrap_or(host);
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let parts: Vec<_> = version.split('.').collect();
+    if !matches!(parts.as_slice(), [major, minor, ..] if numeric(major) && numeric(minor)) {
+        return false;
+    }
+    let mut words = before.split_whitespace().rev();
+    let command = words.next().filter(|word| !word.starts_with('@')).or_else(|| words.next());
+    let package_command = command.is_some_and(|word| matches!(word.to_ascii_lowercase().as_str(), "pin" | "install" | "upgrade"));
+    parts.len() >= 3 && (parts.iter().all(|part| numeric(part)) || package_command)
+}
+
+fn private_ip(value: &str, before: &str, after: &str) -> bool {
+    let adjacent = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '.');
+    let after_token = after.strip_prefix('.').unwrap_or(after);
+    // IPv4 can have a port. IPv6 needs its full token to parse and enough evidence to
+    // distinguish it from a C++ or Rust path.
+    if value.contains(':') && (before.chars().next_back().is_some_and(adjacent) || after_token.chars().next().is_some_and(adjacent)) {
+        return false;
+    }
+    if !value.contains(':')
+        && before
+            .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '=' | ':' | '"' | '\''))
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|word| word.eq_ignore_ascii_case("version"))
+    {
+        return false;
+    }
+    value.parse::<IpAddr>().is_ok_and(|ip| {
+        let canonical = ip.to_canonical();
+        if canonical.is_loopback() || canonical.is_unspecified() {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(_) => true,
+            IpAddr::V6(ip) => {
+                before.ends_with('[')
+                    || after.starts_with('%')
+                    || value.contains('.')
+                    || (0x2000..=0x3fff).contains(&ip.segments()[0])
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_multicast()
+                    || (value.bytes().any(|b| b.is_ascii_digit()) && value.split(':').filter(|part| !part.is_empty()).count() >= 3)
+            }
+        }
+    })
+}
+
 fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
     let found = hit.get(0).expect("match");
     let value = found.as_str();
+    let before = text[..found.start()].rsplit(['\r', '\n']).next().unwrap_or_default();
     match rule.name {
-        "credential assignment" => credential_value(hit, false),
+        "credential assignment" => {
+            let status_count = hit["label"].eq_ignore_ascii_case("pass")
+                && hit["value"].bytes().all(|byte| byte.is_ascii_digit())
+                && before.trim_end().ends_with("tests:");
+            !status_count && credential_value(hit, false)
+        }
+        "credential phrase" => {
+            !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false)
+        }
         "credential statement" => credential_value(hit, true),
-        "credential identifier" => {
-            let earlier = &text[..found.start()];
-            !(earlier.trim_end().to_ascii_lowercase().ends_with("primary key")
-                || (earlier.ends_with('/') && text[found.end()..].starts_with('/')))
-        }
-        "home path" => {
-            let path_component = text[..found.start()]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | '_' | '-' | '.'));
-            let public_path = [concat!("/home/", "runner/work"), concat!("/home/", "node/app"), "~/.cargo", "~/.config"]
-                .iter()
-                .any(|prefix| value.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
-            !(public_path || value.starts_with('/') && path_component)
-        }
+        "credential identifier" => !before.trim_end().to_ascii_lowercase().ends_with("primary"),
+        "home path" => private_home_path(value, before),
         "email address" => {
-            let prefix = &text[..found.start()];
-            let version = value.split_once('@').is_some_and(|(_, host)| {
-                let parts: Vec<_> = host.split('.').collect();
-                parts.len() >= 3
-                    && parts[0].parse::<u32>().is_ok()
-                    && parts[1].parse::<u32>().is_ok()
-                    && (parts.len() == 3 || parts[2..].iter().all(|p| p.parse::<u32>().is_ok()) || parts[2].starts_with("0-rc"))
-            });
-            let glob = prefix.rsplit_once(char::is_whitespace).is_some_and(|(_, last)| last.contains(['*', '?']));
-            !(glob || version && (prefix.ends_with('/') || prefix.trim_end().to_ascii_lowercase().ends_with("pin")))
+            let after = &text[found.end()..];
+            !public_email_like_text(value, before, after)
         }
-        "phone number" => !text[..found.start()].trim_end().to_ascii_lowercase().ends_with("invoice"),
+        "phone number" => !before.trim_end().to_ascii_lowercase().ends_with("invoice"),
         "payment number" => {
             if value.as_bytes()[0].is_ascii_digit() {
                 is_card(value)
@@ -318,7 +443,7 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 is_iban(value)
             }
         }
-        "IP address" => value.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified()),
+        "IP address" => private_ip(value, before, &text[found.end()..]),
         _ => true,
     }
 }
@@ -365,7 +490,68 @@ pub fn redact(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{check_private, redact};
+
+    #[test]
+    fn developer_output_survives_privacy_filter() {
+        let corpus = include_str!("../tests/fixtures/privacy-harmless.txt");
+        assert!(corpus.lines().count() >= 150);
+        let failures: Vec<_> = corpus
+            .lines()
+            .filter_map(|line| {
+                let redacted = redact(line);
+                let checked = check_private(line);
+                (redacted != line || checked.is_err()).then(|| format!("{line:?} -> {redacted:?}, check: {checked:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(redact(corpus) == corpus, "redaction changed multi-line developer output");
+        assert!(check_private(corpus).is_ok());
+    }
+
+    #[test]
+    fn private_values_are_rejected_and_removed() {
+        for (line, private) in [
+            ("/mnt/c/Users/example-user/x", "example-user"),
+            ("/var/home/example-user/x", "example-user"),
+            ("/run/media/example-user/disk", "example-user"),
+            (concat!("/home/", "node/app/../example-user/x"), "example-user"),
+            ("~/.config/acme-client/example-user.toml", "example-user"),
+            ("shpat_example00000000000000000000000000", "shpat_example"),
+            ("lin_api_example00000000000000000000000000", "lin_api_example"),
+            ("pass: sample9", "sample9"),
+            ("passwort: sample9", "sample9"),
+            ("login operator/sample9", "sample9"),
+            ("The password: set sample9", "sample9"),
+            ("Passphrase is open sesame", "sesame"),
+            ("passphrase correct horse", "horse"),
+            ("passwоrd: sample9", "sample9"),
+            ("API key 0a1b2c3d4e5f60718293a4b5c6d7e8f9", "0a1b2c3d"),
+            ("deploy key 5e55aa00-1111-2222-3333-444455556666", "5e55aa00"),
+            ("key 5e55aa00-1111-2222-3333-444455556666", "5e55aa00"),
+            ("Contact person@example.test", "person@example.test"),
+            ("Contact *person@example.test*", "person@example.test"),
+            ("Reply to person%40example.test", "person%40example.test"),
+            ("Call +1 415 555 0132", "+1 415 555 0132"),
+            ("SSN 078-05-1120", "078-05-1120"),
+            ("Card 4111 1111 1111 1111", "4111 1111 1111 1111"),
+            ("DB_PASS=example8", "example8"),
+            (r#"password: "encrypted""#, "encrypted"),
+            (r#"password: "true""#, "true"),
+            ("Authorization: Basic ZXhhbXBsZTplbmQ=", "ZXhhbXBsZTplbmQ"),
+            ("Connecting to 192.0.2.12:443", "192.0.2.12"),
+            ("Connecting to [2001:db8::1]:443", "2001:db8::1"),
+            ("Connecting to 2001:db8:1234:5678::1", "2001:db8:1234:5678::1"),
+            ("Connecting to fe80::1%eth0", "fe80::1"),
+            ("Connecting to fd00::1234", "fd00::1234"),
+            ("Connecting to ::ffff:192.0.2.12", "::ffff:192.0.2.12"),
+            ("Bind fdab::cafe before startup", "fdab::cafe"),
+        ] {
+            let redacted = redact(line);
+            assert!(check_private(line).is_err(), "accepted {line}");
+            assert!(redacted.contains("[redacted]") && !redacted.contains(private), "{line} -> {redacted}");
+        }
+    }
     #[test]
     fn seeded_secrets_are_removed() {
         for s in [

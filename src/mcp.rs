@@ -464,7 +464,7 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
     let ro = match name {
         "fox_graph" | "fox_read" => db::open_ro_without_migration(),
         "fox_find" if arg_s(a, "project").is_none() => db::open_ro_without_migration(),
-        _ => db::open_ro(),
+        _ => db::open_ro_checked()?,
     };
     match name {
         "fox_find" => {
@@ -908,9 +908,13 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
         params![id, crate::inventory::split_ident(&title), format!("~note/{date}"), text],
     )?;
     tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
-    crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
+    let evicted = crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
-    tx.commit()?;
+    if evicted {
+        crate::memory::commit_erasure(tx, w)?;
+    } else {
+        tx.commit()?;
+    }
     Ok(id)
 }
 

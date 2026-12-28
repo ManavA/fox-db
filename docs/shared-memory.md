@@ -69,10 +69,9 @@ including when searching all projects. Set `share_imports = true` under
 always checks only the current checkout. Ambiguous import folder names stay
 hidden unless sharing is enabled.
 
-Antigravity startup memory is available through `fox_memory op=brief`.
-Its tool hook can add quoted notes to tool results. A saved agent preference
-enters automatic context after a person confirms it with `fox mem edit`.
-
+Antigravity uses `fox_memory op=brief` for startup memory. Its tool hook adds
+quoted notes to tool results. An agent's preference or decision enters automatic
+context after a person confirms it with `fox mem edit`.
 ## Manage notes
 
 - `fox mem list` lists handles and status. `fox mem show g:…` opens a record.
@@ -103,35 +102,36 @@ A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 
 ## Project identity and removal
 
-An indexed checkout keeps its identity when renamed on the same filesystem.
-Clones and replacement directories have their own identity. An upgrade binds
-legacy records when the directory at the registered path is demonstrably older
-than the registration. Ambiguous legacy records stay in the store and are
-available in an owner export. Keep a snapshot from before the upgrade if you plan to roll back
-to a build that cannot read the current memory schema.
+A checkout keeps its project record when moved on the same filesystem or mounted
+at another path. A clone or replacement directory gets its own record. A backup
+can preserve the project marker while changing the directory's filesystem
+identity. From the restored checkout, run `fox mem attach PROJECT` to reconnect
+its memory. An owner can find the original record with `fox mem list --all`.
+The same command applies to legacy projects whose recorded paths no longer match.
+Attach can replace a newly indexed record if it has no memory or running agents.
 
-Linked worktrees have separate memory. When a removed worktree is pruned,
-its board posts, notes and session digests move to the main checkout. A
-`.git` pointer needs Git's backlink to the checkout. Project identity works with read-only Git directories. Git layouts with a
-pointer and no backlink are treated as standalone folders. Dispatched workers can read their
-parent project's handoffs and session digests and their assigned handoff.
+Linked worktrees keep separate memory. Moving the parent directory preserves
+their records. Run `git worktree repair` to update Git's paths after the move.
+When a removed worktree is pruned, its board posts, notes and digests move to
+the main checkout. A linked checkout's Git directory must point back to it.
+Dispatched workers can read the dispatching project's handoffs and session
+digests when it is the parent project. A registration's parent name is for display.
 
-`fox handoff delete h:…` removes a handoff from the current project. To remove
-an imported note, delete its source file and run `fox index`.
+Delete an imported note's source file and run `fox index` to remove it.
+Editing, deleting, or evicting notes also removes old search entries and
+truncates the write-ahead log. If a reader blocks cleanup, close it and reopen
+the store. `fox handoff delete h:…` also removes the title from board snapshots.
+Exports, independently copied text, and filesystem snapshots retain their copies.
 
-The first store upgrade compacts SQLite and replaces the derived search index.
-Close older fox processes before upgrading. Editing and deleting notes
-remove old full-text entries and truncate the WAL. If a reader holds it open,
-close that reader and reopen the store to finish cleanup. Exports, copied packet text and filesystem
-snapshots are outside note removal. On Unix the store file is private to its owner.
+## Upgrade and rollback
 
-The person check is a workflow guard. Processes running under the same
-operating-system account can access the store directly.
+Close older fox processes before upgrading. If one registers a project during
+the upgrade, the next open can reconnect its row when the directory predates
+the registration. Restart existing agents to load the current memory rules.
 
-## Sync design
-
-Keep one store per machine. A future sync should transfer portable records with
-stable project identity, author and date, and replacement links. Skip
-machine-scoped notes. Merge by identity and retain conflicts for the owner to
-resolve. Keep repository paths, session transcripts and the index local. There
-is no sync implementation.
+The upgrade checks for free space of at least twice the database size before
+changing the schema. Older stores remain available to their original fox
+version if the space check stops the upgrade. To roll back, restore a snapshot taken **before**
+upgrading. Close all fox processes and save the store and any write-ahead log
+together for that snapshot. Older builds do not understand decision
+replacements recorded by newer builds.

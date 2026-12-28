@@ -38,6 +38,7 @@ pub const USAGE: &str = "usage:
   fox mem note <text> [--kind KIND] [--scope project|all|machine]
   fox mem show HANDLE [--json]              fox mem list [--all]
   fox mem edit HANDLE <text>               fox mem delete HANDLE
+  fox mem attach PROJECT
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem check                            memory lines citing symbols, paths or flags that are gone
@@ -250,6 +251,11 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let person = author.is_none();
     if verb != "note" {
         anyhow::ensure!(person, "memory management requires a person at the CLI");
+    }
+    if verb == "attach" {
+        let name = a.opt.get("project").map(String::as_str).map_or_else(argument, Ok)?;
+        project::attach(&c, &loc, name)?;
+        return Ok(format!("reattached project {name}\n"));
     }
     if matches!(verb, "capture" | "showing") {
         let on = match argument()? {
@@ -585,7 +591,7 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
 /// `fox mem check`: memory lines that cite code which no longer exists (read-only).
 pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
-    let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = project::find(&c, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
         return Ok(String::new());
     }

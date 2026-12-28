@@ -230,8 +230,9 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
             let rel = rel_of(&root, e.path());
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             if !is_dir {
-                // Secrets are dropped here: never stat'ed for content, never recorded.
-                return !tiers::is_secret_name(&e.file_name().to_string_lossy());
+                // Neither private files nor project metadata belong in the inventory.
+                let name = e.file_name();
+                return name != crate::project::RESTORE_MARKER && !tiers::is_secret_name(&name.to_string_lossy());
             }
             if keep.as_ref().is_some_and(|k| !k(&rel)) {
                 return false;
@@ -785,14 +786,15 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
             }
         }
     }
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let mut q =
-        c.prepare("SELECT key, id, size, mtime, json_type(meta, '$.text') = 'text' FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'import'")?;
+        tx.prepare("SELECT key, id, size, mtime, json_type(meta, '$.text') = 'text' FROM node WHERE project_id = ?1 AND kind = 'memory' AND source = 'import'")?;
     let existing: HashMap<String, (i64, i64, i64, Option<bool>)> =
         q.query_map([g.id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?.flatten().collect();
     drop(q);
-    let tx = crate::db::write_tx(c)?;
     let sink = Sink::open(&tx);
     let mut seen = HashSet::new();
+    let mut removed = false;
     for (proj, name, _, size, mtime) in &files {
         let rel = format!("{proj}/memory/{name}");
         let key = format!("g:{rel}");
@@ -806,7 +808,13 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
             }
             continue;
         }
-        remove_file(&tx, &sink, g.id, &rel)?;
+        if existing.contains_key(&key) {
+            if !removed {
+                db::sync_ranges_tx(&tx)?;
+            }
+            remove_file(&tx, &sink, g.id, &rel)?;
+            removed = true;
+        }
         let Some(text) = guard::read_text(&root, &rel, 256 * 1024, false) else { continue };
         let title = text
             .lines()
@@ -837,11 +845,20 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     }
     for key in existing.keys() {
         if !seen.contains(key) {
+            if !removed {
+                db::sync_ranges_tx(&tx)?;
+            }
             let rel = key.trim_start_matches("g:").to_string();
             remove_file(&tx, &sink, g.id, &rel)?;
+            removed = true;
         }
     }
-    tx.commit()?;
+    if removed {
+        db::bump_generation(&tx)?;
+        crate::memory::commit_erasure(tx, c)?;
+    } else {
+        tx.commit()?;
+    }
     c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), g.id])?;
     db::bump_generation(c)?;
     db::checkpoint_index(c);

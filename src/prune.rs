@@ -28,18 +28,31 @@ fn is_gone(root: &Path, git_dir: &Path) -> bool {
 pub(crate) fn deleted_worktrees(c: &Connection, p: &Project) -> Result<usize> {
     let Some(common) = project::locate(&p.root).common_dir else { return Ok(0) };
     let Some(identity) = project::directory_identity(&common) else { return Ok(0) };
-    let mut q =
-        c.prepare("SELECT id, root, git_common_dir FROM project WHERE id != ?1 AND repo_identity = ?2 AND git_common_dir IS NOT NULL")?;
+    let mut q = c.prepare(&format!(
+        "SELECT id, root, git_common_dir FROM project WHERE id != ?1 AND ({}) = ?2 AND git_common_dir IS NOT NULL",
+        project::REPO_IDENTITY,
+    ))?;
     let found: Vec<(i64, PathBuf, PathBuf)> = q
         .query_map(params![p.id, identity], |r| {
             Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?), PathBuf::from(r.get::<_, String>(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let gone: Vec<i64> = found.into_iter().filter(|(_, root, git_dir)| is_gone(root, git_dir)).map(|(id, ..)| id).collect();
+    let gone: Vec<i64> = found
+        .into_iter()
+        .filter(|(_, root, git_dir)| {
+            let moved = git_dir
+                .file_name()
+                .map(|name| common.join("worktrees").join(name))
+                .is_some_and(|present| present != *git_dir && !missing(&present));
+            !moved && is_gone(root, git_dir)
+        })
+        .map(|(id, ..)| id)
+        .collect();
     if gone.is_empty() {
         return Ok(0);
     }
-    let main: Option<i64> = c.query_row("SELECT id FROM project WHERE identity = ?1", [identity], |r| r.get(0)).optional()?;
+    let main: Option<i64> =
+        c.query_row(&format!("SELECT id FROM project WHERE ({}) = ?1", project::IDENTITY), [identity], |r| r.get(0)).optional()?;
     let mut dropped = 0;
     for id in gone {
         let Some(_lock) = crate::bg::try_lock_index_run(id) else { continue };
@@ -51,6 +64,13 @@ pub(crate) fn deleted_worktrees(c: &Connection, p: &Project) -> Result<usize> {
 
 fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    drop_project_rows(&tx, id, heir)?;
+    tx.commit()?;
+    remove_project_files(id);
+    Ok(())
+}
+
+pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<()> {
     const WRITTEN: &str = "kind IN ('memory', 'session')";
     let kept = tx.execute(&format!("UPDATE node SET project_id = ?2 WHERE project_id = ?1 AND {WRITTEN}"), [id, heir])?;
     let nodes = "SELECT id FROM node WHERE project_id = ?1";
@@ -74,24 +94,27 @@ fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
     for table in ["node", "ts_ref", "ts_file", "ingest_state", "read_cursor"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id])?;
     }
-    outbox::disable(&tx, id)?;
+    outbox::disable(tx, id)?;
     // The ids of the rows that moved lie in ranges that now hold nothing else.
     for table in ["id_range", "handoff", "agent"] {
         tx.execute(&format!("UPDATE {table} SET project_id = ?2 WHERE project_id = ?1"), [id, heir])?;
     }
     // The generation stays: a later project can get this id, and a warm cache keys on both.
     tx.execute("DELETE FROM meta WHERE (k GLOB '*:' || ?1 OR k GLOB 'toodeep:' || ?1 || ':*') AND k != 'gen:' || ?1", [id])?;
-    db::bump_project(&tx, id)?;
-    db::bump_project(&tx, heir)?;
+    db::bump_project(tx, id)?;
+    db::bump_project(tx, heir)?;
     if kept > 0
-        && let Some((backend, ..)) = outbox::state(&tx, heir)
+        && let Some((backend, ..)) = outbox::state(tx, heir)
     {
-        outbox::request_fill(&tx, heir, &backend)?;
+        outbox::request_fill(tx, heir, &backend)?;
     }
     tx.execute("UPDATE claude_import_scope SET project_id = NULL WHERE project_id = ?1", [id])?;
     tx.execute("INSERT INTO meta(k, v) VALUES ('project_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
     tx.execute("DELETE FROM project WHERE id = ?1", [id])?;
-    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn remove_project_files(id: i64) {
     for file in [
         db::home().join("check-head").join(format!("{id}.db")),
         db::home().join("check-head").join(format!("{id}-base.db")),
@@ -103,5 +126,4 @@ fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
     ] {
         let _ = std::fs::remove_file(file);
     }
-    Ok(())
 }

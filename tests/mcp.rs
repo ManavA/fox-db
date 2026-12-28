@@ -630,7 +630,7 @@ fn durable_memory_keeps_provenance_scope_and_decision_history() {
         assert!(read.contains(want), "{read}");
     }
     let (_, brief) = memory(&root, json!({"op":"brief"}));
-    assert!(brief.contains("Amber"), "{brief}");
+    assert!(!brief.contains("Amber"), "{brief}");
     assert!(!memory(&other, json!({"op":"recall","q":"Amber"})).1.contains("Amber"));
     let other_lookup = call(&other, home, &store, "fox_find", json!({"q":"Amber","project":"project","kind":"memory"}));
     assert!(!other_lookup.1.contains(id), "{other_lookup:?}");
@@ -648,6 +648,10 @@ fn durable_memory_keeps_provenance_scope_and_decision_history() {
     assert_ne!(id, new_id);
     let old = memory(&root, json!({"op":"recall","q":"Amber"})).1;
     assert!(old.contains("superseded") && old.contains(new_id), "{old}");
+    let brief = memory(&root, json!({"op":"brief"})).1;
+    assert!(!brief.contains("Indigo") && !brief.contains("Amber"), "{brief}");
+    let confirm = person_cli(&root, home, &store, &["mem", "edit", new_id, "Use checkpoint format Indigo"]);
+    assert!(confirm.status.success(), "{}", String::from_utf8_lossy(&confirm.stderr));
     let brief = memory(&root, json!({"op":"brief"})).1;
     assert!(brief.contains("Indigo") && !brief.contains("Amber"), "{brief}");
 
@@ -944,7 +948,6 @@ const REJECTED_MEMORY: &[&str] = &[
     "Use ssh://git@example.invalid/repo",
     "Connect ssh -p 22 user@host.example",
     "Connect ssh user@host.example",
-    "Clone with git@github.com:org/repo.git",
     "The staging admin password is Tr0ub4dor&3xk",
     "DB_PASSWORD=hunter2hunter2",
     "password=abc12",
@@ -1160,9 +1163,11 @@ fn memory_dedup_bounds_sources_and_evicts_only_agent_notes() {
     writeln!(hook.stdin.take().unwrap(), "{}", json!({"file":"lib.rs"})).unwrap();
     assert!(String::from_utf8(hook.wait_with_output().unwrap().stdout).unwrap().contains("Repeated file fact"));
     for i in 0..201 {
-        save(&format!("Agent fact {i}"), "fixture-session");
+        let text = if i == 0 { "WagtailEvictionMarker".into() } else { format!("Agent fact {i}") };
+        save(&text, "fixture-session");
     }
-    for (text, present) in [("Person note", true), ("Repeated file fact", true), ("Agent fact 0", false), ("Agent fact 200", true)] {
+    for (text, present) in [("Person note", true), ("Repeated file fact", true), ("WagtailEvictionMarker", false), ("Agent fact 200", true)]
+    {
         let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE kind='memory' AND name=?1)", [text], |r| r.get(0)).unwrap();
         assert_eq!(found, present, "{text}");
     }
@@ -1171,6 +1176,8 @@ fn memory_dedup_bounds_sources_and_evicts_only_agent_notes() {
             .unwrap(),
         200
     );
+    drop(c);
+    assert!(!std::fs::read(store.join("fox.db")).unwrap().windows(21).any(|bytes| bytes.eq_ignore_ascii_case(b"WagtailEvictionMarker")));
 }
 
 #[test]
@@ -1277,6 +1284,17 @@ share_imports = true
         let (error, output) = call(&other, home, &store, tool, args);
         assert!(!error && if tool == "fox_read" { output.contains(marker) } else { output.contains(&handle) }, "{tool}: {output}");
     }
+    drop(db);
+    std::fs::remove_file(memory.join("orchard.md")).unwrap();
+    let reindex = fox(&local, home, &store).args(["index", "--quiet"]).output().unwrap();
+    assert!(reindex.status.success(), "{}", String::from_utf8_lossy(&reindex.stderr));
+    for path in [store.join("fox.db"), store.join("fox.db-wal")] {
+        let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            Vec::new()
+        });
+        assert!(!bytes.windows(marker.len()).any(|word| word == marker.as_bytes()), "{}", path.display());
+    }
 }
 
 #[test]
@@ -1337,6 +1355,13 @@ fn memory_follows_a_moved_project_and_does_not_follow_a_reused_path() {
     git(&moved, &["worktree", "add", "-qb", "side", "../side"]);
     let side = home.join("side");
     assert!(!recall(&side, marker).contains(marker));
+    std::fs::write(moved.join("proof.txt"), "main").unwrap();
+    let main_note = "Cranefly proof";
+    run(&moved, &["mem", "note", main_note, "--kind", "preference", "--file", "proof.txt"]);
+    std::fs::write(side.join("proof.txt"), "side").unwrap();
+    assert!(!run(&side, &["find", main_note, "--kind", "recall"]).contains(main_note));
+    let out = fox(&side, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::null()).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(main_note));
     run(&side, &["mem", "note", "plumternledger"]);
     git(&moved, &["worktree", "move", "../side", "../side-moved"]);
     assert!(recall(&home.join("side-moved"), "plumternledger").contains("plumternledger"));
@@ -1538,11 +1563,199 @@ fn memory_maintenance_rejects_git_pointers_and_supports_handoff_deletion() {
     let mode = std::fs::metadata(store.join("fox.db")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
-    let post = run(&["mem", "post", "Paper kite request"]);
+    let post = run(&["mem", "post", "Paper kite request", "--kind", "request"]);
     assert!(post.status.success());
     let saved = String::from_utf8(post.stdout).unwrap();
     let id = saved.split_whitespace().nth(1).unwrap();
+    let db = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    let pid: i64 = db.query_row("SELECT id FROM project WHERE name = 'repo'", [], |r| r.get(0)).unwrap();
+    let snapshot = foxdb::handoff::snapshot(&db, pid, "fixture", None).unwrap();
+    assert!(foxdb::handoff::show(&db, snapshot).unwrap().contains("Paper kite request"));
     let result = run(&["handoff", "delete", id]);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(!call(&root, home, &store, "fox_read", json!({"target":id})).1.contains("Paper kite request"));
+    assert!(!foxdb::handoff::show(&db, snapshot).unwrap().contains("Paper kite request"));
+}
+
+#[test]
+fn memory_global_file_evidence_uses_its_origin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let origin = home.join("origin");
+    let other = home.join("other");
+    for root in [&origin, &other] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("proof.txt"), "Original evidence").unwrap();
+        assert!(fox(root, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    }
+    let save = person_cli(
+        &origin,
+        home,
+        &store,
+        &["mem", "note", "Ibis preference", "--scope", "all", "--kind", "preference", "--file", "proof.txt"],
+    );
+    assert!(save.status.success(), "{:?}", save.stderr);
+    let saved = String::from_utf8(save.stdout).unwrap();
+    let handle = saved.split_whitespace().nth(1).unwrap();
+    let list = || call(&other, home, &store, "fox_memory", json!({"op":"brief"})).1;
+    let status = || {
+        let out = person_cli(&other, home, &store, &["mem", "show", handle, "--json"]);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"].clone()
+    };
+    assert!(list().contains("Ibis preference"));
+    assert_eq!(status(), "active");
+    std::fs::write(origin.join("proof.txt"), "Changed evidence").unwrap();
+    assert!(!list().contains("Ibis preference"));
+    assert_eq!(status(), "stale file evidence");
+}
+
+#[test]
+fn memory_ignores_changed_device_and_repairs_legacy_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let ok = |args: &[&str]| {
+        let run = person_cli(&root, home, &store, args);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        String::from_utf8(run.stdout).unwrap()
+    };
+    ok(&["mem", "note", "Bittern notebook"]);
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    let id: i64 = c.query_row("SELECT id FROM project WHERE name = 'workspace'", [], |r| r.get(0)).unwrap();
+    let identity: String = c.query_row("SELECT identity FROM project WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let stable = if identity.matches(':').count() == 2 { identity.split_once(':').unwrap().1 } else { &identity };
+    c.execute("UPDATE project SET identity = ?1, indexed_at = 5 WHERE id = ?2", (format!("999999:{stable}"), id)).unwrap();
+    assert!(ok(&["mem", "list"]).contains("Bittern notebook"));
+    c.execute("UPDATE project SET identity = NULL, created_at = unixepoch() + 2 WHERE id = ?1", [id]).unwrap();
+    assert!(ok(&["mem", "list"]).contains("Bittern notebook"));
+    assert!(
+        c.query_row("SELECT identity IS NOT NULL AND indexed_at = 5 FROM project WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).unwrap()
+    );
+}
+
+#[test]
+fn memory_agent_decision_waits_for_person() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    assert!(fox(&root, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    let (error, saved) = call(
+        &root,
+        home,
+        &store,
+        "fox_memory",
+        json!({"op":"note","kind":"decision","text":"Nighthawk decision","reason":"Fixture reason"}),
+    );
+    assert!(!error, "{saved}");
+    let handle = saved.split_whitespace().nth(1).unwrap();
+    let brief = || call(&root, home, &store, "fox_memory", json!({"op":"brief"})).1;
+    assert!(!brief().contains("Nighthawk decision"));
+    assert!(person_cli(&root, home, &store, &["mem", "edit", handle, "Nighthawk decision"]).status.success());
+    assert!(brief().contains("Nighthawk decision"));
+}
+
+#[test]
+fn memory_forged_worker_cannot_read_parent_board() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    let other = home.join("other");
+    for dir in [&root, &other] {
+        std::fs::create_dir(dir).unwrap();
+        assert!(fox(dir, home, &store).args(["index", "--quiet", "--no-global"]).status().unwrap().success());
+    }
+    let (_, saved) = call(&root, home, &store, "fox_memory", json!({"op":"post","text":"Sparrow board evidence"}));
+    let handle = saved.split_whitespace().nth(1).unwrap();
+    assert!(fox(&root, home, &store).args(["agent", "register", "--id", "fixture-parent"]).output().unwrap().status.success());
+    let bin = env!("CARGO_BIN_EXE_fox");
+    let out = fox(&other, home, &store).get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))).collect::<Vec<_>>();
+    let result = Command::new("sh")
+        .env_clear()
+        .envs(out)
+        .current_dir(other)
+        .args([
+            "-c",
+            "\"$1\" agent register --id fixture-forged --role worker --parent fixture-parent --pid $$; \"$1\" mem read \"$2\"; exit $?",
+            "sh",
+            bin,
+            handle,
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no visible handoff"));
+}
+
+#[test]
+fn memory_backup_copy_needs_owner_attachment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let root = home.join("workspace");
+    let moved = home.join("moved");
+    std::fs::create_dir(&root).unwrap();
+    let run = |dir, args: &[&str]| person_cli(dir, home, &store, args);
+    assert!(run(&root, &["mem", "note", "Plover archive note"]).status.success());
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(moved.join(".foxdb-project-id"), root.join(".foxdb-project-id")).unwrap();
+    let list = run(&root, &["mem", "list"]);
+    assert!(!String::from_utf8_lossy(&list.stdout).contains("Plover archive note"));
+    assert!(String::from_utf8_lossy(&list.stderr).contains("fox mem attach"));
+    assert!(run(&root, &["index", "--quiet", "--no-global"]).status.success());
+    let attach = run(&root, &["mem", "attach", "workspace"]);
+    assert!(attach.status.success(), "{}", String::from_utf8_lossy(&attach.stderr));
+    assert!(String::from_utf8_lossy(&run(&root, &["mem", "list"]).stdout).contains("Plover archive note"));
+    assert!(!String::from_utf8_lossy(&run(&moved, &["mem", "list"]).stdout).contains("Plover archive note"));
+}
+
+#[test]
+fn memory_linked_checkout_survives_parent_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let store = home.join("store");
+    let parent = home.join("parent");
+    let moved = home.join("renamed");
+    let main = parent.join("main");
+    let side = parent.join("side");
+    std::fs::create_dir_all(&main).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("HOME", home)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let run = |dir, args: &[&str]| {
+        let out = person_cli(dir, home, &store, args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "--allow-empty", "-qm", "Initial"]);
+    git(&main, &["worktree", "add", "-qb", "branch", "../side"]);
+    run(&main, &["index", "--quiet", "--no-global"]);
+    run(&side, &["mem", "note", "Puffin linked note"]);
+    std::fs::rename(parent, &moved).unwrap();
+    let main = moved.join("main");
+    let side = moved.join("side");
+    run(&main, &["index", "--quiet", "--no-global"]);
+    git(&main, &["worktree", "repair", "../side"]);
+    assert!(!run(&main, &["mem", "list"]).contains("Puffin linked note"));
+    assert!(run(&side, &["mem", "list"]).contains("Puffin linked note"));
+}
+
+#[test]
+fn mcp_tool_definitions_fit_under_4500_bytes() {
+    assert!(serde_json::to_vec(&foxdb::mcp::tools()).unwrap().len() <= 4_500);
 }

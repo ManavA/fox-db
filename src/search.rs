@@ -1334,7 +1334,7 @@ fn find_inner(
         .iter()
         .map(|h| {
             if h.kind == "memory"
-                && let Some(row) = crate::memory::recall(c, h, cur)
+                && let Some(row) = crate::memory::recall(c, h, refs.viewer)
             {
                 return row;
             }

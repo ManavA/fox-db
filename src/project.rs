@@ -157,15 +157,179 @@ pub(crate) fn directory_identity(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(format!("{}:{}:{}", meta.dev(), meta.ino(), birth.map_or(0, |time| time.as_nanos())))
+        Some(match birth {
+            Some(time) => format!("{}:{}", meta.ino(), time.as_nanos()),
+            None => format!("{}:{}:0", meta.dev(), meta.ino()),
+        })
     }
     #[cfg(not(unix))]
     birth.map(|time| time.as_nanos().to_string())
 }
 
+// Schema 49 stored device:inode:birth, with zero for unknown birth times.
+pub(crate) const IDENTITY: &str = "CASE WHEN identity NOT LIKE '%:0' AND substr(identity, instr(identity, ':') + 1) LIKE '%:%'
+    THEN substr(identity, instr(identity, ':') + 1) ELSE identity END";
+pub(crate) const REPO_IDENTITY: &str =
+    "CASE WHEN repo_identity NOT LIKE '%:0' AND substr(repo_identity, instr(repo_identity, ':') + 1) LIKE '%:%'
+    THEN substr(repo_identity, instr(repo_identity, ':') + 1) ELSE repo_identity END";
+
+pub(crate) const RESTORE_MARKER: &str = ".foxdb-project-id";
+
+fn restore_marker(key: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(key.join(RESTORE_MARKER)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != 32 {
+        return None;
+    }
+    let mut value = String::new();
+    file.take(33).read_to_string(&mut value).ok()?;
+    (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
+}
+
+fn record_marker(c: &Connection, key: &Path, id: i64) -> Result<()> {
+    use std::io::Write;
+    let existing: Option<String> = c.query_row("SELECT restore_key FROM project WHERE id = ?1", [id], |r| r.get(0))?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    let marker: String = c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    let path = key.join(RESTORE_MARKER);
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) else { return Ok(()) };
+    if file.write_all(marker.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    c.execute("UPDATE project SET restore_key = ?1 WHERE id = ?2", params![marker, id])?;
+    Ok(())
+}
+
+fn older_than_registration(key: &Path, registered: i64) -> bool {
+    std::fs::metadata(key)
+        .and_then(|m| m.created())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|time| (time.as_secs() as i64) < registered)
+}
+
+fn bind_legacy(c: &Connection, id: i64, key: &Path, root: &Path, identity: &str) -> Result<()> {
+    let repo = key.parent().filter(|p| p.ends_with("worktrees")).and_then(Path::parent).and_then(directory_identity);
+    if c.execute(
+        "UPDATE OR IGNORE project SET identity = ?1, repo_identity = ?2
+         WHERE id = ?3 AND identity IS NULL AND git_common_dir = ?4",
+        params![identity, repo, id, key.to_string_lossy()],
+    )? != 0
+    {
+        bind_imports(c, id, root)?;
+    }
+    Ok(())
+}
+
+fn warn_unmatched(c: &Connection, loc: &Located) -> Result<()> {
+    let marker = restore_marker(loc.key());
+    let prior: Option<String> = c
+        .query_row(
+            "SELECT p.name FROM project p WHERE p.kind = ?1 AND (p.root = ?2 OR p.restore_key = ?3)
+         AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory', 'session'))
+              OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))
+         ORDER BY (p.restore_key IS ?3) DESC, p.id DESC LIMIT 1",
+            params![loc.kind, loc.root.to_string_lossy(), marker],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(name) = prior {
+        let name = crate::orch::sh_quote(&crate::query::one_line(&name));
+        eprintln!("fox: memory stays with project {name}. From its checkout run fox mem attach --project {name}");
+    } else if loc.kind != "huge" {
+        let mut rows = c.prepare_cached(
+            "SELECT p.root FROM project p WHERE p.kind = ?1 AND p.identity IS NULL
+             AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory','session'))
+                  OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))",
+        )?;
+        let roots = rows.query_map([loc.kind], |r| r.get::<_, String>(0))?;
+        if roots.flatten().any(|root| !Path::new(&root).is_dir()) {
+            eprintln!(
+                "fox: unmatched memory stays in its old project. Run fox mem list --all, then fox mem attach --project PROJECT from its checkout"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<()> {
+    let key = loc.key();
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let p = by_name(&tx, name)?.ok_or_else(|| anyhow::anyhow!("unknown project {name:?}"))?;
+    anyhow::ensure!(p.kind == loc.kind && p.kind != "huge", "project kind does not match this checkout");
+    let identity = directory_identity(key).ok_or_else(|| anyhow::anyhow!("cannot identify project directory"))?;
+    let duplicate = matching(&tx, key)?.filter(|found| found.id != p.id);
+    let _lock = if let Some(existing) = &duplicate {
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM node WHERE project_id = ?1 AND kind IN ('memory', 'session'))
+                 OR EXISTS(SELECT 1 FROM handoff WHERE project_id = ?1)
+                 OR EXISTS(SELECT 1 FROM agent WHERE project_id = ?1 AND status = 'running')",
+            [existing.id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(!occupied, "this checkout already has its own memory or running agents");
+        let lock = crate::bg::try_lock_index_run(existing.id)
+            .ok_or_else(|| anyhow::anyhow!("this checkout is indexing; retry when it finishes"))?;
+        crate::prune::drop_project_rows(&tx, existing.id, p.id)?;
+        Some(lock)
+    } else {
+        None
+    };
+    let repo = loc.common_dir.as_deref().filter(|path| *path != key).and_then(directory_identity);
+    tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id != ?2", params![key.to_string_lossy(), p.id])?;
+    tx.execute(
+        "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4 WHERE id = ?5",
+        params![loc.root.to_string_lossy(), key.to_string_lossy(), identity, repo, p.id],
+    )?;
+    bind_imports(&tx, p.id, &loc.root)?;
+    record_marker(&tx, key, p.id)?;
+    crate::db::bump_project(&tx, p.id)?;
+    tx.commit()?;
+    if let Some(existing) = duplicate {
+        crate::prune::remove_project_files(existing.id);
+    }
+    Ok(())
+}
+
 fn matching(c: &Connection, key: &Path) -> Result<Option<Project>> {
     let Some(id) = directory_identity(key) else { return Ok(None) };
-    Ok(c.query_row(&format!("SELECT {COLS} FROM project WHERE identity = ?1"), [&id], row).optional()?)
+    let mut stmt = c.prepare_cached(&format!("SELECT {COLS} FROM project WHERE ({IDENTITY}) = ?1 LIMIT 2"))?;
+    let mut hits = stmt.query([&id])?;
+    let first = hits.next()?.map(row).transpose()?;
+    if first.is_some() {
+        return if hits.next()?.is_none() { Ok(first) } else { Ok(None) };
+    }
+    drop(hits);
+    drop(stmt);
+    let path = key.to_string_lossy();
+    let legacy = c
+        .query_row(
+            &format!(
+                "SELECT {COLS}, created_at FROM project WHERE git_common_dir = ?1 AND identity IS NULL AND kind NOT IN ('global','huge')"
+            ),
+            [&path],
+            |r| Ok((row(r)?, r.get::<_, i64>(5)?)),
+        )
+        .optional()?;
+    if let Some((p, registered)) = legacy
+        && older_than_registration(key, registered)
+    {
+        if !c.is_readonly("main")? {
+            bind_legacy(c, p.id, key, &p.root, &id)?;
+        } else if !crate::db::rw_forbidden()
+            && let Ok(w) = crate::db::open_rw_hook()
+        {
+            let _ = bind_legacy(&w, p.id, key, &p.root, &id);
+        }
+        return Ok(Some(p));
+    }
+    Ok(None)
 }
 
 pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
@@ -187,6 +351,8 @@ pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     }
     if let Some(p) = &mut found {
         p.root.clone_from(&loc.root);
+    } else {
+        warn_unmatched(c, loc)?;
     }
     Ok(found)
 }
@@ -217,19 +383,12 @@ pub(crate) fn adopt_existing(c: &Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, key, registered, root) in rows {
-        bind_imports(c, id, Path::new(&root))?;
         let Some(key) = key else { continue };
         let key = Path::new(&key);
-        let birth = std::fs::metadata(key).and_then(|m| m.created()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-        if birth.is_none_or(|time| time.as_secs() >= registered as u64) {
-            continue;
-        }
-        if let Some(identity) = directory_identity(key) {
-            let repo = key.parent().filter(|p| p.ends_with("worktrees")).and_then(Path::parent).and_then(directory_identity);
-            c.execute(
-                "UPDATE OR IGNORE project SET identity = ?1, repo_identity = ?2 WHERE id = ?3 AND identity IS NULL",
-                params![identity, repo, id],
-            )?;
+        if older_than_registration(key, registered)
+            && let Some(identity) = directory_identity(key)
+        {
+            bind_legacy(c, id, key, Path::new(&root), &identity)?;
         }
     }
     Ok(())
@@ -289,15 +448,19 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
     }
     let repo = loc.common_dir.as_deref().filter(|p| *p != key).and_then(directory_identity);
     let path = key.to_string_lossy();
-    tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND identity IS NOT ?2", params![path, identity])?;
+    tx.execute(
+        "UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id IS NOT ?2",
+        params![path, found.as_ref().map(|p| p.id)],
+    )?;
     if let Some(p) = found {
         tx.execute(
-            "UPDATE project SET root = ?1, git_common_dir = ?2 WHERE id = ?3
-             AND (root IS NOT ?1 OR git_common_dir IS NOT ?2)",
-            params![p.root.to_string_lossy(), path, p.id],
+            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4 WHERE id = ?5
+             AND (root IS NOT ?1 OR git_common_dir IS NOT ?2 OR identity IS NOT ?3 OR repo_identity IS NOT ?4)",
+            params![p.root.to_string_lossy(), path, identity, repo, p.id],
         )?;
         if p.kind != "huge" {
             bind_imports(&tx, p.id, &p.root)?;
+            record_marker(&tx, key, p.id)?;
         }
         tx.commit()?;
         return Ok(p);
@@ -317,6 +480,7 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
             let p = matching(&tx, key)?.ok_or_else(|| anyhow::anyhow!("project directory changed during registration"))?;
             if p.kind != "huge" {
                 bind_imports(&tx, p.id, &p.root)?;
+                record_marker(&tx, key, p.id)?;
             }
             tx.commit()?;
             return Ok(p);

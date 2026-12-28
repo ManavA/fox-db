@@ -226,6 +226,11 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     for h in task_h.into_iter().chain(packet_h) {
         handoff::require_access(&w, h, viewer.as_ref())?;
     }
+    let parent_project = d
+        .parent
+        .and_then(|parent| agents::get(&w, parent))
+        .and_then(|parent| parent.project_id)
+        .filter(|pid| viewer.as_ref().is_some_and(|p| p.id == *pid) || handoff::parent_project(&w) == Some(*pid));
     let task_text = match task_h {
         Some(h) => {
             let shown = handoff::show(&w, h)?;
@@ -309,7 +314,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     }
     let log = std::fs::File::create(dir.join("supervise.log"))?;
     let mut cmd = Command::new(fox_exe());
-    cmd.args(["_supervise", &id]).current_dir(&repo).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    cmd.args(["_supervise", &id]).current_dir(&repo).stdin(Stdio::piped()).stdout(log.try_clone()?).stderr(log);
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is async-signal-safe; the supervisor outlives a closed terminal.
@@ -320,7 +325,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
             });
         }
     }
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             agents::finish(&w, &id, "failed", None)?;
@@ -329,6 +334,14 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     };
     let pid = child.id() as i64;
     agents::set_pid(&w, &id, pid)?;
+    if let Some(started) = agents::proc_start(pid) {
+        w.execute(
+            "INSERT INTO dispatch_access(agent_id, pid, started, project_id) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, pid, started, parent_project.filter(|_| !reviewer)],
+        )?;
+    }
+    // Release the supervisor after its process identity is recorded.
+    child.stdin.take().context("supervisor input is unavailable")?.write_all(b"1")?;
     if d.writer {
         agents::lease_set_pid(&w, &id, pid)?;
     }
@@ -430,6 +443,8 @@ fn child_command(a: &agents::Agent, dir: &Path) -> (String, Vec<String>) {
 
 /// `fox _supervise <id>`: run the worker to completion and record its report.
 pub fn supervise(id: &str) -> Result<()> {
+    use std::io::Read;
+    std::io::stdin().read_exact(&mut [0])?;
     let w = db::open_rw()?;
     let Some(a) = agents::get(&w, id) else { bail!("no agent {id}") };
     let dir = agents_dir().join(id);

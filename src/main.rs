@@ -447,7 +447,7 @@ fn main() -> ExitCode {
             Some("mem")
                 if matches!(
                     a.pos.get(1).map(String::as_str),
-                    Some("note" | "show" | "list" | "export" | "edit" | "delete" | "forget" | "capture" | "showing")
+                    Some("note" | "show" | "list" | "export" | "edit" | "delete" | "forget" | "capture" | "showing" | "attach")
                 ) =>
             {
                 cli::durable_memory(&a, &cwd())

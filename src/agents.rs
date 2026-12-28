@@ -418,7 +418,7 @@ fn comm_ppid(pid: i64) -> Option<(String, i64)> {
 }
 
 /// This process's ancestors, nearest first (at most 8, stopping at init).
-fn ancestors() -> Vec<i64> {
+pub(crate) fn ancestors() -> Vec<i64> {
     let mut v = vec![];
     let mut pid = std::os::unix::process::parent_id() as i64;
     while pid > 1 && v.len() < 8 {
