@@ -284,7 +284,10 @@ pub fn open_rw() -> Result<Connection> {
     };
     let need = |c: &Connection| -> Result<bool> {
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        Ok(v < LATEST || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'node_sym_name'", [], |r| r.get::<_, i64>(0))? == 0)
+        Ok(v < LATEST
+            || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('node_sym_name', 'ts_file_parser_revision')", [], |r| {
+                r.get::<_, i64>(0)
+            })? != 2)
     };
     if !is_wal(&c)? || need(&c)? {
         // Serialize first-time WAL setup and schema changes. Competing journal mode upgrades can
@@ -752,7 +755,10 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
              PRAGMA user_version = 44;",
         )?;
     }
-    if v < 45 {
+    // Schema 45 on the release line added parser_revision instead of refreshing
+    // these references. Run the frontier step too when that column identifies the store.
+    let release_45 = v == 45 && c.prepare("SELECT 1 FROM pragma_table_info('ts_file') WHERE name = 'parser_revision'")?.exists([])?;
+    if v < 45 || release_45 {
         // Newer C#, PHP and Scala grammars parse syntax the stored rows were read without. Go and
         // TypeScript calls record their receiver's declared type, and Go functions and structs
         // their result and embedded types. JavaScript and TypeScript files nested past
@@ -849,6 +855,18 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             ))?;
             crate::memory::hook_indexes(c)?;
             c.pragma_update(None, "user_version", 50)?;
+            Ok(())
+        })?;
+    }
+    if v < 51 || !c.prepare("SELECT 1 FROM sqlite_master WHERE name = 'ts_file_parser_revision'")?.exists([])? {
+        in_tx(c, || {
+            // Older writers omit the revision when replacing a row. The default makes
+            // the new indexer reparse that file even if its size and mtime match.
+            add_column(c, "ts_file", "parser_revision", "INTEGER NOT NULL DEFAULT 0")?;
+            c.execute_batch("CREATE INDEX IF NOT EXISTS ts_file_parser_revision ON ts_file(project_id, lang, parser_revision);")?;
+            if v < 51 {
+                c.pragma_update(None, "user_version", 51)?;
+            }
             Ok(())
         })?;
     }
@@ -1155,7 +1173,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 50;
+pub const LATEST: i64 = 51;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

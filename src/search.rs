@@ -18,7 +18,7 @@ use crate::query::{FindOpts, Hit, render, render_id, render_skeleton};
 use crate::spare::{Row, tiered};
 use anyhow::Result;
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// RRF constant (Cormack et al.).
 pub const RRF_K: f64 = 60.0;
@@ -491,13 +491,39 @@ impl SearchBackend for Sqlite<'_> {
         // A NOCASE range scan on the name index: [ident, ident + U+10FFFF).
         let hi = format!("{ident}\u{10FFFF}");
         let sql = format!(
-            "SELECT n.id FROM node n INDEXED BY node_name WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}
-             ORDER BY length(n.name), n.id LIMIT {k}",
+            "SELECT n.id, length(n.name), n.project_id, n.path FROM node n INDEXED BY node_name
+             WHERE n.name >= ?1 COLLATE NOCASE AND n.name < ?2 COLLATE NOCASE{}{}",
             f.kind_sql, f.scope_sql
         );
         let mut st = self.c.prepare_cached(&sql)?;
-        let ids = st.query_map([ident, hi.as_str()], |r| r.get(0))?.flatten().collect();
-        Ok(ids)
+        let mut rows = st.query([ident, hi.as_str()])?;
+        // One name-index scan. A file's match below rank k cannot make the final
+        // window, so keep at most k candidates per file.
+        let mut files = HashMap::<(i64, Option<String>), BinaryHeap<(i64, i64)>>::new();
+        let mut count = 0;
+        while let Some(r) = rows.next()? {
+            let candidate = (r.get(1)?, r.get(0)?);
+            let file = files.entry((r.get(2)?, r.get(3)?)).or_default();
+            if file.len() < k {
+                file.push(candidate);
+            } else if let Some(mut worst) = file.peek_mut().filter(|worst| candidate < **worst) {
+                *worst = candidate;
+            }
+            count += 1;
+        }
+        let mut best = BinaryHeap::new();
+        let per_file = if files.len() >= k { 1 } else { k };
+        for file in files.into_values() {
+            for (rank, (len, id)) in file.into_sorted_vec().into_iter().take(per_file).enumerate() {
+                let candidate = (if count > k { rank } else { 0 }, len, id);
+                if best.len() < k {
+                    best.push(candidate);
+                } else if let Some(mut worst) = best.peek_mut().filter(|worst| candidate < **worst) {
+                    *worst = candidate;
+                }
+            }
+        }
+        Ok(best.into_sorted_vec().into_iter().map(|(_, _, id)| id).collect())
     }
 }
 
@@ -845,7 +871,7 @@ fn expand(c: &Connection, scored: &mut Vec<(Hit, f64)>, f: &Filter, q: &str, ide
             Some(&i) => {
                 let own = scored[i].1;
                 if own < top * EXPAND_CEILING {
-                    let b = feature_boost(&scored[i].0, q, ident);
+                    let b = feature_boost(&scored[i].0, q, ident, ident);
                     scored[i].1 = (own + g * b).min(top * EXPAND_CEILING);
                     bound.insert(*id, anchor);
                 }
@@ -858,7 +884,7 @@ fn expand(c: &Connection, scored: &mut Vec<(Hit, f64)>, f: &Filter, q: &str, ide
     for id in fresh {
         if let Some(h) = loaded.remove(&id) {
             let (g, top, anchor) = gain[&id];
-            let s = g.min(top * EXPAND_CEILING) * feature_boost(&h, q, ident);
+            let s = g.min(top * EXPAND_CEILING) * feature_boost(&h, q, ident, ident);
             scored.push((h, s));
             bound.insert(id, anchor);
         }
@@ -962,8 +988,54 @@ fn load_hits(c: &Connection, ids: &[i64], f: &Filter) -> Result<HashMap<i64, Hit
     Ok(rows.flatten().map(|h| (h.id, h)).collect())
 }
 
+/// The leading literal of an anchored regex. Leave constructs that can change how the
+/// prefix is parsed, such as inline flags, to the ordinary search arms.
+fn regex_literal_prefix(q: &str) -> Option<&str> {
+    let q = q.trim();
+    let rest = q.strip_prefix('^')?;
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    let (literal, suffix) = rest.split_at(end);
+    let prefix = if suffix.starts_with(['?', '*', '+', '{']) { &literal[..literal.char_indices().next_back()?.0] } else { literal };
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let mut groups = 0usize;
+    let mut in_class = false;
+    let mut tail = suffix;
+    while let Some(ch) = tail.chars().next() {
+        tail = &tail[ch.len_utf8()..];
+        match ch {
+            '\\' => tail = &tail[tail.chars().next()?.len_utf8()..],
+            ']' if in_class => in_class = false,
+            '[' if in_class => return None,
+            _ if in_class => {}
+            '[' => {
+                if tail.strip_prefix('^').unwrap_or(tail).starts_with(']') {
+                    return None;
+                }
+                in_class = true;
+            }
+            '(' => {
+                if tail.starts_with('?') && !tail.starts_with("?:") {
+                    return None;
+                }
+                groups += 1;
+            }
+            ')' => groups = groups.checked_sub(1)?,
+            '|' if groups == 0 => return None,
+            _ => {}
+        }
+    }
+    Some(prefix)
+}
+
+fn name_has_prefix(name: &str, prefix: &str) -> bool {
+    name.len() > prefix.len() && name.as_bytes().get(..prefix.len()).is_some_and(|x| x.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// Code-aware multipliers on top of the fused score.
-fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
+fn feature_boost(h: &Hit, q: &str, ident: Option<&str>, prefix: Option<&str>) -> f64 {
     let mut m = 1.0;
     let path = h.path.as_deref().unwrap_or("");
     let name_eq = |s: &str| ident.is_some_and(|i| s.eq_ignore_ascii_case(i)) || s.eq_ignore_ascii_case(q.trim());
@@ -972,7 +1044,19 @@ fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
         // A tree-sitter field ranks below a same-name function or type (Swift kinds unchanged).
         "symbol" if name_eq(&h.name) => {
             let ts_field = h.meta.as_deref().is_some_and(|x| x.contains("\"k\":\"field\"") && x.contains("\"ts\""));
-            m *= if ts_field { 2.0 } else { 3.0 }
+            // Older indexes can mark a complete C union as a declaration. Only callable
+            // prototypes get the lower weight.
+            let prototype = h.meta.as_deref().is_some_and(|meta| {
+                (meta.contains("\"k\":\"function\"") || meta.contains("\"k\":\"method\""))
+                    && (meta.contains("\"d\":1") || meta.contains("\"b\":1"))
+            });
+            m *= if prototype {
+                1.2
+            } else if ts_field {
+                2.0
+            } else {
+                3.0
+            }
         }
         // A field that only contains the queried name (`requires_crawler_process` for
         // `CrawlerProcess`) is a weak match: an attribute, often repeated in every subclass.
@@ -987,6 +1071,11 @@ fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
         }
         _ => {}
     }
+    if prefix.is_some_and(|p| name_has_prefix(&h.name, p)) {
+        // Prefix matches are the point of a prefix query; keep them above symbols that only
+        // share one identifier part.
+        m *= 1.7;
+    }
     if is_test_path(path) {
         m *= 0.3;
     }
@@ -998,6 +1087,8 @@ fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
 
 /// Same-file damping for identifier lookups: each further hit from a file counts half again.
 const DAMP_NAMES: f64 = 0.5;
+/// Keep related prefix results visible while making room for other files and names.
+const DAMP_PREFIX: f64 = 0.9;
 /// For questions in words, the answer often sits beside a better-scoring sibling in its file.
 /// Fused scores are flat (1/61, 1/62, ...), so halving one moved it some sixty places; this
 /// moves a repeat a few places instead.
@@ -1005,33 +1096,89 @@ const DAMP_TEXT: f64 = 0.95;
 
 /// Greedy re-order: each further hit from a file already shown counts `damp` times as much
 /// again, and so does each further symbol of a name already shown (the same attribute or
-/// method in every subclass), unless that name is the queried identifier.
-fn damp_same_file(mut v: Vec<(Hit, f64)>, damp: f64, ident: Option<&str>) -> Vec<Hit> {
+/// method in every subclass), unless that name is the queried identifier. For a regex lookup,
+/// matching symbols come before approximate hits from the normal retrieval arms.
+fn damp_same_file(
+    scored: Vec<(Hit, f64)>,
+    damp: f64,
+    ident: Option<&str>,
+    prefix: Option<&str>,
+    pattern: Option<&regex::Regex>,
+) -> Vec<Hit> {
+    let mut v: Vec<_> = scored
+        .into_iter()
+        .map(|(h, s)| {
+            let matched = h.kind == "symbol" && pattern.is_some_and(|p| p.is_match(&h.name));
+            let name = (h.kind == "symbol" && !ident.is_some_and(|i| h.name.eq_ignore_ascii_case(i))).then(|| h.name.to_lowercase());
+            let longer = prefix.is_some_and(|p| name_has_prefix(&h.name, p));
+            (h, s, matched, name, longer)
+        })
+        .collect();
     let mut out = Vec::with_capacity(v.len());
     let mut per_file: HashMap<String, i32> = HashMap::new();
     let mut per_name: HashMap<String, i32> = HashMap::new();
-    let name_key = |h: &Hit| (h.kind == "symbol" && !ident.is_some_and(|i| h.name.eq_ignore_ascii_case(i))).then(|| h.name.to_lowercase());
+    let exact = |h: &Hit| ident.is_some_and(|name| h.name.eq_ignore_ascii_case(name));
+    let mut exact_left = v.iter().filter(|(h, ..)| exact(h)).count();
     while !v.is_empty() {
-        let (mut best, mut best_s) = (0, f64::MIN);
-        for (i, (h, s)) in v.iter().enumerate() {
+        let (mut best, mut best_s) = (0, (false, f64::MIN));
+        for (i, (h, s, matched, name, longer)) in v.iter().enumerate() {
+            if *longer && exact_left > 0 {
+                continue;
+            }
             let n = h.path.as_ref().map(|p| per_file.get(p).copied().unwrap_or(0)).unwrap_or(0)
-                + name_key(h).and_then(|k| per_name.get(&k).copied()).unwrap_or(0);
-            let adj = s * damp.powi(n);
+                + name.as_ref().and_then(|k| per_name.get(k).copied()).unwrap_or(0);
+            let adj = (*matched, s * if *longer { DAMP_PREFIX } else { damp }.powi(n));
             if adj > best_s {
                 best = i;
                 best_s = adj;
             }
         }
-        let (h, _) = v.remove(best);
+        let (h, _, _, name, _) = v.remove(best);
+        exact_left -= usize::from(exact(&h));
         if let Some(p) = &h.path {
             *per_file.entry(p.clone()).or_default() += 1;
         }
-        if let Some(k) = name_key(&h) {
+        if let Some(k) = name {
             *per_name.entry(k).or_default() += 1;
         }
         out.push(h);
     }
     out
+}
+
+/// Give each file a slot when prefix retrieval fills its window or one file takes half the first ten rows.
+/// Keep the winner and the score order within both groups.
+fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window: bool) -> Vec<Hit> {
+    const FIRST_PAGE: usize = 10;
+    if hits.len() < FIRST_PAGE {
+        return hits;
+    }
+    let file_key = |h: &Hit| h.path.as_ref().map(|p| (h.project.clone(), p.clone()));
+    let mut counts = HashMap::new();
+    for key in hits.iter().take(FIRST_PAGE).filter_map(file_key) {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    if !full_prefix_window && counts.values().all(|&n| n < FIRST_PAGE / 2) {
+        return hits;
+    }
+    let keep =
+        exact.and_then(|name| hits.iter().rposition(|h| h.kind == "symbol" && h.name.eq_ignore_ascii_case(name))).map_or(0, |i| i + 1);
+    if keep >= FIRST_PAGE {
+        return hits;
+    }
+    let mut seen = HashSet::new();
+    let mut head = Vec::new();
+    let mut rest = Vec::new();
+    for (i, hit) in hits.into_iter().enumerate() {
+        let new_file = file_key(&hit).is_none_or(|key| seen.insert(key));
+        if i < keep || head.len() < FIRST_PAGE && new_file {
+            head.push(hit);
+        } else {
+            rest.push(hit);
+        }
+    }
+    head.extend(rest);
+    head
 }
 
 type ArmFn<'a> = Box<dyn FnOnce(&Connection) -> Result<Vec<i64>> + Send + 'a>;
@@ -1382,12 +1529,20 @@ fn ranked(
     let engine = Engine::choose(c, &sc, derived);
     let f = Filter::render(Some(c), &sc);
     let t = Terms::new(q);
-    let ident = t.ident.clone();
+    let anchored = q.trim().starts_with('^');
+    let ident = if anchored { None } else { t.ident.clone() };
+    let pattern = if anchored { regex::Regex::new(q.trim()).ok() } else { None };
+    let regex_prefix = pattern.as_ref().and_then(|_| regex_literal_prefix(q));
+    let exact_regex = regex_prefix.filter(|p| q.trim().ends_with('$') && q.trim().len() == p.len() + 2);
+    let ranked_pattern = pattern.as_ref().filter(|_| regex_prefix.is_some() && exact_regex.is_none());
+    let exact = ident.as_deref().or(exact_regex);
+    let prefix = ident.as_deref().or(regex_prefix.filter(|p| p.len() >= 4)).or(exact_regex);
     let route = route(q);
+    let spread = route != Route::Text && pattern.is_none();
 
     let mut arms: Vec<(f64, ArmFn)> = vec![];
     {
-        let (q, f) = (q.to_string(), f.clone());
+        let (q, f) = (exact_regex.unwrap_or(q).to_string(), f.clone());
         arms.push((W_EXACT, Box::new(move |c: &Connection| exact_arm(c, &q, &f, ARM_K))));
     }
     {
@@ -1431,9 +1586,10 @@ fn ranked(
     let ranked = run_arms(c, pool, arms);
     trace("search arms", t0);
 
+    let full_prefix_window = ranked.iter().any(|(weight, ids)| *weight == W_NAME && ids.len() == ARM_K);
     let fused = fuse(&ranked);
-    let want = show * 3 + 30;
-    let top: Vec<(i64, f64)> = fused.into_iter().take(want.max(90)).collect();
+    // File promotion looks past the requested page, so every cursor needs the same candidates.
+    let top = if spread { fused } else { fused.into_iter().take((show * 3 + 30).max(90)).collect() };
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
     let memory_showing = crate::memory::showing(crate::config::get(), c, refs.viewer);
@@ -1448,17 +1604,17 @@ fn ranked(
         })
         .filter(|(h, _)| (h.kind != "memory" || memory_showing) && crate::memory::visible(c, h, refs.viewer))
         .map(|(h, s)| {
-            let b = feature_boost(&h, q, ident.as_deref());
+            let b = feature_boost(&h, q, exact, prefix);
             (h, s * b)
         })
         .collect();
     // A question in words folds in the neighbours of its best symbol hits (see `EXPAND_ANCHORS`).
     let mut bound = HashMap::new();
-    if cur.is_some() && route == Route::Text && matches!(o.kind, "any" | "symbol") && expansion_on() {
+    if cur.is_some() && route == Route::Text && ranked_pattern.is_none() && matches!(o.kind, "any" | "symbol") && expansion_on() {
         bound = expand(c, &mut scored, &f, q, ident.as_deref())?;
         trace("search expand", t0);
     }
-    let hits = damp_same_file(scored, if route == Route::Text { DAMP_TEXT } else { DAMP_NAMES }, ident.as_deref());
+    let hits = damp_same_file(scored, if route == Route::Text { DAMP_TEXT } else { DAMP_NAMES }, exact, prefix, ranked_pattern);
     let mut hits = keep_below_anchors(hits, &bound);
     if let Some(id) = ident.as_deref()
         && route != Route::Text
@@ -1466,6 +1622,9 @@ fn ranked(
         && hits.iter().any(|h| h.kind == "symbol" && h.name.eq_ignore_ascii_case(id))
     {
         hits = drop_padding(c, hits, id);
+    }
+    if spread {
+        hits = spread_crowded_files(hits, exact, full_prefix_window);
     }
     for h in hits.iter_mut().take(show).filter(|h| h.kind == "symbol") {
         h.refs = c
@@ -1483,6 +1642,45 @@ fn ranked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_results_keep_distinct_names_near_the_top() {
+        let hit = |name: &str, path: &str| Hit {
+            id: 0,
+            kind: "symbol".into(),
+            name: name.into(),
+            path: Some(path.into()),
+            line: Some(1),
+            tier: None,
+            size: None,
+            meta: None,
+            project: String::new(),
+            stale: false,
+            sig: None,
+            refs: None,
+        };
+        let candidates =
+            vec![(hit("widget_alpha", "a.c"), 0.030), (hit("widget_alpha", "b.c"), 0.029), (hit("widget_bravo", "c.c"), 0.028)];
+        let hits = damp_same_file(candidates, DAMP_NAMES, Some("widget"), Some("widget"), None);
+        assert_eq!(hits[1].name, "widget_bravo");
+    }
+
+    #[test]
+    fn every_regex_match_has_the_inferred_prefix() {
+        for (pattern, witness, expected) in [
+            ("^widget?ready", "widgeready", Some("widge")),
+            ("^widget{0}ready", "widgeready", Some("widge")),
+            ("^widget|also_widget_ready", "also_widget_ready", None),
+            ("^widget(?:_part|_ready)$", "widget_ready", Some("widget")),
+            (r"^widget\|ready$", "widget|ready", Some("widget")),
+            ("^widget[|_]ready$", "widget_ready", Some("widget")),
+            ("^widget(?:_ready)|another$", "another", None),
+            ("^wid(?i:get)$", "widGET", None),
+        ] {
+            assert!(regex::Regex::new(pattern).unwrap().is_match(witness));
+            assert_eq!(regex_literal_prefix(pattern), expected, "{pattern}");
+        }
+    }
 
     #[test]
     fn prose_queries_keep_their_identifiers() {

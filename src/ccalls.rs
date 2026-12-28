@@ -60,38 +60,13 @@ pub(crate) fn proof_current(db: &Connection, pid: i64, root: &Path) -> bool {
 type SiteTargets = HashMap<u32, HashMap<String, i64>>;
 
 /// The proofs one pass may use and the files they were read from. Gathering replays clang, so it
-/// happens before the write transaction; [`CallProofs::load`] then checks it against the store.
+/// happens before the write transaction; [`Evidence::store`] then checks it against the store.
 pub(crate) struct Evidence {
     /// None when `compile_commands.json` could not be read.
     fingerprint: Option<String>,
     /// Content hash by path.
     files: HashMap<String, String>,
     proofs: Proofs,
-}
-
-impl Evidence {
-    pub(crate) fn gather(root: &Path, paths: impl IntoIterator<Item = String>) -> Self {
-        let database = compile_database(root).ok();
-        let fingerprint = database.as_ref().map(|d| compile_fingerprint(d.as_deref()));
-        let mut paths: Vec<String> = paths.into_iter().collect();
-        paths.sort();
-        let sources: Vec<(String, Vec<u8>)> =
-            paths.into_iter().filter_map(|path| std::fs::read(root.join(&path)).ok().map(|src| (path, src))).collect();
-        let files = sources.iter().map(|(path, src)| (path.clone(), tsindex::content_hash(src))).collect();
-        let proofs = match database {
-            None => Proofs::new(),
-            Some(_) if sources.is_empty() => Proofs::new(),
-            Some(Some(database)) => clang::proofs(root, &database, sources.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
-            Some(None) => fallback::proofs(&sources),
-        };
-        Self { fingerprint, files, proofs }
-    }
-
-    /// [`Evidence::gather`] over the project's stored C and C++ files.
-    pub(crate) fn stored(db: &Connection, pid: i64) -> anyhow::Result<Self> {
-        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
-        Ok(Self::gather(Path::new(&root), stored_files(db, pid)?.into_keys()))
-    }
 }
 
 /// The stored C and C++ files, with their content hashes.
@@ -104,16 +79,70 @@ pub(crate) struct CallProofs {
     targets: HashMap<String, SiteTargets>,
 }
 
-impl CallProofs {
-    pub(crate) fn load(db: &Connection, pid: i64, evidence: &Evidence) -> anyhow::Result<Self> {
-        let mut targets = HashMap::<String, SiteTargets>::new();
-        let Some(fingerprint) = &evidence.fingerprint else {
-            db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
-            return Ok(Self { targets });
+impl Evidence {
+    pub(crate) fn unavailable() -> Self {
+        Self { fingerprint: None, files: HashMap::new(), proofs: Proofs::new() }
+    }
+
+    pub(crate) fn gather(root: &Path, files: HashMap<String, String>) -> Self {
+        let Ok(database) = compile_database(root) else {
+            return Self::unavailable();
         };
-        db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)", params![pid, fingerprint])?;
-        if evidence.proofs.is_empty() || stored_files(db, pid)? != evidence.files {
-            return Ok(Self { targets });
+        let fingerprint = Some(compile_fingerprint(database.as_deref()));
+        let proofs = match database {
+            Some(database) => {
+                let unchanged = || {
+                    files
+                        .iter()
+                        .all(|(path, expected)| std::fs::read(root.join(path)).is_ok_and(|src| tsindex::content_hash(&src) == *expected))
+                };
+                if !unchanged() {
+                    return Self::unavailable();
+                }
+                let proofs = clang::proofs(root, &database, files.keys().map(String::as_str)).unwrap_or_default();
+                if !proofs.is_empty() && !unchanged() {
+                    return Self::unavailable();
+                }
+                proofs
+            }
+            None => {
+                let sources: Vec<_> = files.iter().map(|(path, hash)| (path.clone(), hash.clone())).collect();
+                fallback::proofs(root, &sources)
+            }
+        };
+        Self { fingerprint, files, proofs }
+    }
+
+    /// Gather proofs over the project's stored C and C++ files.
+    pub(crate) fn stored(db: &Connection, pid: i64) -> anyhow::Result<Self> {
+        let root: String = db.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let files = stored_files(db, pid)?;
+        if files.is_empty() {
+            return Ok(Self::unavailable());
+        }
+        let mut inventory = db.prepare_cached(
+            "SELECT f.path, COALESCE(f.size, 0) FROM node f WHERE f.project_id = ?1 AND f.kind = 'file' AND f.tier >= 2
+             AND NOT EXISTS (SELECT 1 FROM ts_file t WHERE t.project_id = f.project_id AND t.path = f.path)",
+        )?;
+        let mut missing = inventory.query([pid])?;
+        while let Some(row) = missing.next()? {
+            let path: String = row.get(0)?;
+            if applies(&path) && tsindex::is_indexable(&path, row.get::<_, i64>(1)? as u64) {
+                return Ok(Self::unavailable());
+            }
+        }
+        Ok(Self::gather(Path::new(&root), files))
+    }
+
+    pub(crate) fn store(&self, db: &Connection, pid: i64) -> anyhow::Result<CallProofs> {
+        let mut targets = HashMap::<String, SiteTargets>::new();
+        if let Some(fingerprint) = &self.fingerprint {
+            db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('ccompile:' || ?1, ?2)", params![pid, fingerprint])?;
+        } else {
+            db.execute("DELETE FROM meta WHERE k = 'ccompile:' || ?1", [pid])?;
+        }
+        if self.proofs.is_empty() || stored_files(db, pid)? != self.files {
+            return Ok(CallProofs { targets });
         }
         let mut sites = db.prepare_cached(
             "SELECT COUNT(*) FROM ts_ref WHERE project_id = ?1 AND path = ?2 AND line = ?3 AND name = ?4 AND kind = 'call'",
@@ -124,7 +153,7 @@ impl CallProofs {
              AND json_extract(meta, '$.k') IN ('function', 'method') LIMIT 2",
         )?;
         let mut ids = HashMap::new();
-        for ((path, line, name), (def_path, def_line)) in &evidence.proofs {
+        for ((path, line, name), (def_path, def_line)) in &self.proofs {
             let key = (def_path.clone(), *def_line, name.clone());
             let id = match ids.entry(key.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
@@ -140,9 +169,11 @@ impl CallProofs {
                 targets.entry(path.clone()).or_default().entry(*line).or_default().insert(key.2, id);
             }
         }
-        Ok(Self { targets })
+        Ok(CallProofs { targets })
     }
+}
 
+impl CallProofs {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         self.targets.keys().map(String::as_str)
     }

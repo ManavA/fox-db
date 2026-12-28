@@ -91,6 +91,26 @@ fn every_tag_query_compiles() {
 }
 
 #[test]
+fn typescript_indexes_aliases_and_top_level_constants() {
+    let src = b"export type RecordValue<T> = { value: T };\n\
+                const pattern =\n\
+                    /^[a-z]+$/;\n\
+                export const makeRecord = RecordValueFactory.create;\n\
+                export const run = () => {\n\
+                    const local = /^[a-z]+$/;\n\
+                };";
+    for path in ["records.ts", "records.tsx"] {
+        let parsed = tsindex::extract(lang::for_path(path).unwrap(), src);
+        let defs: Vec<_> = parsed.defs.iter().map(|d| (d.name.as_str(), d.kind.as_str(), d.line)).collect();
+        assert_eq!(
+            defs,
+            [("RecordValue", "type", 1), ("pattern", "constant", 2), ("makeRecord", "constant", 4), ("run", "function", 5)],
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn every_language_has_a_fixture() {
     for l in LANGS {
         assert!(CASES.iter().any(|c| lang::for_path(c.0).is_some_and(|x| x.name == l.name)), "no fixture for {}", l.name);

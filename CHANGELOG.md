@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Java, Kotlin, Scala, C#, Swift, Dart, PHP, Ruby, Objective-C and Lua files are parsed again once.
+The store moves to schema 51. After the upgrade, Go, JavaScript, TypeScript, Java, Kotlin, Scala, C#, Swift, Dart, PHP, Ruby, Objective-C and Lua files are parsed again once.
 
 ### New commands
 
@@ -69,6 +69,16 @@ The store moves to schema 47. After the upgrade, Go, JavaScript, TypeScript, Jav
 - Paged answers reserve room for the longest footer line. At very small budgets the first row is still printed whole, so one long row plus the footer can exceed the budget.
 - `fox check` lists the targets of a line in one fixed order, and is several times faster when hundreds of signatures changed.
 - `FOXDB_TRACE` also prints the time spent in each step of the store loop. `bench/scale.py` measures very large repositories.
+- Large-repository indexing stages parsed files in batches before opening the SQLite write transaction.
+  C call proofs built from source also run in parallel batches.
+- TypeScript and TSX indexing finds type aliases and top-level constants. Files indexed by older
+  parsers are updated automatically.
+- `fox index` reports read and indexing errors. It exits 1 if the project root is unreadable or
+  all code reads fail and there is no unchanged code. A failed Swift import still allows the
+  other languages to be indexed.
+- `fox find` puts exact names ahead of longer names and definitions ahead of same-name prototypes.
+  Crowded prefixes show matches from more files on the first page. Anchored regex searches rank
+  matching symbols ahead of approximate hits when the query has a literal prefix.
 
 ## 0.3.0 (2026-11-30)
 

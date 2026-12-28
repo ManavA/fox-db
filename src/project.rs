@@ -502,7 +502,7 @@ pub fn global(c: &Connection) -> Result<Project> {
         "INSERT INTO project(id, name, root, git_common_dir, kind, created_at)
          VALUES (MAX(COALESCE((SELECT MAX(id) FROM project), 0),
                      COALESCE((SELECT v FROM meta WHERE k = 'project_high_water'), 0)) + 1,
-                 '~global', ?1, '~global', 'global', ?2) ON CONFLICT DO NOTHING",
+                 '~global', ?1, '~global', 'global', ?2) ON CONFLICT(name) DO NOTHING",
         params![crate::db::home().to_string_lossy(), crate::db::now()],
     )?;
     Ok(by_name(c, "~global")?.expect("just inserted"))

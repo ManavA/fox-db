@@ -16,6 +16,18 @@
 (interface_declaration
   name: (type_identifier) @name) @definition.interface
 
+(type_alias_declaration
+  name: (type_identifier) @name) @definition.type
+
+; Index module-level regexes and member aliases.
+(program
+  [(lexical_declaration
+     kind: "const"
+     (variable_declarator name: (identifier) @name value: [(regex) (member_expression)]) @definition.constant)
+   (export_statement declaration: (lexical_declaration
+     kind: "const"
+     (variable_declarator name: (identifier) @name value: [(regex) (member_expression)]) @definition.constant))])
+
 (type_annotation
   (type_identifier) @name) @reference.type
 

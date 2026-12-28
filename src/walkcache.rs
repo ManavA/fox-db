@@ -1,7 +1,7 @@
 //! A cheaper change detector for very big trees. Walking a Linux-sized tree (about 100k files
 //! in 6k directories, with `.gitignore` rules) took most of a one-file save. A tree of at least
 //! [`MIN_FILES`] files keeps its last walk in `$FOXDB_HOME/walk/<project id>`: the directories it
-//! entered with their modification times, the files in each, and the ignore files it obeyed.
+//! entered with their modification and change times, the files in each, and the ignore files it obeyed.
 //!
 //! The next index run stats instead of walking: every recorded directory (a file added, removed
 //! or renamed inside changes its directory's time), every ignore file and the overrides file,
@@ -29,7 +29,7 @@ pub const MIN_FILES: usize = 50_000;
 /// A directory time this close to the record's (or newer) is not trusted.
 const RACY_NS: i128 = 2_000_000_000;
 
-const MAGIC: &str = "foxdb-walk 1";
+const MAGIC: &str = "foxdb-walk 2";
 
 pub(crate) fn record_path(pid: i64) -> PathBuf {
     crate::db::home().join("walk").join(pid.to_string())
@@ -37,6 +37,20 @@ pub(crate) fn record_path(pid: i64) -> PathBuf {
 
 fn ns(md: &std::fs::Metadata) -> i128 {
     md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(-1)
+}
+
+type DirStamp = (i128, i128);
+
+fn dir_stamp(md: &std::fs::Metadata) -> DirStamp {
+    // On Unix, permission changes move ctime but leave mtime alone.
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let changed = ns(md);
+    (ns(md), changed)
 }
 
 /// (modification time in ns, size) of `p`, or None when it does not exist.
@@ -99,7 +113,7 @@ struct Record {
     ignores: Vec<(PathBuf, (i128, u64))>,
     /// Directory -> its time, the files directly in it (name, size, time in ms), and notes on
     /// subdirectories left out.
-    dirs: Vec<(String, i128, Files, Vec<DirNote>)>,
+    dirs: Vec<(String, DirStamp, Files, Vec<DirNote>)>,
 }
 
 fn esc(s: &str) -> Option<&str> {
@@ -135,8 +149,8 @@ impl Record {
         for (p, (t, l)) in &self.ignores {
             s += &format!("i\t{t}\t{l}\t{}\n", esc(p.to_str()?)?);
         }
-        for (d, t, files, notes) in &self.dirs {
-            s += &format!("d\t{t}\t{}\n", esc(d)?);
+        for (d, (modified, changed), files, notes) in &self.dirs {
+            s += &format!("d\t{modified}\t{changed}\t{}\n", esc(d)?);
             for (f, size, mtime) in files {
                 s += &format!("f\t{size}\t{mtime}\t{}\n", esc(f)?);
             }
@@ -172,8 +186,9 @@ impl Record {
                     r.ignores.push((PathBuf::from(f.next()?), st));
                 }
                 "d" => {
-                    let t: i128 = f.next()?.parse().ok()?;
-                    r.dirs.push((f.next().unwrap_or("").to_string(), t, vec![], vec![]));
+                    let modified = f.next()?.parse().ok()?;
+                    let changed = f.next()?.parse().ok()?;
+                    r.dirs.push((f.next()?.to_string(), (modified, changed), vec![], vec![]));
                 }
                 "f" => {
                     let size = f.next()?.parse().ok()?;
@@ -227,7 +242,7 @@ fn record(root: &Path, w: &Walk, taken: i128, outside: Stamped, filegen: i64) ->
     for d in &w.dirs {
         let md = std::fs::symlink_metadata(if d.is_empty() { root.to_path_buf() } else { root.join(d) }).ok()?;
         let (files, notes) = by_dir.remove(d.as_str()).unwrap_or_default();
-        r.dirs.push((d.clone(), ns(&md), files, notes));
+        r.dirs.push((d.clone(), dir_stamp(&md), files, notes));
         for f in ignore_files(root, d) {
             if let Some(st) = ignore_stamp(&f) {
                 r.ignores.push((f, st));
@@ -366,9 +381,10 @@ fn fast(root: &Path, ov: &Arc<Overrides>, r: &Record, outside_now: &[(PathBuf, O
     let changed: Vec<bool> = r
         .dirs
         .par_iter()
-        .map(|(d, t, _, _)| {
-            let now = stamp(&if d.is_empty() { root.to_path_buf() } else { root.join(d) }).map(|s| s.0);
-            now != Some(*t) || *t >= r.taken - RACY_NS
+        .map(|(d, time, _, _)| {
+            let path = if d.is_empty() { root.to_path_buf() } else { root.join(d) };
+            let now = std::fs::symlink_metadata(path).ok().map(|md| dir_stamp(&md));
+            now != Some(*time) || time.0.max(time.1) >= r.taken - RACY_NS
         })
         .collect();
     let mut dirty: Vec<&str> = r.dirs.iter().zip(&changed).filter(|x| *x.1).map(|x| x.0.0.as_str()).collect();
@@ -537,5 +553,35 @@ mod tests {
     fn under_matches_whole_path_segments() {
         assert!(under("a/b", "a") && under("a", "a") && under("x", ""));
         assert!(!under("ab", "a") && !under("a", "a/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_directory_that_loses_read_permission_is_walked_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        let src = root.join("src");
+        let rec = t.path().join("rec");
+        let ovp = t.path().join("ov.toml");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("main.c"), "int main(void) { return 0; }").unwrap();
+        let ov = Arc::new(Overrides::default());
+        let sc = scan_in(&rec, &ovp, &root, &ov, 1);
+        save(&sc, &root, 0, true);
+        let mut cached = Record::read(&rec).unwrap();
+        cached.taken += 10 * RACY_NS;
+        cached.write(&rec).unwrap();
+
+        let permissions = std::fs::metadata(&src).unwrap().permissions();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let unreadable = std::fs::read_dir(&src).is_err();
+        let result = scan_in_with_limit(&rec, &ovp, &root, &ov, 1, None);
+        std::fs::set_permissions(&src, permissions).unwrap();
+
+        if unreadable {
+            assert!(result.unwrap().walk.entries.is_empty(), "an unreadable directory reused the cached inventory");
+        }
     }
 }
