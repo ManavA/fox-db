@@ -962,17 +962,32 @@ fn load_hits(c: &Connection, ids: &[i64], f: &Filter) -> Result<HashMap<i64, Hit
     Ok(rows.flatten().map(|h| (h.id, h)).collect())
 }
 
+/// The literal identifier prefix of an anchored regular expression (`^ibridge_get_.*width$`),
+/// so prefix-like regex lookups can rank their prefix matches above incidental word matches.
+fn regex_literal_prefix(q: &str) -> Option<&str> {
+    let rest = q.trim().strip_prefix('^')?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    (end >= 4).then_some(&rest[..end])
+}
+
 /// Code-aware multipliers on top of the fused score.
 fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
     let mut m = 1.0;
     let path = h.path.as_deref().unwrap_or("");
     let name_eq = |s: &str| ident.is_some_and(|i| s.eq_ignore_ascii_case(i)) || s.eq_ignore_ascii_case(q.trim());
+    let is_decl = h.kind == "symbol" && h.meta.as_deref().is_some_and(|x| x.contains("\"d\":1"));
     match h.kind.as_str() {
         // The definition of the queried name.
         // A tree-sitter field ranks below a same-name function or type (Swift kinds unchanged).
         "symbol" if name_eq(&h.name) => {
             let ts_field = h.meta.as_deref().is_some_and(|x| x.contains("\"k\":\"field\"") && x.contains("\"ts\""));
-            m *= if ts_field { 2.0 } else { 3.0 }
+            m *= if is_decl {
+                1.2
+            } else if ts_field {
+                2.0
+            } else {
+                3.0
+            }
         }
         // A field that only contains the queried name (`requires_crawler_process` for
         // `CrawlerProcess`) is a weak match: an attribute, often repeated in every subclass.
@@ -986,6 +1001,15 @@ fn feature_boost(h: &Hit, q: &str, ident: Option<&str>) -> f64 {
             }
         }
         _ => {}
+    }
+    let prefix = ident.map(str::to_string).or_else(|| regex_literal_prefix(q).map(str::to_string));
+    if let Some(p) = prefix.as_deref()
+        && h.name.len() > p.len()
+        && h.name.as_bytes().get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p.as_bytes()))
+    {
+        // Prefix matches are the point of a prefix query; keep them above symbols that only
+        // share one identifier part.
+        m *= 1.7;
     }
     if is_test_path(path) {
         m *= 0.3;
@@ -1006,16 +1030,29 @@ const DAMP_TEXT: f64 = 0.95;
 /// Greedy re-order: each further hit from a file already shown counts `damp` times as much
 /// again, and so does each further symbol of a name already shown (the same attribute or
 /// method in every subclass), unless that name is the queried identifier.
-fn damp_same_file(mut v: Vec<(Hit, f64)>, damp: f64, ident: Option<&str>) -> Vec<Hit> {
+fn damp_same_file(mut v: Vec<(Hit, f64)>, damp: f64, ident: Option<&str>, prefix: Option<&str>) -> Vec<Hit> {
     let mut out = Vec::with_capacity(v.len());
     let mut per_file: HashMap<String, i32> = HashMap::new();
     let mut per_name: HashMap<String, i32> = HashMap::new();
     let name_key = |h: &Hit| (h.kind == "symbol" && !ident.is_some_and(|i| h.name.eq_ignore_ascii_case(i))).then(|| h.name.to_lowercase());
+    let prefix_hit = |h: &Hit| {
+        prefix.is_some_and(|p| {
+            h.kind == "symbol"
+                && h.name.len() > p.len()
+                && h.name.as_bytes().get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p.as_bytes()))
+        })
+    };
     while !v.is_empty() {
         let (mut best, mut best_s) = (0, f64::MIN);
         for (i, (h, s)) in v.iter().enumerate() {
-            let n = h.path.as_ref().map(|p| per_file.get(p).copied().unwrap_or(0)).unwrap_or(0)
-                + name_key(h).and_then(|k| per_name.get(&k).copied()).unwrap_or(0);
+            // Prefix matches of one identifier are distinct answers to the prefix query; do not
+            // let a file with several matching symbols damp the later ones below unrelated words.
+            let n = if prefix_hit(h) {
+                0
+            } else {
+                h.path.as_ref().map(|p| per_file.get(p).copied().unwrap_or(0)).unwrap_or(0)
+                    + name_key(h).and_then(|k| per_name.get(&k).copied()).unwrap_or(0)
+            };
             let adj = s * damp.powi(n);
             if adj > best_s {
                 best = i;
@@ -1403,7 +1440,12 @@ fn ranked(
         bound = expand(c, &mut scored, &f, q, ident.as_deref())?;
         trace("search expand", t0);
     }
-    let hits = damp_same_file(scored, if route == Route::Text { DAMP_TEXT } else { DAMP_NAMES }, ident.as_deref());
+    let hits = damp_same_file(
+        scored,
+        if route == Route::Text { DAMP_TEXT } else { DAMP_NAMES },
+        ident.as_deref(),
+        ident.as_deref().or_else(|| regex_literal_prefix(q)),
+    );
     let mut hits = keep_below_anchors(hits, &bound);
     if let Some(id) = ident.as_deref()
         && route != Route::Text

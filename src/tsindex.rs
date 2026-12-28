@@ -2835,48 +2835,28 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let todo: Vec<&(String, i64, i64)> =
         files.iter().filter(|(path, size, mtime)| reindex || old.get(path).is_none_or(|o| o.1 != *size || o.2 != *mtime)).collect();
     let root = p.root.clone();
-    let work: Vec<Work> = todo
-        .par_iter()
-        .filter_map(|(path, size, mtime)| {
-            let l = lang::for_path(path)?;
-            let bytes = std::fs::read(root.join(path)).ok()?;
-            let hash = content_hash(&bytes);
-            let same = old.get(path).is_some_and(|o| o.0 == hash);
-            if same && !reindex {
-                return Some(Work::Touch(path.clone(), *size, *mtime));
-            }
-            let parsed = extract(l, &bytes);
-            let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
-            let words = file_words(&bytes);
-            if same {
-                return Some(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
-            }
-            Some(Work::Parse { path: path.clone(), lang: l.name, hash, size: *size, mtime: *mtime, parsed, texts, words })
-        })
-        .collect();
-    trace("ts parse", t0);
+    // Parse and store in bounded batches instead of materializing every parsed file first.
+    // On a kernel-sized tree the old Vec<Work> kept all trees, symbols, references, bodies and
+    // word lists in RAM at once. Batching keeps the same path order and semantics with a small
+    // working set. The batch is small enough that a 400-file test crosses several batches.
+    const PARSE_BATCH: usize = 256;
+    let full = old.is_empty() && only.is_none();
+    // Keep the old bulk-index optimization for cold big trees and mass re-parses. Individual
+    // files are still dropped one by one, so a read failure keeps the previous rows.
+    let reparsed_hint = todo.iter().filter(|(path, _, _)| old.contains_key(path)).count();
+    let bulk = todo.len() > 5000 && (old.is_empty() || (reindex && reparsed_hint * 2 > old.len()));
     let tx = c.transaction()?;
     let sink = Sink::open(&tx);
     let mut emitted: HashSet<i64> = HashSet::new();
-    // A big cold run builds the name index once at the end: a sort, not millions of random inserts.
-    // So does a run that re-parses most of a big project (an upgrade that re-parses a language).
-    let reparsed = work.iter().filter(|w| matches!(w, Work::Parse { path, .. } if old.contains_key(path))).count();
-    let bulk = work.len() > 5000 && (old.is_empty() || reparsed * 2 > old.len());
     if bulk {
         tx.execute_batch("DROP INDEX IF EXISTS ts_ref_name; DROP INDEX IF EXISTS ts_ref_rtype;")?;
-    }
-    // Re-parsing most of a big project: drop the old rows of every re-parsed file in one pass
-    // per table, not file by file (the resolution after it is a full one).
-    let pre_dropped = bulk && !old.is_empty();
-    if pre_dropped {
-        let paths: Vec<&str> =
-            work.iter().filter_map(|w| if let Work::Parse { path, .. } = w { Some(path.as_str()) } else { None }).collect();
-        drop_files_bulk(&tx, &sink, p.id, &paths)?;
     }
     // Scope for incremental resolution: changed paths, and names defined there before or after.
     let mut sc_paths: HashSet<String> = HashSet::new();
     let mut sc_names: HashSet<String> = HashSet::new();
-    let full = old.is_empty() && only.is_none();
+    // A full or bulk run resolves every reference and never reads these sets; skipping them
+    // also avoids holding every indexed symbol name on a cold kernel-sized tree.
+    let scoped = !full && !bulk;
     let old_names = |path: &str, out: &mut HashSet<String>| -> Result<()> {
         let mut q =
             tx.prepare_cached("SELECT name FROM node WHERE project_id = ?1 AND path = ?2 AND kind = 'symbol' AND source = 'treesitter'")?;
@@ -2887,62 +2867,95 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
     let is_c = |path: &str| lang::for_path(path).is_some_and(|l| l.family == "c") || is_header(path);
     let is_py = |path: &str| lang::for_path(path).is_some_and(|l| l.family == "python");
     for path in &removed {
-        old_names(path, &mut sc_names)?;
-        sc_paths.insert(path.clone());
+        if scoped {
+            old_names(path, &mut sc_names)?;
+            sc_paths.insert(path.clone());
+        }
         if !full && !bulk && is_py(path) {
             py_old_classes(&tx, p.id, path, &mut cchange)?;
         }
         if !full && !bulk && is_c(path) {
             cchange.add(&c_type_rows_stored(&tx, p.id, path)?, &HashSet::new());
         }
-        sc_names.extend(drop_file(&tx, &sink, p.id, path)?);
+        let dropped = drop_file(&tx, &sink, p.id, path)?;
+        if scoped {
+            sc_names.extend(dropped);
+        }
         tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, path])?;
         st.removed += 1;
     }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
     let mut words_rows: Vec<(String, String)> = Vec::new();
-    for w in work {
-        match w {
-            Work::Touch(path, size, mtime) => {
-                tx.execute(
-                    "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
-                    params![p.id, path, size, mtime],
-                )?;
-                st.unchanged += 1;
-            }
-            Work::Body { path, size, mtime, texts, words } => {
-                tx.execute(
-                    "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
-                    params![p.id, path, size, mtime],
-                )?;
-                store_bodies(&tx, &sink, p.id, &path, &texts, fill.then_some(&mut emitted))?;
-                words_rows.push((path, words));
-                st.unchanged += 1;
-            }
-            Work::Parse { path, lang, hash, size, mtime, parsed, texts, words } => {
-                if !full && !bulk && is_py(&path) {
-                    py_old_classes(&tx, p.id, &path, &mut cchange)?;
+    for chunk in todo.chunks(PARSE_BATCH) {
+        let work: Vec<Work> = chunk
+            .par_iter()
+            .filter_map(|(path, size, mtime)| {
+                let l = lang::for_path(path)?;
+                let bytes = std::fs::read(root.join(path)).ok()?;
+                let hash = content_hash(&bytes);
+                let same = old.get(path).is_some_and(|o| o.0 == hash);
+                if same && !reindex {
+                    return Some(Work::Touch(path.clone(), *size, *mtime));
                 }
-                if old.contains_key(&path) && !pre_dropped {
-                    old_names(&path, &mut sc_names)?;
-                    if !full && !bulk && is_c(&path) {
-                        cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &c_type_rows(&parsed, is_cpp_path(&path)));
+                let parsed = extract(l, &bytes);
+                let texts = parsed.defs.iter().map(|d| body_text(&bytes, d)).collect();
+                let words = file_words(&bytes);
+                if same {
+                    return Some(Work::Body { path: path.clone(), size: *size, mtime: *mtime, texts, words });
+                }
+                Some(Work::Parse { path: path.clone(), lang: l.name, hash, size: *size, mtime: *mtime, parsed, texts, words })
+            })
+            .collect();
+        for w in work {
+            match w {
+                Work::Touch(path, size, mtime) => {
+                    tx.execute(
+                        "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
+                        params![p.id, path, size, mtime],
+                    )?;
+                    st.unchanged += 1;
+                }
+                Work::Body { path, size, mtime, texts, words } => {
+                    tx.execute(
+                        "UPDATE ts_file SET size = ?3, mtime = ?4 WHERE project_id = ?1 AND path = ?2",
+                        params![p.id, path, size, mtime],
+                    )?;
+                    store_bodies(&tx, &sink, p.id, &path, &texts, fill.then_some(&mut emitted))?;
+                    words_rows.push((path, words));
+                    st.unchanged += 1;
+                }
+                Work::Parse { path, lang, hash, size, mtime, parsed, texts, words } => {
+                    if !full && !bulk && is_py(&path) {
+                        py_old_classes(&tx, p.id, &path, &mut cchange)?;
                     }
-                    sc_names.extend(drop_file(&tx, &sink, p.id, &path)?);
-                } else if !full && !bulk && is_c(&path) {
-                    cchange.add(&HashSet::new(), &c_type_rows(&parsed, is_cpp_path(&path)));
-                }
-                sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
-                sc_paths.insert(path.clone());
-                store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
-                tx.execute(
+                    if old.contains_key(&path) {
+                        if scoped {
+                            old_names(&path, &mut sc_names)?;
+                        }
+                        if !full && !bulk && is_c(&path) {
+                            cchange.add(&c_type_rows_stored(&tx, p.id, &path)?, &c_type_rows(&parsed, is_cpp_path(&path)));
+                        }
+                        let dropped = drop_file(&tx, &sink, p.id, &path)?;
+                        if scoped {
+                            sc_names.extend(dropped);
+                        }
+                    } else if !full && !bulk && is_c(&path) {
+                        cchange.add(&HashSet::new(), &c_type_rows(&parsed, is_cpp_path(&path)));
+                    }
+                    if scoped {
+                        sc_names.extend(parsed.defs.iter().map(|d| d.name.clone()));
+                        sc_paths.insert(path.clone());
+                    }
+                    store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted))?;
+                    tx.execute(
                     "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![p.id, path, lang, hash, size, mtime, py_writes(&parsed), parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?],
                 )?;
-                words_rows.push((path, words));
-                st.parsed += 1;
-                st.symbols += parsed.defs.len();
-                st.refs += parsed.refs.len();
+                    words_rows.push((path, words));
+                    st.parsed += 1;
+                    st.symbols += parsed.defs.len();
+                    st.refs += parsed.refs.len();
+                }
             }
         }
     }
@@ -3040,6 +3053,7 @@ fn drop_file(tx: &Connection, sink: &Sink, pid: i64, path: &str) -> Result<Vec<S
 
 /// [`drop_file`] for many files at once, one statement per table over a temporary list of their
 /// symbols. References into them are not looked up: the caller resolves everything again.
+#[allow(dead_code)]
 fn drop_files_bulk(tx: &Connection, sink: &Sink, pid: i64, paths: &[&str]) -> Result<()> {
     tx.execute_batch(
         "DROP TABLE IF EXISTS temp.gone_path; DROP TABLE IF EXISTS temp.gone;

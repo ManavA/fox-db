@@ -91,6 +91,29 @@ fn definition_beats_test_and_vendor_copies() {
 }
 
 #[test]
+fn definition_beats_prototype_declaration() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("FOXDB_HOME", home.path());
+        std::env::set_var("FOXDB_CLAUDE_PROJECTS", home.path().join("no-claude"));
+    }
+    write(repo.path(), "a.h", "int tcp_v4_connect(void);\n");
+    write(repo.path(), "z.c", "int tcp_v4_connect(void) { return 0; }\n");
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let p = project::find(&c, &project::locate(repo.path())).unwrap().unwrap();
+    let o = query::FindOpts { kind: "symbol", all: false, budget: 800, limit: 10, offset: 0 };
+    let out = query::find(&c, Some(&p), "tcp_v4_connect", &o).unwrap();
+    let def = rank(&out, "z.c:1").unwrap_or(usize::MAX);
+    let decl = rank(&out, "a.h:1").unwrap_or(usize::MAX);
+    assert!(def < decl, "definition should rank above its prototype:\n{out}");
+}
+
+#[test]
 fn repeat_hits_from_one_file_are_damped() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let e = setup();

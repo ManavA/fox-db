@@ -56,18 +56,24 @@ impl CallProofs {
             params![pid, compile_fingerprint(database.as_deref())],
         )?;
         let mut q = db.prepare_cached("SELECT path, hash FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp')")?;
-        let mut files = Vec::new();
+        let mut files: Vec<(String, String)> = Vec::new();
         for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (path, hash) = row?;
-            let Ok(src) = std::fs::read(root.join(&path)) else { return Ok(Self { targets }) };
-            if tsindex::content_hash(&src) != hash {
-                return Ok(Self { targets });
-            }
-            files.push((path, src));
+            files.push((path, hash));
         }
         let proofs = match database {
-            Some(database) => clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default(),
-            None => fallback::proofs(&files),
+            Some(database) => {
+                // Verify freshness without keeping every C source in memory; clang reads the
+                // files it needs on its own.
+                for (path, expected) in &files {
+                    let Ok(src) = std::fs::read(root.join(path)) else { return Ok(Self { targets }) };
+                    if tsindex::content_hash(&src) != *expected {
+                        return Ok(Self { targets });
+                    }
+                }
+                clang::proofs(root, &database, files.iter().map(|(path, _)| path.as_str())).unwrap_or_default()
+            }
+            None => fallback::proofs(root, &files),
         };
         if proofs.is_empty() {
             return Ok(Self { targets });
