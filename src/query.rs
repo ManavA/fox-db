@@ -507,8 +507,17 @@ pub fn status(c: &Connection, cur: Option<&Project>) -> Result<String> {
             let _ = writeln!(s, "    search: a tantivy index is configured, but this build has none; FTS5 serves every search");
         }
     }
-    let size = std::fs::metadata(crate::db::db_path()).map(|m| m.len() as i64).unwrap_or(0);
-    let _ = writeln!(s, "store: {} ({})", crate::db::db_path().display(), human_bytes(size));
+    let path = crate::db::db_path();
+    let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+    let _ = writeln!(s, "store: {} ({})", path.display(), human_bytes(size));
+    let wal_bytes = crate::db::wal_size(&path);
+    if wal_bytes > crate::db::WAL_SIZE_LIMIT {
+        let _ = writeln!(
+            s,
+            "Oversized WAL (fox.db-wal, {}). Let long-running queries finish and make sure foxd is running. It reclaims space when idle.",
+            human_bytes(wal_bytes as i64)
+        );
+    }
     Ok(s)
 }
 

@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("FOXDB_HOME") {
@@ -13,6 +14,47 @@ pub fn home() -> PathBuf {
 
 pub fn db_path() -> PathBuf {
     home().join("fox.db")
+}
+
+pub(crate) const WAL_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+pub(crate) fn wal_size(path: &Path) -> u64 {
+    path.canonicalize().and_then(|path| std::fs::metadata(sidecar(&path, "-wal"))).map_or(0, |meta| meta.len())
+}
+
+pub(crate) fn checkpoint_wal(path: &Path, min_bytes: u64) {
+    if wal_size(path) < min_bytes {
+        return;
+    }
+    let Ok(c) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        return;
+    };
+    if c.busy_timeout(Duration::ZERO).is_err() {
+        return;
+    }
+    let progress = c.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    });
+    // PASSIVE can succeed while readers still pin frames. Only try to truncate a fully
+    // checkpointed log. Readers and writers may still take a lock before TRUNCATE starts.
+    if let Ok((0, frames, copied)) = progress
+        && frames >= 0
+        && frames == copied
+    {
+        let _ = c.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+}
+
+pub(crate) fn checkpoint_index(c: &Connection) {
+    if let Some(path) = c.path() {
+        checkpoint_wal(Path::new(path), WAL_SIZE_LIMIT);
+    }
 }
 
 const SCHEMA: &str = r#"
@@ -219,6 +261,7 @@ pub fn open_rw() -> Result<Connection> {
     let c = Connection::open(db_path())?;
     // Writers (background indexers of different projects) may queue behind each other.
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT as i64)?;
     c.pragma_update(None, "synchronous", "NORMAL")?;
     c.pragma_update(None, "foreign_keys", "OFF")?;
     let is_wal = |c: &Connection| -> Result<bool> {
@@ -1067,12 +1110,7 @@ pub(crate) fn read_checkpointed<T>(path: &std::path::Path, read: impl Fn(&Connec
 pub(crate) fn read_stable_snapshot<T>(path: &std::path::Path, read: impl Fn(&Connection) -> Result<T>) -> Result<Option<T>> {
     // SQLite puts the journals beside the resolved database file when the path is a symlink.
     let path = path.canonicalize()?;
-    let beside = |suffix: &str| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        std::path::PathBuf::from(name)
-    };
-    let (wal, shm, journal) = (beside("-wal"), beside("-shm"), beside("-journal"));
+    let (wal, shm, journal) = (sidecar(&path, "-wal"), sidecar(&path, "-shm"), sidecar(&path, "-journal"));
     let empty = |path: &std::path::Path| match std::fs::metadata(path) {
         Ok(meta) => Ok(meta.len() == 0),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),

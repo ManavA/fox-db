@@ -666,6 +666,7 @@ pub fn import_project(c: &mut Connection, p: &Project) -> Result<ImportStats> {
     if st.units_changed > 0 || st.stale_files > 0 {
         db::bump_project(c, p.id)?;
     }
+    db::checkpoint_index(c);
     Ok(st)
 }
 

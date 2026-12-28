@@ -11,7 +11,7 @@
 //! The CLI tries the socket first and falls back to opening the store directly, so a missing,
 //! stale or busy daemon only costs a failed connect.
 //!
-//! When no request has arrived for [`IDLE_SECS`], the daemon merges the full-text indexes a
+//! When no request has arrived for [`IDLE_SECS`], the daemon checkpoints the WAL and merges full-text indexes a
 //! bounded step at a time (writes never merge inline; see `db::fts_merge`), stopping as soon as
 //! a request comes in or nothing is left to merge.
 //!
@@ -249,6 +249,7 @@ fn idle_merge(stop: &AtomicBool, last: &AtomicI64) {
         if db::now() - last.load(Ordering::SeqCst) < idle_secs() {
             continue;
         }
+        db::checkpoint_wal(&db::db_path(), 1);
         let Ok(c) = db::open_rw() else { continue };
         let generation = db::generation(&c);
         if settled_at == Some(generation) {

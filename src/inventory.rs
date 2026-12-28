@@ -140,6 +140,7 @@ fn index(c: &mut Connection, p: &Project, max_files: Option<usize>) -> Result<St
     if st.files_changed + st.files_removed + st.summaries > 0 {
         db::bump_project(c, p.id)?;
         db::optimize(c, false);
+        db::checkpoint_index(c);
         trace("inventory optimize", t0);
     }
     Ok(st)
@@ -843,6 +844,7 @@ pub fn index_global(c: &mut Connection) -> Result<usize> {
     tx.commit()?;
     c.execute("UPDATE project SET indexed_at = ?1 WHERE id = ?2", params![db::now(), g.id])?;
     db::bump_generation(c)?;
+    db::checkpoint_index(c);
     Ok(files.len())
 }
 

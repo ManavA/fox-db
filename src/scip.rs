@@ -665,6 +665,7 @@ pub fn import(c: &mut Connection, p: &Project, file: &Path, trust_mtime: bool) -
     (st.precise, st.upgraded) = (r.precise, r.upgraded);
     crate::db::bump_project(&tx, p.id)?;
     tx.commit()?;
+    crate::db::checkpoint_index(c);
     st.ms = t0.elapsed().as_millis();
     Ok(st)
 }

@@ -3021,6 +3021,9 @@ pub fn index_project_with(c: &mut Connection, p: &Project, delta: Option<&crate:
         let _ = db::fts_optimize(c);
         trace("ts fts optimize after an upgrade", t0);
     }
+    if changed {
+        db::checkpoint_index(c);
+    }
     st.ms = t0.elapsed().as_millis();
     Ok(st)
 }
