@@ -204,7 +204,8 @@ pub(crate) struct Answers {
 impl Answers {
     /// `near` is for a row beside a model: whether it is near enough to count without the words.
     pub(crate) fn keep(&mut self, held: Held, near: Option<bool>) -> bool {
-        let by_words = held.share >= FLOOR || held.words & !self.words != 0;
+        // One word in common proves little when the model finds the row far off.
+        let by_words = held.share >= FLOOR || near != Some(false) && held.words & !self.words != 0;
         let by_nearness = !by_words && near == Some(true) && self.near < MAX_NEAR;
         if !(by_words || by_nearness || near.is_none() && self.kept < KEPT) {
             return false;
