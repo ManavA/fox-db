@@ -99,6 +99,7 @@ harness, and network attackers.
   not prevent it. Text inside a file you ask `fox_read` for is returned as the file's content.
 - **Secrets, fully.** The deny list and the redaction of notes and sessions are best effort. A
   secret in a file with an ordinary name is indexed and readable like any other text.
+  `fox mem scrub` finds secrets that an older build saved in notes, handoffs and digests.
 - **A dishonest computer of your own.** Such a computer can claim that a person wrote, confirmed or
   edited an agent's note. fox cannot check that, so it names the computer: the author is
   `person at "Desk"`, never the plain `person` that stands for you at this computer. Such a note

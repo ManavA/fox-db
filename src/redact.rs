@@ -8,8 +8,8 @@ fn patterns() -> &'static [Regex] {
     static P: OnceLock<Vec<Regex>> = OnceLock::new();
     P.get_or_init(|| {
         [
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
-            r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)",
+            r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}",
             r"\bsk-[A-Za-z0-9_\-]{16,}",
             r"\b[sr]k_(live|test)_[A-Za-z0-9]{16,}",
             r"\bglpat-[A-Za-z0-9_\-]{20,}",
@@ -28,6 +28,16 @@ fn patterns() -> &'static [Regex] {
             r#"(?i)\bcurl\b[^\r\n]*?(?:\s-u\s*|\s--user[=\s]+)["']?[^:\s"']+:[^\s"']+"#,
             r"\b(?:hf_|shpat_|lin_api_|dop_v1_|SG\.|ya29\.|GOCSPX-|xapp-|pypi-)[A-Za-z0-9_.-]{8,}",
             r"\b[0-9]{8,12}:[A-Za-z0-9_-]{25,}\b",
+            // Published prefixes with a body long enough that no name takes the shape.
+            r"\b(?:whsec_|gsk_|r8_|ntn_|glsa_|glc_|sntrys_|sntryu_|sbp_|sb_secret_|napi_|nfp_|bkua_|figd_|rubygems_|lin_oauth_|dckr_[po]at_|CCIPAT_|sq[aup]_|shp(?:ca|pa|ss)_|do[or]_v1_|pscale_(?:tkn|pw|oauth)_|lsv2_[ps][tk]_|shippo_(?:live|test)_|fo1_|fm[12][ar]?_|ATATT3|ATBB|EAACEdEose0cBA)[A-Za-z0-9+/_=.-]{20,}",
+            r"\b(?:gl(?:dt|rt|ptt|cbt|soat|ft|imt|agent|oas)-|GR1348941|xai-|pplx-|tvly-|sq0(?:atp|csp)-|xkeysib-|xsmtpsib-|tskey-[a-z]+-|xoxe[.-]|NR(?:AK|II|AA)-|PMAK-|hv[sbr]\.|sha256~|dp\.(?:pt|st|ct|sa|scim|audit)\.|dt0[a-z][0-9]{2}\.)[A-Za-z0-9_.-]{20,}",
+            r"\bAGE-SECRET-KEY-1[A-Z0-9]{40,}",
+            r"\b[a-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{40,}",
+            r"\b[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}",
+            r"\b(?:HRKU-|pat-[a-z]{2}[0-9]-)[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b",
+            r"\b(?:dapi|key-|SK)[0-9a-f]{32}\b|\b[0-9a-f]{32}-us[0-9]{1,2}\b|\bpul-[0-9a-f]{40}\b",
+            r"\bsecret_[A-Za-z0-9]{43}\b|\bcio[A-Za-z0-9]{32}\b|\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}\b",
+            r"\bpat[A-Za-z0-9]{14}\.[0-9a-f]{64}\b|\b1//0[A-Za-z0-9_-]{30,}",
             r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
             r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
             r"(?i)[?&](?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
@@ -773,6 +783,40 @@ mod tests {
         }
         for s in ["key Zm9vYmFyYmF6cXV4MTIz/NDU2Nzg5MGFiY2RlZmdoaWprbG1ub3A=", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9rS1"] {
             assert!(redact(s).contains("[redacted]"), "{s} -> {}", redact(s));
+        }
+    }
+
+    /// Published token formats. `~` splits each sample, so no scanner takes this file for a leak.
+    #[test]
+    fn known_token_formats_are_redacted() {
+        let samples = include_str!("../tests/fixtures/token-formats.txt");
+        let samples: Vec<_> = samples.lines().filter(|l| !l.starts_with('#')).map(|l| l.replace('~', "")).collect();
+        assert!(samples.len() >= 60);
+        let failures: Vec<_> = samples
+            .iter()
+            .filter(|token| {
+                let line = format!("we hit this while testing: {token} and moved on");
+                let tail: String = token.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+                redact(&line).contains(&tail) || check_private(&line).is_ok()
+            })
+            .collect();
+        assert!(failures.is_empty(), "kept: {failures:#?}");
+        let azure = concat!("abc8Q", "~k3J9dLw0PzQm4RtYb7XnVc2HsGf6TaEoUi");
+        assert_eq!(redact(azure), "[redacted]");
+        for harmless in [
+            "the glsl-shader-minifier-plugin",
+            "dapi_client_configuration",
+            "tskey-less setup",
+            "whsec_ is the prefix of a webhook secret",
+            "sha256~ digests",
+            "SKIP and SKELETON",
+            "us-east-1 and us12",
+            "shippo_live_mode",
+            "re_export_the_symbols_of_this_module",
+            "key-value-store",
+            "xai-grok",
+        ] {
+            assert_eq!(redact(harmless), harmless);
         }
     }
 

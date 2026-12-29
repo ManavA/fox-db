@@ -7,6 +7,8 @@
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
+- Notes, handoffs and session digests hide many more token formats, among them Stripe webhook secrets (`whsec_`), and the tokens of Docker, Grafana, HashiCorp Vault, Databricks, Mailchimp, Shopify, Square, Twilio and newer GitLab kinds. A PGP private key block is hidden too.
+- `fox mem scrub` lists saved text that holds a secret an older build did not recognize. With `--yes` it replaces the secret and keeps the row.
 - The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)

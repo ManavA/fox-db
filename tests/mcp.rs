@@ -1873,3 +1873,47 @@ fn memory_legacy_path_reuse_does_not_adopt_the_previous_projects_notes() {
     assert!(!run(&root, &["mem", "list"]).contains("Plover workspace note"));
     assert!(run(&root, &["mem", "list", "--all"]).contains("Plover workspace note"));
 }
+
+#[test]
+fn scrub_replaces_secrets_an_older_build_saved_only_after_a_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, store) = (tmp.path().join("repo"), tmp.path().join("store"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = person_cli(&root, tmp.path(), &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["index", "--no-global"]);
+    run(&["mem", "note", "the payment hook uses SECRETHERE for staging", "--kind", "fact"]);
+    run(&["mem", "note", "invoices round half up", "--kind", "fact"]);
+    run(&["mem", "post", "deploy with SECRETHERE today", "--title", "deploy"]);
+    let secret = concat!("wh", "sec_u8jzPde0IgxLd6GncfBAepfJBd0Kh8oO");
+    let db = || rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    db().execute("UPDATE node SET meta = replace(meta, 'SECRETHERE', ?1), name = replace(name, 'SECRETHERE', ?1)", [secret]).unwrap();
+    db().execute("UPDATE handoff SET body = replace(body, 'SECRETHERE', ?1)", [secret]).unwrap();
+    let stored = || {
+        let count = |sql: &str| db().query_row(sql, [secret], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM node WHERE instr(meta, ?1) OR instr(name, ?1)"),
+            count("SELECT COUNT(*) FROM handoff WHERE instr(body, ?1)"),
+        )
+    };
+    assert_eq!(stored(), (1, 1));
+
+    let listed = run(&["mem", "scrub"]);
+    assert!(listed.starts_with("2 saved rows") && listed.contains("Nothing changed") && !listed.contains(secret), "{listed}");
+    assert_eq!(stored(), (1, 1));
+
+    let done = run(&["mem", "scrub", "--yes"]);
+    assert!(done.contains("Replaced them in 2 rows") && !done.contains(secret), "{done}");
+    assert_eq!(stored(), (0, 0));
+    let notes = run(&["mem", "list"]);
+    assert!(notes.contains("for staging") && notes.contains("[redacted]") && notes.contains("invoices round half up"), "{notes}");
+    assert!(run(&["mem", "scrub", "--yes"]).starts_with("No saved note"));
+    for file in ["fox.db", "fox.db-wal"] {
+        let bytes = std::fs::read(store.join(file)).unwrap_or_default();
+        assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()), "{file}");
+    }
+}

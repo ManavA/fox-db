@@ -39,6 +39,7 @@ pub const USAGE: &str = "usage:
   fox mem show HANDLE [--json]              fox mem list [--all]
   fox mem edit HANDLE <text>               fox mem delete HANDLE
   fox mem attach PROJECT
+  fox mem scrub [--yes]                     saved text with a secret that Fox now recognizes; --yes replaces it
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem sync on|off [PROJECT] [--scope all]   share notes with your other computers (off by default)
@@ -252,7 +253,10 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         }
         return memory::list(&c, p.as_ref(), cwd, a.all, verb == "export");
     }
-    anyhow::ensure!(loc.kind != "huge" || verb == "sync" || (a.all && matches!(verb, "capture" | "showing")), "not in a project");
+    anyhow::ensure!(
+        loc.kind != "huge" || matches!(verb, "sync" | "scrub") || (a.all && matches!(verb, "capture" | "showing")),
+        "not in a project"
+    );
     let c = db::open_rw()?;
     let opt = |name: &str| a.opt.get(name).cloned();
     let author = crate::agents::memory_agent(&c)
@@ -264,6 +268,9 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     }
     if verb == "sync" {
         return crate::memsync::cli(a, &c, &loc);
+    }
+    if verb == "scrub" {
+        return crate::scrub::run(&c, a.flags.contains("yes"));
     }
     if verb == "attach" {
         let name = a.opt.get("project").map(String::as_str).map_or_else(argument, Ok)?;

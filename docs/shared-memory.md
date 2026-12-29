@@ -97,6 +97,12 @@ The CLI distinguishes agent-managed sessions from ordinary CLI use by session
 identity and harness information. It shares the store with processes running
 under the same operating-system account.
 
+A newer Fox can recognize more kinds of secrets than the one that saved a note.
+`fox mem scrub` lists the notes, handoffs and session digests of the whole store
+that hold text Fox now hides, and changes nothing. `fox mem scrub --yes` replaces
+that text with `[redacted]` in the store and its search index. It keeps the rows.
+Replace the secrets themselves as well.
+
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.
 

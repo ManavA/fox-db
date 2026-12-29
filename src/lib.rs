@@ -48,6 +48,7 @@ pub mod retrieve;
 mod rusttrait;
 pub mod savings;
 pub mod scip;
+mod scrub;
 pub mod search;
 pub mod sessions;
 pub mod spare;
