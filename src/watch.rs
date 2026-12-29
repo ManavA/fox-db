@@ -34,7 +34,10 @@ fn is_ts_src(rel: &str) -> bool {
 /// Directories to watch non-recursively when the platform has no cheap recursive watch.
 pub fn watch_dirs(p: &Project) -> Vec<PathBuf> {
     let root = p.root.clone();
-    let ov = std::sync::Arc::new(inventory::overrides_for(&p.name));
+    let ov = std::sync::Arc::new(match db::open_ro() {
+        Some(c) => inventory::overrides_of(&c, p),
+        None => inventory::overrides_for(&p.name),
+    });
     let mut wb = ignore::WalkBuilder::new(&root);
     wb.hidden(false).git_ignore(true).git_global(true).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
     let r2 = root.clone();

@@ -128,14 +128,14 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
     if reviewer_env(&c) || skip_memory_agent(cfg, input) {
         return Ok(String::new());
     }
-    let Some(p) = db_project_at(&c, &loc)? else {
-        let hint = if crate::memory::showing(cfg, &c, None) { project::attach_hint(&c, &loc, None)? } else { None };
+    let Some((p, m)) = db_project_at(&c, &loc)? else {
+        let hint = if crate::memory::showing(cfg, &c, None) { project::attach_hint(&c, &loc.main(), None)? } else { None };
         return Ok(hint.map_or_else(String::new, |text| context("SessionStart", cap_marked(&text, h.cap_chars()))));
     };
     let branch = loc.git_dir.as_deref().and_then(project::branch);
     let mut text = if memory_only {
-        let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
-        let hint = if crate::memory::showing(cfg, &c, Some(&p)) { project::attach_hint(&c, &loc, Some(p.id))? } else { None };
+        let notes = crate::memory::brief_with(cfg, &c, &m, &m.root)?;
+        let hint = if crate::memory::showing(cfg, &c, Some(&m)) { project::attach_hint(&c, &loc.main(), Some(m.id))? } else { None };
         let mut text = hint.map_or_else(String::new, |line| format!("{line}\n"));
         if !notes.is_empty() {
             text.push_str(&format!("{}\n{}\n", crate::memory::HEADING, notes.join("\n")));
@@ -146,11 +146,11 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         cap_marked(&query::brief_with(cfg, &c, &p, branch.as_deref(), room)?, h.cap_chars())
     };
     // After a compaction, point at the packet PreCompact saved for this session.
-    if crate::memory::showing(cfg, &c, Some(&p)) && input["source"] == "compact"
+    if crate::memory::showing(cfg, &c, Some(&m)) && input["source"] == "compact"
         && let Some(owner) = owner_of(input)
         && let Ok(id) = c.query_row(
             "SELECT id FROM handoff WHERE project_id = ?1 AND kind = 'packet' AND scope = 'compact' AND agent = ?2 ORDER BY id DESC LIMIT 1",
-            rusqlite::params![p.id, owner],
+            rusqlite::params![m.id, owner],
             |r| r.get::<_, i64>(0),
         )
     {
@@ -205,7 +205,7 @@ fn pre_compact(input: &Value, h: Harness) -> Result<String> {
     {
         w.execute("DELETE FROM seen WHERE session = ?1", [&s])?;
     }
-    let Some(p) = project::find(&w, &project::locate(&cwd_of(input)))? else { return Ok(String::new()) };
+    let Some(p) = project::memory(&w, &project::locate(&cwd_of(input)))? else { return Ok(String::new()) };
     let owner = owner_of(input);
     let tx = input["transcript_path"].as_str().map(PathBuf::from);
     let spec = crate::packet::Spec { agent: owner.as_deref(), harness: Some(h.name()), transcript: tx.as_deref(), ..Default::default() };
@@ -271,12 +271,12 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     if reviewer_env(&c) {
         return Ok(String::new());
     }
-    let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
-    let showing = crate::memory::showing(cfg, &c, Some(&p));
-    let cache_session = format!("subagent:{}:{showing}:{agent_id}", p.id);
+    let (Some(p), Some(m)) = (project::briefed(&c, &loc)?, project::memory(&c, &loc)?) else { return Ok(String::new()) };
+    let showing = crate::memory::showing(cfg, &c, Some(&m));
+    let cache_session = format!("subagent:{}:{}:{showing}:{agent_id}", p.id, p.root.display());
     let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
     let wrap = |prefix: &str, tail: &str| -> Result<String> {
-        let notes = crate::memory::brief_with(cfg, &c, &p, &p.root)?;
+        let notes = crate::memory::brief_with(cfg, &c, &m, &m.root)?;
         let brief = if let Some(note) = notes.first() {
             let (title, rest) = prefix.split_once('\n').unwrap_or((prefix, ""));
             cap_marked(&format!("{title}\n{}\n{note}\n{rest}", crate::memory::HEADING), SUBAGENT_BRIEF_TOKENS * 4)
@@ -311,7 +311,7 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
         let owner = owner_of(input).unwrap_or_else(|| sid.to_string());
         // Let concurrent siblings agree on one snapshot while keeping the wait within the hook budget.
         if w.busy_timeout(Duration::from_millis(250)).is_ok() {
-            let snapshot = crate::handoff::snapshot(w, p.id, &format!("session:{sid}"), Some(&owner));
+            let snapshot = crate::handoff::snapshot(w, m.id, &format!("session:{sid}"), Some(&owner));
             let _ = w.busy_timeout(Duration::ZERO);
             if let Ok(id) = snapshot {
                 let pointer = crate::handoff::handle(id);
@@ -466,7 +466,7 @@ fn save_subagent_report(input: &Value, h: Harness, agent_id: Option<&str>, text:
         return Ok(None);
     }
     let mut w = db::open_rw_hook()?;
-    let Some(p) = project::find(&w, &project::locate(&cwd_of(input)))? else { return Ok(None) };
+    let Some(p) = project::memory(&w, &project::locate(&cwd_of(input)))? else { return Ok(None) };
     let session = input["session_id"].as_str();
     let agent = input["agent_type"].as_str().filter(|s| !s.is_empty()).or(agent_id);
     let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -662,7 +662,7 @@ fn register(event: &str, input: &Value, h: Harness) {
     }
     let cwd = cwd_of(input);
     let Ok(w) = db::open_rw_hook() else { return };
-    let pid = project::find(&w, &project::locate(&cwd)).ok().flatten().map(|p| p.id);
+    let pid = project::memory(&w, &project::locate(&cwd)).ok().flatten().map(|p| p.id);
     let cwd_s = cwd.to_string_lossy().into_owned();
     let sid = input["session_id"].as_str().filter(|s| !s.is_empty());
     let env_agent = std::env::var("FOXDB_AGENT").ok().filter(|s| !s.is_empty());
@@ -729,15 +729,13 @@ fn skip_memory_agent(cfg: &crate::config::Config, input: &Value) -> bool {
     )
 }
 
-fn db_project_at(c: &Connection, loc: &project::Located) -> Result<Option<project::Project>> {
-    match project::find(c, loc)? {
-        Some(mut p) => {
-            p.root.clone_from(&loc.root);
-            Ok(Some(p))
-        }
-        None if loc.kind == "dir" => project::indexed_ancestor(c, &loc.root),
-        None => Ok(None),
-    }
+/// The project whose index counts at `loc`, and the one that holds its memory.
+fn db_project_at(c: &Connection, loc: &project::Located) -> Result<Option<(project::Project, project::Project)>> {
+    Ok(match project::briefed(c, loc)? {
+        Some(p) => project::memory(c, loc)?.map(|m| (p, m)),
+        None if loc.kind == "dir" => project::indexed_ancestor(c, &loc.root)?.map(|p| (p.clone(), p)),
+        None => None,
+    })
 }
 
 fn tool_file(cwd: &Path, root: &Path, path: &str) -> Option<String> {
@@ -762,7 +760,7 @@ fn memory_context(cfg: &crate::config::Config, input: &Value) -> Result<String> 
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let loc = project::locate_checkout(&cwd);
     let Some(read) = db::open_ro_ready() else { return Ok(String::new()) };
-    let Some(p) = db_project_at(&read, &loc)? else { return Ok(String::new()) };
+    let Some((_, p)) = db_project_at(&read, &loc)? else { return Ok(String::new()) };
     if reviewer_env(&read) || !crate::memory::showing(cfg, &read, Some(&p)) {
         return Ok(String::new());
     }

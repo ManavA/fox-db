@@ -33,6 +33,21 @@ impl Located {
         self.common_dir.as_deref().filter(|p| p.file_name().is_some_and(|name| name == ".git")).and_then(Path::parent).unwrap_or(&self.root)
     }
 
+    /// The repository's main checkout. Outside a linked worktree, this checkout.
+    pub(crate) fn main(&self) -> Located {
+        match &self.common_dir {
+            Some(common) if self.linked_root.is_some() => Located {
+                root: self.repo_root().to_path_buf(),
+                common_dir: Some(common.clone()),
+                git_dir: Some(common.clone()),
+                kind: self.kind,
+                key_by_checkout: false,
+                linked_root: None,
+            },
+            _ => self.clone(),
+        }
+    }
+
     fn key(&self) -> &Path {
         self.git_dir.as_deref().filter(|_| self.key_by_checkout).or(self.common_dir.as_deref()).unwrap_or(&self.root)
     }
@@ -412,6 +427,61 @@ pub fn find(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     Ok(found)
 }
 
+/// The project that holds the notes, handoffs, session digests and settings of the checkout at
+/// `loc`: the repository's main one, whatever checkout asks. Its root is the asking checkout, whose
+/// files the notes are compared with.
+pub(crate) fn memory(c: &Connection, loc: &Located) -> Result<Option<Project>> {
+    crate::prune::adopt(c, loc);
+    Ok(find(c, &loc.main())?.map(|p| seen_from(p, loc)))
+}
+
+/// [`memory`], registering the project when the store does not know it.
+pub(crate) fn ensure_memory(c: &Connection, loc: &Located) -> Result<Project> {
+    crate::prune::adopt(c, loc);
+    Ok(seen_from(ensure(c, &loc.main())?, loc))
+}
+
+fn seen_from(p: Project, loc: &Located) -> Project {
+    Project { root: loc.linked_root.clone().unwrap_or(p.root), ..p }
+}
+
+/// The project whose index a brief of the checkout at `loc` counts. A linked worktree without an
+/// index gets a stand-in that has no rows.
+pub(crate) fn briefed(c: &Connection, loc: &Located) -> Result<Option<Project>> {
+    match find(c, loc)? {
+        Some(p) => Ok(Some(Project { root: loc.root.clone(), ..p })),
+        None => Ok(memory(c, loc)?.map(|p| Project { id: 0, indexed_at: None, ..p })),
+    }
+}
+
+/// The name that `projects/<name>.toml` uses for `p`: the main checkout's.
+pub(crate) fn settings_name(c: &Connection, p: &Project) -> String {
+    main_checkout(c, &locate_checkout(&p.root)).ok().flatten().map_or_else(|| p.name.clone(), |main| main.name)
+}
+
+fn saved_at(note: i64) -> String {
+    format!("note:{note}:saved_at")
+}
+
+/// Remember which linked worktree note `note` was saved in, for [`evidence_roots`].
+pub(crate) fn record_note_checkout(c: &Connection, note: i64, loc: &Located) -> Result<()> {
+    match &loc.linked_root {
+        Some(root) => c.execute(
+            "INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![saved_at(note), root.to_string_lossy()],
+        )?,
+        None => c.execute("DELETE FROM meta WHERE k = ?1", [saved_at(note)])?,
+    };
+    Ok(())
+}
+
+/// Where else than in the checkout at `root` the file that note `note` names counts: the main
+/// checkout and the worktree the note was saved in.
+pub(crate) fn evidence_roots(c: &Connection, note: i64, root: &Path) -> Vec<PathBuf> {
+    let saved: Option<String> = c.query_row("SELECT v FROM meta WHERE k = ?1", [saved_at(note)], |r| r.get(0)).ok();
+    std::iter::once(locate_checkout(root).main().root).chain(saved.map(PathBuf::from)).collect()
+}
+
 /// The repository's main checkout.
 pub(crate) fn main_checkout(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     let Some(common) = &loc.common_dir else { return Ok(None) };
@@ -498,7 +568,7 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
             params![p.root.to_string_lossy(), path, identity, repo, p.id],
         )?;
         if p.kind != "huge" {
-            bind_imports(&tx, p.id, &p.root)?;
+            bind_imports(&tx, main_checkout(&tx, loc)?.map_or(p.id, |main| main.id), &p.root)?;
             record_marker(&tx, key, p.id)?;
         }
         tx.commit()?;
@@ -518,7 +588,7 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
         if added != 0 {
             let p = matching(&tx, key)?.ok_or_else(|| anyhow::anyhow!("project directory changed during registration"))?;
             if p.kind != "huge" {
-                bind_imports(&tx, p.id, &p.root)?;
+                bind_imports(&tx, main_checkout(&tx, loc)?.map_or(p.id, |main| main.id), &p.root)?;
                 record_marker(&tx, key, p.id)?;
             }
             tx.commit()?;

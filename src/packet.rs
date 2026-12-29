@@ -232,7 +232,8 @@ pub fn create(w: &Connection, p: &project::Project, s: &Spec) -> Result<i64> {
     {
         let _ = writeln!(b, "diffstat: {stat}");
     }
-    let syms = symbols(w, p.id, &hunks(&p.root));
+    let code = project::find(w, &project::locate_checkout(&p.root))?.map_or(p.id, |code| code.id);
+    let syms = symbols(w, code, &hunks(&p.root));
     if !syms.is_empty() {
         let _ = writeln!(b, "symbols: {}", syms.join(", "));
     }

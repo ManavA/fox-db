@@ -386,6 +386,20 @@ fn resolve_in(c: &Connection, h: &str, pid: Option<i64>) -> Option<String> {
     }
 }
 
+/// Whether handle `h` names a code row of a linked worktree of project `pid`.
+fn row_of_worktree(c: &Connection, h: &str, pid: i64) -> Result<bool> {
+    let Some(id) = h.split_once(':').filter(|(prefix, _)| *prefix != "h").and_then(|(_, hex)| i64::from_str_radix(hex, 16).ok()) else {
+        return Ok(false);
+    };
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM node WHERE id = ?1 AND project_id IN
+         (SELECT id FROM project WHERE ({}) = (SELECT {} FROM project WHERE id = ?2)))",
+        crate::project::REPO_IDENTITY,
+        crate::project::IDENTITY
+    );
+    Ok(c.query_row(&sql, [id, pid], |r| r.get(0))?)
+}
+
 /// Does `t` look like a handle (`f:1a`, `h:2`), whether or not it names anything?
 fn looks_like_handle(t: &str) -> bool {
     let b = t.as_bytes();
@@ -408,7 +422,7 @@ pub fn attachments(c: &Connection, pid: i64, raw: &str, strict: bool) -> Result<
         // `F:1A` is the handle `f:1a`.
         let lower = tok.to_ascii_lowercase();
         let t = if looks_like_handle(&lower) {
-            if resolve_in(c, &lower, Some(pid)).is_none() {
+            if resolve_in(c, &lower, Some(pid)).is_none() && !row_of_worktree(c, &lower, pid)? {
                 if strict {
                     bail!("unknown handle {tok}: attach handles from fox_find, fox_graph or fox_read rows");
                 }

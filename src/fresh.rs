@@ -356,7 +356,7 @@ fn changes(c: &Connection, p: &Project) -> Result<Vec<(String, Change)>> {
         let known: HashSet<String> = dirs.iter().map(|dir| dir.to_string()).collect();
         Arc::new(move |rel: &str| !known.contains(rel) || enter.contains(rel)) as inventory::Keep
     });
-    let overrides = Arc::new(inventory::overrides_for(&p.name));
+    let overrides = Arc::new(inventory::overrides_of(c, p));
     let walk = inventory::walk(&p.root, &overrides, keep);
     found.extend(
         walk.entries

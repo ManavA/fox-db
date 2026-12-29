@@ -669,7 +669,8 @@ pub fn run(c: &Connection, p: &Project, cwd: &Path, what: &str, limit: usize, bu
     if !crate::memory::empty_session() {
         g.sessions()?;
         g.board()?;
-        if crate::memory::showing(crate::config::get(), c, Some(p)) {
+        let memory = crate::project::memory(c, &crate::project::locate_checkout(&root))?;
+        if crate::memory::showing(crate::config::get(), c, memory.as_ref()) {
             g.notes()?;
         }
     }

@@ -559,7 +559,7 @@ pub fn up(plan: &Plan, cwd: &Path, backend: Backend) -> Result<String> {
         index(&wt, None)?;
         let home = std::fs::canonicalize(db::home()).unwrap_or_else(|_| db::home());
         let w = db::open_rw()?;
-        let p = project::ensure(&w, &project::locate(&wt))?;
+        let p = project::ensure_memory(&w, &project::locate(&wt))?;
         let agent = agents::next_id(&w, if s.harness == "codex" { "cx" } else { "cl" })?;
         let label = format!("crew:{}", s.name);
         let wt_s = wt.to_string_lossy().into_owned();

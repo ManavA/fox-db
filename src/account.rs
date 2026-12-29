@@ -627,7 +627,7 @@ fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64,
         .chain(dirs.iter().flat_map(|d| [root.join(d).join(".gitignore"), root.join(d).join(".ignore")]).collect::<Vec<_>>().iter())
         .any(|f| std::fs::metadata(f).is_ok_and(|md| crate::inventory::mtime_ms(&md) >= since));
     if ignores_moved {
-        let ov = Arc::new(crate::inventory::overrides_for(&p.name));
+        let ov = Arc::new(crate::inventory::overrides_of(c, p));
         let w = crate::inventory::walk(&p.root, &ov, None);
         if w.entries.len() > WALK_MAX {
             return None;
@@ -648,7 +648,7 @@ fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64,
             })
             .collect();
         let keep: crate::inventory::Keep = Arc::new(move |rel: &str| !known_dirs.contains(rel) || enter.contains(rel));
-        let ov = Arc::new(crate::inventory::overrides_for(&p.name));
+        let ov = Arc::new(crate::inventory::overrides_of(c, p));
         let w = crate::inventory::walk(&p.root, &ov, Some(keep));
         if w.entries.len() > WALK_MAX {
             return None;

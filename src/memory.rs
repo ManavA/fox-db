@@ -236,7 +236,7 @@ pub(crate) fn save(
     };
     let tx = rusqlite::Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     ensure!(
-        project::find(&tx, &project::locate_checkout(root))?.is_some_and(|current| current.id == p.id),
+        project::memory(&tx, &project::locate_checkout(root))?.is_some_and(|current| current.id == p.id),
         "project changed while saving the note; retry"
     );
     check_capture(&tx, p)?;
@@ -556,7 +556,7 @@ pub(crate) fn list(c: &Connection, p: Option<&project::Project>, cwd: &Path, all
             value["handle"] = query::handle("memory", id).into();
             out.push_str(&serde_json::to_string(&value)?);
         } else {
-            let root = source_root(c, pid, &note, cwd);
+            let root = source_root(c, pid, &note, cwd).map(|root| elsewhere(c, id, &root, &note).unwrap_or(root));
             out.push_str(&headline(id, &note, root.as_deref()));
         }
         out.push('\n');
@@ -607,7 +607,7 @@ pub(crate) fn decode_note(meta: &str, pid: i64) -> Result<Note> {
 }
 
 pub(crate) fn can_read(c: &Connection, id: i64, cwd: &Path) -> Result<bool> {
-    let p = project::find(c, &project::locate_checkout(cwd))?;
+    let p = project::memory(c, &project::locate_checkout(cwd))?;
     let cfg = config::get();
     if !showing(cfg, c, p.as_ref()) {
         return Ok(false);
@@ -645,12 +645,19 @@ fn status(note: &Note, root: Option<&Path>) -> String {
 fn source_root(c: &Connection, pid: i64, note: &Note, cwd: &Path) -> Option<std::path::PathBuf> {
     note.file.as_ref()?;
     let location = project::locate_checkout(cwd);
-    if project::find(c, &location).ok().flatten().is_some_and(|p| p.id == note.origin || (note.scope == "project" && p.id == pid)) {
+    if project::memory(c, &location).ok().flatten().is_some_and(|p| p.id == note.origin || (note.scope == "project" && p.id == pid)) {
         return Some(location.root);
     }
     let p = project::by_id(c, note.origin).filter(|p| p.name == note.project)?;
     let location = project::locate_checkout(&p.root);
-    project::find(c, &location).ok().flatten().filter(|found| found.id == p.id).map(|_| p.root)
+    project::memory(c, &location).ok().flatten().filter(|found| found.id == p.id).map(|_| p.root)
+}
+
+/// The main checkout or the worktree `note` was saved in, when its file still has the text the note
+/// was saved with.
+fn elsewhere(c: &Connection, id: i64, root: &Path, note: &Note) -> Option<std::path::PathBuf> {
+    let file = note.file.as_deref()?;
+    project::evidence_roots(c, id, root).into_iter().find(|root| fingerprint(root, file) == note.fingerprint)
 }
 
 fn headline(id: i64, note: &Note, root: Option<&Path>) -> String {
@@ -665,12 +672,12 @@ fn source_label(note: &Note) -> String {
 
 pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: usize, json: bool) -> Result<Option<String>> {
     let Some((pid, mut note)) = load(c, id)? else { return Ok(None) };
-    let current = project::find(c, &project::locate_checkout(cwd))?;
+    let current = project::memory(c, &project::locate_checkout(cwd))?;
     if note.scope == "project" && current.as_ref().is_none_or(|p| p.id != pid) {
         bail!("memory belongs to another project");
     }
     let local = current.as_ref().is_some_and(|p| p.id == note.origin);
-    let root = source_root(c, pid, &note, cwd);
+    let root = source_root(c, pid, &note, cwd).map(|root| elsewhere(c, id, &root, &note).unwrap_or(root));
     let evidence_status = status(&note, root.as_deref());
     if !local {
         note.project.clear();
@@ -799,7 +806,8 @@ pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::P
     } else {
         let p = project::by_id(c, note.origin).filter(|p| p.name == note.project);
         p.and_then(|p| source_root(c, p.id, &note, &p.root))
-    };
+    }
+    .map(|root| elsewhere(c, h.id, &root, &note).unwrap_or(root));
     let id = query::handle("memory", h.id);
     let skeleton = format!(
         "{id} {} ({}) · {} · {}: {}",
@@ -905,7 +913,7 @@ pub(crate) fn brief_with(cfg: &config::Config, c: &Connection, p: &project::Proj
         return Ok(vec![]);
     }
     let mut evidence = FileEvidence::default();
-    let notes = active(c, p, None, None, 3, |_, note| !evidence.stale(c, p, root, note))?;
+    let notes = active(c, p, None, None, 3, |id, note| !evidence.stale(c, p, root, id, note))?;
     mark_used(notes.iter().map(|(id, _)| *id));
     Ok(notes.iter().map(|(id, note)| context_line(*id, note, 150, note.origin == p.id)).collect())
 }
@@ -933,7 +941,8 @@ pub(crate) fn changed(c: &Connection, p: &project::Project, root: &Path) -> Resu
         if let Ok(note) = serde_json::from_str::<Note>(&meta)
             && let Some(file) = note.file.as_ref()
             && (note.fingerprint.is_none()
-                || *fingerprints.entry(file.clone()).or_insert_with(|| fingerprint(root, file)) != note.fingerprint)
+                || *fingerprints.entry(file.clone()).or_insert_with(|| fingerprint(root, file)) != note.fingerprint
+                    && elsewhere(c, id, root, &note).is_none())
         {
             result.push_str(&format!("{} stale file evidence · {}\n", query::handle("memory", id), note.file.as_deref().unwrap_or("")));
         }
@@ -955,19 +964,14 @@ struct FileEvidence {
 }
 
 impl FileEvidence {
-    fn stale(&mut self, c: &Connection, p: &project::Project, cwd: &Path, note: &Note) -> bool {
+    fn stale(&mut self, c: &Connection, p: &project::Project, cwd: &Path, id: i64, note: &Note) -> bool {
         let Some(file) = note.file.as_ref() else { return false };
         let Some(saved) = note.fingerprint.as_deref() else { return true };
         let origin = if note.scope == "project" { p.id } else { note.origin };
-        let actual = self.fingerprints.entry((origin, file.clone())).or_insert_with(|| {
-            let root = if origin == p.id {
-                Some(cwd)
-            } else {
-                self.roots.entry(origin).or_insert_with(|| source_root(c, p.id, note, cwd)).as_deref()
-            };
-            root.and_then(|root| fingerprint(root, file))
-        });
-        actual.as_deref() != Some(saved)
+        let root =
+            if origin == p.id { Some(cwd) } else { self.roots.entry(origin).or_insert_with(|| source_root(c, p.id, note, cwd)).as_deref() };
+        let actual = self.fingerprints.entry((origin, file.clone())).or_insert_with(|| root.and_then(|root| fingerprint(root, file)));
+        actual.as_deref() != Some(saved) && root.is_none_or(|root| elsewhere(c, id, root, note).is_none())
     }
 }
 
@@ -985,7 +989,7 @@ pub(crate) fn relevant_many<'a>(
     for (file, error) in
         files.into_iter().filter(|s| !s.is_empty()).map(|file| (Some(file), None)).chain(error.map(|error| (None, Some(error))))
     {
-        for (id, note) in active(c, p, file, error, 2, |id, note| !used.contains(&id) && !evidence.stale(c, p, cwd, note))? {
+        for (id, note) in active(c, p, file, error, 2, |id, note| !used.contains(&id) && !evidence.stale(c, p, cwd, id, note))? {
             lines.push(context_line(id, &note, 180, note.origin == p.id));
             used.push(id);
         }

@@ -512,7 +512,7 @@ fn collect(run: &Run) -> Result<i64> {
         }
     }
     let loc = project::locate(&run.dir);
-    let p = project::ensure(run.w, &loc)?;
+    let p = project::ensure_memory(run.w, &loc)?;
     let title = format!("swarm {}: {ok}/{} ok", run.plan.name, st.len());
     let h = handoff::post(
         run.w,
@@ -603,7 +603,7 @@ fn panel(run: &Run, r: &Review, summary: i64, no_wait: bool, timeout: Duration) 
             let _ = write!(body, "\n- {} [{}] {}", t.id, st[&t.id].word(), rep);
         }
         let loc = project::locate(&run.dir);
-        let p = project::ensure(run.w, &loc)?;
+        let p = project::ensure_memory(run.w, &loc)?;
         let title = format!("swarm {} review: {} {yes}/{n}", run.plan.name, if approved { "approved" } else { "rejected" });
         let h = handoff::post(
             run.w,

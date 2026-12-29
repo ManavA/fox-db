@@ -359,11 +359,17 @@ fn render_brief(
     if crate::memory::empty_session() {
         return Ok(String::new());
     }
+    let loc = crate::project::locate_checkout(&p.root);
+    let memory_project = crate::project::memory(c, &loc)?.unwrap_or_else(|| p.clone());
     let mut out = Out::new(budget);
     let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [p.id], |r| r.get(0))?) };
     let (files, docs) = (count(BRIEF_NODE_SQL[0])?, count(BRIEF_NODE_SQL[1])?);
     // No clocks or relative ages: the brief must be byte-identical while nothing changes.
-    let idx = if p.indexed_at.is_none() { " · indexing in background" } else { "" };
+    let idx = match p.indexed_at {
+        Some(_) => "",
+        None if p.id == 0 => " · the first query builds the index of this worktree",
+        None => " · indexing in background",
+    };
     out.line(&one_line(&format!(
         "foxdb · {} ({}) · {} files, {} doc sections{}",
         p.name,
@@ -380,12 +386,12 @@ fn render_brief(
     out.line(BRIEF_TOOLS_LINE);
 
     if let Some(cfg) = memory_config {
-        if crate::memory::showing(cfg, c, Some(p))
-            && let Some(hint) = crate::project::attach_hint(c, &crate::project::locate_checkout(&p.root), Some(p.id))?
+        if crate::memory::showing(cfg, c, Some(&memory_project))
+            && let Some(hint) = crate::project::attach_hint(c, &loc.main(), Some(memory_project.id))?
         {
             out.line(&hint);
         }
-        let memory = crate::memory::brief_with(cfg, c, p, &p.root)?;
+        let memory = crate::memory::brief_with(cfg, c, &memory_project, &p.root)?;
         if !memory.is_empty() {
             out.line(crate::memory::HEADING);
             for line in memory {
@@ -468,7 +474,7 @@ fn render_brief(
             )));
         }
     }
-    if memory_config.is_some_and(|cfg| crate::memory::showing(cfg, c, Some(p))) {
+    if memory_config.is_some_and(|cfg| crate::memory::showing(cfg, c, Some(&memory_project))) {
         out.line("Search saved memory with fox_find (kind=memory).");
         // Recorded by the last index run; absent (silent) when no memory line cites gone code.
         if let Some(l) = crate::memcheck::brief_line(c, p.id) {

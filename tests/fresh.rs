@@ -72,14 +72,14 @@ impl Lab {
     fn command(&self, dir: &Path) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fox"));
         c.current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", self.dir.path())
             .env("FOXDB_HOME", self.store())
             .env("FOXDB_CLAUDE_PROJECTS", self.dir.path().join("none"))
             .env("FOXDB_NO_DAEMON", "1")
             .env("FOXDB_NO_GLOBAL", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("FOXDB_AGENT")
-            .env_remove("FOXDB_SESSION");
+            .env("GIT_CONFIG_NOSYSTEM", "1");
         c
     }
 
@@ -90,6 +90,32 @@ impl Lab {
     fn ask(&self, dir: &Path, args: &[&str]) -> String {
         let out = self.fox(dir, args);
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A command that only a person may run. The program looks for an agent among its parents, so
+    /// the shell that starts it is gone by then (see `detached_cli` in tests/mcp.rs).
+    fn person(&self, dir: &Path, args: &[&str]) -> String {
+        let done = tempfile::NamedTempFile::new().unwrap();
+        let fox = self.command(dir);
+        let script = r#"done=$1; shift; ( while [ ! -s "$done" ]; do sleep 0.01; done; "$@"; echo "$?" > "$done" ) </dev/null &"#;
+        let mut child = Command::new("sh")
+            .env_clear()
+            .envs(fox.get_envs().filter_map(|(name, value)| value.map(|value| (name, value))))
+            .current_dir(dir)
+            .args(["-c", script, "person"])
+            .arg(done.path())
+            .arg(fox.get_program())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        fs::write(done.path(), "ready\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let code = fs::read_to_string(done.path()).unwrap();
+        assert_eq!(code.trim(), "0", "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     }
 
@@ -414,4 +440,276 @@ fn an_unchanged_project_is_not_indexed_again() {
     c.execute("DELETE FROM meta WHERE k GLOB 'walked:*'", []).unwrap();
     lab.ask(&main, CALLERS);
     assert!(stamp() > before);
+}
+
+// ---------------------------------------------------------------- memory belongs to the repository
+
+/// Every way to look `word` up in saved notes from `dir`.
+fn assert_note_found(lab: &Lab, dir: &Path, word: &str) {
+    for kind in ["memory", "any", "recall"] {
+        let answer = lab.ask(dir, &["find", word, "--kind", kind]);
+        assert!(answer.contains(word) && answer.contains("g:"), "find --kind {kind} in {}: {answer}", dir.display());
+    }
+    assert!(lab.person(dir, &["mem", "list"]).contains(word), "list in {}", dir.display());
+    assert!(lab.ask(dir, &["mem", "brief"]).contains(word), "CLI brief in {}", dir.display());
+    assert!(lab.mcp(dir, "fox_find", json!({"q": word})).contains("g:"), "MCP find in {}", dir.display());
+    assert!(lab.mcp(dir, "fox_memory", json!({"op": "recall", "q": word})).contains(word), "recall in {}", dir.display());
+    assert!(lab.mcp(dir, "fox_memory", json!({"op": "brief"})).contains(word), "brief in {}", dir.display());
+    let session = json!({"cwd": dir, "session_id": "s", "source": "startup"});
+    assert!(lab.hook(dir, "session-start", session).contains(word), "session start in {}", dir.display());
+}
+
+/// The one note in a subagent's brief is the newest.
+fn assert_in_subagent_brief(lab: &Lab, dir: &Path, word: &str) {
+    let agent = json!({"cwd": dir, "session_id": "s", "agent_id": format!("{word}-{}", dir.display()), "agent_type": "worker"});
+    let brief = lab.hook(dir, "subagent-start", agent);
+    assert!(brief.contains(word), "{}: {brief}", dir.display());
+}
+
+fn handle(answer: &str, kind: &str) -> String {
+    let found = answer.split_whitespace().find(|word| word.trim_start_matches('~').starts_with(kind));
+    found.unwrap_or_else(|| panic!("no {kind} in {answer}")).trim_start_matches('~').trim_end_matches([',', ';']).to_string()
+}
+
+fn note(lab: &Lab, dir: &Path, text: &str) -> String {
+    handle(&lab.ask(dir, &["mem", "note", text, "--kind", "fact"]), "g:")
+}
+
+#[test]
+fn notes_and_handoffs_are_shared_by_every_checkout() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    let nested = lab.worktree("inner", &["--detach"]);
+    // Seen before a worktree has an index, and after.
+    note(&lab, &main, "zebra is the main note");
+    for dir in [&side, &nested, &main] {
+        assert_note_found(&lab, dir, "zebra");
+        assert_in_subagent_brief(&lab, dir, "zebra");
+    }
+    note(&lab, &side, "walrus is the side note");
+    lab.mcp(&nested, "fox_memory", json!({"op": "note", "text": "ocelot is the nested note", "kind": "fact"}));
+    lab.mcp(&nested, "fox_memory", json!({"op": "note", "text": "plain lemur note"}));
+    for dir in [&main, &side, &nested] {
+        for word in ["walrus", "ocelot"] {
+            assert_note_found(&lab, dir, word);
+        }
+        assert_in_subagent_brief(&lab, dir, "ocelot");
+        assert!(lab.ask(dir, &["find", "lemur", "--kind", "memory"]).contains("lemur"));
+    }
+
+    let cart = handle(&lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]), "c:");
+    let posted = lab.mcp(&side, "fox_memory", json!({"op": "post", "kind": "fact", "text": "gibbon is posted", "evidence": cart}));
+    let post = handle(&posted, "h:");
+    let packet = handle(&lab.mcp(&side, "fox_memory", json!({"op": "packet", "text": "goal okapi"})), "h:");
+    assert!(lab.mcp(&side, "fox_read", json!({"target": packet})).contains("cart.py"), "the packet lists the worktree's files");
+    let created = handle(&lab.ask(&nested, &["handoff", "create", "--goal", "tapir"]), "h:");
+    for dir in [&main, &side, &nested] {
+        assert!(lab.ask(dir, &["mem", "read"]).contains("gibbon"));
+        assert!(lab.mcp(dir, "fox_memory", json!({"op": "read"})).contains("gibbon"));
+        assert!(lab.mcp(dir, "fox_read", json!({"target": post})).contains("gibbon"));
+        assert!(lab.ask(dir, &["handoff", "render", &packet]).contains("okapi"));
+        assert!(lab.ask(dir, &["handoff", "render", &created]).contains("tapir"));
+    }
+    let report = json!({"cwd": side, "session_id": "s", "agent_id": "a1", "agent_type": "w", "last_assistant_message": "bonobo report"});
+    lab.hook(&side, "subagent-stop", report);
+    assert!(lab.ask(&main, &["mem", "read"]).contains("bonobo"));
+
+    let edited = note(&lab, &main, "quokka before");
+    lab.person(&side, &["mem", "edit", &edited, "quokka after"]);
+    assert!(lab.ask(&main, &["mem", "show", &edited]).contains("quokka after"));
+    lab.person(&nested, &["mem", "delete", &edited]);
+    assert!(!lab.person(&main, &["mem", "list"]).contains("quokka"));
+}
+
+#[test]
+fn code_answers_in_a_worktree_hold_no_row_of_the_main_checkout() {
+    let lab = Lab::new();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    note(&lab, &lab.main(), "total counts prices");
+    for args in [&["find", "total"][..], &["find", "guide", "--kind", "recall"], &["find", "till.py"], &["find", "price"]] {
+        let answer = lab.ask(&side, args);
+        for path in ["src/till.py:4", "docs/guide.md:1"] {
+            assert!(answer.matches(path).count() <= 1, "{args:?}: {answer}");
+        }
+    }
+    let both = lab.ask(&side, &["find", "total"]);
+    assert!(both.contains("function total") && both.contains("counts prices"), "{both}");
+    let digest = |dir: &Path| lab.ask(dir, &["find", "total", "--kind", "symbol"]);
+    assert_ne!(handle(&digest(&side), "c:"), handle(&digest(&lab.main()), "c:"));
+}
+
+#[test]
+fn removing_a_worktree_keeps_what_was_written_there() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    lab.ask(&side, CALLERS);
+    let saved = note(&lab, &side, "heron outlives its worktree");
+    let post = handle(&lab.mcp(&side, "fox_memory", json!({"op": "post", "kind": "finding", "text": "egret is posted"})), "h:");
+    let sessions = lab.dir.path().join("sessions/-side");
+    fs::create_dir_all(&sessions).unwrap();
+    let line = |kind: &str, text: &str| {
+        json!({"type": kind, "sessionId": "s1", "cwd": side, "timestamp": "2026-01-01T00:00:00Z",
+               "message": {"role": kind, "content": [{"type": "text", "text": text}]}})
+    };
+    let log = format!(
+        "{}\n{}\n",
+        line("user", "please add the stork feature"),
+        line("assistant", "Decided to use the stork because it is tall.")
+    );
+    fs::write(sessions.join("s1.jsonl"), log).unwrap();
+    let none = lab.dir.path().join("none");
+    let root = lab.dir.path().join("sessions");
+    lab.ask(&main, &["ingest", "sessions", "--claude", root.to_str().unwrap(), "--codex", none.to_str().unwrap()]);
+    let kept = || {
+        assert_note_found(&lab, &main, "heron");
+        assert!(lab.ask(&main, &["mem", "show", &saved]).contains("heron"));
+        assert!(lab.mcp(&main, "fox_read", json!({"target": post})).contains("egret"));
+        assert!(lab.ask(&main, &["find", "stork", "--kind", "recall"]).contains("stork"));
+    };
+    kept();
+    lab.git(&main, &["worktree", "remove", "--force", side.to_str().unwrap()]);
+    lab.index(&main);
+    assert_eq!(lab.projects(), [main.to_str().unwrap()]);
+    kept();
+}
+
+#[test]
+fn notes_an_older_build_saved_under_a_worktree_move_to_the_repository() {
+    for removed in [false, true] {
+        let lab = Lab::new();
+        let main = lab.main();
+        let side = lab.worktree("../side", &["-b", "side"]);
+        lab.ask(&side, CALLERS);
+        let saved = note(&lab, &side, "puffin was saved in the worktree");
+        let post = handle(&lab.mcp(&side, "fox_memory", json!({"op": "post", "kind": "finding", "text": "auklet is posted"})), "h:");
+        let c = rusqlite::Connection::open(lab.store().join("fox.db")).unwrap();
+        let old: i64 = c.query_row("SELECT id FROM project WHERE root = ?1", [side.to_str().unwrap()], |r| r.get(0)).unwrap();
+        c.execute_batch(&format!(
+            "UPDATE node SET project_id = {old}, meta = json_set(meta, '$.origin', {old}, '$.project', 'side') WHERE kind = 'memory';
+             UPDATE handoff SET project_id = {old};"
+        ))
+        .unwrap();
+        drop(c);
+        if removed {
+            lab.git(&main, &["worktree", "remove", "--force", side.to_str().unwrap()]);
+            lab.index(&main);
+        }
+        assert_note_found(&lab, &main, "puffin");
+        assert!(lab.ask(&main, &["mem", "show", &saved]).contains("Project: shop"));
+        assert!(lab.ask(&main, &["mem", "read"]).contains("auklet"));
+        assert!(lab.mcp(&main, "fox_read", json!({"target": post})).contains("auklet"));
+    }
+}
+
+#[test]
+fn a_note_about_a_file_is_stale_only_when_no_checkout_it_belongs_to_has_that_text() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    let other = lab.worktree("../other", &["-b", "other"]);
+    write(&side, "src/price.py", "def price(x):\n    return x * 2\n");
+    let save = |dir: &Path, text: &str| handle(&lab.ask(dir, &["mem", "note", text, "--kind", "fact", "--file", "src/price.py"]), "g:");
+    let stale = |dir: &Path, note: &str| {
+        let shown = lab.ask(dir, &["mem", "show", note]).contains("stale file evidence");
+        assert_eq!(lab.ask(dir, &["mem", "check"]).contains(&format!("{note} stale")), shown, "check in {}", dir.display());
+        let text = lab.ask(dir, &["mem", "show", note]);
+        let word =
+            text.lines().nth(1).unwrap().rsplit(':').next().unwrap().split_whitespace().next().unwrap().trim_matches('"').to_string();
+        let brief = lab.mcp(dir, "fox_memory", json!({"op": "brief"}));
+        assert_eq!(!brief.contains(&word), shown, "{word} in {}: {brief}", dir.display());
+        assert_eq!(lab.ask(dir, &["find", &word, "--kind", "memory"]).contains("stale file evidence"), shown, "find in {}", dir.display());
+        shown
+    };
+    let note = save(&side, "doubled in the worktree");
+    for dir in [&side, &main, &other] {
+        assert!(!stale(dir, &note), "main does not have the change yet: {}", dir.display());
+    }
+    write(&side, "src/price.py", "def price(x):\n    return x * 3\n");
+    assert!(stale(&main, &note) && stale(&side, &note));
+
+    write(&side, "src/price.py", "def price(x):\n    return x * 2\n");
+    write(&main, "src/price.py", "def price(x):\n    return x * 2\n");
+    lab.git(&main, &["worktree", "remove", "--force", side.to_str().unwrap()]);
+    lab.index(&main);
+    assert!(!stale(&main, &note) && !stale(&other, &note), "main has the change now");
+
+    let old = save(&main, "tripled in main");
+    write(&main, "src/price.py", "def price(x):\n    return x * 4\n");
+    assert!(stale(&main, &old), "another worktree does not keep a note of main alive");
+}
+
+#[test]
+fn settings_of_the_repository_hold_in_its_worktrees() {
+    let lab = Lab::new();
+    let main = lab.main();
+    fs::create_dir_all(lab.store().join("projects")).unwrap();
+    fs::write(lab.store().join("projects/shop.toml"), "skip = [\"src/cart.py\"]\n").unwrap();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    let found = lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]);
+    assert!(!found.contains("function cart_sum"), "{found}");
+
+    note(&lab, &main, "ibis can be hidden");
+    lab.person(&side, &["mem", "showing", "off"]);
+    for dir in [&main, &side] {
+        assert!(!lab.ask(dir, &["find", "ibis", "--kind", "memory"]).contains("g:"));
+        assert!(!lab.mcp(dir, "fox_memory", json!({"op": "brief"})).contains("ibis"));
+    }
+    lab.person(&main, &["mem", "showing", "on"]);
+    lab.person(&main, &["mem", "capture", "off"]);
+    assert!(!lab.fox(&side, &["mem", "note", "ibis again"]).status.success());
+    lab.person(&main, &["mem", "capture", "on"]);
+    lab.person(&side, &["mem", "sync", "on"]);
+    let status: Value = serde_json::from_str(&lab.person(&main, &["mem", "sync", "status", "--json"])).unwrap();
+    assert!(status.to_string().contains("shop") && !status.to_string().contains("side"), "{status}");
+}
+
+#[test]
+fn why_and_questions_in_a_worktree_use_the_notes_of_the_repository() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    note(&lab, &main, "`cart_sum` adds the toucan fee");
+    let asks: [&[&str]; 2] = [&["why", "cart_sum"], &["find", "what does cart_sum do with the toucan fee"]];
+    for args in asks {
+        let answer = lab.ask(&side, args);
+        assert!(answer.contains("adds the toucan fee"), "{args:?}: {answer}");
+    }
+    lab.person(&main, &["mem", "showing", "off"]);
+    for args in asks {
+        let answer = lab.ask(&side, args);
+        assert!(!answer.contains("adds the toucan fee"), "{args:?}: {answer}");
+    }
+}
+
+#[test]
+fn the_fact_gate_judges_a_worktree_by_its_own_files() {
+    let lab = Lab::new();
+    fs::write(lab.store().join("config.toml"), "[hooks]\nfact_gate = true\n").unwrap();
+    for dir in [lab.worktree("../side", &["-b", "side"]), lab.worktree("inner", &["--detach"])] {
+        let cat = |file: &str| {
+            let input = json!({"cwd": dir, "session_id": "s", "tool_name": "Bash", "tool_input": {"command": format!("cat src/{file}")}});
+            lab.hook(&dir, "pre-tool-use", input)
+        };
+        assert_eq!(cat("carts.py"), "", "no index yet");
+        lab.ask(&dir, CALLERS);
+        assert!(cat("carts.py").contains("did you mean `src/cart.py`"), "{}", cat("carts.py"));
+        assert_eq!(cat("cart.py"), "");
+    }
+}
+
+#[test]
+fn mcp_answers_from_a_store_it_cannot_write() {
+    let lab = Lab::new();
+    let main = lab.main();
+    note(&lab, &main, "condor is readable");
+    let _guard = lab.read_only();
+    assert!(lab.mcp(&main, "fox_graph", json!({"target": "price", "rel": "callers"})).contains("total"));
+    assert!(lab.mcp(&main, "fox_find", json!({"q": "total"})).contains("src/till.py"));
+    assert!(lab.mcp(&main, "fox_read", json!({"target": "price"})).contains("def price"));
+    for args in [json!({"op": "recall", "q": "condor"}), json!({"op": "brief"})] {
+        let answer = lab.mcp(&main, "fox_memory", args);
+        assert!(answer.contains("condor"), "{answer}");
+    }
 }

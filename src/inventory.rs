@@ -97,6 +97,11 @@ pub fn overrides_for(name: &str) -> Overrides {
     Overrides::load(&db::home().join("projects").join(format!("{name}.toml")))
 }
 
+/// The overrides of `p`; those of the main checkout for a linked worktree.
+pub(crate) fn overrides_of(c: &Connection, p: &Project) -> Overrides {
+    overrides_for(&crate::project::settings_name(c, p))
+}
+
 /// Index (or refresh) one project's inventory.
 pub fn index_project(c: &mut Connection, p: &Project) -> Result<Stats> {
     let st = index_inventory(c, p)?;
@@ -335,7 +340,7 @@ fn auto_walk_limit() -> Result<()> {
 
 fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option<usize>) -> Result<()> {
     let root = p.root.clone();
-    let ov = Arc::new(overrides_for(&p.name));
+    let ov = Arc::new(overrides_of(c, p));
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
     let walked = crate::fresh::now_ms();

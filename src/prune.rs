@@ -62,6 +62,79 @@ pub(crate) fn deleted_worktrees(c: &Connection, p: &Project) -> Result<usize> {
     Ok(dropped)
 }
 
+/// Move what was written under the project of a linked worktree to the repository's main project.
+/// Best effort: a store that is busy or read-only is asked again by the next command.
+pub(crate) fn adopt(c: &Connection, loc: &project::Located) {
+    let _ = try_adopt(c, loc);
+}
+
+fn try_adopt(c: &Connection, loc: &project::Located) -> Result<()> {
+    let Some(identity) = loc.common_dir.as_deref().and_then(project::directory_identity) else { return Ok(()) };
+    let from: Vec<i64> = c
+        .prepare_cached(&format!(
+            "SELECT p.id FROM project p WHERE ({}) = ?1 AND (EXISTS(SELECT 1 FROM node WHERE project_id = p.id AND {WRITTEN})
+             OR EXISTS(SELECT 1 FROM handoff WHERE project_id = p.id))",
+            project::REPO_IDENTITY
+        ))?
+        .query_map([identity], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if from.is_empty() || !c.is_autocommit() {
+        return Ok(());
+    }
+    let own;
+    let w = if !c.is_readonly("main")? {
+        c
+    } else if db::can_write() {
+        own = db::open_rw_hook()?;
+        &own
+    } else {
+        return Ok(());
+    };
+    let main = project::ensure(w, &loc.main())?.id;
+    let tx = Transaction::new_unchecked(w, TransactionBehavior::Immediate)?;
+    for id in from {
+        move_written(&tx, id, main)?;
+        tx.execute("UPDATE claude_import_scope SET project_id = ?2 WHERE project_id = ?1", [id, main])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+const WRITTEN: &str = "kind IN ('memory', 'session')";
+
+/// Give the notes, digests, handoffs and agents of project `id` to `heir`.
+fn move_written(tx: &Connection, id: i64, heir: i64) -> Result<()> {
+    db::sync_ranges_tx(tx)?;
+    // Search reads a project's rows through its id ranges.
+    tx.execute(
+        &format!("INSERT INTO id_range(project_id, lo, hi) SELECT ?2, id, id FROM node WHERE project_id = ?1 AND {WRITTEN}"),
+        [id, heir],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(k, v) SELECT 'note:' || n.id || ':saved_at', p.root FROM node n JOIN project p ON p.id = n.project_id
+         WHERE n.project_id = ?1 AND n.kind = 'memory'",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE node SET meta = json_set(meta, '$.origin', ?2, '$.project', (SELECT name FROM project WHERE id = ?2))
+         WHERE kind = 'memory' AND source = 'note' AND json_valid(meta) AND json_extract(meta, '$.origin') = ?1",
+        [id, heir],
+    )?;
+    let kept = tx.execute(&format!("UPDATE node SET project_id = ?2 WHERE project_id = ?1 AND {WRITTEN}"), [id, heir])?;
+    for table in ["handoff", "agent", "dispatch_access"] {
+        tx.execute(&format!("UPDATE {table} SET project_id = ?2 WHERE project_id = ?1"), [id, heir])?;
+    }
+    crate::memsync::move_project(tx, id, heir)?;
+    db::bump_project(tx, id)?;
+    db::bump_project(tx, heir)?;
+    if kept > 0
+        && let Some((backend, ..)) = outbox::state(tx, heir)
+    {
+        outbox::request_fill(tx, heir, &backend)?;
+    }
+    Ok(())
+}
+
 fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     drop_project_rows(&tx, id, heir)?;
@@ -71,8 +144,7 @@ fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
 }
 
 pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<()> {
-    const WRITTEN: &str = "kind IN ('memory', 'session')";
-    let kept = tx.execute(&format!("UPDATE node SET project_id = ?2 WHERE project_id = ?1 AND {WRITTEN}"), [id, heir])?;
+    move_written(tx, id, heir)?;
     let nodes = "SELECT id FROM node WHERE project_id = ?1";
     for sql in [
         format!("DELETE FROM edge WHERE src IN ({nodes})"),
@@ -95,22 +167,13 @@ pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<(
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id])?;
     }
     outbox::disable(tx, id)?;
-    // The ids of the rows that moved lie in ranges that now hold nothing else.
-    for table in ["id_range", "handoff", "agent", "dispatch_access"] {
-        tx.execute(&format!("UPDATE {table} SET project_id = ?2 WHERE project_id = ?1"), [id, heir])?;
-    }
-    crate::memsync::move_project(tx, id, heir)?;
+    // The heir's rows lie in ranges that now hold nothing else.
+    tx.execute("UPDATE id_range SET project_id = ?2 WHERE project_id = ?1", [id, heir])?;
     // The generation stays: a later project can get this id, and a warm cache keys on both.
     tx.execute("DELETE FROM meta WHERE (k GLOB '*:' || ?1 OR k GLOB 'toodeep:' || ?1 || ':*') AND k != 'gen:' || ?1", [id])?;
-    db::bump_project(tx, id)?;
-    db::bump_project(tx, heir)?;
-    if kept > 0
-        && let Some((backend, ..)) = outbox::state(tx, heir)
-    {
-        outbox::request_fill(tx, heir, &backend)?;
-    }
-    tx.execute("UPDATE claude_import_scope SET project_id = NULL WHERE project_id = ?1", [id])?;
     tx.execute("INSERT INTO meta(k, v) VALUES ('project_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
+    tx.execute("UPDATE claude_import_scope SET project_id = NULL WHERE project_id = ?1", [id])?;
+    tx.execute("DELETE FROM meta WHERE k GLOB 'note:*:saved_at' AND v = (SELECT root FROM project WHERE id = ?1)", [id])?;
     tx.execute("DELETE FROM project WHERE id = ?1", [id])?;
     Ok(())
 }

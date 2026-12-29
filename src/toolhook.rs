@@ -1120,8 +1120,8 @@ fn fact_edit(gate: &mut FactGate<'_>, dir: &Path, tool: &str, input: &Value) -> 
     if !matches!(crate::lang::for_path(rel)?.family, "rust" | "python") {
         return None;
     }
-    let located = project::locate(path.parent()?);
-    if located.git_dir != located.common_dir || located.common_dir.is_some() && located.root != gate.root {
+    let located = project::locate_checkout(path.parent()?);
+    if located.common_dir.is_some() && located.root != gate.root {
         return None;
     }
     let old = gate.source(&path)?.to_owned();
@@ -1279,10 +1279,7 @@ pub fn fact_gate(input: &Value) -> Result<String> {
     }
     let Some(dir) = input["cwd"].as_str().map(PathBuf::from).map(|p| canon(&p)) else { return Ok(String::new()) };
     let Some(db) = crate::db::open_ro_ready() else { return Ok(String::new()) };
-    let located = project::locate(&dir);
-    if located.git_dir != located.common_dir {
-        return Ok(String::new());
-    }
+    let located = project::locate_checkout(&dir);
     let project = if located.common_dir.is_some() { project::find(&db, &located)? } else { project_of(&db, &dir)? };
     let Some(project) = project else { return Ok(String::new()) };
     let root = canon(&project.root);
@@ -1314,8 +1311,8 @@ fn fact_bash(gate: &mut FactGate<'_>, cwd: &Path, command: &str) -> Option<Strin
             if !dir.is_dir() || canon(&dir) != dir || !dir.starts_with(&gate.root) {
                 return None;
             }
-            let located = project::locate(&dir);
-            if located.git_dir != located.common_dir || located.common_dir.is_some() && located.root != gate.root {
+            let located = project::locate_checkout(&dir);
+            if located.common_dir.is_some() && located.root != gate.root {
                 return None;
             }
             (dir, rest)

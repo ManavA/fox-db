@@ -1355,18 +1355,20 @@ fn memory_follows_a_moved_project_and_does_not_follow_a_reused_path() {
     run(&moved, &["index", "--quiet", "--no-global"]);
     git(&moved, &["worktree", "add", "-qb", "side", "../side"]);
     let side = home.join("side");
-    assert!(!recall(&side, marker).contains(marker));
+    assert!(recall(&side, marker).contains(marker));
     std::fs::write(moved.join("proof.txt"), "main").unwrap();
     let main_note = "Cranefly proof";
     run(&moved, &["mem", "note", main_note, "--kind", "preference", "--file", "proof.txt"]);
     std::fs::write(side.join("proof.txt"), "side").unwrap();
-    assert!(!run(&side, &["find", main_note, "--kind", "recall"]).contains(main_note));
-    let out = fox(&side, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::null()).output().unwrap();
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(main_note));
+    assert!(run(&side, &["find", main_note, "--kind", "recall"]).contains(main_note));
+    let mut hook = fox(&side, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(hook.stdin.take().unwrap(), "{}", json!({"agent_id":"side-worker","session_id":"side-session"})).unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains(main_note));
     run(&side, &["mem", "note", "plumternledger"]);
     git(&moved, &["worktree", "move", "../side", "../side-moved"]);
     assert!(recall(&home.join("side-moved"), "plumternledger").contains("plumternledger"));
-    assert!(!recall(&moved, "plumternledger").contains("plumternledger"));
+    assert!(recall(&moved, "plumternledger").contains("plumternledger"));
 
     let folder = home.join("folder");
     let moved_folder = home.join("folder-moved");
@@ -1752,7 +1754,7 @@ fn memory_linked_checkout_survives_parent_rename() {
     let side = moved.join("side");
     run(&main, &["index", "--quiet", "--no-global"]);
     git(&main, &["worktree", "repair", "../side"]);
-    assert!(!run(&main, &["mem", "list"]).contains("Puffin linked note"));
+    assert!(run(&main, &["mem", "list"]).contains("Puffin linked note"));
     assert!(run(&side, &["mem", "list"]).contains("Puffin linked note"));
 }
 

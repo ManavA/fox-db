@@ -200,10 +200,17 @@ When the session brief finds a likely former record, it gives the command.
 Attach moves notes, session digests and board posts into the named record,
 keeps their handles and reports how many notes moved.
 
-Linked worktrees keep separate memory. Moving the parent directory preserves
-their records. Run `git worktree repair` to update Git's paths after the move.
-When a removed worktree is pruned, its board posts, notes and digests move to
-the main checkout. A linked checkout's Git directory must point back to it.
+All checkouts of a repository share one memory. Notes, proposals, handoffs, board posts,
+session digests, sync and the capture and showing switches belong to the main checkout's
+project, whichever worktree uses them. Removing a worktree removes none of them. Records that an
+older build kept under a worktree move to the main checkout's project on the next use.
+A linked checkout's Git directory must point back to it.
+
+A note about a file is stale when its text matches the file in none of these: the checkout you
+ask from, the main checkout and the worktree the note was saved in. A note about a change that is
+not merged yet is therefore current everywhere. It becomes stale when that worktree is removed
+and the main checkout never got the change.
+
 Dispatched workers can read the dispatching project's handoffs and session
 digests when it is the parent project. A registration's parent name is for display.
 

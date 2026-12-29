@@ -205,7 +205,8 @@ fn up_makes_a_worktree_indexes_it_and_starts_the_native_cli_in_a_tmux_pane() {
     // The project was in the store when each pane started.
     for n in 0..2 {
         let s = fs::read_to_string(e.log.path().join(format!("status-at-launch-{n}"))).unwrap();
-        assert!(s.contains("indexed ") && !s.contains("not indexed"), "launch {n}: {s}");
+        let session = s.lines().find(|line| line.starts_with("* ")).unwrap_or_default();
+        assert!(session.contains("indexed ") && !session.contains("not indexed"), "launch {n}: {s}");
     }
 
     let db = rusqlite::Connection::open(e.home.path().join("fx/fox.db")).unwrap();
