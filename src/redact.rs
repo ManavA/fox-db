@@ -250,8 +250,60 @@ fn credential_type(value: &str) -> bool {
     .is_match(value)
 }
 
+/// `$GITHUB_TOKEN`, `${NAME}`, `$(command)`, `%NAME%` or `${{ secrets.NAME }}`: it says where the
+/// secret is. A bare `$name` counts only with a credential word in it, since `$ecret123` is a password.
+fn variable_reference(raw: &str) -> bool {
+    static CI: OnceLock<Regex> = OnceLock::new();
+    static SHELL: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    let value = raw.trim_matches(['"', '\'', '\x60']);
+    if CI
+        .get_or_init(|| Regex::new(r"^\$\{\{(?:[ \t]*(?:secrets|env|vars|github|inputs|steps)\.[\w.-]+[ \t]*\}\})?$").unwrap())
+        .is_match(value)
+    {
+        return true;
+    }
+    // A shell takes single-quoted text as it stands.
+    if raw.starts_with('\'') {
+        return false;
+    }
+    let value = value.trim_end_matches(['.', ')']);
+    SHELL
+        .get_or_init(|| {
+            Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$env:[A-Za-z_][A-Za-z0-9_]*|%[A-Z_][A-Z0-9_]*%|\$\([a-z][\w./-]*)$").unwrap()
+        })
+        .is_match(value)
+        || BARE
+            .get_or_init(|| {
+                let word = "(?:token|secret|key|password|passwd|pwd|pass|pat|auth|credentials?)";
+                Regex::new(&format!(
+                    "^\\$(?:(?:[a-z][a-z0-9]*_)*{word}(?:_[a-z0-9]+)*|(?:[A-Z][A-Z0-9]*_)*{}(?:_[A-Z0-9]+)*)$",
+                    word.to_uppercase()
+                ))
+                .unwrap()
+            })
+            .is_match(value)
+}
+
+/// `token: always keep it in the keychain`. Not for passwords: a passphrase is plain words.
+fn explained(hit: &regex::Captures<'_>, after: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "all", "always", "any", "ask", "avoid", "each", "every", "for", "from", "get", "how", "if", "in", "is", "keep", "must", "one",
+        "only", "our", "pass", "please", "see", "should", "store", "that", "these", "this", "use", "used", "we", "when", "where", "which",
+        "you", "your",
+    ];
+    let label = hit["label"].to_ascii_lowercase();
+    &hit["separator"] == ":"
+        && ["token", "secret", "key"].iter().any(|word| label.ends_with(word))
+        && OPENERS.contains(&hit["value"].to_ascii_lowercase().as_str())
+        && after.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
     let raw = &hit["value"];
+    if variable_reference(raw) {
+        return false;
+    }
     let quoted = raw.starts_with(['"', '\'', '\x60']);
     if source
         && !quoted
@@ -466,7 +518,7 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 && !before.trim_end().ends_with("export")
                 && !before.ends_with(['?', '&'])
                 && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
-            !status_count && credential_value(hit, false, source)
+            !status_count && !explained(hit, after) && credential_value(hit, false, source)
         }
         "credential phrase" => {
             !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
@@ -817,6 +869,49 @@ mod tests {
             "xai-grok",
         ] {
             assert_eq!(redact(harmless), harmless);
+        }
+    }
+
+    /// A reference to a variable names where a secret is, and prose after `token:` is no secret.
+    #[test]
+    fn variables_and_prose_survive_and_plain_passwords_do_not() {
+        for s in [
+            "export TOKEN=$GITHUB_TOKEN",
+            "export TOKEN=\"$GITHUB_TOKEN\"",
+            "TOKEN=${GITHUB_TOKEN}",
+            "GH_TOKEN=${{ secrets.GITHUB_TOKEN }}",
+            "GH_TOKEN: ${{secrets.GITHUB_TOKEN}}",
+            "api_key=$api_key",
+            "password=$DB_PASSWORD",
+            "TOKEN=$(gh auth token)",
+            "$TOKEN = $env:GITHUB_TOKEN",
+            "set TOKEN=%GITHUB_TOKEN%",
+            "token: always keep it in the keychain",
+            "secret: only the server may read this",
+            "api key: ask the owner for one",
+        ] {
+            assert_eq!(redact(s), s);
+            assert!(check_private(s).is_ok(), "{s}");
+        }
+        for (s, secret) in [
+            ("password=always", "always"),
+            ("password = always keep", "always"),
+            ("password: keep calm and carry on", "keep"),
+            ("passphrase: only the brave", "only"),
+            ("password=sunshine", "sunshine"),
+            ("token=always keep it", "always"),
+            ("token: always", "always"),
+            ("token: hunter keep it safe", "hunter"),
+            ("token: \"always keep it\"", "always"),
+            ("password=$ecret123", "$ecret123"),
+            ("password=$ecretpass", "$ecretpass"),
+            ("password=Pa$WORD", "Pa$WORD"),
+            ("password=$DB_PASSWORDx9!", "x9!"),
+            ("password=${DB_PASSWORD:-hunter2}", "hunter2"),
+            ("password='$DB_PASSWORD'", "$DB_PASSWORD"),
+        ] {
+            let r = redact(s);
+            assert!(r.contains("[redacted]") && !r.contains(secret), "{s} -> {r}");
         }
     }
 

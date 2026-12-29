@@ -8,6 +8,7 @@
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
 - Notes, handoffs and session digests hide many more token formats, among them Stripe webhook secrets (`whsec_`), and the tokens of Docker, Grafana, HashiCorp Vault, Databricks, Mailchimp, Shopify, Square, Twilio and newer GitLab kinds. A PGP private key block is hidden too.
+- Saved text keeps references to a secret, such as `export TOKEN=$GITHUB_TOKEN` or `${{ secrets.NAME }}`, and prose such as `token: always keep it in the keychain`. A plain word after `password=` stays hidden.
 - `fox mem scrub` lists saved text that holds a secret an older build did not recognize. With `--yes` it replaces the secret and keeps the row.
 - The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
 
