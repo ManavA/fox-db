@@ -196,7 +196,7 @@ fn cmd_code(a: &Args) -> anyhow::Result<String> {
 }
 
 fn cmd_status() -> anyhow::Result<String> {
-    let Some(c) = db::open_ro() else { return Ok(format!("no store yet at {}", db::db_path().display())) };
+    let Some(c) = db::open_ro() else { return Ok(db::why_no_store()) };
     let cur = foxdb::fresh::project(&c, &cwd())?;
     query::status(&c, cur.as_ref())
 }
@@ -429,7 +429,7 @@ fn main() -> ExitCode {
     let lockless = matches!(
         verb.first().copied(),
         Some("find" | "code" | "packet" | "context" | "status" | "stats" | "drift" | "pack" | "notes" | "map" | "why")
-    ) || matches!(&verb[..], ["mem", "check" | "stale"]);
+    ) || matches!(&verb[..], ["mem", "check" | "stale" | "list" | "show" | "export"]);
     if lockless {
         db::allow_lockless_reads();
     }
@@ -452,7 +452,7 @@ fn main() -> ExitCode {
             },
             Some("stats") => match db::open_ro() {
                 Some(c) => savings::stats(&c),
-                None => Ok("no store yet".into()),
+                None => Ok(db::why_no_store()),
             },
             Some("index") => cmd_index(&a),
             Some("eval") => cli::eval(&a, &cwd()),

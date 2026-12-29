@@ -1217,7 +1217,8 @@ fn old_agent_notes_move_to_an_archive_and_nothing_is_lost() {
     writeln!(hook.stdin.take().unwrap(), "{}", json!({"file":"lib.rs"})).unwrap();
     assert!(hook.wait_with_output().unwrap().stdout.is_empty());
     let recall = agent(&["find", "repeated fact agent", "--kind", "recall", "--limit", "100", "--budget", "4000"]);
-    assert!(recall.lines().next_back().unwrap().contains("archived"), "{recall}");
+    let (rows, footer): (Vec<_>, Vec<_>) = recall.lines().partition(|l| !l.contains("weaker matches left out"));
+    assert!(rows.last().unwrap().contains("archived") && footer.len() == 1, "{recall}");
     assert!(agent(&["mem", "show", &reused]).contains("Repeated file fact"));
 
     // Saying it again, or a person, brings it back. Another one takes its place.

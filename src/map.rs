@@ -713,7 +713,7 @@ fn count(n: usize, what: &str) -> String {
 
 /// `fox map [--focus PATH|SYMBOL|diff] [--budget N] [--json]`.
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<String> {
-    let Some(c) = crate::db::open_ro() else { bail!("no store yet; run `fox index`") };
+    let Some(c) = crate::db::open_ro() else { bail!(crate::db::why_no_store()) };
     let Some(p) = crate::fresh::project(&c, cwd)? else { bail!("project not indexed; run `fox index`") };
     let m = build(&c, &p, cwd, a.opt.get("focus").map(String::as_str))?;
     if a.flags.contains("json") {

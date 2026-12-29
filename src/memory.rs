@@ -74,8 +74,9 @@ pub(crate) struct Note {
     pub archived: Option<i64>,
 }
 
-/// How SQL tells an archived note: inside a string the quotes would be escaped.
-pub(crate) const ARCHIVED: &str = "instr(n.meta, '\"archived\":') > 0";
+/// How SQL asks whether the note `n` is archived without reading its text.
+pub(crate) const IS_ARCHIVED: &str = "EXISTS (SELECT 1 FROM node a INDEXED BY memory_archived
+    WHERE a.project_id = n.project_id AND a.id = n.id AND a.kind = 'memory' AND instr(a.meta, '\"archived\":') > 0)";
 
 /// The end of a row for a plain text note, whose kind and status are not shown.
 pub(crate) fn mark(h: &query::Hit) -> &'static str {
@@ -321,13 +322,13 @@ pub(crate) fn save(
         superseded_by: None,
         external,
         confirmed_at: now,
-        used_at: None,
+        used_at: last_if_clock_went_back(&tx, pid, now)?,
         person: Some(person),
         person_at: None,
         proposed_for,
         archived: None,
     };
-    let key = dedup_key(pid, &note)?;
+    let key = dedup_key(pid, &note, note.person)?;
     // IDs distinguish decisions restored after a replacement from their older versions.
     let branch_key = format!("{key}:{}", supersedes.unwrap_or_default());
     if let Some((id, mut existing)) = tx
@@ -342,6 +343,8 @@ pub(crate) fn save(
         .map(|(id, meta)| -> Result<_> { Ok((id, decode_note(&meta, pid)?)) })
         .transpose()?
     {
+        // Only a writer of this kind has this key.
+        existing.person = existing.person.or(Some(person));
         if !existing.sources.contains(&evidence) {
             if existing.sources.len() >= MAX_SOURCES {
                 existing.sources.remove(1);
@@ -351,11 +354,12 @@ pub(crate) fn save(
         existing.fingerprint = note.fingerprint;
         existing.confirmed_at = now;
         existing.archived = None;
+        existing.used_at = last_if_clock_went_back(&tx, pid, now)?.or(existing.used_at);
         if person {
             existing.person_at = None;
         }
         tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![serde_json::to_string(&existing)?, id])?;
-        let archived = archive_old_notes(&tx, pid)?;
+        let archived = archive_old_notes(&tx, pid, Some(id))?;
         db::bump_generation(&tx)?;
         tx.commit()?;
         db::checkpoint_save(c);
@@ -390,7 +394,7 @@ pub(crate) fn save(
         tx.execute("UPDATE node SET meta = json_set(meta, '$.superseded_by', ?1) WHERE id = ?2", params![id, old])?;
     }
     crate::memsync::born(&tx, id)?;
-    let archived = archive_old_notes(&tx, pid)?;
+    let archived = archive_old_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;
     db::checkpoint_save(c);
@@ -398,7 +402,7 @@ pub(crate) fn save(
 }
 
 /// Saving the same content again confirms the note with this key.
-fn dedup_key(pid: i64, note: &Note) -> Result<String> {
+fn dedup_key(pid: i64, note: &Note, person: Option<bool>) -> Result<String> {
     let body = serde_json::to_vec(&(
         &note.scope,
         &note.kind,
@@ -407,7 +411,7 @@ fn dedup_key(pid: i64, note: &Note) -> Result<String> {
         &note.file,
         &note.error,
         note.proposed_for,
-        note.person,
+        person,
         note.external,
         note.file.as_ref().map(|_| note.origin),
     ))?;
@@ -430,7 +434,7 @@ fn row_meta(note: &Note) -> Result<String> {
 /// Add a note received from another computer.
 pub(crate) fn insert(c: &Connection, pid: i64, gid: &str, note: &Note) -> Result<i64> {
     let key = if note.durable {
-        format!("{}:0", dedup_key(pid, note)?)
+        format!("{}:0", dedup_key(pid, note, note.person)?)
     } else {
         format!("note:{pid}:{}", crate::tsindex::content_hash(note.text.as_bytes()))
     };
@@ -491,25 +495,90 @@ pub(crate) fn remove(c: &Connection, id: i64) -> Result<()> {
 /// The active notes [`archive_old_notes`] counts, least worth keeping last.
 const COUNTED: &str = "kind = 'memory' AND source = 'note' AND json_valid(meta) AND json_extract(meta, '$.person') = 0
     AND COALESCE(json_extract(meta, '$.kind'), 'fact') != 'decision'";
+/// How SQL tells an archived note: inside a string the quotes would be escaped.
+const IN_ARCHIVE: &str = "kind = 'memory' AND instr(meta, '\"archived\":') > 0";
+const WRITERLESS: &str = "kind = 'memory' AND source = 'note' AND json_valid(meta) AND json_extract(meta, '$.person') IS NULL
+    AND instr(meta, '\"archived\":') = 0";
 const LAST_NEEDED: &str =
     "MAX(COALESCE(json_extract(meta, '$.confirmed_at'), json_extract(meta, '$.ts'), 0), COALESCE(json_extract(meta, '$.used_at'), 0))";
 
 pub(crate) fn archive_index(c: &Connection) -> Result<()> {
     c.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS memory_counted ON node(project_id, {LAST_NEEDED} DESC, id DESC) WHERE {COUNTED};"
+        "CREATE INDEX IF NOT EXISTS memory_counted ON node(project_id, {LAST_NEEDED} DESC, id DESC) WHERE {COUNTED};
+         CREATE INDEX IF NOT EXISTS memory_archived ON node(project_id) WHERE {IN_ARCHIVE};
+         CREATE INDEX IF NOT EXISTS memory_writerless ON node(project_id) WHERE {WRITERLESS};"
     ))?;
     Ok(())
 }
 
 /// Keep the [`MAX_AGENT_NOTES`] agent notes that were saved, confirmed or shown last and move the
-/// rest to the archive. Decisions and what a person wrote do not count and stay.
-pub(crate) fn archive_old_notes(c: &Connection, pid: i64) -> Result<usize> {
+/// rest to the archive. Decisions and what a person wrote do not count and stay, and so does
+/// `saved`, the note that is being saved.
+pub(crate) fn archive_old_notes(c: &Connection, pid: i64, saved: Option<i64>) -> Result<usize> {
+    let hidden: Vec<i64> = c
+        .prepare_cached(&format!("SELECT id FROM node INDEXED BY memory_writerless WHERE project_id = ?1 AND {WRITERLESS}"))?
+        .query_map([pid], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in hidden {
+        load(c, id)?;
+    }
     let sql = format!(
         "UPDATE node SET meta = json_set(meta, '$.archived', ?3, '$.person', NULL) WHERE id IN (
            SELECT id FROM node INDEXED BY memory_counted WHERE project_id = ?1 AND {COUNTED}
-           ORDER BY {LAST_NEEDED} DESC, id DESC LIMIT -1 OFFSET ?2)"
+           ORDER BY {LAST_NEEDED} DESC, id DESC LIMIT -1 OFFSET ?2) AND id IS NOT ?4"
     );
-    Ok(c.prepare_cached(&sql)?.execute(params![pid, MAX_AGENT_NOTES, db::now()])?)
+    Ok(c.prepare_cached(&sql)?.execute(params![pid, MAX_AGENT_NOTES, db::now(), saved])?)
+}
+
+pub(crate) fn has_archive(c: &Connection) -> Result<bool> {
+    Ok(c.prepare_cached(&format!("SELECT 1 FROM node INDEXED BY memory_archived WHERE {IN_ARCHIVE}"))?.exists([])?)
+}
+
+/// The time that makes a note saved `now` the last one, when other notes bear a later time.
+pub(crate) fn last_if_clock_went_back(c: &Connection, pid: i64, now: i64) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT {LAST_NEEDED} FROM node INDEXED BY memory_counted WHERE project_id = ?1 AND {COUNTED}
+         ORDER BY {LAST_NEEDED} DESC, id DESC LIMIT 1"
+    );
+    let last: Option<i64> = c.prepare_cached(&sql)?.query_row([pid], |r| r.get(0)).optional()?;
+    Ok(last.filter(|last| *last > now).map(|last| last + 1))
+}
+
+/// A build without an archive that saves the text of an archived note again takes the mark away and
+/// leaves the note without a writer. Its key still says that an agent wrote it. Give the writer
+/// back, here and in the store.
+fn give_writer_back(c: &Connection, id: i64, pid: i64, note: &mut Note) -> Result<()> {
+    if !note.durable || note.person.is_some() || note.archived.is_some() || note.kind == "decision" {
+        return Ok(());
+    }
+    let key: Option<String> = c.query_row("SELECT key FROM node WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+    if key.as_deref() != Some(&format!("{}:0", dedup_key(pid, note, Some(false))?)) {
+        return Ok(());
+    }
+    note.person = Some(false);
+    let sql = "UPDATE node SET meta = json_set(meta, '$.person', json('false')) WHERE id = ?1
+               AND json_extract(meta, '$.person') IS NULL AND json_extract(meta, '$.archived') IS NULL";
+    if !c.is_readonly("main")? {
+        c.execute(sql, [id])?;
+    } else if db::can_write()
+        && let Ok(w) = db::open_rw_hook()
+    {
+        let _ = w.execute(sql, [id]);
+    }
+    Ok(())
+}
+
+/// [`give_writer_back`] for a search hit.
+pub(crate) fn repair_hit(c: &Connection, h: &mut query::Hit) -> Result<()> {
+    if h.kind != "memory" || !h.meta.as_deref().is_some_and(|m| m.contains("\"person\":null") && !m.contains("\"archived\":")) {
+        return Ok(());
+    }
+    if let Some((_, note)) = load(c, h.id)?
+        && note.person.is_some()
+    {
+        h.meta = Some(row_meta(&note)?);
+    }
+    Ok(())
 }
 
 /// A person takes a note back from the archive.
@@ -519,8 +588,9 @@ pub(crate) fn restore(c: &Connection, p: &project::Project, id: i64) -> Result<S
     ensure!(note.archived.is_some(), "this note is not archived");
     note.archived = None;
     note.confirmed_at = db::now();
+    note.used_at = last_if_clock_went_back(&tx, pid, note.confirmed_at)?.or(note.used_at);
     tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![row_meta(&note)?, id])?;
-    let archived = archive_old_notes(&tx, pid)?;
+    let archived = archive_old_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;
     Ok(Saved { id, archived })
@@ -626,7 +696,8 @@ pub(crate) fn list(c: &Connection, p: Option<&project::Project>, cwd: &Path, all
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;
         let pid = row.get(1)?;
-        let note = decode_note(&row.get::<_, String>(2)?, pid)?;
+        let mut note = decode_note(&row.get::<_, String>(2)?, pid)?;
+        give_writer_back(c, id, pid, &mut note)?;
         archived += usize::from(note.archived.is_some());
         if what != List::Export && note.archived.is_some() != (what == List::Archived) {
             continue;
@@ -657,7 +728,10 @@ pub(crate) fn load(c: &Connection, id: i64) -> Result<Option<(i64, Note)>> {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    row.map(|(pid, meta)| Ok((pid, decode_note(&meta, pid)?))).transpose()
+    let Some((pid, meta)) = row else { return Ok(None) };
+    let mut note = decode_note(&meta, pid)?;
+    give_writer_back(c, id, pid, &mut note)?;
+    Ok(Some((pid, note)))
 }
 
 pub(crate) fn decode_note(meta: &str, pid: i64) -> Result<Note> {
@@ -914,23 +988,35 @@ pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::P
     if let Some(reason) = note.reason {
         full += &format!("\n  Reason: {}", quote(&reason));
     }
+    if note.superseded_by.is_some()
+        && let Ok(Some(next)) = active_now(c, h.id)
+        && next != h.id
+        && load(c, next).ok().flatten().is_some_and(|(_, n)| n.person.is_none())
+    {
+        full += &format!("\n  Replaced by {}, which is unverified and not shown", query::handle("memory", next));
+    }
     if let Some(old) = note.supersedes
-        && let Ok(Some((_, replaced))) = load(c, old)
+        && let Ok(Some((pid, replaced))) = load(c, old)
+        && load(c, h.id).ok().flatten().is_some_and(|(own, _)| own == pid)
     {
         full += &format!("\n  Replaced {}: {}", query::handle("memory", old), quote(&query::clip(&replaced.text, 100)));
     }
     Some(crate::spare::Row { full, skeleton, id })
 }
 
-/// The decision that is active now after `id` was replaced, however often.
-fn current(c: &Connection, id: i64) -> Result<Option<i64>> {
+/// The decision of the same project that is active now after `id` was replaced, however often.
+fn active_now(c: &Connection, id: i64) -> Result<Option<i64>> {
     let mut seen = std::collections::HashSet::new();
     let mut at = id;
+    let mut home = None;
     while seen.insert(at) {
-        match load(c, at)? {
-            Some((_, Note { superseded_by: None, .. })) => return Ok(Some(at)),
-            Some((_, Note { superseded_by: Some(next), .. })) => at = next,
-            None => return Ok(None),
+        let Some((pid, note)) = load(c, at)? else { return Ok(None) };
+        if *home.get_or_insert(pid) != pid {
+            return Ok(None);
+        }
+        match note.superseded_by {
+            Some(next) => at = next,
+            None => return Ok(Some(at)),
         }
     }
     Ok(None)
@@ -941,7 +1027,7 @@ fn current(c: &Connection, id: i64) -> Result<Option<i64>> {
 const ALIKE: f64 = 0.5;
 
 /// Give a replaced decision's place to the one that is active now, which names it in its row. One
-/// whose replacement is gone comes last. Of two versions nobody linked, the one that holds more of
+/// whose replacement is gone or not shown comes last. Of two versions nobody linked, the one that holds more of
 /// the question comes first, else the newer.
 pub(crate) fn newest_first(
     c: &Connection,
@@ -952,10 +1038,14 @@ pub(crate) fn newest_first(
     let note = |h: &query::Hit| h.meta.as_deref().filter(|_| h.kind == "memory").and_then(durable);
     let mut place = vec![];
     let mut last = vec![];
+    let mut fetched = std::collections::HashMap::new();
+    let mut decoded: std::collections::HashMap<i64, Option<Note>> = hits.iter().map(|h| (h.id, note(h))).collect();
     for h in &hits {
-        if note(h).is_none_or(|n| n.superseded_by.is_none()) {
+        if decoded[&h.id].as_ref().is_none_or(|n| n.superseded_by.is_none()) {
             place.push(h.id);
-        } else if let Some(id) = current(c, h.id)? {
+        } else if let Some(id) = active_now(c, h.id)?
+            && (hits.iter().any(|h| h.id == id) || fetched.contains_key(&id) || fetch(id).map(|h| fetched.insert(id, h)).is_some())
+        {
             place.push(id);
         } else {
             last.push(h.id);
@@ -964,28 +1054,48 @@ pub(crate) fn newest_first(
     let mut known: std::collections::HashMap<i64, query::Hit> = hits.into_iter().map(|h| (h.id, h)).collect();
     let mut placed = std::collections::HashSet::new();
     let order = place.into_iter().chain(last).filter(|id| placed.insert(*id));
-    let mut out: Vec<query::Hit> = order.filter_map(|id| known.remove(&id).or_else(|| fetch(id))).collect();
+    let mut out: Vec<query::Hit> = order.filter_map(|id| known.remove(&id).or_else(|| fetched.remove(&id))).collect();
     let asked = crate::search::content_words(question);
+    let asked: Vec<_> = asked.iter().map(|word| (word, crate::coverage::stem(word))).collect();
     // A short word or a number counts only whole: 3 is not 35.
-    let holds = |words: &std::collections::HashSet<String>, asked: &String| {
-        let stem = crate::coverage::stem(asked);
-        words.contains(asked) || stem.len() >= 4 && words.iter().any(|w| w.starts_with(stem))
+    let holds = |words: &std::collections::HashSet<String>, (asked, stem): &(&String, &str)| {
+        words.contains(*asked) || stem.len() >= 4 && words.iter().any(|w| w.starts_with(stem))
     };
-    let words = |text: &str| crate::search::content_words(text).into_iter().collect::<std::collections::HashSet<_>>();
+    // Numbers for words, sorted: comparing every pair of rows by text would take longer than the search.
+    let mut numbers = std::collections::HashMap::new();
+    let mut number = |words: &std::collections::HashSet<String>| {
+        let mut out: Vec<usize> = vec![];
+        for w in words {
+            let next = numbers.len();
+            out.push(*numbers.entry(w.clone()).or_insert(next));
+        }
+        out.sort_unstable();
+        out
+    };
+    let shared = |a: &[usize], b: &[usize]| {
+        let (mut i, mut j, mut n) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            let order = a[i].cmp(&b[j]);
+            n += usize::from(order.is_eq());
+            i += usize::from(order.is_le());
+            j += usize::from(order.is_ge());
+        }
+        n
+    };
     let mut notes: Vec<_> = out
         .iter()
         .map(|h| {
-            let n = note(h).filter(|n| n.superseded_by.is_none())?;
-            let words = words(&n.text);
+            let n = decoded.remove(&h.id).unwrap_or_else(|| note(h)).filter(|n| n.superseded_by.is_none())?;
+            let words = crate::search::content_words(&n.text).into_iter().collect();
             let matched: Vec<bool> = asked.iter().map(|t| holds(&words, t)).collect();
-            Some((words, matched, (n.confirmed_at, h.id)))
+            Some((number(&words), matched, (n.confirmed_at, h.id)))
         })
         .collect();
     for j in 1..out.len() {
         let older = |i: &usize| {
             let (Some((a, asked_a, at_a)), Some((b, asked_b, at_b))) = (&notes[*i], &notes[j]) else { return false };
-            let shared = a.intersection(b).count() as f64;
-            let alike = out[*i].project == out[j].project && shared >= ALIKE * a.union(b).count() as f64;
+            let same = shared(a, b);
+            let alike = out[*i].project == out[j].project && same as f64 >= ALIKE * (a.len() + b.len() - same) as f64;
             let covers = asked_a.iter().zip(asked_b).all(|(a, b)| *b || !a);
             alike && covers && (asked_a != asked_b || at_a < at_b)
         };

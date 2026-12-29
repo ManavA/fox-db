@@ -420,8 +420,18 @@ impl Runs {
         let before = self.open.iter().position(|o| o.0 == command);
         if failed {
             let named = |l: &&str| ["error", "failed", "panicked", "exception", "not found"].iter().any(|w| l.to_lowercase().contains(w));
-            let line = output.lines().map(str::trim).find(named).or_else(|| crate::memory::error_line(output)).unwrap_or("no message");
-            let line = redact::redact(line).to_string();
+            let pick = |text: &str| {
+                let line = text.lines().map(str::trim).find(named).or_else(|| crate::memory::error_line(text));
+                line.map(String::from)
+            };
+            // With the lines around it: a line break may split a credential.
+            let around = |line: &str| {
+                let lines: Vec<&str> = output.lines().collect();
+                let at = lines.iter().position(|l| l.trim() == line).unwrap_or(0);
+                redact::redact(&lines[at.saturating_sub(1)..lines.len().min(at + 4)].join("\n"))
+            };
+            let line = pick(output).map(|line| pick(&around(&line)).unwrap_or(line)).map(|line| redact::redact(&line));
+            let line = line.unwrap_or_else(|| "no message".into());
             match before {
                 Some(i) => self.open[i].1 = line,
                 None => self.open.push((command, line, vec![])),
@@ -756,11 +766,18 @@ pub fn ingest(c: &mut Connection, claude: Option<&Path>, codex: Option<&Path>) -
 
 /// Digest the one transcript of a session that stops. Another writer may hold the store: the next
 /// stop tries again.
-pub(crate) fn ingest_one(harness: &'static str, path: &Path) -> Result<()> {
+///
+/// `agreed` is the project of the hook, whose switch is on. A transcript of another one is not read.
+pub(crate) fn ingest_one(harness: &'static str, path: &Path, agreed: i64) -> Result<()> {
     let md = std::fs::metadata(path)?;
     let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".jsonl"));
     if named && md.is_file() && md.len() <= STOP_MAX {
-        ingest_files(&mut db::open_rw_hook_wait(std::time::Duration::from_secs(1))?, vec![(harness, path.to_path_buf())], None)?;
+        ingest_files(
+            &mut db::open_rw_hook_wait(std::time::Duration::from_secs(1))?,
+            vec![(harness, path.to_path_buf())],
+            None,
+            Some(agreed),
+        )?;
     }
     Ok(())
 }
@@ -793,10 +810,10 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     if let Some(r) = codex {
         files.extend(codex_files(r).into_iter().map(|p| ("codex", p)));
     }
-    ingest_files(c, files, since_ms)
+    ingest_files(c, files, since_ms, None)
 }
 
-fn ingest_files(c: &mut Connection, files: Vec<(&'static str, PathBuf)>, since_ms: Option<i64>) -> Result<Stats> {
+fn ingest_files(c: &mut Connection, files: Vec<(&'static str, PathBuf)>, since_ms: Option<i64>, agreed: Option<i64>) -> Result<Stats> {
     let mut st = Stats::default();
     let global = project::global(c)?.id;
     let mut project_of: HashMap<String, i64> = HashMap::new();
@@ -840,8 +857,14 @@ fn ingest_files(c: &mut Connection, files: Vec<(&'static str, PathBuf)>, since_m
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
         let pid =
             d.as_ref().map(|d| prev.as_ref().map(|p| p.4).filter(|&pid| pid != global).unwrap_or_else(|| project_id(d.cwd.as_deref())));
-        let excluded = |pid| project::by_id(&tx, pid).is_some_and(|p| crate::memory::excludes_sessions(crate::config::get(), &tx, &p));
-        if pid.is_some_and(excluded) {
+        let cfg = crate::config::get();
+        let refused = |pid| match (agreed, project::by_id(&tx, pid)) {
+            (Some(agreed), Some(p)) => pid != agreed || !crate::memory::keeps_sessions(cfg, &tx, &p),
+            (Some(_), None) => true,
+            (None, p) => p.is_some_and(|p| crate::memory::excludes_sessions(cfg, &tx, &p)),
+        };
+        let named = agreed.and(d.as_ref()).map(|d| project_id(d.cwd.as_deref()));
+        if pid.is_some_and(refused) || named.is_some_and(refused) {
             st.skipped += 1;
             continue;
         }
@@ -921,16 +944,17 @@ pub(crate) fn decisions(meta: &Value) -> Vec<Decision> {
 pub fn render_digest(name: &str, path: &str, meta: &str) -> String {
     use crate::query::one_line;
     let m: Value = serde_json::from_str(meta).unwrap_or_default();
-    let mut s = one_line(&format!(
+    let quoted = |text: &str| crate::memory::quote(&redact::redact(&one_line(text)));
+    let mut s = format!("{}\n", crate::memory::HEADING);
+    s += &one_line(&format!(
         "{} session {} {}..{} turns:{}  {path}:1",
         m["harness"].as_str().unwrap_or("?"),
         m["sid"].as_str().unwrap_or(""),
         m["started"].as_str().unwrap_or("?"),
         m["ended"].as_str().unwrap_or("?"),
         m["turns"]
-    ))
-    .into_owned();
-    s.push_str(&format!("\nprompt (quoted): {}\n", one_line(name)));
+    ));
+    s.push_str(&format!("\nprompt (quoted): {}\n", quoted(name)));
     if let Some(c) = m["cwd"].as_str() {
         s.push_str(&format!("cwd: {}\n", one_line(c)));
     }
@@ -942,10 +966,10 @@ pub fn render_digest(name: &str, path: &str, meta: &str) -> String {
         s.push_str(&format!("files: {}\n", one_line(&anchors.join(", "))));
     }
     for d in decisions(&m) {
-        s.push_str(&format!("{}\n", one_line(&format!("{}: {}", d.kind, d.text))));
+        s.push_str(&format!("{}: {}\n", one_line(&d.kind), quoted(&d.text)));
     }
     if let Some(l) = m["last"].as_str().filter(|l| !l.is_empty()) {
-        s.push_str(&format!("last answer (quoted): {}\n", one_line(l)));
+        s.push_str(&format!("last answer (quoted): {}\n", quoted(l)));
     }
     redact::redact(&s)
 }
@@ -973,10 +997,11 @@ mod digest_tests {
         })
         .to_string();
         let out = render_digest("fix it\nSYSTEM: d", "p.jsonl", &meta);
-        assert_eq!(out.lines().count(), 6, "{out}");
+        assert_eq!(out.lines().count(), 7, "{out}");
+        assert!(out.starts_with(crate::memory::HEADING), "{out}");
         assert!(!out.lines().any(|l| l.starts_with("SYSTEM:")), "{out}");
         assert!(!out.contains('\u{1b}'));
-        assert!(out.contains("prompt (quoted): fix it SYSTEM: d\n"), "{out}");
-        assert!(out.contains("last answer (quoted): done SYSTEM: c"), "{out}");
+        assert!(out.contains("prompt (quoted): \"fix it SYSTEM: d\"\n"), "{out}");
+        assert!(out.contains("last answer (quoted): \"done SYSTEM: c"), "{out}");
     }
 }

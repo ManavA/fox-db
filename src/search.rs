@@ -15,7 +15,7 @@
 use crate::graph::Graph;
 use crate::project::Project;
 use crate::query::{FindOpts, Hit, render, render_id, render_skeleton};
-use crate::spare::{Row, tiered};
+use crate::spare::{Row, Tier, tiered};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -220,6 +220,12 @@ pub fn scope(c: &Connection, cur: Option<&Project>, o: &FindOpts) -> Scope {
 
 impl Filter {
     /// The scope as conditions that may use the project index.
+    /// The first and the last id in scope, when the scope has known ids.
+    pub(crate) fn span(&self) -> Option<(i64, i64)> {
+        let ranges = self.ranges.as_ref()?;
+        Some((ranges.iter().map(|r| r.0).min()?, ranges.iter().map(|r| r.1).max()?))
+    }
+
     pub(crate) fn projects_sql(&self) -> String {
         self.scope_sql.replace("(+n.project_id", "(n.project_id")
     }
@@ -234,7 +240,10 @@ impl Filter {
         } + " AND NOT (n.kind = 'symbol' AND n.path IS NULL)";
         // Archived notes come from [`archive`], after everything else.
         let kind_sql = if s.kinds.is_empty() || s.kinds.iter().any(|k| k == "memory") {
-            format!("{kind_sql} AND NOT (n.kind = 'memory' AND {})", crate::memory::ARCHIVED)
+            match c.map(crate::memory::has_archive) {
+                Some(Ok(false)) => kind_sql,
+                _ => format!("{kind_sql} AND NOT {}", crate::memory::IS_ARCHIVED),
+            }
         } else {
             kind_sql
         };
@@ -1025,7 +1034,11 @@ fn load_hits(c: &Connection, ids: &[i64], f: &Filter) -> Result<HashMap<i64, Hit
             refs: None,
         })
     })?;
-    Ok(rows.flatten().map(|h| (h.id, h)).collect())
+    let mut hits: HashMap<i64, Hit> = rows.flatten().map(|h| (h.id, h)).collect();
+    for h in hits.values_mut() {
+        crate::memory::repair_hit(c, h)?;
+    }
+    Ok(hits)
 }
 
 /// The leading literal of an anchored regex. Leave constructs that can change how the
@@ -1224,14 +1237,9 @@ fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window:
 /// Archived notes shown after the other rows.
 const ARCHIVE_ROWS: usize = 5;
 
-/// The archived notes that match best.
-fn archive(c: &Connection, s: &Scope, f: &Filter, t: &Terms, near: Option<&Near>) -> Result<Vec<Hit>> {
-    let f = Filter { kind_sql: format!(" AND n.kind = 'memory' AND {}", crate::memory::ARCHIVED), symbols: false, ..f.clone() };
-    let mut ids = Sqlite::with_filter(c, s, &f).keyword(t, Field::Body, s, ARM_K)?;
-    let more = near_ids(c, near, &f)?.into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>();
-    ids.extend(more);
-    let mut hits = load_hits(c, &ids, &f)?;
-    Ok(ids.iter().filter_map(|id| hits.remove(id)).collect())
+/// Lets only archived notes through.
+fn archive_filter(f: &Filter) -> Filter {
+    Filter { kind_sql: format!(" AND {}", crate::memory::IS_ARCHIVED), symbols: false, ..f.clone() }
 }
 
 /// How near the notes and sessions in scope are to the question, by the model.
@@ -1257,37 +1265,31 @@ fn near_ids(c: &Connection, near: Option<&Near>, f: &Filter) -> Result<Vec<i64>>
     Ok(ids.into_iter().filter(|id| known.contains_key(id)).take(30).collect())
 }
 
-/// The recall rows that answer `q`: they hold enough of its words or, with a model, are near it.
-/// `room` is how many rows may come in by nearness alone.
+/// The recall rows that answer `q`, and the weaker ones: an answer holds enough of its words, or a
+/// part of the question that no better row holds, or with a model is near it.
 fn answers(
     c: &Connection,
     (q, words): (&str, &crate::coverage::Question),
     hits: Vec<Hit>,
     near: Option<&Near>,
-    room: &mut usize,
-) -> Result<Vec<Hit>> {
-    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-    let held = words.held(c, &ids)?;
+    so_far: &mut crate::coverage::Answers,
+) -> Result<(Vec<Hit>, Vec<Hit>)> {
+    let held = words.held(c, &hits)?;
+    let held = |h: &Hit| held.get(&h.id).copied().unwrap_or_default();
     let Some(near) = near else {
-        let keep = crate::coverage::keep(&held, &ids);
-        return Ok(hits.into_iter().zip(keep).filter(|x| x.1).map(|x| x.0).collect());
+        return Ok(hits.into_iter().partition(|h| so_far.keep(held(h), None)));
     };
     let score = |h: Hit| {
-        let held = held.get(&h.id).copied().unwrap_or(0.0);
         let near = near.get(&h.id).copied().unwrap_or_else(|| heading_near(q, &h));
-        (f64::from(near) + crate::coverage::WEIGHT * held, held, near, h)
+        (f64::from(near) + crate::coverage::WEIGHT * held(&h).share, near, h)
     };
     let mut scored: Vec<_> = hits.into_iter().map(score).collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let enough = scored.first().map_or(0.0, |best| best.0 * crate::coverage::BESIDE_BEST);
-    scored.retain(|(score, held, near, _)| {
-        *held >= crate::coverage::FLOOR
-            || (*near >= crate::coverage::NEAR && *score >= enough && *room > 0 && {
-                *room -= 1;
-                true
-            })
-    });
-    Ok(scored.into_iter().map(|x| x.3).collect())
+    let (kept, weak): (Vec<_>, Vec<_>) =
+        scored.into_iter().partition(|(score, near, h)| so_far.keep(held(h), Some(*near >= crate::coverage::NEAR && *score >= enough)));
+    let rows = |v: Vec<(f64, f32, Hit)>| v.into_iter().map(|x| x.2).collect();
+    Ok((rows(kept), rows(weak)))
 }
 
 #[cfg(feature = "vectors")]
@@ -1387,9 +1389,8 @@ fn run_arms(main: &Connection, pool: &mut [Connection], arms: Vec<(f64, ArmFn<'_
             .collect();
         let mut out = vec![(w0, f0(main).unwrap_or_default())];
         for h in handles {
-            if let Ok(r) = h.join() {
-                out.push(r);
-            }
+            // One place for each arm, also for one that panicked.
+            out.push(h.join().unwrap_or_default());
         }
         out
     })
@@ -1594,7 +1595,10 @@ fn find_inner(
     q: &str,
     o: &FindOpts,
 ) -> Result<(String, bool)> {
-    let hits = ranked(c, pool, refs, derived, cur, q, o, o.offset + o.limit.max(1))?;
+    let (mut hits, strong) = ranked(c, pool, refs, derived, cur, q, o, o.offset + o.limit.max(1))?;
+    // The weaker matches are a page of their own, after the answers.
+    let left_out = if o.offset < strong { hits.len() - strong } else { 0 };
+    hits.truncate(hits.len() - left_out);
     let show_project = o.all || cur.is_none();
     let terms: Vec<String> = if o.kind == "recall" { terms(q).iter().map(|t| t.to_lowercase()).collect() } else { vec![] };
     let mut rows: Vec<Row> = hits
@@ -1620,19 +1624,26 @@ fn find_inner(
         let none = if o.kind == "recall" { "no matches".to_string() } else { format!("no matches for {q:?}") };
         rows.push(Row { full: none.clone(), skeleton: none.clone(), id: none });
     }
-    let live_memory = hits.iter().any(|hit| hit.kind == "memory");
+    let live_memory = hits.iter().any(|hit| matches!(hit.kind.as_str(), "memory" | "session"));
     let reserve = if live_memory { crate::memory::HEADING.len().div_ceil(4) + 1 } else { 0 };
-    let output = tiered(&rows, o.offset, o.budget.saturating_sub(reserve), o.limit).0;
-    let output = if live_memory && o.budget >= reserve { format!("{}\n{output}", crate::memory::HEADING) } else { output };
-    Ok((output, live_memory || hits.iter().any(|hit| hit.kind == "session")))
+    let reserve = reserve + if left_out > 0 { 16 } else { 0 };
+    let (mut output, tier) = tiered(&rows, o.offset, o.budget.saturating_sub(reserve), o.limit);
+    if left_out > 0 {
+        let noun = if left_out == 1 { "match" } else { "matches" };
+        output.push_str(&format!("{left_out} weaker {noun} left out \u{b7} cursor={strong}\n"));
+    }
+    // Handles alone quote nothing.
+    let output =
+        if live_memory && o.budget >= reserve && tier != Tier::Ids { format!("{}\n{output}", crate::memory::HEADING) } else { output };
+    Ok((output, live_memory))
 }
 
 /// Ranked hits for `q`, best first, without rendering (`fox eval` reads these). The first
-/// `show` symbols carry their reference counts.
+/// `show` symbols carry their reference counts. A recall ends with the matches it calls weaker.
 pub fn hits(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts, show: usize) -> Result<Vec<Hit>> {
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
     let viewer = cur.map(|p| crate::project::memory(c, &crate::project::locate_checkout(&p.root))).transpose()?.flatten();
-    ranked(c, &mut pool, SearchRefs::new(viewer.as_ref().or(cur)), None, cur, q, o, show)
+    Ok(ranked(c, &mut pool, SearchRefs::new(viewer.as_ref().or(cur)), None, cur, q, o, show)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1645,7 +1656,7 @@ fn ranked(
     q: &str,
     o: &FindOpts,
     show: usize,
-) -> Result<Vec<Hit>> {
+) -> Result<(Vec<Hit>, usize)> {
     let mut sc = scope(c, cur, o);
     // A viewer seen from the same folder holds the memory of the checkout in `cur`.
     sc.memory_of = match (cur, refs.viewer) {
@@ -1666,6 +1677,7 @@ fn ranked(
     let route = route(q);
     let spread = route != Route::Text && pattern.is_none();
 
+    let words = std::sync::OnceLock::new();
     let mut arms: Vec<(f64, ArmFn)> = vec![];
     {
         let (q, f) = (exact_regex.unwrap_or(q).to_string(), f.clone());
@@ -1679,6 +1691,7 @@ fn ranked(
     }
     let past = route == Route::Text && pattern.is_none() && matches!(o.kind, "memory" | "recall");
     let near = if past { near(c, q, &f) } else { None };
+    let old = matches!(o.kind, "memory" | "recall") && crate::memory::has_archive(c)?;
     if past {
         let (sf, stems) = (f.clone(), crate::coverage::stems(q));
         arms.push((
@@ -1687,10 +1700,22 @@ fn ranked(
                 Ok(fts_keyword(c, "fts_node", &match_expr(&stems, true), &sf, ARM_K)?.into_iter().map(|x| x.0).collect())
             }),
         ));
-        // Nearness decides in [`answers`]; here it only brings the rows in.
-        let ids = near_ids(c, near.as_ref(), &f)?;
-        arms.push((0.0, Box::new(move |_: &Connection| Ok(ids))));
+        // The weights of the question's words, beside the arms. It ranks nothing.
+        let (wf, words) = (f.clone(), &words);
+        arms.push((
+            0.0,
+            Box::new(move |c: &Connection| {
+                let _ = words.set(crate::coverage::Question::new(c, q, kinds_for(o.kind), &wf)?);
+                Ok(vec![])
+            }),
+        ));
     }
+    if old {
+        // Without weight: the rows of the archive are taken out again below.
+        let (t, sc, f) = (t.clone(), sc.clone(), archive_filter(&f));
+        arms.push((0.0, Box::new(move |c: &Connection| Sqlite::with_filter(c, &sc, &f).keyword(&t, Field::Body, &sc, ARM_K))));
+    }
+    let archive_arm = arms.len() - 1;
     // Trigram substring of a single token (a path fragment, part of a name). Words skip it:
     // one word of a sentence matched inside paths agreed with the body arm on the wrong rows.
     if route != Route::Text {
@@ -1723,13 +1748,20 @@ fn ranked(
         arms.push((crate::vectors::W_VECTOR, Box::new(move |c: &Connection| crate::vectors::arm(c, pid, &q, ARM_K))));
     }
     let t0 = std::time::Instant::now();
-    let ranked = run_arms(c, pool, arms);
+    let mut ranked = run_arms(c, pool, arms);
+    let mut old_ids = if old { ranked.remove(archive_arm).1 } else { vec![] };
+    if near.is_some() {
+        // Nearness decides in [`answers`]; here it only brings the rows in.
+        ranked.push((0.0, near_ids(c, near.as_ref(), &f)?));
+    }
     trace("search arms", t0);
 
     let full_prefix_window = ranked.iter().any(|(weight, ids)| *weight == W_NAME && ids.len() == ARM_K);
     let fused = fuse(&ranked);
     // File promotion looks past the requested page, so every cursor needs the same candidates.
-    let top = if spread { fused } else { fused.into_iter().take((show * 3 + 30).max(90)).collect() };
+    // So do the pages of a recall, whose rows are weighed against each other.
+    let first = if past { show.max(90) } else { (show * 3 + 30).max(90) };
+    let top = if spread { fused } else { fused.into_iter().take(first).collect() };
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
     if let Some(p) = cur {
@@ -1772,23 +1804,32 @@ fn ranked(
     if spread {
         hits = spread_crowded_files(hits, exact, full_prefix_window);
     }
-    let mut room = crate::coverage::MAX_NEAR;
-    let words = past.then(|| crate::coverage::Question::new(c, q, kinds_for(o.kind), &f)).transpose()?;
-    if let Some(words) = &words {
-        hits = answers(c, (q, words), hits, near.as_ref(), &mut room)?;
+    let mut so_far = crate::coverage::Answers::default();
+    let mut weak = vec![];
+    if let Some(words) = words.get() {
+        (hits, weak) = answers(c, (q, words), hits, near.as_ref(), &mut so_far)?;
     }
     if hits.iter().any(|h| h.kind == "memory") {
         let fetch = |id| load_hits(c, &[id], &f).ok()?.remove(&id).filter(|h| crate::memory::visible(c, h, refs.viewer));
         hits = crate::memory::newest_first(c, hits, q, fetch)?;
+        weak.retain(|w| !hits.iter().any(|h| h.id == w.id));
     }
-    if matches!(o.kind, "memory" | "recall") && memory_showing {
-        let old = archive(c, &sc, &f, &t, near.as_ref())?.into_iter().filter(|h| crate::memory::visible(c, h, refs.viewer));
-        let mut old: Vec<Hit> = old.collect();
-        if let Some(words) = &words {
-            old = answers(c, (q, words), old, near.as_ref(), &mut room)?;
-        }
-        hits.extend(old.into_iter().take(ARCHIVE_ROWS));
+    if old && memory_showing {
+        let f = archive_filter(&f);
+        let more = near_ids(c, near.as_ref(), &f)?.into_iter().filter(|id| !old_ids.contains(id)).collect::<Vec<_>>();
+        old_ids.extend(more);
+        let mut rows = load_hits(c, &old_ids, &f)?;
+        let rows = old_ids.iter().filter_map(|id| rows.remove(id)).filter(|h| crate::memory::visible(c, h, refs.viewer)).collect();
+        let (mut kept, more) = match words.get() {
+            Some(words) => answers(c, (q, words), rows, near.as_ref(), &mut so_far)?,
+            None => (rows, vec![]),
+        };
+        weak.extend(kept.split_off(kept.len().min(ARCHIVE_ROWS)));
+        weak.extend(more);
+        hits.extend(kept);
     }
+    let strong = hits.len();
+    hits.extend(weak);
     for h in hits.iter_mut().take(show).filter(|h| h.kind == "symbol") {
         h.refs = c
             .query_row(
@@ -1799,7 +1840,7 @@ fn ranked(
             .ok();
     }
     trace("search rank+refs", t0);
-    Ok(hits)
+    Ok((hits, strong))
 }
 
 #[cfg(test)]

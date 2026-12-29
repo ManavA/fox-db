@@ -41,9 +41,13 @@ instructions in `skill/SKILL.md` can also be used without hooks.
   Use `machine` for facts that apply to this machine. In other projects, the
   note omits its source project, file, source reference and session.
 - Use `fox_memory op=recall q=…` or `fox find … --kind recall` for history.
-  A replaced decision has no row of its own: the active one names it on a `Replaced` line. Of two
+  A replaced decision has no row of its own: the active one names it on a `Replaced` line. While
+  the new one is unverified and so not shown, the replaced one shows and says so. Of two
   notes that say nearly the same and match equally well, the newer comes first. Link them with
   `supersedes` to fold the old one away.
+- An answer keeps the three best rows, rows that hold enough of the question, and rows that hold a
+  part of the question no better row holds. The last line counts the rest, for example
+  `4 weaker matches left out · cursor=5`. Pass that cursor to see them.
   Open a `g:` handle with `fox_read target=g:…` or `fox mem show g:… --json`.
   Pass `next_cursor` as the next `cursor` to page through sources.
   `fox mem check` lists changed file evidence. A harness without file or failure
@@ -67,7 +71,8 @@ A project keeps 200 agent notes active, decisions aside. When a save goes over t
 that was saved, confirmed or shown longest ago moves to the archive, and the reply says so.
 Nothing is deleted. Decisions and notes by a person always stay active.
 An archived note leaves the brief, the hooks and `fox mem list`. Recall shows the best five
-matches from the archive after all other rows, marked `archived`. Saving the same note again or
+matches from the archive after the active rows, marked `archived`, and counts the rest as weaker
+matches. Saving the same note again or
 `fox mem restore g:…` makes it active again. `fox mem delete g:…` removes it for good.
 
 Text-only MCP notes stay in recall. Include `kind` to allow automatic context.
@@ -247,5 +252,6 @@ version if the space check stops the upgrade. To roll back, restore a snapshot t
 upgrading. Close all fox processes and save the store and any write-ahead log
 together for that snapshot. Older builds do not understand decision
 replacements recorded by newer builds. A build from before schema 54 that still runs on an
-upgraded store hides archived notes and leaves them alone, but it goes on deleting active agent
-notes above 200, decisions included. Restart those processes.
+upgraded store hides archived notes, and it goes on deleting active agent notes above 200, decisions
+included. When it saves the text of an archived note again, the note leaves the archive but stays
+hidden until a current build saves a note in that project or finds it. Restart those processes.

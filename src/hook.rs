@@ -899,7 +899,7 @@ fn keep_session(cfg: &crate::config::Config, input: &Value, h: Harness) -> Resul
         return Ok(());
     }
     drop(read);
-    crate::sessions::ingest_one(harness, &path)
+    crate::sessions::ingest_one(harness, &path, p.id)
 }
 
 fn prompt(cfg: &crate::config::Config, input: &Value) -> Result<String> {

@@ -263,6 +263,7 @@ pub fn write_tx(c: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_
 
 /// Read-write connection; creates the store and schema if needed.
 pub fn open_rw() -> Result<Connection> {
+    without_memory_statistics();
     let h = home();
     if !h.exists() {
         std::fs::create_dir_all(&h)?;
@@ -299,9 +300,11 @@ pub fn open_rw() -> Result<Connection> {
     let need = |c: &Connection| -> Result<bool> {
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         Ok(v < LATEST
-            || c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('node_sym_name', 'ts_file_parser_revision')", [], |r| {
-                r.get::<_, i64>(0)
-            })? != 2)
+            || c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('node_sym_name', 'ts_file_parser_revision', 'memory_archived')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? != 3)
     };
     if !is_wal(&c)? || need(&c)? {
         // Serialize first-time WAL setup and schema changes. Competing journal mode upgrades can
@@ -897,9 +900,10 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    // Creates only what is missing.
+    crate::memory::archive_index(c)?;
     if v < 54 {
         in_tx(c, || {
-            crate::memory::archive_index(c)?;
             // Notes the old limit deleted here may be on another computer: ask for them again.
             c.execute("UPDATE sync_cursor SET have = NULL", [])?;
             c.pragma_update(None, "user_version", 54)?;
@@ -1274,6 +1278,41 @@ pub fn open_ro() -> Option<Connection> {
     })
 }
 
+/// Turn off SQLite's memory statistics, which nothing reads: they make every allocation of every
+/// thread wait for one lock, and a search runs in several threads. Counts only before the first
+/// connection.
+fn without_memory_statistics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0);
+    });
+}
+
+/// Why [`open_ro`] gave no store.
+pub fn why_no_store() -> String {
+    let path = db_path();
+    if !path.exists() {
+        return "no store yet; run `fox index`".into();
+    }
+    let version = open_immutable(&path).and_then(|c| c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)));
+    match version {
+        Ok(v) if v < LATEST && !dir_writable(&home()) => older_and_read_only(&path, v),
+        Ok(v) if v < LATEST => {
+            format!("the store at {} is from an older build and could not be upgraded; run `fox mem list` to see why", path.display())
+        }
+        Ok(_) => format!("the store at {} cannot be read now; close other fox processes or check its permissions", path.display()),
+        Err(error) => format!("the store at {} cannot be read: {error}", path.display()),
+    }
+}
+
+fn older_and_read_only(path: &std::path::Path, version: i64) -> String {
+    format!(
+        "the store at {} is from an older build (schema {version}, this build needs {LATEST}) and cannot be upgraded \
+         from a read-only sandbox; run any fox command outside the sandbox once",
+        path.display()
+    )
+}
+
 pub(crate) fn open_ro_checked() -> Result<Option<Connection>> {
     open_ro_with_migration(true)
 }
@@ -1284,6 +1323,7 @@ pub(crate) fn open_ro_without_migration() -> Option<Connection> {
 }
 
 fn open_ro_with_migration(migrate: bool) -> Result<Option<Connection>> {
+    without_memory_statistics();
     let p = db_path();
     if !p.exists() {
         return Ok(None);
@@ -1527,13 +1567,7 @@ fn open_lockless(path: &std::path::Path) -> Option<Connection> {
     let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
     if v < LATEST {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            eprintln!(
-                "fox: the store at {} is from an older build (schema {v}, this build needs {LATEST}) and cannot be upgraded \
-                 from a read-only sandbox; run any fox command outside the sandbox once",
-                path.display()
-            )
-        });
+        SAID.call_once(|| eprintln!("fox: {}", older_and_read_only(path, v)));
         return None;
     }
     let _ = c.pragma_update(None, "temp_store", "MEMORY");

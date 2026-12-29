@@ -192,7 +192,7 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
     let id = handle(&h.kind, h.id);
     let excerpt = |text: &str, limit| {
         let clipped = clip(&safe_text(text), limit);
-        if h.kind == "memory" { crate::memory::quote(&clipped) } else { clipped }
+        crate::memory::quote(&clipped)
     };
     let mark = crate::memory::mark(h);
     let head = format!("{id} {} {}{mark}", h.kind, excerpt(&h.name, 70));

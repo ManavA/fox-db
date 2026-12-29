@@ -8,12 +8,13 @@
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
 - Agent notes above 200 per project move to an archive. Before, the oldest were deleted without a word. The reply to a save says when it happened, recall shows archived notes last, and `fox mem restore` takes one back. Decisions and notes by a person always stay active.
-- Recall puts the active decision first and names the one it replaced in the same row. Before, the old one was a row of its own and often came first. Of two notes that say nearly the same and match equally well, the newer comes first.
-- Recall also matches other forms of a word, so "store a translation" finds "translations are stored". After the best three rows it leaves out rows that hold only a small part of the question.
+- Recall puts the active decision first and names the one it replaced in the same row. Before, the old one was a row of its own and often came first. When the new one is unverified, the replaced one shows and says so. Of two notes that say nearly the same and match equally well, the newer comes first.
+- Recall also matches other forms of a word, so "store a translation" finds "translations are stored". After the best three rows it leaves out rows that hold only a small part of the question and nothing new, says how many, and gives the cursor that shows them.
 - In builds with the `vectors` feature and with the arm on, recall and `fox mem read QUERY` also find notes, sessions and board entries that say it in other words. The model runs on this computer.
-- `fox mem sessions on` keeps a digest of each Claude Code and Codex session when it stops. It is off until a person turns it on, for one project or with `--all`. `off` excludes a project and `delete` removes the stored digests.
+- `fox mem sessions on` keeps a digest of each Claude Code and Codex session when it stops. It is off until a person turns it on, for one project or with `--all`. `off` excludes a project and `delete` removes the stored digests. A digest is stored only when the hook and the transcript name the same project.
+- Session digests and session rows are quoted under the same "quoted data" line as notes.
 - A session digest also names failed commands with their error line and the files changed before they passed. The next `fox ingest sessions` reads the transcripts again once.
-- Notes, handoffs and session digests hide many more token formats, among them Stripe webhook secrets (`whsec_`), and the tokens of Docker, Grafana, HashiCorp Vault, Databricks, Mailchimp, Shopify, Square, Twilio and newer GitLab kinds. A PGP private key block is hidden too.
+- Notes, handoffs and session digests hide many more token formats, among them Stripe webhook secrets (`whsec_`), and the tokens of Docker, Grafana, HashiCorp Vault, Databricks, Mailchimp, Shopify, Square, Twilio and newer GitLab kinds. A PGP private key block is hidden too. So are `PGPASSWORD=…` and the like, the value after an option such as `--secret-key`, values on the line after a trailing `\`, values in JSON inside a string, and tokens broken over two lines.
 - Saved text keeps references to a secret, such as `export TOKEN=$GITHUB_TOKEN` or `${{ secrets.NAME }}`, and prose such as `token: always keep it in the keychain`. A plain word after `password=` stays hidden.
 - `fox mem scrub` lists saved text that holds a secret an older build did not recognize. With `--yes` it replaces the secret and keeps the row.
 - The first query in a linked worktree builds an index of that worktree and answers from it. Before, `fox find`, `fox code`, `fox map` and other commands answered from the main checkout without saying so. When the worktree cannot have an index, the answer starts with `note: answered from the main checkout` and names the files that differ. See [docs/usage.md](docs/usage.md#linked-worktrees).
@@ -21,6 +22,7 @@
 - A query first indexes the files that changed since the last index run, without `fox watch` or the daemon. When that takes too long, the answer names the files it has not seen. No answer lists a call site or definition in a file that is gone.
 - All checkouts of a repository share the main checkout's notes, handoffs, board posts, session digests, memory settings and `<name>.toml` tier overrides. Records an older build kept under a linked worktree move there. A note about a file stays current while the main checkout or the worktree it was saved in still has that text.
 - The `fact_gate` hook works in linked worktrees, and the MCP server answers from a store in a read-only sandbox.
+- When a read-only sandbox meets a store from an older build, the answer says so and what to do. Before, MCP said `no store yet`.
 - The store moves to schema 54. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)

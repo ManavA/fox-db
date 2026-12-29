@@ -231,11 +231,11 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     if matches!(verb, "show" | "list" | "export") {
         let c = match db::open_ro_without_migration() {
             Some(c) => c,
-            None if db::db_path().exists() && !db::rw_forbidden() => {
+            None if db::db_path().exists() && db::can_write() => {
                 db::open_rw()?;
                 db::open_ro_without_migration().ok_or_else(|| anyhow::anyhow!("cannot read memory store"))?
             }
-            None => anyhow::bail!("no readable memory store"),
+            None => anyhow::bail!(db::why_no_store()),
         };
         let p = project::memory(&c, &loc)?;
         let person = crate::agents::memory_agent(&c).is_none() && !a.harness_set && !a.opt.contains_key("agent");
@@ -626,7 +626,7 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
 
 /// `fox mem check`: memory lines that cite code which no longer exists (read-only).
 pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
-    let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
+    let Some(c) = db::open_ro() else { anyhow::bail!(db::why_no_store()) };
     let Some(p) = project::memory(&c, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
         return Ok(String::new());
@@ -656,7 +656,7 @@ pub fn mem_stale(cwd: &Path) -> anyhow::Result<String> {
 pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let c = match db::open_ro() {
         Some(c) => c,
-        None => anyhow::bail!("no store yet; run `fox index`"),
+        None => anyhow::bail!(db::why_no_store()),
     };
     let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let doc = a.pos.get(1).map(|d| {
@@ -673,7 +673,7 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 
 /// `fox notes`: project notes, their links, backlinks and code anchors.
 pub fn notes(a: &Args, cwd: &Path) -> anyhow::Result<String> {
-    let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
+    let Some(c) = db::open_ro() else { anyhow::bail!(db::why_no_store()) };
     let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let note = a.pos.get(2).map(|d| {
         if d.starts_with("[[") {
@@ -760,7 +760,7 @@ the arm is off: set `vectors = true` in config.toml to use it";
         }
         Some("status") => match db::open_ro() {
             Some(c) => crate::vectors::status(&c),
-            None => Ok("no store yet".into()),
+            None => Ok(db::why_no_store()),
         },
         _ => anyhow::bail!("usage: fox vectors setup [--yes] | build [--project P] | status"),
     }
@@ -915,7 +915,7 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let c: &Connection = match &served {
         Some(s) => s.ro,
         None => {
-            let Some(o) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
+            let Some(o) = db::open_ro() else { anyhow::bail!(db::why_no_store()) };
             owned = o;
             &owned
         }
@@ -970,7 +970,7 @@ pub fn question_packet(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     if q.trim().is_empty() {
         anyhow::bail!("packet needs a question\n{USAGE}");
     }
-    let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
+    let Some(c) = db::open_ro() else { anyhow::bail!(db::why_no_store()) };
     let p = match opt(a, "project") {
         Some(n) => project::by_name(&c, n)?.ok_or_else(|| anyhow::anyhow!("no indexed project named {n:?}"))?,
         None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index`"))?,
@@ -987,7 +987,7 @@ pub fn eval(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let set_path = a.opt.get("set").ok_or_else(|| anyhow::anyhow!("--set FILE is required"))?;
     let set = crate::eval::load(Path::new(set_path))?;
     let repo = a.opt.get("repo").map(std::path::PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
-    let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet: run `fox index` in the repo first"))?;
+    let c = db::open_ro().ok_or_else(|| anyhow::anyhow!(db::why_no_store()))?;
     let p = crate::fresh::project(&c, &repo)?
         .ok_or_else(|| anyhow::anyhow!("{} is not indexed: run `fox index` there first", repo.display()))?;
     let k = if a.limit == 20 { 50 } else { a.limit.max(1) };

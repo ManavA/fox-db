@@ -1524,7 +1524,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, name: Option<&str>, input: &[u8]
     for (s, p) in spaces.iter().zip(&projects) {
         relink(&tx, s.id)?;
         if let Some(p) = p {
-            done.archived += memory::archive_old_notes(&tx, p.id)?;
+            done.archived += memory::archive_old_notes(&tx, p.id, None)?;
         }
     }
     moved |= !done.cursor.is_empty();

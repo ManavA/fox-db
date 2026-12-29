@@ -255,7 +255,13 @@ fn render_raw(h: &Hit, show_project: bool) -> String {
         "session" => {
             let day = meta["started"].as_str().map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default();
             let who = meta["harness"].as_str().unwrap_or("");
-            crate::redact::redact(&format!("{} session {day} {who} {}  {}:1{}", handle(&h.kind, h.id), clip(&h.name, 70), path, proj))
+            crate::redact::redact(&format!(
+                "{} session {day} {who} {}  {}:1{}",
+                handle(&h.kind, h.id),
+                crate::memory::quote(&clip(&h.name, 70)),
+                path,
+                proj
+            ))
         }
         _ => {
             let t = match h.tier {
@@ -282,6 +288,7 @@ pub(crate) fn render_skeleton(h: &Hit, show_project: bool) -> String {
     };
     let name = match meta["parent"].as_str() {
         Some(pn) if !pn.is_empty() && h.kind == "symbol" => format!("{pn}.{}", h.name),
+        _ if h.kind == "session" => crate::memory::quote(&clip(&h.name, 58)),
         _ => h.name.clone(),
     };
     one_line(&format!("{hd} {kind} {}  {path}:{}{proj}", clip(&name, 60), h.line.unwrap_or(1).max(1))).into_owned()

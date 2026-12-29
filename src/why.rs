@@ -709,15 +709,20 @@ pub fn run(c: &Connection, p: &Project, cwd: &Path, what: &str, limit: usize, bu
 pub fn render(w: &Why) -> String {
     let t = &w.target;
     let mut out = format!("{}  {}:{}-{}  {}\n", t.name, t.path, t.line, t.end_line, t.handle.as_deref().unwrap_or("(not indexed)"));
+    let saved = |e: &Event| !matches!(e.kind, "commit" | "doc");
+    if w.events.iter().any(|e| saved(e) || e.session.is_some()) {
+        out.push_str(&format!("{}\n", crate::memory::HEADING));
+    }
     for e in &w.events {
+        let text = |s: &str| if saved(e) { crate::memory::quote(s) } else { s.to_string() };
         let id = if e.kind == "commit" { &e.id[..e.id.len().min(10)] } else { &e.id };
         let only = if e.matched == "file" { "  (file only)" } else { "" };
-        out.push_str(&format!("{} {} {id}  {}{only}\n", e.at.as_deref().map_or("undated   ", |a| &a[..10]), e.kind, e.title));
+        out.push_str(&format!("{} {} {id}  {}{only}\n", e.at.as_deref().map_or("undated   ", |a| &a[..10]), e.kind, text(&e.title)));
         if let Some(d) = &e.detail {
-            out.push_str(&format!("    {d}\n"));
+            out.push_str(&format!("    {}\n", text(d)));
         }
         if let Some(s) = &e.session {
-            out.push_str(&format!("    likely session {} {}: {}\n", s.handle, s.harness, s.title));
+            out.push_str(&format!("    likely session {} {}: {}\n", s.handle, s.harness, crate::memory::quote(&s.title)));
         }
     }
     if w.events.is_empty() {
@@ -734,7 +739,7 @@ pub fn render(w: &Why) -> String {
 
 /// `fox why <symbol | path[:line]> [--limit N] [--budget N] [--cursor N] [--json]`.
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<String> {
-    let Some(c) = crate::db::open_ro() else { bail!("no store yet; run `fox index`") };
+    let Some(c) = crate::db::open_ro() else { bail!(crate::db::why_no_store()) };
     let Some(p) = crate::fresh::project(&c, cwd)? else { bail!("project not indexed; run `fox index`") };
     let w = run(&c, &p, cwd, &a.pos[1], a.limit, a.budget.unwrap_or(DEFAULT_BUDGET), a.cursor)?;
     if a.flags.contains("json") {

@@ -203,7 +203,7 @@ fn a_decision_survives_a_small_limit_and_pages_never_overlap() {
     seen.sort();
     assert_eq!(seen, want);
     assert!(titles(&all, "note").contains(&"slow file"));
-    assert!(ok(home.path(), &repo, &["why", "total_price"]).contains("slow file  (file only)"));
+    assert!(ok(home.path(), &repo, &["why", "total_price"]).contains("slow file\"  (file only)"));
 }
 
 #[test]
@@ -247,7 +247,9 @@ fn a_commit_links_to_the_only_session_that_fits() {
     assert_eq!(commit(&v, "Add prices")["session"], Value::Null);
     assert_eq!(titles(&v, "session").len(), 0, "the commit shows it: {v}");
     assert!(v["coverage"]["notes"].to_string().contains("was ingested at 20"), "{v}");
-    assert!(ok(home.path(), &repo, &["why", "total_price"]).contains("likely session x:"));
+    let text = ok(home.path(), &repo, &["why", "total_price"]);
+    assert!(text.lines().nth(1).unwrap().contains("quoted data"), "{text}");
+    assert!(text.contains(" claude: \"Raise it, [redacted] (s-one)\"\n"), "{text}");
 
     transcript(&logs, "s-two", &repo, "src/price.rs", "2026-11-02T08:30:00Z", "2026-11-02T09:30:00Z");
     sessions::ingest(&mut db::open_rw().unwrap(), Some(&logs), None).unwrap();

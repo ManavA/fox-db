@@ -601,7 +601,7 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
             }
             let ro = handle_store(ro, handoff.is_some() || node_handle_id(t).is_some())?;
             if ro.is_none() && (handoff.is_some() || session.is_some()) {
-                bail!("no store yet; run `fox index`");
+                bail!(db::why_no_store());
             }
             let (c, current) = match ro {
                 Some(c) => (c, None),
@@ -743,7 +743,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
         }
         match op {
             "brief" => {
-                let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
+                let Some(c) = ro else { return Ok(format!("foxdb: {}\n", db::why_no_store())) };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
                 let Some(p) = project::briefed(&c, &loc)? else {
                     if crate::memory::showing(crate::config::get(), &c, None)
@@ -762,7 +762,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             }
             "recall" => {
                 let q = arg_s(a, "q").ok_or_else(|| anyhow::anyhow!("q is required for recall"))?;
-                let Some(c) = ro else { bail!("no store yet") };
+                let Some(c) = ro else { bail!(db::why_no_store()) };
                 let viewer = memory_project(Some(&c));
                 let cur = crate::fresh::project(&c, &std::env::current_dir()?)?.or_else(|| viewer.clone());
                 let o = query::FindOpts { kind: "recall", all: false, budget, limit: FIND_ROWS, offset: cursor };
@@ -776,7 +776,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 crate::memory::relevant(&c, &p, &loc.root, arg_s(a, "file"), arg_s(a, "error"))
             }
             "check" => {
-                let Some(c) = ro else { bail!("no store yet") };
+                let Some(c) = ro else { bail!(db::why_no_store()) };
                 let Some(p) = memory_project(Some(&c)) else { bail!("not in a project") };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
                 if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
@@ -853,7 +853,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 })
             }
             "read" => {
-                let Some(c) = ro else { bail!("no store yet") };
+                let Some(c) = ro else { bail!(db::why_no_store()) };
                 let Some(p) = memory_project(Some(&c)) else { bail!("not in a project") };
                 if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
                     return Ok(String::new());
@@ -884,7 +884,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             }
             "packet" => {
                 if let Some(id) = arg_s(a, "id").and_then(crate::handoff::parse_handle) {
-                    let Some(c) = ro else { bail!("no store yet") };
+                    let Some(c) = ro else { bail!(db::why_no_store()) };
                     let viewer = project::memory(&c, &project::locate_checkout(&std::env::current_dir()?))?;
                     crate::handoff::require_access(&c, id, viewer.as_ref())?;
                     return crate::packet::render(&c, id, crate::packet::cap_for(harness_of_client().as_deref(), arg_n(a, "budget")));
@@ -987,20 +987,22 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
     if let Some(project) = project {
         crate::memory::check_capture(&tx, project)?;
     }
+    let mut meta = json!({"text": text, "ts": now, "person": false});
+    if let Some(at) = crate::memory::last_if_clock_went_back(&tx, pid, now)? {
+        meta["used_at"] = at.into();
+    }
+    let meta = meta.to_string();
     if let Some(id) = tx.query_row("SELECT id FROM node WHERE key = ?1", [&key], |r| r.get(0)).optional()? {
-        // Saying it again takes it back from the archive.
-        tx.execute(
-            "UPDATE node SET meta = ?2 WHERE id = ?1 AND json_extract(meta, '$.archived') IS NOT NULL",
-            params![id, json!({"text": text, "ts": now, "person": false}).to_string()],
-        )?;
-        let archived = crate::memory::archive_old_notes(&tx, pid)?;
+        // Saying it again confirms it, and takes it back from the archive.
+        tx.execute("UPDATE node SET meta = ?2 WHERE id = ?1", params![id, meta])?;
+        let archived = crate::memory::archive_old_notes(&tx, pid, Some(id))?;
         db::bump_generation(&tx)?;
         tx.commit()?;
         return Ok(crate::memory::Saved { id, archived });
     }
     tx.execute(
         "INSERT INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at) VALUES (?1,'memory',?2,?3,?4,1,2,'note',?5,?6)",
-        params![pid, key, title, format!("~note/{date}"), json!({"text": text, "ts": now, "person": false}).to_string(), now],
+        params![pid, key, title, format!("~note/{date}"), meta, now],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(
@@ -1009,7 +1011,7 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
     )?;
     tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
     crate::memsync::born(&tx, id)?;
-    let archived = crate::memory::archive_old_notes(&tx, pid)?;
+    let archived = crate::memory::archive_old_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     tx.commit()?;
     db::checkpoint_save(w);
