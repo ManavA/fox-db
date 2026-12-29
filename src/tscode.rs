@@ -272,6 +272,21 @@ impl<'a> CallProofFreshness<'a> {
         }
         !current
     }
+    /// See [`crate::tsindex::GoMods::reaches_changed`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn go_reaches_changed(
+        &mut self,
+        path: &str,
+        pid: i64,
+        dst: i64,
+        via: Option<&str>,
+        rtype: Option<&str>,
+        amb: i64,
+        changed: impl Fn(i64) -> bool,
+    ) -> bool {
+        path.ends_with(".go") && self.go_mods.reaches_changed(self.db, self.root, pid, path, dst, via, rtype, amb, changed)
+    }
+
     pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, rtype: Option<&str>, amb: i64) -> i64 {
         if amb != 0 {
             return amb;
