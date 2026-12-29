@@ -1,5 +1,5 @@
 //! Answers come from the files of the checkout they are asked in: a linked worktree has an index
-//! of its own from the first query.
+//! of its own from the first query, and files changed since the last index run are read again.
 
 use serde_json::{Value, json};
 use std::fs;
@@ -305,4 +305,113 @@ fn rows_of_a_removed_worktree_go_when_the_next_worktree_is_indexed() {
     let next = lab.worktree("../next", &["-b", "next"]);
     lab.ask(&next, CALLERS);
     assert_eq!(lab.projects(), [lab.main().to_str().unwrap(), next.to_str().unwrap()]);
+}
+
+#[test]
+fn renamed_deleted_new_and_edited_files_are_read_again_before_an_answer() {
+    let lab = Lab::new();
+    let main = lab.main();
+    fs::rename(main.join("src/till.py"), main.join("src/desk.py")).unwrap();
+    let answer = lab.ask(&main, CALLERS);
+    assert!(answer.contains("desk.py") && !answer.contains("till.py"), "{answer}");
+    fs::remove_file(main.join("src/desk.py")).unwrap();
+    let answer = lab.ask(&main, CALLERS);
+    assert!(!answer.contains("desk.py") && !answer.contains("total"), "{answer}");
+    write(&main, "src/new/basket.py", "from price import price\n\n\ndef basket():\n    return price(4)\n");
+    assert!(lab.ask(&main, CALLERS).contains("basket"));
+    write(&main, "src/new/basket.py", "from price import price\n\n\ndef changed_basket():\n    return price(4)\n");
+    assert!(lab.mcp(&main, "fox_graph", json!({"target": "price", "rel": "callers"})).contains("changed_basket"));
+    write(&main, "docs/guide.md", "# Guide\n\n## Refund rules\n\nAsk first.\n");
+    assert!(lab.ask(&main, &["find", "Refund rules"]).contains("docs/guide.md"));
+}
+
+#[test]
+fn a_handle_outlives_edits_of_its_file() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let find = |q: &str, kind: &str| {
+        let answer = lab.ask(&main, &["find", q, "--kind", kind]);
+        answer.split_whitespace().next().unwrap().trim_start_matches('~').to_string()
+    };
+    let (total, file, guide) = (find("total", "symbol"), find("till.py", "file"), find("Guide", "doc"));
+    for i in 0..3 {
+        write(
+            &main,
+            "src/till.py",
+            &format!("from price import price\n\nN = {i}\n\n\ndef first():\n    pass\n\n\ndef total():\n    return price({i})\n"),
+        );
+        write(&main, "docs/guide.md", &format!("# Guide\n\nThe till adds {i} prices.\n"));
+        let answer = lab.ask(&main, &["code", &total, "--rel", "src"]);
+        assert!(answer.contains("def total") && answer.contains(&format!("price({i})")), "{answer}");
+        assert!(lab.mcp(&main, "fox_graph", json!({"target": total, "rel": "callees"})).contains("price"));
+        assert!(lab.mcp(&main, "fox_read", json!({"target": file})).contains("first"));
+        assert!(lab.mcp(&main, "fox_read", json!({"target": guide})).contains(&format!("adds {i} prices")));
+    }
+    write(&main, "src/till.py", "x = 1\n");
+    let gone = lab.ask(&main, &["code", &total, "--rel", "src"]);
+    assert!(gone.contains("no symbol matches"), "{gone}");
+}
+
+#[test]
+fn a_store_that_cannot_be_written_never_lists_a_file_that_is_gone() {
+    let lab = Lab::new();
+    let main = lab.main();
+    write(&main, "src/keep.py", "from price import price\n\n\ndef keep():\n    return price(5)\n");
+    lab.index(&main);
+    let _guard = lab.read_only();
+    fs::remove_file(main.join("src/till.py")).unwrap();
+    for args in [
+        CALLERS,
+        &["code", "price", "--rel", "refs"],
+        &["code", "price", "--rel", "impact"],
+        &["find", "total"],
+        &["code", "total", "--rel", "src"],
+    ] {
+        let out = lab.fox(&main, args);
+        let answer = String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr);
+        let (note, rows) = answer.split_once('\n').unwrap();
+        assert!(note.contains("out of date for 1 file: src/till.py (deleted)") && note.contains("read-only"), "{args:?}: {answer}");
+        assert!(!rows.contains("src/till.py:") && !rows.contains("def total"), "{args:?}: {answer}");
+    }
+    assert!(lab.ask(&main, CALLERS).contains("keep"));
+}
+
+#[test]
+fn an_index_run_that_takes_too_long_leaves_a_note() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let c = rusqlite::Connection::open(lab.store().join("fox.db")).unwrap();
+    let id: i64 = c.query_row("SELECT id FROM project WHERE kind = 'repo'", [], |r| r.get(0)).unwrap();
+    let lock =
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(lab.store().join(format!("locks/run-{id}.lock"))).unwrap();
+    lock.lock().unwrap();
+    for i in 0..12 {
+        write(&main, &format!("src/n{i:02}.py"), "x = 1\n");
+    }
+    fs::remove_file(main.join("src/till.py")).unwrap();
+    let answer = lab.ask(&main, CALLERS);
+    assert!(answer.starts_with("note: the index is out of date for 13 files: src/till.py (deleted), src/n00.py (new)"), "{answer}");
+    assert!(answer.contains("+5 more") && !answer.contains("src/till.py:"), "{answer}");
+    drop(lock);
+}
+
+#[test]
+fn an_unchanged_project_is_not_indexed_again() {
+    let lab = Lab::new();
+    let main = lab.main();
+    write(&main, "build/out.py", "y = 2\n");
+    lab.ask(&main, CALLERS);
+    let stamp = || {
+        let c = rusqlite::Connection::open(lab.store().join("fox.db")).unwrap();
+        c.query_row("SELECT v FROM meta WHERE k GLOB 'walked:*'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let before = stamp();
+    for _ in 0..3 {
+        lab.ask(&main, CALLERS);
+    }
+    assert_eq!(stamp(), before);
+    let c = rusqlite::Connection::open(lab.store().join("fox.db")).unwrap();
+    c.execute("DELETE FROM meta WHERE k GLOB 'walked:*'", []).unwrap();
+    lab.ask(&main, CALLERS);
+    assert!(stamp() > before);
 }

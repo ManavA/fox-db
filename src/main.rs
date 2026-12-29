@@ -201,25 +201,32 @@ fn cmd_status() -> anyhow::Result<String> {
     query::status(&c, cur.as_ref())
 }
 
-/// Give a linked worktree its index before a query, and return what the answer must say about itself.
-fn fresh_note(argv: &[String]) -> Option<String> {
+/// Bring the index up to date for a query, and return what its answer must say about itself.
+fn fresh_note(argv: &mut [String]) -> Option<String> {
     use foxdb::fresh;
-    let verb = argv.first()?.as_str();
-    if !matches!(verb, "find" | "code" | "map" | "why" | "packet" | "notes" | "drift" | "pack" | "context") {
+    let verb = argv.first()?.clone();
+    if !matches!(verb.as_str(), "find" | "code" | "map" | "why" | "packet" | "notes" | "drift" | "pack" | "context") {
         return None;
     }
     db::allow_lockless_reads();
-    let note = fresh::prepare(&cwd(), fresh::FIRST_WAIT);
-    note.or_else(|| fresh::handle_note(&db::open_ro()?, &cwd(), argv.get(1).filter(|_| verb == "code")?))
+    let note = fresh::prepare(&cwd(), fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
+    if verb != "code" {
+        return note;
+    }
+    let Some(target) = argv.get_mut(1) else { return note };
+    if let Some(current) = fresh::current_target(&cwd(), target) {
+        *target = current;
+    }
+    note.or_else(|| fresh::handle_note(&db::open_ro()?, &cwd(), target))
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if matches!(argv.first().map(String::as_str), Some("--version" | "-V" | "version")) {
         println!("fox {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let note = fresh_note(&argv);
+    let note = fresh_note(&mut argv);
     // Read verbs go to a running foxd first (warm graph, prepared statements, result cache).
     if let Some(r) = foxdb::daemon::call(&argv, &cwd()) {
         if r.code == 0 {

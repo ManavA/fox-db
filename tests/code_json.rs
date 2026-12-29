@@ -32,6 +32,7 @@ impl Fixture {
             .env("FOXDB_HOME", self.home.path())
             .env("FOXDB_CLAUDE_PROJECTS", self.home.path().join("none"))
             .env("FOXDB_NO_DAEMON", "1")
+            .env("FOXDB_NO_REFRESH", "1")
             .output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));

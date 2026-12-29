@@ -112,6 +112,16 @@ An index takes about as much room in the store as that of the main checkout. Whe
 worktree is gone, the next index run in the repository drops its rows, and SQLite uses the space
 again.
 
+### Changed files
+
+Before a query answers, Fox looks for files that were edited, added, renamed or deleted since the
+last index run, and indexes them. This needs neither `fox watch` nor the daemon. A query waits up
+to 3 seconds for it, a hook half a second. When that is not enough, or the store is read-only, the
+first line names the files the index has not seen: `note: the index is out of date for 2 files: …`.
+A handle from an earlier answer keeps working after its file was edited and indexed again. An
+answer never lists a call site or definition in a file that no longer exists. Set
+`FOXDB_NO_REFRESH=1` to answer from the index as it is.
+
 ## CLI
 
 ```

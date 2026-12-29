@@ -19,6 +19,7 @@ pub mod fresh;
 pub mod gitsnap;
 pub mod graph;
 pub mod guard;
+mod handles;
 pub mod handoff;
 pub mod hook;
 pub mod indexstore;

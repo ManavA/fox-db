@@ -338,6 +338,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     let ov = Arc::new(overrides_for(&p.name));
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
+    let walked = crate::fresh::now_ms();
     let scan = crate::walkcache::scan(p, &root, &ov, max_files)?;
     trace("inventory walk", t0);
     let recorded = scan.recorded();
@@ -420,16 +421,19 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         sink = Sink::open(&tx);
         sink.reset(&tx, p.id)?;
     }
+    let unchanged = |e: &Entry| match delta {
+        Some(d) => d.get(&e.rel) == Some(&(e.size, e.mtime)),
+        None => existing.get(&e.rel).is_some_and(|&(_, size, mtime)| size == e.size as i64 && mtime == e.mtime),
+    };
+    let known = |rel: &str| delta.map_or_else(|| existing.contains_key(rel), |d| d.contains_key(rel));
+    let edited: Vec<&str> = entries.iter().filter(|e| !unchanged(e) && known(&e.rel)).map(|e| e.rel.as_str()).collect();
+    crate::handles::keep(&tx, p.id, &edited);
     let mut changed_paths: Vec<String> = vec![];
     let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
     for e in entries {
         st.files_seen += 1;
         seen.insert(e.rel.as_str());
-        let same = match delta {
-            Some(d) => d.get(&e.rel) == Some(&(e.size, e.mtime)),
-            None => existing.get(&e.rel).is_some_and(|&(_, size, mtime)| size == e.size as i64 && mtime == e.mtime),
-        };
-        if same && !fill {
+        if unchanged(e) && !fill {
             continue;
         }
         st.files_changed += 1;
@@ -513,6 +517,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     if files_moved || st.summaries > 0 || fill {
         db::bump_project(&tx, p.id)?;
     }
+    crate::fresh::record_walk(&tx, p.id, walked)?;
     let now = if recorded { crate::walkcache::filegen(&tx, p.id) } else { 0 };
     tx.commit()?;
     trace("inventory store", t0);

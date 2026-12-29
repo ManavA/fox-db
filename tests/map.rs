@@ -94,15 +94,14 @@ fn setup<S: AsRef<str>>(files: &[(S, S)]) -> (tempfile::TempDir, std::path::Path
     (home, repo)
 }
 
+fn command(home: &Path, dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fox"));
+    c.args(args).current_dir(dir).env("HOME", home).env("FOXDB_HOME", home).env("FOXDB_NO_DAEMON", "1");
+    c
+}
+
 fn fox(home: &Path, dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fox"))
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("FOXDB_HOME", home)
-        .env("FOXDB_NO_DAEMON", "1")
-        .output()
-        .unwrap()
+    command(home, dir, args).output().unwrap()
 }
 
 fn ok(home: &Path, dir: &Path, args: &[&str]) -> String {
@@ -166,7 +165,8 @@ fn a_changed_file_proves_no_call() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (home, repo) = setup(SHOP);
     write(&repo, "src/store.rs", &STORE.replace("close_store", "shut_store"));
-    let m = json(home.path(), &repo, &[]);
+    let out = command(home.path(), &repo, &["map", "--json"]).env("FOXDB_NO_REFRESH", "1").output().unwrap();
+    let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     let edge = m["edges"].as_array().unwrap().iter().find(|e| e["from"] == "src/store").unwrap();
     assert_eq!((edge["calls"].as_i64(), edge["certain"].as_i64()), (Some(2), Some(0)), "{m}");
     assert_eq!((m["stale"].as_bool(), m["coverage"]["complete"].as_bool()), (Some(true), Some(false)));

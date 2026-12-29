@@ -12,6 +12,7 @@
 - `fox mem scrub` lists saved text that holds a secret an older build did not recognize. With `--yes` it replaces the secret and keeps the row.
 - The first query in a linked worktree builds an index of that worktree and answers from it. Before, `fox find`, `fox code`, `fox map` and other commands answered from the main checkout without saying so. When the worktree cannot have an index, the answer starts with `note: answered from the main checkout` and names the files that differ. See [docs/usage.md](docs/usage.md#linked-worktrees).
 - `fox index` and `fox watch` in a linked worktree index that worktree, not the main checkout.
+- A query first indexes the files that changed since the last index run, without `fox watch` or the daemon. When that takes too long, the answer names the files it has not seen. No answer lists a call site or definition in a file that is gone.
 - The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)

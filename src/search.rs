@@ -1592,6 +1592,12 @@ fn ranked(
     let top = if spread { fused } else { fused.into_iter().take((show * 3 + 30).max(90)).collect() };
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
+    if let Some(p) = cur {
+        let of_files = |kind: &str| matches!(kind, "symbol" | "file" | "doc_section" | "milestone");
+        hits.retain(|_, h| {
+            h.project != p.name || !of_files(&h.kind) || !h.path.as_ref().is_some_and(|path| crate::fresh::is_gone(&p.root, path))
+        });
+    }
     let memory_showing = crate::memory::showing(crate::config::get(), c, refs.viewer);
     let parent = crate::handoff::parent_project(c)
         .and_then(|id| crate::project::by_id(c, id))

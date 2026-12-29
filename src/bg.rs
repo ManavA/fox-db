@@ -57,14 +57,40 @@ pub(crate) fn fox_exe() -> Option<PathBuf> {
     Some(exe)
 }
 
+/// The age of an index run's marker, and whether the process it names is alive.
+fn marked(marker: &Path) -> Option<(u64, bool)> {
+    let age = std::fs::metadata(marker).ok()?.modified().ok()?.elapsed().unwrap_or_default().as_secs();
+    let text = std::fs::read_to_string(marker).unwrap_or_default();
+    let mut ids = text.split_whitespace().map(|n| n.parse::<i64>().ok());
+    Some((age, ids.next().flatten().is_some_and(|pid| crate::agents::alive(pid, ids.next().flatten()))))
+}
+
+/// Whether the last index run of project `pid` ended without success: it leaves its marker.
+pub(crate) fn failed(pid: i64) -> bool {
+    lock_path(pid).exists()
+}
+
+/// Wait for the index runs of project `pid` to end; false when one still runs after `wait`.
+pub(crate) fn await_index(pid: i64, wait: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    let marker = lock_path(pid);
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        if !marked(&marker).is_some_and(|(_, runs)| runs) && try_lock_index_run(pid).is_some() {
+            return true;
+        }
+        if started.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Whether the index run that `marker` names still runs, or ended without removing it (a success
 /// removes it) less than a minute ago: one that always fails must not start at every command.
 fn index_started(marker: &Path) -> bool {
-    let age = std::fs::metadata(marker).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
-    let Some(age) = age.map(|a| a.as_secs()) else { return false };
-    let text = std::fs::read_to_string(marker).unwrap_or_default();
-    let mut ids = text.split_whitespace().map(|n| n.parse::<i64>().ok());
-    let runs = ids.next().flatten().is_some_and(|pid| crate::agents::alive(pid, ids.next().flatten()));
+    let Some((age, runs)) = marked(marker) else { return false };
     age < if runs { 1800 } else { 60 }
 }
 
@@ -76,15 +102,16 @@ pub fn no_global() -> bool {
     std::env::var(NO_GLOBAL).is_ok_and(|v| !matches!(v.as_str(), "" | "0"))
 }
 
-/// Spawn a detached `fox index` for the project unless one is already running. `no_global` is the
-/// caller's setting: foxd answers for clients whose environment is not its own.
-pub fn spawn_background_index(p: &project::Project, no_global: bool) {
+/// Spawn a detached `fox index` for the project unless one is already running; true when it
+/// started. `no_global` is the caller's setting: foxd answers for clients whose environment is
+/// not its own.
+pub fn spawn_background_index(p: &project::Project, no_global: bool) -> bool {
     let lp = lock_path(p.id);
     let _ = std::fs::create_dir_all(lp.parent().unwrap());
     if index_started(&lp) {
-        return;
+        return false;
     }
-    let Some(exe) = fox_exe() else { return };
+    let Some(exe) = fox_exe() else { return false };
     use std::os::unix::process::CommandExt;
     let child = std::process::Command::new(exe)
         .args(["index", "--quiet"])
@@ -95,9 +122,11 @@ pub fn spawn_background_index(p: &project::Project, no_global: bool) {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn();
-    if let Ok(child) = child {
-        let pid = i64::from(child.id());
-        let start = crate::procinfo::start(pid).map(|s| s.to_string()).unwrap_or_default();
-        let _ = std::fs::write(&lp, format!("{pid} {start}"));
-    }
+    let Ok(mut child) = child else { return false };
+    let pid = i64::from(child.id());
+    let start = crate::procinfo::start(pid).map(|s| s.to_string()).unwrap_or_default();
+    let _ = std::fs::write(&lp, format!("{pid} {start}"));
+    // A server outlives the run: an ended child must not look alive.
+    std::thread::spawn(move || child.wait());
+    true
 }

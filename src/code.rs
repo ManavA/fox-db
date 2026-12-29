@@ -92,6 +92,7 @@ pub fn resolve(c: &Connection, pid: i64, q: &str) -> Result<Vec<Sym>> {
     let base = name.split('(').next().unwrap_or(name);
     let has_labels = name.contains('(');
     let mut out: Vec<Sym> = vec![];
+    let root = crate::project::by_id(c, pid).map(|p| p.root);
     let sql = format!(
         "SELECT {COLS} FROM node n INDEXED BY node_sym_name
          WHERE n.project_id = ?1 AND n.kind = 'symbol' AND n.source = 'indexstore' AND n.name = ?2 COLLATE NOCASE LIMIT 200"
@@ -107,6 +108,11 @@ pub fn resolve(c: &Connection, pid: i64, q: &str) -> Result<Vec<Sym>> {
             continue;
         }
         if r.kind == "extension" {
+            continue;
+        }
+        if let (Some(root), Some(path)) = (&root, &r.path)
+            && crate::fresh::is_gone(root, path)
+        {
             continue;
         }
         out.push(r);
@@ -155,6 +161,10 @@ impl<'a> SwiftFreshness<'a> {
 
     fn source(&mut self, path: &str) -> Option<&SourceSnapshot> {
         self.sources.entry(path.to_owned()).or_insert_with(|| SourceSnapshot::read(&self.project.root, path)).as_ref()
+    }
+
+    fn gone(&mut self, path: &str) -> bool {
+        self.source(path).is_none() && crate::fresh::is_gone(&self.project.root, path)
     }
 
     fn record(&mut self, c: &Connection, id: i64) -> Result<bool> {
@@ -286,6 +296,9 @@ fn collect_sites(
     let mut n = 0;
     for r in rows.flatten() {
         let (path, line, rel, cname, cmeta, caller_stale, target, target_stale, col, record, caller_path, target_path) = r;
+        if freshness.gone(&path) {
+            continue;
+        }
         let record_stale = freshness.record(c, record)?;
         let caller_changed = freshness.definition(c, rel, caller_path.as_deref())?;
         let target_changed = freshness.definition(c, target, target_path.as_deref())?;

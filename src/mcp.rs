@@ -482,8 +482,12 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
         return answer(name, a);
     }
     let cwd = std::env::current_dir()?;
-    let note = fresh::prepare(&cwd, fresh::FIRST_WAIT);
-    let text = match (answer(name, a), &note) {
+    let note = fresh::prepare(&cwd, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
+    let mut a = a.clone();
+    if let Some(current) = fresh::current_target(&cwd, target) {
+        a["target"] = current.into();
+    }
+    let text = match (answer(name, &a), &note) {
         (Err(e), Some(note)) => bail!("{e:#}\n{note}"),
         (text, _) => text?,
     };

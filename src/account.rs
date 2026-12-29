@@ -586,12 +586,7 @@ fn refresh_changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, 
 }
 
 fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Vec<(String, u64)>> {
-    // When the index last looked at the tree (ms), less a margin for coarse directory times.
-    let since: i64 = c
-        .query_row("SELECT COALESCE(MAX(updated_at), 0) FROM node WHERE project_id = ?1 AND kind = 'file'", [p.id], |r| r.get(0))
-        .unwrap_or(0)
-        * 1000
-        - 2000;
+    let since = crate::fresh::walked(c, p.id).unwrap_or(0);
     let mut q = c.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file'").ok()?;
     let files: Vec<String> = q.query_map([p.id], |r| r.get::<_, String>(0)).ok()?.flatten().collect();
     let known: HashSet<&str> = files.iter().map(String::as_str).collect();

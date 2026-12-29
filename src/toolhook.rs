@@ -1515,7 +1515,8 @@ pub fn grep_context(input: &Value) -> Result<String> {
     fresh_answer(&shape.dir, |c, p| Ok(attribute(c, p, &shape, stdout)))
 }
 
-/// What `answer` says from the index of the checkout holding `dir`. Nothing while a linked worktree waits for its first index.
+/// What `answer` says from the index of the checkout holding `dir`, with a note on files the index
+/// has not seen. Nothing while a linked worktree waits for its first index.
 fn fresh_answer(dir: &Path, answer: impl FnOnce(&Connection, &Project) -> Result<String>) -> Result<String> {
     let (own, note) = crate::fresh::prepare_hook(dir);
     if !own {
@@ -1784,7 +1785,7 @@ fn prompt_rows(c: &Connection, p: &Project, terms: &[String]) -> Result<String> 
             break;
         }
         let row = if is_path_like(t) {
-            one_file(c, p.id, t).filter(|(id, _)| seen.insert(*id)).map(|(id, path)| {
+            one_file(c, p.id, t).filter(|(id, path)| !crate::fresh::is_gone(&p.root, path) && seen.insert(*id)).map(|(id, path)| {
                 let n: i64 = c
                     .query_row(
                         "SELECT COUNT(*) FROM node WHERE project_id = ?1 AND path = ?2 AND kind = 'symbol' AND source = 'treesitter'",
@@ -1796,7 +1797,7 @@ fn prompt_rows(c: &Connection, p: &Project, terms: &[String]) -> Result<String> 
             })
         } else {
             one_def(c, p.id, t)
-                .filter(|d| seen.insert(d.id))
+                .filter(|d| !crate::fresh::is_gone(&p.root, &d.path) && seen.insert(d.id))
                 .map(|d| format!("{} {}  {}:{}  {}  {}", d.kind, d.qname(), d.path, d.line, caller_note(c, &d), d.h()))
         };
         if let Some(r) = row {

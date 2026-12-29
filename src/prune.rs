@@ -123,6 +123,8 @@ pub(crate) fn remove_project_files(id: i64) {
         db::home().join("vectors").join(format!("p{id}.fv")),
         db::home().join("vectors").join(format!("p{id}.stamp")),
         crate::walkcache::record_path(id),
+        crate::handles::record_path(id),
+        crate::fresh::settled_path(id),
         crate::bg::lock_path(id),
     ] {
         let _ = std::fs::remove_file(file);

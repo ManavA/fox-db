@@ -196,7 +196,8 @@ fn tiny_budgets_bound_regular_and_fallback_packets() {
 #[test]
 fn mixed_indexes_resolve_only_a_unique_definition() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (_home, _repo, p) = inline_project(CHAIN);
+    let (_home, repo, p) = inline_project(CHAIN);
+    std::fs::write(repo.path().join("App.swift"), "func leaf() {}\n").unwrap();
     db::open_rw()
         .unwrap()
         .execute(

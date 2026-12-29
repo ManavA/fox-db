@@ -261,7 +261,7 @@ fn grep_skips_a_file_changed_since_it_was_indexed() {
     fs::write(&p, format!("# moved\n# moved\n{body}")).unwrap();
     let out = grep(r, "shop", "TOKEN_MARK");
     let t = ctx(&post(&on(), r, "grep -rn TOKEN_MARK shop", &out), "PostToolUse");
-    assert!(!t.contains("cart.py"), "stale file attributed: {t}");
+    assert!(!t.contains("cart.py:"), "stale file attributed: {t}");
     assert!(t.contains("PlaceOrder"), "{t}");
 }
 
