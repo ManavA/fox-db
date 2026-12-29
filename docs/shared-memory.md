@@ -163,6 +163,20 @@ introduce the projects. The cursors travel in the packets, so there is nothing t
 is cut, `apply` uses its complete lines, answers `"complete": false`, and the next one continues
 there. Applying a packet twice changes nothing.
 
+`fox mem sync status --json` tells a program on this computer what is on:
+
+- `protocol`: the number of the packet format, the same as `format` in `hello`. Two computers need
+  the same number to sync.
+- `device`: the random id in this computer's packets.
+- `projects`: one entry for each project that is on. `project` is its name and `folder` the
+  absolute path of its checkout here. Only this output names the folder: the text output and
+  packets leave it out. `key` is the project's key and `mapped` lists the keys that also count as
+  this project. `peers` lists the computers that share it. `notes`, `moved_in` (waiting for `on`),
+  `deleted`, `with_other_versions` and `held_back` (look private) are counts.
+- `all`: the same counts and `peers` for notes with scope `all`, or only `"on": false`.
+- `peers`: each known computer as `peer`, the time of its `last` packet in Unix seconds, and the
+  projects `waiting` for a match here, each with `key` and `label`.
+
 ## Project identity and removal
 
 A checkout keeps its project record when moved on the same filesystem or mounted

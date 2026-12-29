@@ -1545,13 +1545,16 @@ fn status(c: &Connection) -> Result<serde_json::Value> {
             all = entry;
             continue;
         }
-        entry["project"] = project::by_id(c, s.id).map(|p| p.name).into();
+        let p = project::by_id(c, s.id);
+        // For programs on this computer. Packets never name folders.
+        entry["folder"] = p.as_ref().map(|p| p.root.to_string_lossy()).into();
+        entry["project"] = p.map(|p| p.name).into();
         entry["key"] = s.keys[0].clone().into();
         entry["mapped"] = s.keys[1..].into();
         projects.push(entry);
     }
     let peers: Vec<_> = offered.iter().map(|(peer, at, waiting, _)| json!({"peer": peer, "last": at, "waiting": waiting})).collect();
-    Ok(json!({"device": device(c)?, "projects": projects, "all": all, "peers": peers}))
+    Ok(json!({"protocol": FORMAT, "device": device(c)?, "projects": projects, "all": all, "peers": peers}))
 }
 
 fn describe(v: &serde_json::Value) -> String {

@@ -157,3 +157,39 @@ fn sync_commands_need_a_person_and_valid_input() {
         assert!(error.contains(why), "{args:?}: {error}");
     }
 }
+
+#[test]
+fn only_the_local_status_names_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = pair(tmp.path());
+    let root = tmp.path().canonicalize().unwrap();
+    for c in [&a, &b] {
+        c.run(&["mem", "sync", "on"]);
+        let file = c.repo.join("a.rs");
+        let text = format!("The entry point is {} here", file.display());
+        c.run(&["mem", "note", &text, "--kind", "how-to", "--reason", &format!("Seen in {}", c.repo.display()), "--file", "a.rs"]);
+    }
+    let mut packets = vec![];
+    for _ in 0..3 {
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let packet = from.write();
+            to.take(&packet);
+            packets.push(packet);
+        }
+    }
+    let packets = packets.concat();
+    assert!(packets.contains("The entry point is [path] here"));
+    for folder in [tmp.path(), &root] {
+        assert!(!packets.contains(folder.to_str().unwrap()), "{packets}");
+    }
+    let format = serde_json::from_str::<Value>(packets.lines().next().unwrap()).unwrap()["format"].clone();
+    for c in [&a, &b] {
+        let status: Value = serde_json::from_str(&c.run(&["mem", "sync", "status", "--json"])).unwrap();
+        let folder = Path::new(status["projects"][0]["folder"].as_str().unwrap());
+        assert!(folder.is_absolute());
+        assert_eq!(folder.canonicalize().unwrap(), c.repo.canonicalize().unwrap());
+        assert!(status["protocol"].is_u64());
+        assert_eq!(status["protocol"], format);
+        assert!(!c.run(&["mem", "sync", "status"]).contains(root.to_str().unwrap()));
+    }
+}
