@@ -162,6 +162,14 @@ impl Modules {
                 ["replace", module, "=>", to] if local && to.starts_with('.') => {
                     (module, joined(dir, to).filter(|to| self.nearest(root, to).is_some_and(|(found, _)| found == *to)))
                 }
+                // With a version it holds for that version only, and `require` names the one in use.
+                ["replace", module, version, "=>", to]
+                    if local
+                        && to.starts_with('.')
+                        && lines.iter().any(|line| line.len() >= 3 && line[..3] == ["require", module, version]) =>
+                {
+                    (module, joined(dir, to).filter(|to| self.nearest(root, to).is_some_and(|(found, _)| found == *to)))
+                }
                 ["replace", module, ..] | ["require", module, ..] => (module, None),
                 _ => continue,
             };

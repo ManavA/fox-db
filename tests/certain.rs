@@ -1004,6 +1004,10 @@ fn a_go_import_reaches_only_the_directory_its_path_names() {
     let requires = "module example.com/m\n\nrequire (\n\texample.org/sub v0.0.0 // indirect\n)\n\nreplace example.org/sub => ./sub\n";
     case(true, "example.org/sub/errors", "sub/errors", &[inner, ("go.mod", requires)]);
     case(false, "example.org/sub/errors", "sub/errors", &[inner, ("go.mod", requires), ("vendor/modules.txt", "")]);
+    for (certain, version) in [(true, "v0.0.0"), (false, "v0.1.0")] {
+        let replaced = requires.replace("sub => ", &format!("sub {version} => "));
+        case(certain, "example.org/sub/errors", "sub/errors", &[inner, ("go.mod", &replaced)]);
+    }
     let elsewhere = "module example.com/m\n\nreplace example.com/m/errors => ./v\n";
     case(false, "example.com/m/errors", "errors", &[("go.mod", elsewhere)]);
     case(true, "example.org/sub/errors", "sub/errors", &[inner, ("go.work", "go 1.24\n\nuse (\n\t.\n\t./sub\n)\n")]);
