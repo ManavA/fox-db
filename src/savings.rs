@@ -98,7 +98,10 @@ pub fn account(pid: Option<i64>, tool: &str, out: String) -> String {
         return out;
     }
     let Ok(w) = crate::db::open_rw() else { return out };
-    account_with(&w, pid, tool, out)
+    let out = account_with(&w, pid, tool, out);
+    // A long log that a killed process left would be copied again at the end of every command.
+    crate::db::checkpoint_save(&w);
+    out
 }
 
 /// `account` on an already open write connection (the daemon keeps one).
