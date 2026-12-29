@@ -238,6 +238,7 @@ pub(crate) struct CallProofFreshness<'a> {
     stale: BTreeSet<String>,
     go_mods: crate::tsindex::GoMods,
     statics: crate::staticproof::Statics,
+    python: crate::tsindex::python_calls::Layouts,
 }
 
 impl<'a> CallProofFreshness<'a> {
@@ -251,6 +252,7 @@ impl<'a> CallProofFreshness<'a> {
             stale: BTreeSet::new(),
             go_mods: Default::default(),
             statics: Default::default(),
+            python: Default::default(),
         }
     }
 
@@ -283,8 +285,9 @@ impl<'a> CallProofFreshness<'a> {
         if lang.family == "python" {
             let proven = via.is_some_and(|via| {
                 crate::tsindex::python_calls::is_proof(via)
-                    && by_id(self.db, dst)
-                        .is_some_and(|target| crate::tsindex::python_calls::unshadowed(self.root, path, via, &target.path, &target.name))
+                    && by_id(self.db, dst).is_some_and(|target| {
+                        crate::tsindex::python_calls::unshadowed(self.root, &mut self.python, path, via, &target.path, &target.name)
+                    })
             });
             return i64::from(!proven);
         }

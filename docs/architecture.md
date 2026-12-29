@@ -20,6 +20,11 @@ for indexing and memory hooks after upgrading.
 Schema 52 adds the tables of [memory sync](shared-memory.md#sync-between-your-computers)
 and gives each note an id that is the same on every computer. It leaves the notes unchanged.
 
+Schema 53 adds `ts_file.js_exports`: what each JavaScript and TypeScript module exports, so that
+proving a call reads no source file again while indexing. The next index run parses JavaScript,
+TypeScript and Python files once more; until then their proofs through imports are missing and the
+calls show as guesses.
+
 Code parsing and C call proof preparation run before taking SQLite's write
 lock. The first batch stays in memory and later batches go into a temporary
 file. The indexer checks the project's generation under the write lock before

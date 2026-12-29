@@ -137,6 +137,7 @@ pub struct Parsed {
     pub too_deep: bool,
     py_writes: HashSet<String>,
     rust_traits: Option<Box<crate::rusttrait::File>>,
+    js_exports: Option<Box<crate::tsjs::Exports>>,
 }
 
 impl Parsed {
@@ -1765,7 +1766,10 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     }
     nest(&mut out, rust);
     if l.family == "js" {
-        mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
+        let nodes = crate::tsjs::named_nodes(tree.root_node());
+        let occurrences = crate::tsjs::occurrences(&nodes, src);
+        mark_js_call_proofs(&nodes, &occurrences, src, &mut out.refs);
+        out.js_exports = crate::tsjs::Exports::read(&nodes, &occurrences, src).map(Box::new);
     } else if l.family == "python" {
         out.py_writes = python_calls::mark(tree.root_node(), src, &mut out.defs, &mut out.refs);
     }
@@ -1860,46 +1864,61 @@ fn js_class_body_provable(body: JsNode<'_>, src: &[u8]) -> bool {
     true
 }
 
+/// A test tool's call that puts another module, or another export, in the place of an import.
+fn js_mocks_a_module(call: JsNode<'_>, src: &[u8], namespaces: &HashSet<&str>) -> bool {
+    let Some(callee) = call.child_by_field_name("function").filter(|n| n.kind() == "member_expression") else { return false };
+    let text = |node: Option<JsNode<'_>>| node.and_then(|n| n.utf8_text(src).ok()).unwrap_or_default().to_string();
+    match text(callee.child_by_field_name("property")).as_str() {
+        "mock" | "doMock" | "setMock" | "mockModule" | "unstable_mockModule" => true,
+        "module" => text(callee.child_by_field_name("object")).ends_with("mock"),
+        "spyOn" | "replaceProperty" => {
+            let first = call.child_by_field_name("arguments").and_then(|args| args.named_child(0));
+            namespaces.contains(text(first).as_str())
+        }
+        _ => false,
+    }
+}
+
 /// Record only bindings whose uses the syntax scan can account for.
-fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
-    if root.has_error() || src.contains(&b'\\') || std::str::from_utf8(src).is_err() {
+fn mark_js_call_proofs<'t>(nodes: &[JsNode<'t>], occurrences: &crate::tsjs::Occurrences<'t, '_>, src: &[u8], refs: &mut [Ref]) {
+    let root = nodes[0];
+    if root.has_error() || std::str::from_utf8(src).is_err() {
         return;
     }
     let module = root.named_children(&mut root.walk()).any(|n| matches!(n.kind(), "import_statement" | "export_statement"));
-    let mut occurrences: HashMap<&str, HashSet<usize>> = HashMap::new();
-    let mut export_mentions = HashMap::new();
-    let mut nodes = vec![root];
+    let mut namespaces = HashSet::new();
+    let mut mocked = false;
+    let escapes = src.contains(&b'\\');
     let mut calls = Vec::new();
     let mut instances = HashMap::new();
     let mut classes = HashMap::new();
     let mut functions = HashMap::new();
     let mut imports = HashMap::new();
-    while let Some(node) = nodes.pop() {
-        nodes.extend(node.named_children(&mut node.walk()));
-        if node.named_child_count() == 0
-            && let Ok(name) = node.utf8_text(src)
-            && js_identifier(name)
-        {
-            occurrences.entry(name).or_default().insert(node.start_byte());
-            if node.parent().is_some_and(|n| n.kind() == "export_specifier") {
-                *export_mentions.entry(name).or_insert(0) += 1;
-            }
-        }
-        if node.kind() == "with_statement" {
+    for &node in nodes {
+        if escapes && crate::tsjs::escaped_identifier(node, src) {
             return;
         }
-        if node.kind() == "call_expression" {
+        let kind = node.kind();
+        if kind == "with_statement" {
+            return;
+        }
+        if kind == "call_expression" {
             calls.push(node);
         }
-        let scope = node.parent();
-        if node.kind() == "import_statement" {
+        if kind == "import_statement" {
             for (local, export, specifier) in js_imports(node, src) {
                 if let Ok(name) = local.utf8_text(src) {
                     imports.insert(name, (local, export, specifier));
                 }
             }
         }
-        if node.kind() == "class_declaration"
+        if kind == "namespace_import"
+            && let Some(name) = node.named_child(0).and_then(|n| n.utf8_text(src).ok())
+        {
+            namespaces.insert(name);
+        }
+        if kind == "class_declaration"
+            && let scope = node.parent()
             && scope.is_some_and(|n| n.kind() == "statement_block" || module && n == root)
             && let Some(name) = node.child_by_field_name("name")
             && let Ok(text) = name.utf8_text(src)
@@ -1909,14 +1928,14 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         {
             classes.insert(text, (name, body, scope));
         }
-        if node.kind() == "function_declaration"
-            && node.parent().is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root))
+        if kind == "function_declaration"
+            && node.parent().is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root) || module && n == root)
             && let Some(name) = node.child_by_field_name("name")
             && let Ok(text) = name.utf8_text(src)
         {
             functions.insert(text, (name, 0, JS_LOCAL_DECL));
         }
-        if node.kind() == "variable_declarator"
+        if kind == "variable_declarator"
             && let Some(declaration) = node.parent().filter(|n| n.kind() == "lexical_declaration")
             && declaration.child_by_field_name("kind").is_some_and(|n| n.kind() == "const")
             && let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier")
@@ -1936,6 +1955,8 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
     if occurrences.contains_key("eval") {
         return;
     }
+    // The word index cannot track other names.
+    let uses_of = |name: &str| occurrences.get(name).filter(|_| js_identifier(name));
     let mut bare = HashMap::<&str, Vec<JsNode<'_>>>::new();
     for call in &calls {
         if let Some(name) = call.child_by_field_name("function").filter(|n| n.kind() == "identifier")
@@ -1943,14 +1964,20 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         {
             bare.entry(text).or_default().push(name);
         }
+        mocked |= js_mocks_a_module(*call, src, &namespaces);
     }
     let mut proofs = HashMap::new();
     for (text, sites) in bare {
-        let Some(uses) = occurrences.get(text) else { continue };
-        let known = sites.len() + 1 + export_mentions.get(text).copied().unwrap_or(0);
-        if let Some(&(binding, end, marker)) = functions.get(text)
-            && uses.len() == known
-            && uses.contains(&binding.start_byte())
+        let function = functions.get(text);
+        let import = imports.get(text).filter(|_| !mocked);
+        if function.is_none() && import.is_none() {
+            continue;
+        }
+        // The one occurrence that binds or writes the name.
+        let mut binders = uses_of(text).into_iter().flatten().filter(|n| !crate::tsjs::only_reads(**n));
+        let (Some(only), None) = (binders.next(), binders.next()) else { continue };
+        if let Some(&(binding, end, marker)) = function
+            && binding == *only
         {
             for site in &sites {
                 if site.start_byte() >= end {
@@ -1958,9 +1985,8 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
                 }
             }
         }
-        if let Some(&(binding, export, specifier)) = imports.get(text)
-            && uses.len() == known
-            && uses.contains(&binding.start_byte())
+        if let Some(&(binding, export, specifier)) = import
+            && binding == *only
         {
             for site in sites {
                 proofs.insert(site.start_byte(), format!("js:import:{export}:{specifier}"));
@@ -1977,10 +2003,10 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         let Some(constructor) = js_new(object).or_else(|| {
             let text = object.utf8_text(src).ok()?;
             let &(binding, constructor, end, declared) = instances.get(text)?;
-            let uses = occurrences.get(text)?;
+            let uses = uses_of(text)?;
             (object.kind() == "identifier"
                 && uses.len() == 2
-                && uses.contains(&binding.start_byte())
+                && uses.contains(&binding)
                 && binding.start_byte() != object.start_byte()
                 && object.start_byte() >= end
                 && scope.is_some()
@@ -1991,9 +2017,9 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         };
         let Ok(class) = constructor.utf8_text(src) else { continue };
         let Some(&(binding, body, declared)) = classes.get(class) else { continue };
-        let Some(uses) = occurrences.get(class) else { continue };
+        let Some(uses) = uses_of(class) else { continue };
         if uses.len() != 2
-            || !uses.contains(&binding.start_byte())
+            || !uses.contains(&binding)
             || binding.start_byte() >= constructor.start_byte()
             || declared != Some(root) && declared != scope
         {
@@ -2758,7 +2784,7 @@ fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
 }
 
 // Bump the affected languages when extraction changes for unchanged source.
-const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 1), ("tsx", 1)];
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 2), ("tsx", 2), ("javascript", 1), ("python", 1)];
 
 fn parser_revision(lang: &str) -> i64 {
     PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)
@@ -3137,8 +3163,9 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                     laps.lap(7);
                     store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted), &mut laps)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision,
+                             js_exports)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             p.id,
                             path,
@@ -3148,7 +3175,8 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                             mtime,
                             py_writes(&parsed),
                             parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?,
-                            parser_revision(lang)
+                            parser_revision(lang),
+                            parsed.js_exports.as_ref().map(serde_json::to_string).transpose()?
                         ],
                     )?;
                     words_rows.push((path, words));
@@ -4282,6 +4310,10 @@ struct PythonCalls {
     paths: HashSet<String>,
     dirs: HashSet<String>,
     writes: HashSet<String>,
+    /// By top-level module name: how many directories outside any package hold one.
+    tops: HashMap<String, usize>,
+    /// By call site's directory and top-level module: the source root that holds the module.
+    roots: HashMap<(String, String), Option<String>>,
 }
 
 impl PythonCalls {
@@ -4302,6 +4334,29 @@ impl PythonCalls {
                 if let Some(names) = writes {
                     out.writes.extend(names.lines().map(str::to_string));
                 }
+            }
+        }
+        if out.writes.contains(python_calls::UNKNOWN_WRITE) {
+            return Ok(out);
+        }
+        for path in &out.paths {
+            let module = path.strip_suffix("/__init__.py").unwrap_or(path.strip_suffix(".py").unwrap_or(path));
+            let (dir, name) = module.rsplit_once('/').unwrap_or(("", module));
+            if !out.paths.contains(&python_calls::under(dir, "__init__.py")) {
+                *out.tops.entry(name.to_string()).or_default() += 1;
+            }
+        }
+        let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let mut layouts = python_calls::Layouts::default();
+        for r in refs.iter().filter(|r| r.kind == "call") {
+            let Some(first) = r.via.as_deref().and_then(|via| via.strip_prefix(python_calls::IMPORT)?.split('.').next()) else { continue };
+            let key = (dir_of(&r.path).to_string(), first.to_string());
+            if let std::collections::hash_map::Entry::Vacant(entry) = out.roots.entry(key) {
+                let holds = |dir: &str| {
+                    let module = python_calls::under(dir, first);
+                    out.paths.contains(&format!("{module}.py")) || out.dirs.contains(&module)
+                };
+                entry.insert(layouts.root_of(std::path::Path::new(&root), &r.path, holds));
             }
         }
         Ok(out)
@@ -4328,7 +4383,16 @@ impl PythonCalls {
                     return None;
                 }
                 let mut caller_dir = dir_of(&r.path);
+                let source = self.roots.get(&(caller_dir.to_string(), first.to_string()))?.as_deref()?;
+                // Another checkout of the package may be the one that is installed.
+                if !source.is_empty() && self.tops.get(first).copied().unwrap_or(0) > 1 {
+                    return None;
+                }
                 while !caller_dir.is_empty() {
+                    if caller_dir == source {
+                        caller_dir = dir_of(caller_dir);
+                        continue;
+                    }
                     if self.paths.contains(&format!("{caller_dir}/{first}.py"))
                         || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
                     {
@@ -4338,13 +4402,13 @@ impl PythonCalls {
                 }
                 let name = module.replace('.', "/");
                 for (end, _) in name.match_indices('/') {
-                    let parent = &name[..end];
+                    let parent = python_calls::under(source, &name[..end]);
                     if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
                         return None;
                     }
                 }
-                module_path = format!("{name}.py");
-                package_path = format!("{name}/__init__.py");
+                module_path = python_calls::under(source, &format!("{name}.py"));
+                package_path = python_calls::under(source, &format!("{name}/__init__.py"));
                 match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
                     (true, false) => &module_path,
                     (false, true) => &package_path,
@@ -5898,7 +5962,10 @@ fn resolve_with_proofs(
         .collect();
     if refs.iter().any(|r| r.kind == "call" && js_import_marker(r.via.as_deref()).is_some()) {
         let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
-        let mut modules = crate::tsjs::Modules::indexed(tx, std::path::Path::new(&root), pid);
+        let mut modules = crate::tsjs::Modules::indexed(tx, std::path::Path::new(&root), pid, |name, path| {
+            let mut functions = cands.get(name)?.iter().filter(|c| c.path == path && c.pid == 0 && c.kind == "function");
+            functions.next().filter(|_| functions.next().is_none()).map(|c| c.id)
+        });
         for (r, score) in refs.iter().zip(&mut scored) {
             if r.kind == "call"
                 && let Some((specifier, export)) = js_import_marker(r.via.as_deref())

@@ -883,6 +883,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    if v < 53 {
+        // What each JavaScript and TypeScript module exports, so that proving a call parses no
+        // file again. The parser revision makes the next index fill it in.
+        in_tx(c, || {
+            add_column(c, "ts_file", "js_exports", "TEXT")?;
+            c.pragma_update(None, "user_version", 53)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1186,7 +1195,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 52;
+pub const LATEST: i64 = 53;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

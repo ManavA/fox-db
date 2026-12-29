@@ -888,7 +888,7 @@ fn go_and_typescript_have_no_store_group() {
     let out = fox_code(&p, "stamp", "callers", 2000);
     assert_eq!(
         first(&out),
-        "4 lines name `stamp`: 1 call (1 guessed), 1 definition, 1 import, 1 unresolved; may be incomplete: 1 unresolved line may use it; plus 1 in docs (not code, not listed)",
+        "4 lines name `stamp`: 1 call, 1 definition, 1 import, 1 unresolved; may be incomplete: 1 unresolved line may use it; plus 1 in docs (not code, not listed)",
         "{out}"
     );
     assert!(out.contains("unresolved mentions:\n  web/b.ts:4 | export const ops = { f: stamp }"), "{out}");

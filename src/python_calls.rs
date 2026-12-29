@@ -4,6 +4,7 @@ use super::{Def, Ref};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::rc::Rc;
 use tree_sitter::Node;
 
 pub(super) const LOCAL: &str = "py:local-def";
@@ -42,26 +43,219 @@ fn alternate_module(stem: &Path, expected: &Path) -> bool {
     })
 }
 
-pub(crate) fn unshadowed(root: &Path, caller: &str, via: &str, target: &str, name: &str) -> bool {
+/// Where the project that holds a file keeps its top-level packages.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Layout {
+    /// Directories from the repository root. The repository root itself always counts.
+    roots: Vec<String>,
+    /// The project's settings put packages where these rules cannot follow.
+    unknown: bool,
+}
+
+/// The [`Layout`] of each directory asked about.
+#[derive(Default)]
+pub(crate) struct Layouts(HashMap<String, Rc<Layout>>);
+
+impl Layouts {
+    /// The nearest `pyproject.toml`, `setup.cfg` or `setup.py` in or above `dir` decides.
+    pub(crate) fn of(&mut self, root: &Path, dir: &str) -> Rc<Layout> {
+        if let Some(known) = self.0.get(dir) {
+            return known.clone();
+        }
+        let layout = match layout_in(root, dir) {
+            Some(layout) => Rc::new(layout),
+            None if dir.is_empty() => Rc::default(),
+            None => self.of(root, super::dir_of(dir)),
+        };
+        self.0.insert(dir.to_string(), layout.clone());
+        layout
+    }
+
+    /// The root that holds the top-level module `first` for `caller`, when only one does.
+    /// `holds` tells whether a directory has a module or package of that name.
+    pub(crate) fn root_of(&mut self, root: &Path, caller: &str, holds: impl Fn(&str) -> bool) -> Option<String> {
+        let layout = self.of(root, super::dir_of(caller));
+        if layout.unknown {
+            return None;
+        }
+        let mut found = std::iter::once("").chain(layout.roots.iter().map(String::as_str)).filter(|dir| holds(dir));
+        let only = found.next()?;
+        found.next().is_none().then(|| only.to_string())
+    }
+}
+
+pub(crate) fn under(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+/// `None` when `dir` holds no project settings.
+fn layout_in(root: &Path, dir: &str) -> Option<Layout> {
+    let read = |name: &str| match std::fs::symlink_metadata(root.join(dir).join(name)) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(None),
+        Ok(file) if file.is_file() && file.len() <= super::MAX_FILE => {
+            std::fs::read_to_string(root.join(dir).join(name)).ok().map(|text| Some(text.replace("\r\n", "\n")))
+        }
+        _ => None,
+    };
+    let unknown = || Some(Layout { roots: vec![], unknown: true });
+    let (Some(pyproject), Some(cfg), Some(setup)) = (read("pyproject.toml"), read("setup.cfg"), read("setup.py")) else {
+        return unknown();
+    };
+    if pyproject.is_none() && cfg.is_none() && setup.is_none() {
+        return None;
+    }
+    let mut stated: Vec<String> = vec![];
+    if let Some(text) = &pyproject {
+        let Some(roots) = text.parse::<toml::Table>().ok().and_then(|table| pyproject_roots(&table)) else { return unknown() };
+        stated.extend(roots);
+    }
+    if let Some(text) = &cfg {
+        let Some(roots) = setup_cfg_roots(text) else { return unknown() };
+        stated.extend(roots);
+    }
+    if let Some(text) = &setup
+        && let Some((_, value)) = text.split_once("package_dir")
+    {
+        // `package_dir={"": "src"}`; anything else would need Python to run.
+        let value: String = value.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\'' { '"' } else { c }).take(200).collect();
+        let source = value.strip_prefix("={\"\":\"").and_then(|rest| rest.split_once("\"}")).map(|(source, _)| source);
+        let Some(source) = source.filter(|_| text.matches("package_dir").count() == 1) else { return unknown() };
+        stated.push(source.to_string());
+    }
+    let mut roots = vec![];
+    for path in &stated {
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        if path.starts_with('/') || path.contains(['\\', '*']) || path.split('/').any(|part| part == "..") {
+            return unknown();
+        }
+        roots.push(if matches!(path, "" | ".") { dir.to_string() } else { under(dir, path) });
+    }
+    // Setuptools, hatch, flit, poetry, pdm and uv find packages in `src` when nothing is stated.
+    // A `setup.py` that names its packages may keep them elsewhere.
+    if stated.is_empty() {
+        let source = under(dir, "src");
+        if !root.join(&source).is_dir() {
+            roots.push(dir.to_string());
+        } else if setup.is_none_or(|text| !text.contains("packages") && !text.contains("py_modules")) {
+            roots.push(source);
+        }
+    }
+    roots.retain(|root| !root.is_empty());
+    roots.sort_unstable();
+    roots.dedup();
+    Some(Layout { roots, unknown: false })
+}
+
+/// The package directories a `pyproject.toml` states. `None` when it states them in a way these
+/// rules cannot follow, such as one package mapped to another directory.
+fn pyproject_roots(config: &toml::Table) -> Option<Vec<String>> {
+    let at = |path: &str| {
+        let mut parts = path.split('.');
+        let first = config.get(parts.next()?)?;
+        parts.try_fold(first, |value, part| value.get(part))
+    };
+    let text = |value: &toml::Value| value.as_str().map(str::to_string);
+    let mut out = vec![];
+    if let Some(map) = at("tool.setuptools.package-dir") {
+        for (package, source) in map.as_table()? {
+            out.push(text(source).filter(|_| package.is_empty())?);
+        }
+    }
+    for key in ["tool.setuptools.packages.find.where", "tool.hatch.build.targets.wheel.sources", "tool.hatch.build.sources"] {
+        if let Some(sources) = at(key) {
+            for source in sources.as_array()? {
+                out.push(text(source)?);
+            }
+        }
+    }
+    for key in ["tool.hatch.build.targets.wheel.packages", "tool.hatch.build.packages"] {
+        if let Some(packages) = at(key) {
+            for package in packages.as_array()? {
+                out.push(super::dir_of(package.as_str()?.trim_end_matches('/')).to_string());
+            }
+        }
+    }
+    if let Some(packages) = at("tool.poetry.packages") {
+        for package in packages.as_array()? {
+            if package.get("to").is_some() {
+                return None;
+            }
+            out.push(package.get("from").map_or(Some(String::new()), text)?);
+        }
+    }
+    for key in ["tool.pdm.build.package-dir", "tool.uv.build-backend.module-root", "tool.maturin.python-source"] {
+        if let Some(source) = at(key) {
+            out.push(text(source)?);
+        }
+    }
+    Some(out)
+}
+
+/// The same for a `setup.cfg`.
+fn setup_cfg_roots(text: &str) -> Option<Vec<String>> {
+    let (mut section, mut key) = ("", String::new());
+    let mut out = vec![];
+    for line in text.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[') {
+            (section, key) = (name.split(']').next()?.trim(), String::new());
+            continue;
+        }
+        let value = if line.starts_with([' ', '\t']) {
+            entry
+        } else {
+            let (name, value) = entry.split_once(['=', ':'])?;
+            key = name.trim().replace('-', "_");
+            value.trim()
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match (section, key.as_str()) {
+            ("options", "package_dir") => {
+                for map in value.split(',').map(str::trim).filter(|map| !map.is_empty()) {
+                    let (package, source) = map.split_once('=')?;
+                    out.push(Some(source.trim().to_string()).filter(|_| package.trim().is_empty())?);
+                }
+            }
+            ("options.packages.find" | "options.packages.find_namespace", "where") => out.push(value.to_string()),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn unshadowed(root: &Path, layouts: &mut Layouts, caller: &str, via: &str, target: &str, name: &str) -> bool {
     let target = root.join(target);
     if let Some(module) = via.strip_prefix(IMPORT) {
+        let first = module.split('.').next().unwrap_or_default();
         let module_path = module.replace('.', "/");
-        let stem = root.join(&module_path);
+        let is_target = |stem: &Path| target == stem.with_extension("py") || target == stem.join("__init__.py");
+        // The target's own file may be gone from the checkout: `fox check` asks about it then.
+        let holds = |dir: &str| {
+            let stem = root.join(dir).join(first);
+            is_target(&root.join(dir).join(&module_path)) || exists_or_unknown(&stem) || exists_or_unknown(&stem.with_extension("py"))
+        };
+        let Some(source) = layouts.root_of(root, caller, holds) else { return false };
+        let source_root = root.join(&source);
+        let stem = source_root.join(&module_path);
         let package = stem.join("__init__");
-        if target != stem.with_extension("py") && target != package.with_extension("py") {
+        if !is_target(&stem) {
             return false;
         }
-        let first = module.split('.').next().unwrap_or_default();
         let mut dir = Path::new(caller).parent();
         while let Some(relative) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
             let local = root.join(relative).join(first);
-            if alternate_module(&local, &target) || alternate_module(&local.join("__init__"), &target) {
+            if relative != Path::new(&source) && (alternate_module(&local, &target) || alternate_module(&local.join("__init__"), &target)) {
                 return false;
             }
             dir = relative.parent();
         }
         for (end, _) in module_path.match_indices('/') {
-            let parent = root.join(&module_path[..end]);
+            let parent = source_root.join(&module_path[..end]);
             let init = parent.join("__init__");
             if alternate_module(&parent, &target) || alternate_module(&init, &init.with_extension("py")) {
                 return false;

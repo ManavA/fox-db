@@ -7,7 +7,9 @@
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
-- The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
+- More TypeScript and JavaScript calls are `certain`, so `fox check` can block on them. fox now reads a `tsconfig.json` with comments, `extends`, `paths` or `baseUrl`, files with backslashes, functions that are also passed as values, module functions without `export`, and declared functions in import cycles.
+- Python imports from a source directory (`src/`, or the one that `pyproject.toml`, `setup.cfg` or `setup.py` states) can be `certain`. A `setattr`, `patch` or `monkeypatch` in any file still turns Python certainty off for the whole project.
+- The store moves to schema 53. Schema 52 gives each note a lasting id. After the upgrade, JavaScript, TypeScript and Python files are parsed again once.
 
 ## 0.4.2 (2026-12-28)
 

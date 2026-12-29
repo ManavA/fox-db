@@ -2,10 +2,11 @@
 
 use foxdb::{code, db, inventory, project, tsindex};
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The lines of `file` whose call of `symbol` is certain. `!` in a source line marks a call that
-/// must be certain, `?` one that must not be.
+/// must be certain, `?` one that must not be. `path:name` names one of several definitions.
 fn check(symbol: &str, files: &[(&str, &str)]) {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     // SAFETY: every test of this binary goes through SERIAL.
@@ -26,7 +27,19 @@ fn check(symbol: &str, files: &[(&str, &str)]) {
     let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
     inventory::index_project(&mut c, &p).unwrap();
     tsindex::index_project(&mut c, &p).unwrap();
-    let out = code::run(&c, &p, symbol, &code::CodeOpts { rel: "callers", depth: 1, budget: 20000, cursor: 0, fallback: false }).unwrap();
+    let handle = symbol.rsplit_once(':').map(|(path, name)| {
+        let id: i64 =
+            c.query_row("SELECT id FROM node WHERE kind = 'symbol' AND path = ?1 AND name = ?2", [path, name], |r| r.get(0)).unwrap();
+        format!("c:{id:x}")
+    });
+    let out = code::run(
+        &c,
+        &p,
+        handle.as_deref().unwrap_or(symbol),
+        &code::CodeOpts { rel: "callers", depth: 1, budget: 20000, cursor: 0, fallback: false },
+    )
+    .unwrap();
+    assert!(out.contains("callers of "), "{out}");
     let (mut file, mut got) = ("", vec![]);
     for l in out.lines() {
         if let Some(site) = l.strip_prefix("  :") {
@@ -393,4 +406,333 @@ fn a_variable_of_the_name_hides_the_method() {
         )],
     );
     check("leaf", &[("lib/a.dart", "final leaf = make<void Function()>();\nclass A {\n  void a() { leaf(); } /*!*/\n}\n")]);
+}
+
+const TS_CLEAN: &str = "const SLASH = /\\//g;\nexport function clean(url: string) { return url.replace(SLASH, '\\n'); }\n";
+
+/// `clean` called through a relative import, in a project with `configs` for `tsc`.
+fn ts_config(certain: bool, configs: &[(&str, &str)]) {
+    let mark = if certain { "/*!*/" } else { "/*?*/" };
+    let app = format!("import {{ clean }} from './util';\nclean('a'); {mark}\n");
+    let mut files = vec![("src/node/util.ts", TS_CLEAN), ("src/node/app.ts", &app)];
+    files.extend(configs);
+    check("clean", &files);
+}
+
+#[test]
+fn a_typescript_config_that_leaves_relative_imports_alone_keeps_calls_certain() {
+    ts_config(
+        true,
+        &[
+            ("tsconfig.base.json", "\u{feff}{ \"compilerOptions\": { \"strict\": true, }, }\n"),
+            (
+                "src/node/tsconfig.json",
+                "{\n  // the base\n  \"extends\": \"../../tsconfig.base\",\n  \"compilerOptions\": {\n    /* \"rootDirs\": [] */\n    \"baseUrl\": \".\",\n    \"paths\": { \"tool/*\": [\"../tool/*\"], \"url\": [\"https://x//y\"], },\n  },\n}\n",
+            ),
+        ],
+    );
+    ts_config(true, &[("tsconfig.json", r#"{"extends": ["./a.json", "./b.json"]}"#), ("a.json", "{}"), ("b.json", "{}")]);
+    ts_config(
+        true,
+        &[
+            ("tsconfig.json", r#"{"extends": "@conf/strict"}"#),
+            ("node_modules/@conf/strict/tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#),
+        ],
+    );
+    ts_config(
+        true,
+        &[("tsconfig.json", r#"{"files": [], "references": [{"path": "./app"}]}"#), ("app/tsconfig.json", r#"{"compilerOptions":{}}"#)],
+    );
+}
+
+#[test]
+fn a_typescript_config_that_can_move_a_relative_import_keeps_calls_guesses() {
+    let roots = r#"{"compilerOptions":{"rootDirs":["src","gen"]}}"#;
+    let cases: &[&[(&str, &str)]] = &[
+        &[("tsconfig.json", r#"{"extends": "./base.json"}"#), ("base.json", roots)],
+        &[("tsconfig.json", r#"{"extends": ["./a.json", "./base.json"]}"#), ("a.json", "{}"), ("base.json", roots)],
+        &[("tsconfig.json", r#"{"extends": "./base.json"}"#), ("base.json", r#"{"compilerOptions":{"moduleSuffixes":[".ios",""]}}"#)],
+        &[("tsconfig.json", r#"{"extends": "@conf/strict"}"#), ("node_modules/@conf/strict/tsconfig.json", roots)],
+        &[("tsconfig.json", r#"{"files": [], "references": [{"path": "./tsconfig.app.json"}]}"#), ("tsconfig.app.json", roots)],
+        &[("tsconfig.json", r#"{"compilerOptions":{"paths":{"./util":["./other"]}}}"#)],
+        // Settings fox cannot read.
+        &[("tsconfig.json", r#"{"extends": "./missing.json"}"#)],
+        &[("tsconfig.json", r#"{"extends": "@conf/missing"}"#)],
+        &[("tsconfig.json", r#"{"extends": "../outside.json"}"#)],
+        &[("tsconfig.json", r#"{"extends": "./loop.json"}"#), ("loop.json", r#"{"extends": "./tsconfig.json"}"#)],
+        &[("tsconfig.json", "{ \"extends\": ")],
+        &[("tsconfig.json", r#"{"extends": 4}"#)],
+        &[("tsconfig.json", r#"{"compilerOptions":{"paths":4}}"#)],
+    ];
+    for configs in cases {
+        ts_config(false, configs);
+    }
+}
+
+#[test]
+fn a_typescript_import_that_is_also_used_as_a_value_keeps_its_calls_certain() {
+    check(
+        "clean",
+        &[
+            (
+                "util.ts",
+                "import { later } from './app';\nexport function clean(url: string) { later(); return url; }\nexport const all = [clean];\n",
+            ),
+            (
+                "app.ts",
+                "import { clean } from './util';\nconst re = /\\d+/;\ntype T = typeof clean;\nexport function later() {}\nclean('a'); /*!*/\n['b'].map(clean);\nexport const table = { clean, other: clean, 'clean': 1 };\nconst name = 'clean';\ntable.clean('c');\nexport { clean };\n",
+            ),
+            ("alias.ts", "import { clean as tidy } from './util';\nfunction clean2(clean: any) { clean('a'); /*?*/ }\ntidy('a'); /*!*/\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_function_of_an_ecmascript_module_is_certain_without_an_export() {
+    check("tidy", &[("a.ts", "function tidy() {}\nexport const x = [tidy];\ntidy(); /*!*/\nfunction f() { tidy(); /*!*/ }\n")]);
+    // Classic scripts share one global scope.
+    check("tidy", &[("a.js", "function tidy() {}\ntidy(); /*?*/\n"), ("b.js", "tidy = function () {};\n")]);
+}
+
+#[test]
+fn a_typescript_name_that_something_else_can_bind_is_a_guess() {
+    let shadows = [
+        "function f(clean: any) { clean('a'); } /*?*/",
+        "function f() { const clean = (s: string) => s; clean('a'); } /*?*/",
+        "function f({ clean }: any) { clean('a'); } /*?*/",
+        "function f({ a: clean }: any) { clean('a'); } /*?*/",
+        "function f([clean]: any) { clean('a'); } /*?*/",
+        "function f(...clean: any) { clean('a'); } /*?*/",
+        "function f({ clean = null }: any) { clean('a'); } /*?*/",
+        "function f() { function clean(s: string) {} clean('a'); } /*?*/",
+        "function f() { class clean {} clean('a'); } /*?*/",
+        "function f(xs: any) { for (const clean of xs) clean('a'); } /*?*/",
+        "function f() { try {} catch (clean: any) { clean('a'); } } /*?*/",
+        "const f = (clean: any) => clean('a'); /*?*/",
+        "const f = function clean() { clean('a'); }; /*?*/",
+        "namespace N { export function clean(s: string) {} clean('a'); } /*?*/",
+        "namespace N { export enum clean { a } (clean as any)('a'); clean('a'); } /*?*/",
+        "namespace N { import clean = M.clean; clean('a'); } /*?*/",
+        "function f(cl\\u0065an: any) { clean('a'); } /*?*/",
+        "eval('var x'); clean('a'); /*?*/",
+        // Test tools that put another module in the place of the import.
+        "vi.mock('./util'); clean('a'); /*?*/",
+        "jest.doMock('./util', () => ({})); clean('a'); /*?*/",
+        "jest.unstable_mockModule('./util', () => ({})); clean('a'); /*?*/",
+        "mock.module('./util', {}); clean('a'); /*?*/",
+        "import * as util from './util'; vi.spyOn(util, 'clean'); clean('a'); /*?*/",
+    ];
+    for body in shadows {
+        check("util.ts:clean", &[("util.ts", TS_CLEAN), ("app.ts", &format!("import {{ clean }} from './util';\n{body}\n"))]);
+    }
+    let writes = [
+        "clean = other;",
+        "(clean) = other;",
+        "(clean as any) = other;",
+        "clean! = other;",
+        "[clean] = [other];",
+        "({ clean } = { clean: other });",
+        "({ a: clean } = { a: other });",
+        "({ clean = other } = {});",
+        "for (clean of [other]) {}",
+        "clean ||= other;",
+        "cl\\u0065an = other;",
+        "function g() { clean = other; }",
+        "export { other as cl\\u0065an };",
+        "eval('clean = other');",
+    ];
+    for write in writes {
+        let util = format!("export function other(s: string) {{}}\nexport function clean(s: string) {{}}\nclean('own'); /*?*/\n{write}\n");
+        check("util.ts:clean", &[("util.ts", &util), ("app.ts", "import { clean } from './util';\nclean('a'); /*?*/\n")]);
+    }
+}
+
+#[test]
+fn a_typescript_import_whose_module_is_in_doubt_is_a_guess() {
+    let app = ("app.ts", "import { clean } from './util';\nclean('a'); /*?*/\n");
+    for other in ["util.tsx", "util.js", "util.d.ts", "util/index.ts", "util.mts"] {
+        check("util.ts:clean", &[("util.ts", TS_CLEAN), app, (other, "export function clean(s) {}\n")]);
+    }
+    let cases: &[(&str, &str)] = &[
+        // Two packages of one name, a workspace package and an alias.
+        ("app.ts", "import { clean } from '@scope/util';\nclean('a'); /*?*/\n"),
+        ("app.ts", "import { clean } from 'util';\nclean('a'); /*?*/\n"),
+        ("app.ts", "import { clean } from '~/util';\nclean('a'); /*?*/\n"),
+        ("app.ts", "import { clean } from '#util';\nclean('a'); /*?*/\n"),
+        // Conditional imports.
+        ("app.ts", "const { clean } = flag ? await import('./util') : await import('./other');\nclean('a'); /*?*/\n"),
+        ("app.ts", "let clean: any;\nif (flag) ({ clean } = require('./util'));\nclean('a'); /*?*/\n"),
+        // A type is no value.
+        ("app.ts", "import { type clean } from './util';\nclean('a'); /*?*/\n"),
+        ("app.ts", "import { clean } from './util' with { type: 'x' };\nclean('a'); /*?*/\n"),
+    ];
+    for &case in cases {
+        check(
+            "packages/util/util.ts:clean",
+            &[
+                ("packages/util/util.ts", TS_CLEAN),
+                ("packages/util/package.json", r#"{"name":"@scope/util"}"#),
+                ("packages/copy/package.json", r#"{"name":"@scope/util"}"#),
+                ("packages/util/app.ts", case.1),
+            ],
+        );
+    }
+    // Declarations that merge: only the implementation runs.
+    check(
+        "util.ts:clean",
+        &[
+            ("util.ts", TS_CLEAN),
+            (
+                "merge.ts",
+                "import { clean } from './util';\ndeclare module './util' { export function clean(n: number): void }\nclean('a'); /*?*/\n",
+            ),
+        ],
+    );
+}
+
+/// `plan` of `<at>/shop/core.py` called through `from shop.core import plan` by a test and by a
+/// module beside it, with `files` around them.
+fn py_layout(certain: bool, at: &str, files: &[(&str, &str)]) {
+    let mark = if certain { "#/*!*/" } else { "#/*?*/" };
+    let call = format!("from shop.core import plan\n\n\ndef run():\n    plan(1)  {mark}\n");
+    let (init, core, beside) = (format!("{at}shop/__init__.py"), format!("{at}shop/core.py"), format!("{at}shop/cart.py"));
+    let mut all = vec![
+        (init.as_str(), ""),
+        (core.as_str(), "def plan(n):\n    return n\n"),
+        (beside.as_str(), call.as_str()),
+        ("tests/test_shop.py", call.as_str()),
+    ];
+    all.extend(files);
+    check(&format!("{core}:plan"), &all);
+}
+
+const SETUPTOOLS: &str = "[build-system]\nrequires = [\"setuptools\"]\n[project]\nname = \"shop\"\n";
+
+#[test]
+fn a_python_import_reaches_the_package_in_the_source_directory_the_project_states() {
+    let toml = |more: &str| format!("{SETUPTOOLS}{more}");
+    py_layout(true, "src/", &[("pyproject.toml", SETUPTOOLS)]);
+    py_layout(true, "src/", &[("setup.py", "from setuptools import setup\nsetup()\n"), ("setup.cfg", "[metadata]\nname = shop\n")]);
+    py_layout(true, "src/", &[("setup.py", "setup(\n    packages=find_packages('src'),\n    package_dir={'': 'src'},\n)\n")]);
+    let stated = [
+        "[tool.setuptools]\npackage-dir = {\"\" = \"lib\"}\n",
+        "[tool.setuptools.packages.find]\nwhere = [\"lib\"]\n",
+        "[tool.hatch.build.targets.wheel]\npackages = [\"lib/shop\"]\n",
+        "[tool.poetry]\npackages = [{ include = \"shop\", from = \"lib\" }]\n",
+        "[tool.pdm.build]\npackage-dir = \"lib\"\n",
+    ];
+    for more in stated {
+        py_layout(true, "lib/", &[("pyproject.toml", &toml(more))]);
+    }
+    py_layout(
+        true,
+        "lib/",
+        &[("setup.cfg", "[options]\npackage_dir =\n    = lib\npackages = find:\n\n[options.packages.find]\nwhere = lib\n")],
+    );
+    py_layout(true, "", &[("pyproject.toml", SETUPTOOLS)]);
+}
+
+#[test]
+fn a_python_import_of_a_package_in_another_directory_is_a_guess() {
+    let toml = |more: &str| format!("{SETUPTOOLS}{more}");
+    // Nothing says that `src` or `lib` is on the search path.
+    py_layout(false, "src/", &[]);
+    py_layout(false, "lib/", &[("pyproject.toml", SETUPTOOLS)]);
+    let elsewhere = [
+        "[tool.setuptools]\npackage-dir = {\"\" = \"lib\"}\n",
+        "[tool.setuptools]\npackage-dir = {\"\" = \"src\", \"shop\" = \"lib/other\"}\n",
+        "[tool.setuptools.packages.find]\nwhere = [\"lib\"]\n",
+        "[tool.setuptools.packages.find]\nwhere = [\"../src\"]\n",
+        "[tool.hatch.build.targets.wheel.sources]\n\"src/shop\" = \"store\"\n",
+        "[tool.poetry]\npackages = [{ include = \"shop\", from = \"src\", to = \"store\" }]\n",
+        "[tool.setuptools\n",
+    ];
+    for more in elsewhere {
+        py_layout(false, "src/", &[("pyproject.toml", &toml(more))]);
+    }
+    py_layout(false, "src/", &[("setup.cfg", "[options]\npackage_dir =\n    shop = lib/shop\n")]);
+    py_layout(false, "src/", &[("setup.py", "setup(package_dir=dirs())\n")]);
+    py_layout(false, "src/", &[("setup.py", "setup(packages=['shop'])\n")]);
+}
+
+#[test]
+fn a_python_import_that_two_packages_can_answer_is_a_guess() {
+    let project = ("pyproject.toml", SETUPTOOLS);
+    py_layout(false, "src/", &[project, ("shop/__init__.py", ""), ("shop/core.py", "def plan(n):\n    pass\n")]);
+    py_layout(false, "src/", &[project, ("shop.py", "def plan(n):\n    pass\n")]);
+    py_layout(false, "src/", &[project, ("src/shop.py", "def plan(n):\n    pass\n")]);
+    py_layout(false, "src/", &[project, ("src/shop/core/__init__.py", "")]);
+    // A second project of the repository with a package of the same name.
+    py_layout(false, "src/", &[project, ("extra/src/shop/__init__.py", ""), ("extra/src/shop/core.py", "def plan(n):\n    pass\n")]);
+    // The nearest project settings count: this package belongs to another project.
+    check(
+        "a/src/shop/core.py:plan",
+        &[
+            ("a/pyproject.toml", SETUPTOOLS),
+            ("a/src/shop/__init__.py", ""),
+            ("a/src/shop/core.py", "def plan(n):\n    return n\n"),
+            ("a/tests/test_a.py", "from shop.core import plan\nplan(1)  #/*!*/\n"),
+            ("b/pyproject.toml", SETUPTOOLS),
+            ("b/src/till/__init__.py", ""),
+            ("b/src/till/core.py", "from shop.core import plan\nplan(1)  #/*?*/\n"),
+            ("tools/run.py", "from shop.core import plan\nplan(1)  #/*?*/\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_python_name_that_the_source_directory_does_not_settle_is_a_guess() {
+    let files = |app: &'static str| {
+        [
+            ("pyproject.toml", SETUPTOOLS),
+            ("src/shop/__init__.py", "from shop.core import plan\n"),
+            ("src/shop/core.py", "def plan(n):\n    return n\n"),
+            ("src/shop/old.py", "def plan(n):\n    return 0\n"),
+            ("tests/test_shop.py", app),
+        ]
+    };
+    let apps = [
+        // Re-exports, conditional imports and shadowing.
+        "from shop import plan\nplan(1)  #/*?*/\n",
+        "try:\n    from shop.core import plan\nexcept ImportError:\n    from shop.old import plan\nplan(1)  #/*?*/\n",
+        "from shop.core import plan\nif FAST:\n    from shop.old import plan\nplan(1)  #/*?*/\n",
+        "from shop.core import plan\ndef run(plan):\n    plan(1)  #/*?*/\n",
+        "from shop.core import plan\ndef run():\n    plan = make()\n    plan(1)  #/*?*/\n",
+        "from shop.core import plan\nfrom shop.old import *\nplan(1)  #/*?*/\n",
+        // Patches.
+        "from shop.core import plan\ndef test(monkeypatch):\n    monkeypatch.setattr('shop.core.plan', None)\n    plan(1)  #/*?*/\n",
+        "import shop.core\nfrom shop.core import plan\nshop.core.plan = None\nplan(1)  #/*?*/\n",
+        "import sys\nfrom shop.core import plan\nsys.path.insert(0, 'other')\nplan(1)  #/*?*/\n",
+    ];
+    for app in apps {
+        check("src/shop/core.py:plan", &files(app));
+    }
+}
+
+#[test]
+fn a_changed_python_layout_takes_the_certain_label_away() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: every test of this binary goes through SERIAL.
+    unsafe { std::env::set_var("FOXDB_HOME", home.path()) };
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join("src/shop")).unwrap();
+    for (path, text) in [
+        ("pyproject.toml", SETUPTOOLS),
+        ("src/shop/__init__.py", ""),
+        ("src/shop/core.py", "def plan(n):\n    return n\n"),
+        ("app.py", "from shop.core import plan\nplan(1)\n"),
+    ] {
+        std::fs::write(repo.path().join(path), text).unwrap();
+    }
+    let mut c = db::open_rw().unwrap();
+    let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
+    inventory::index_project(&mut c, &p).unwrap();
+    tsindex::index_project(&mut c, &p).unwrap();
+    let callers =
+        || code::run(&c, &p, "plan", &code::CodeOpts { rel: "callers", depth: 1, budget: 20000, cursor: 0, fallback: false }).unwrap();
+    assert!(callers().contains("1 call sites in 1 files, certain"), "{}", callers());
+    std::fs::write(repo.path().join("pyproject.toml"), format!("{SETUPTOOLS}[tool.setuptools]\npackage-dir = {{\"\" = \"lib\"}}\n"))
+        .unwrap();
+    assert!(callers().contains("1 guessed by name"), "{}", callers());
 }
