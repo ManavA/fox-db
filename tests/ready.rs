@@ -66,8 +66,8 @@ fn an_agent_gets_the_same_verdict_over_mcp() {
     assert!(answer.starts_with("fox ready: blocked"), "{answer}");
     let shown = String::from_utf8(shown.stdout).unwrap();
     let rest = answer.strip_prefix(shown.trim_end()).unwrap_or_else(|| panic!("{answer}")).trim();
-    assert!(rest.starts_with("After a fix or a test run, call fox_graph rel=ready again"), "{rest}");
-    assert!(rest.contains("sandbox stops a command"), "{rest}");
+    assert!(rest.starts_with("After a fix or `fox tests --run`, call it again."), "{rest}");
+    assert!(rest.contains("the verdict will still say unproven"), "{rest}");
 }
 
 impl Lab {

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 /// Closes the verdict given to an agent, whose sandbox can stop every `fox` command.
-const READY_AGAIN: &str = "After a fix or a test run, call fox_graph rel=ready again. If your sandbox stops a command above, run the project's own tests and report them with this verdict.\n";
+const READY_AGAIN: &str = "After a fix or `fox tests --run`, call it again. If your sandbox stops that command, run the project's own tests and report them beside this verdict; the verdict will still say unproven.\n";
 
 const DEFAULT_BUDGET: usize = 500;
 /// Rows per find page; the budget then picks full, skeleton or id rows (see `spare`).
