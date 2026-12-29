@@ -99,11 +99,13 @@ impl Lab {
     }
 
     fn stop(&self, project: &str, transcript: &Path) {
-        let mut hook = self.command(project);
-        let mut child = hook.args(["hook", "stop"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let input = json!({"cwd": self.root(project), "session_id": "s", "transcript_path": transcript});
+        self.hook(project, "stop", &json!({"cwd": self.root(project), "session_id": "s", "transcript_path": transcript}));
+    }
+
+    fn hook(&self, project: &str, event: &str, input: &Value) -> String {
+        let mut child = self.command(project).args(["hook", event]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-        text_of(child.wait_with_output().unwrap());
+        text_of(child.wait_with_output().unwrap())
     }
 
     fn db(&self) -> rusqlite::Connection {
@@ -327,7 +329,7 @@ fn a_read_only_store_without_the_archive_indexes_is_searched() {
 }
 
 #[test]
-fn an_archived_note_that_answers_comes_before_weaker_active_ones() {
+fn an_archived_note_is_among_the_first_three_and_never_above_an_active_match() {
     let lab = Lab::new(&["repo"]);
     let machines = ["menu editor", "price alert", "radio log", "gate camera", "sound system", "crane roster", "berth planner"];
     let traits = ["export hour", "sync hour", "batch size", "colour depth", "alert threshold", "start order", "page limit"];
@@ -350,7 +352,8 @@ fn an_archived_note_that_answers_comes_before_weaker_active_ones() {
     let place = |out: &str, handle: &str| out.lines().filter(|l| l.starts_with("g:")).position(|l| l.starts_with(&format!("{handle} ")));
     for (old, handle, question) in &notes {
         let out = lab.recall("repo", question);
-        assert_eq!(place(&out, handle), Some(0), "{question}\n{out}");
+        let first = place(&out, handle).unwrap_or_else(|| panic!("{question}\n{out}"));
+        assert!(if *old { (1..3).contains(&first) } else { first == 0 }, "{question}\n{out}");
         assert_eq!(row(&out, handle).unwrap().contains("archived"), *old, "{out}");
     }
 
@@ -358,5 +361,145 @@ fn an_archived_note_that_answers_comes_before_weaker_active_ones() {
     let new = lab.note("repo", "The menu editor has a export hour of 512", &[]);
     let out = lab.recall("repo", "export hour of the menu editor");
     assert_eq!(place(&out, &new), Some(0), "what holds as much and is active comes first\n{out}");
-    assert_eq!(place(&out, old), Some(1), "{out}");
+    assert_eq!(place(&out, old), Some(2), "{out}");
+
+    // The current fact in other words stays above the outdated one.
+    let pairs = [
+        ("deploy port is 8080", "deploys on port 9090 now", "which deploy port is it"),
+        ("backup hour is four", "backups start at six since May", "what is the backup hour"),
+        ("invoice courier is Heron Post", "invoices go out by Gull Mail", "who is the invoice courier"),
+        ("night crane operator is Ansel", "Birte operates the crane at night", "night crane operator"),
+        ("log retention is 30 days", "we keep logs 90 days, the retention grew", "how long is log retention"),
+    ];
+    for (outdated, current, question) in pairs {
+        let old = lab.note("repo", outdated, &[]);
+        archive(&old);
+        let new = lab.note("repo", current, &[]);
+        let out = lab.recall("repo", question);
+        assert!(place(&out, &new) < place(&out, &old) && place(&out, &new).is_some(), "{question}\n{out}");
+        assert!(place(&out, &old).is_some_and(|at| at < 3) && row(&out, &old).unwrap().contains("archived"), "{question}\n{out}");
+    }
+
+    // Nothing active is about it: the archive answers first.
+    let only = lab.note("repo", "Zebra crossing lights blink amber", &[]);
+    archive(&only);
+    for question in ["zebra crossing lights", "zebra"] {
+        assert_eq!(place(&lab.recall("repo", question), &only), Some(0));
+    }
+    for i in 0..6 {
+        lab.note("repo", &format!("Osprey count {i}"), &[]);
+    }
+    let osprey = lab.note("repo", "Osprey nest on pier four", &[]);
+    archive(&osprey);
+    assert_eq!(place(&lab.recall("repo", "osprey"), &osprey), Some(2), "one word cannot rank, so it is third");
+}
+
+#[test]
+fn hooks_leave_archived_notes_out() {
+    let lab = Lab::new(&["repo"]);
+    fs::write(lab.root("repo").join("harbour.py"), "def crane_roster():\n    return 1\n").unwrap();
+    lab.ask("repo", &["index", "--quiet", "--no-global"]);
+    let more = ["--kind", "how-to", "--reason", "it fits", "--file", "harbour.py"];
+    let old = lab.note("repo", "How is the crane_roster in harbour.py built: by hand", &more);
+    let new = lab.note("repo", "How is the crane_roster in harbour.py built: by the planner", &more);
+    lab.db().execute("UPDATE node SET meta = json_set(meta, '$.archived', 5, '$.person', NULL) WHERE id = ?1", [id(&old)]).unwrap();
+    let mut shown = String::new();
+    for config in ["prompt_context = true", "task_context = true"] {
+        fs::write(lab.store().join("config.toml"), format!("[hooks]\n{config}\n")).unwrap();
+        for (event, more) in [
+            ("user-prompt-submit", json!({"prompt": "How is the crane_roster in harbour.py built?"})),
+            ("user-prompt-submit", json!({"prompt": "how do we build the crane roster?"})),
+            ("session-start", json!({"source": "startup"})),
+            ("memory-context", json!({"file": "harbour.py"})),
+        ] {
+            let mut input = json!({"cwd": lab.root("repo"), "session_id": "s"});
+            input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let out = lab.hook("repo", event, &input);
+            assert!(!out.contains("by hand") && !out.contains(&old), "{event}: {out}");
+            shown.push_str(&out);
+        }
+    }
+    assert!(shown.contains("crane_roster") && shown.contains("by the planner") && !new.is_empty(), "{shown}");
+}
+
+#[test]
+fn every_way_in_treats_a_secret_the_same() {
+    let lab = Lab::new(&["repo"]);
+    lab.person("repo", &["mem", "sessions", "on"]);
+    let key = concat!("Zk3Lq9Xv7R", "t2Wm5Yb8Nc");
+    let hex = concat!("0a1b2c3d", "4e5f6789");
+    let lines = [
+        ("sshpass -phunter ssh root@build.example.org".to_string(), "hunter"),
+        ("ssh -pw hunter root@build.example.org".into(), "hunter"),
+        ("SSHPASS=hunter sshpass -e ssh root@build.example.org".into(), "hunter"),
+        ("echo hunter | docker login --password-stdin".into(), "hunter"),
+        ("REDISCLI_AUTH=hunter redis-cli ping".into(), "hunter"),
+        ("openssl enc -aes-256-cbc -k hunter".into(), "hunter"),
+        ("_password=hunter".into(), "hunter"),
+        ("_auth: hunter".into(), "hunter"),
+        (format!("getToken(\"{key}\")"), key),
+        (format!("api_key = decrypt(\"{key}\")"), key),
+        (format!("os.getenv(\"K\", \"{key}\")"), key),
+        ("api_key = await login(name, correcthorse)".into(), "correcthorse"),
+        (format!("signing key sha512:{}", hex.repeat(8)), hex),
+    ];
+    for (i, (line, secret)) in lines.iter().enumerate() {
+        let text = format!("The harbour step is {line}");
+        let refused = lab.fox("repo", &["mem", "note", &text]);
+        assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("private data"), "{line}");
+        assert!(lab.mcp("repo", "fox_memory", json!({"op": "note", "text": text})).contains("private data"), "{line}");
+
+        lab.ask("repo", &["mem", "post", &text]);
+        lab.mcp("repo", "fox_memory", json!({"op": "post", "text": text}));
+        let report = json!({"cwd": lab.root("repo"), "session_id": "s", "agent_id": format!("a{i}"), "agent_type": "helper", "last_assistant_message": text});
+        lab.hook("repo", "subagent-stop", &report);
+        let log = lab.transcript("repo", &format!("log{i}"), &text, &format!("error: {line}"));
+        lab.stop("repo", &log);
+        let c = lab.db();
+        let stored =
+            |sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+        let posts = stored("SELECT title || ' ' || body FROM handoff");
+        let digests = stored("SELECT name || ' ' || meta FROM node WHERE kind = 'session'");
+        assert!(posts.len() >= 3 * (i + 1) && digests.len() == i + 1, "{line}");
+        for text in posts.iter().chain(&digests) {
+            assert!(!text.contains(secret), "{line}: {text}");
+        }
+        assert!(posts.last().unwrap().contains("[redacted]") && digests.last().unwrap().contains("[redacted]"), "{line}");
+    }
+}
+
+#[test]
+fn a_worktree_that_outlives_its_repository_gets_the_memory_back() {
+    let lab = Lab::new(&[]);
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.current_dir(lab.root("repo")).env("HOME", lab.dir.path()).env("GIT_CONFIG_NOSYSTEM", "1");
+        text_of(c.args(["-c", "user.name=t", "-c", "user.email=t@example.test"]).args(args).output().unwrap());
+    };
+    fs::create_dir(lab.root("repo")).unwrap();
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    git(&["worktree", "add", "-q", "../side"]);
+    lab.ask("repo", &["index", "--quiet", "--no-global"]);
+    let name = "repo";
+    let note = lab.note("side", "The osprey nests on the crane", &[]);
+
+    fs::remove_dir_all(lab.root("repo")).unwrap();
+    assert!(!lab.person("side", &["mem", "list"]).contains("osprey"));
+    let brief = lab.hook("side", "session-start", &json!({"cwd": lab.root("side"), "session_id": "s", "source": "startup"}));
+    assert!(brief.contains(&format!("fox mem attach --project {name}")), "{brief}");
+    let said = lab.person("side", &["mem", "attach", "--project", name]);
+    let out = lab.recall("side", "osprey crane");
+    assert!(row(&out, &note).is_some(), "{said}\n{out}");
+    assert!(lab.person("side", &["mem", "list"]).contains("osprey"));
+
+    git_in(&lab, "side");
+    lab.person("side", &["mem", "attach", "--project", name]);
+    assert!(lab.person("side", &["mem", "list"]).contains("osprey"), "the folder became a repository of its own");
+}
+
+/// Turn a folder into a new repository.
+fn git_in(lab: &Lab, dir: &str) {
+    fs::remove_file(lab.root(dir).join(".git")).unwrap();
+    text_of(Command::new("git").current_dir(lab.root(dir)).args(["init", "-q"]).output().unwrap());
 }

@@ -280,9 +280,32 @@ pub(crate) fn bind_unmoved_legacy(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The deleted `.git` folder that the worktree at `root` belongs to.
+fn lost_repository(root: &Path) -> Option<String> {
+    let file = root.join(".git");
+    let text = std::fs::symlink_metadata(&file).ok()?.is_file().then(|| std::fs::read_to_string(&file).ok())??;
+    let git_dir = Path::new(text.lines().find_map(|line| line.strip_prefix("gitdir:"))?.trim());
+    let common = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?.parent()?;
+    (!common.exists()).then(|| common.to_string_lossy().into_owned())
+}
+
 pub(crate) fn attach_hint(c: &Connection, loc: &Located, current: Option<i64>) -> Result<Option<String>> {
     if loc.kind == "huge" {
         return Ok(None);
+    }
+    if let Some(name) = lost_repository(&loc.root)
+        .and_then(|git| {
+            c.query_row("SELECT name FROM project WHERE git_common_dir = ?1 AND id IS NOT ?2", params![git, current], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+        })
+        .filter(|name| crate::query::one_line(name) == *name)
+    {
+        return Ok(Some(format!(
+            "The repository of this worktree is gone. Move its memory here with fox mem attach --project {}",
+            crate::orch::sh_quote(&name)
+        )));
     }
     let marker = restore_marker(loc.key());
     let mut stmt = c.prepare_cached(
@@ -308,7 +331,13 @@ pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<i64> {
     let key = loc.key();
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let p = by_name(&tx, name)?.ok_or_else(|| anyhow::anyhow!("unknown project {name:?}"))?;
-    anyhow::ensure!(p.kind == loc.kind && p.kind != "huge", "project kind does not match this checkout");
+    // A worktree whose repository was deleted is a plain folder, and a folder can become a repository.
+    let kept = matches!((p.kind.as_str(), loc.kind), ("repo" | "dir", "repo" | "dir"));
+    anyhow::ensure!(
+        kept && (p.kind == loc.kind || p.root == loc.root || !p.root.exists()),
+        "{name} is still in use at {}; attach works from there, or once that folder is gone",
+        p.root.display()
+    );
     let identity = directory_identity(key).ok_or_else(|| anyhow::anyhow!("cannot identify project directory"))?;
     let current = matching(&tx, key)?;
     let _target_lock = if current.as_ref().is_some_and(|found| found.id == p.id) {
@@ -337,10 +366,10 @@ pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<i64> {
     tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id != ?2", params![key.to_string_lossy(), p.id])?;
     tx.execute(
         &format!(
-            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4,
+            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4, kind = ?6,
          indexed_at = CASE WHEN ({IDENTITY}) IS ?3 THEN indexed_at ELSE NULL END WHERE id = ?5"
         ),
-        params![loc.root.to_string_lossy(), key.to_string_lossy(), identity, repo, p.id],
+        params![loc.root.to_string_lossy(), key.to_string_lossy(), identity, repo, p.id, loc.kind],
     )?;
     bind_imports(&tx, p.id, &loc.root)?;
     let replace = retired_marker.is_some() && restore_marker(key) == retired_marker;

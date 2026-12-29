@@ -1882,17 +1882,39 @@ fn ranked(
             None => (rows, vec![]),
         };
         let worth = |hits: &[Hit]| words.get().map(|words| worth(c, (q, words), hits, near.as_ref())).transpose();
-        if let (Some(active), Some(archived)) = (worth(&hits)?, worth(&kept)?) {
+        if let (Some(mut active), Some(archived)) = (worth(&hits)?, worth(&kept)?) {
             let mut ranked: Vec<_> = archived.into_iter().zip(kept).collect();
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             weak.extend(ranked.split_off(ranked.len().min(ARCHIVE_ROWS)).into_iter().map(|x| x.1));
-            // After the last active row that holds about as much, so before all that hold clearly less.
+            // The best one is third beside active rows about the matter, for its text can be out of
+            // date. The others leave the first three alone and follow what holds about as much.
+            let near_enough = |h: &Hit| near.as_ref().is_some_and(|near| near_of(near, q, h) >= crate::coverage::NEAR);
+            let matched = match words.get() {
+                Some(words) => words.held(c, &hits)?.values().any(crate::coverage::Held::tells) || hits.iter().any(near_enough),
+                None => !hits.is_empty(),
+            };
+            // The active row that holds the most stays above the archive.
+            let best = (0..active.len()).fold(0, |best, i| if active[i] > active[best] { i } else { best });
+            if matched && best > 1 {
+                let (row, held) = (hits.remove(best), active.remove(best));
+                hits.insert(1, row);
+                active.insert(1, held);
+            }
             for (above, (worth, h)) in ranked.into_iter().enumerate() {
                 let place = active.iter().rposition(|a| *a + crate::coverage::CLEARLY > worth).map_or(0, |i| i + 1);
-                hits.insert(place + above, h);
+                let place = match above {
+                    0 if matched => 2,
+                    0 => place.min(2),
+                    _ => place.max(2),
+                };
+                hits.insert((place + above).min(hits.len()), h);
             }
         } else {
             weak.extend(kept.split_off(kept.len().min(ARCHIVE_ROWS)));
+            let mut kept = kept.into_iter();
+            if let Some(best) = kept.next() {
+                hits.insert(hits.len().min(2), best);
+            }
             hits.extend(kept);
         }
         weak.extend(more);

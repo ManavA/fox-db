@@ -17,7 +17,7 @@ pub(crate) const NEAR: f32 = 0.2;
 pub(crate) const MAX_NEAR: usize = 4;
 /// Such a row also needs this share of the best row's score.
 pub(crate) const BESIDE_BEST: f64 = 0.6;
-/// An archived note comes before active rows that are this much worse.
+/// An archived note can come before active rows that are this much worse.
 pub(crate) const CLEARLY: f64 = 0.1;
 /// Without a model the best rows stay whatever they hold.
 const KEPT: usize = 3;
@@ -90,6 +90,13 @@ pub(crate) struct Held {
     pub share: f64,
     /// One bit for each word that tells rows apart.
     words: u64,
+}
+
+impl Held {
+    /// Whether the row holds a word that tells rows apart.
+    pub(crate) fn tells(&self) -> bool {
+        self.words != 0
+    }
 }
 
 /// A question's words and how much each tells, taken from one scope.
