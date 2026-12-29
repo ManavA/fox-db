@@ -4,9 +4,10 @@
 
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const CARGO: &str = r#"#!/bin/sh
 fake=$(dirname "$0")
@@ -43,6 +44,27 @@ mod tests {
 
 struct Lab {
     home: tempfile::TempDir,
+}
+
+/// The text `fox_graph rel=ready` answers in `dir`.
+fn over_mcp(lab: &Lab, dir: &Path) -> String {
+    let mut server = lab.command(env!("CARGO_BIN_EXE_fox"), dir).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fox_graph", "arguments": {"rel": "ready"}}});
+    writeln!(server.stdin.take().unwrap(), "{ask}").unwrap();
+    let out = server.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn an_agent_gets_the_same_verdict_over_mcp() {
+    let lab = Lab::feature();
+    write(&lab.main(), "src/math.rs", &MATH.replace("add(a: i32, b: i32)", "add(a: i32, b: i32, c: i32)"));
+    let shown = lab.fox(&lab.main(), &["ready"]);
+    assert_eq!(shown.status.code(), Some(3));
+    let answer = over_mcp(&lab, &lab.main());
+    assert!(answer.starts_with("fox ready: blocked"), "{answer}");
+    assert_eq!(answer.trim_end(), String::from_utf8(shown.stdout).unwrap().trim_end());
 }
 
 impl Lab {

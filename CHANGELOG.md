@@ -6,6 +6,7 @@
 - A note that a person wrote on another of your computers names that computer as its author, for example `person at "Desk"`. Only what you wrote or confirmed here says `person`.
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.
 - The brief shows a note once when two computers each saved the same text.
+- Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
 - The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)

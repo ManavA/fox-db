@@ -319,7 +319,7 @@ deadline also covers time spent traversing ignored entries. Set `[index].auto_ma
 | Tool | Arguments | Does |
 |---|---|---|
 | `fox_find` | `q`, `kind?` (any/symbol/file/dir/doc/milestone/memory), `project?` (name or `all`), `budget?`, `cursor?` | Ranked search |
-| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/implementors/impact/packet), `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=packet` takes a question as `target` (see `fox packet`) |
+| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/implementors/impact/packet/ready), `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=packet` takes a question as `target` (see `fox packet`); `rel=ready` gives the verdict of `fox ready` for this checkout |
 | `fox_read` | `target`, `mode?` (outline/signature/body/section/context), `lines?` (`a-b`), `budget?`, `cursor?` | Read a handle or path compactly; `h:` handoffs and `x:` session digests too |
 | `fox_memory` | `op` (brief/recall/note/check/post/read/pickup/take/packet/agents/dispatch/wait), `q?`, `text?`, `kind?`, `topic?`, `since?`, `evidence?`, `next?`, `id?`, `harness?`, `writer?`, `reviewer?`, `any?`, `timeout?`, `budget?` | Session brief, recall, notes, the handoff board, packets, the agent tree, dispatch and bounded wait (see [multi-agent.md](multi-agent.md)) |
 

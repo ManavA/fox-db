@@ -93,11 +93,11 @@ pub fn tools() -> Value {
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question.",
+         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question. Ready runs `fox ready`.",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
-            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "packet"]},
+            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "packet", "ready"]},
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read",
@@ -494,6 +494,9 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
                 let (c, p) = indexed_project(ro)?;
                 let b = arg_n(a, "budget").unwrap_or(crate::qpacket::DEFAULT_BUDGET).min(4000);
                 return Ok(while_indexing(Some(&p), crate::qpacket::run(&c, &p, target, b)?));
+            }
+            if rel == "ready" {
+                return Ok(crate::ready::render(&crate::ready::run(&std::env::current_dir()?, None)?));
             }
             let target = normalize_code_handle(target);
             let (c, p) = target_project(ro, target)?;

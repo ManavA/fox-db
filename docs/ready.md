@@ -60,6 +60,10 @@ The change is all work on the branch, committed or not, since one base commit:
 
 When the directory of a linked worktree is gone, the next index run of the repository drops its rows. Board posts, notes and session digests written there move to the main checkout's project. A moved or locked worktree keeps its rows.
 
+## From an agent
+
+`fox_graph rel=ready` gives the same text through MCP. An agent whose sandbox stops the `fox` command can use it without asking for approval.
+
 ## JSON
 
 ```json
