@@ -100,6 +100,57 @@ under the same operating-system account.
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.
 
+## Sync between your computers
+
+Sync brings the notes of the projects you choose to your other computers. It is off by default.
+fox does not connect to anything. It writes change packets and reads them, and another
+program carries them over its own secure connection.
+
+- `fox mem sync on` and `off` set the current project, or name one: `fox mem sync on PROJECT`.
+  A project syncs only when it is on at both ends.
+- `fox mem sync on --scope all` also shares notes with the scope `all`. File evidence of these
+  notes counts as stale on the other computers. Notes with the scope `machine` never leave.
+- `fox mem sync status` shows what is on, notes held back because they look private and the
+  projects of other computers that match none here. Add `--json` for programs.
+- `fox mem sync changes --peer ID` prints what that computer lacks.
+  `fox mem sync apply --peer ID` reads such a packet from standard input and prints counts.
+  `ID` is any fixed name for the other computer.
+
+A project is recognized by its first commit and its `origin` remote, without login or protocol.
+Its folder does not matter. A plain folder, a shallow clone or a fork with another remote waits.
+Take its key from `fox mem sync status` and run `fox mem sync map KEY` in the matching checkout,
+on either computer. Turning sync off and on again forgets such a mapping.
+
+What happens to notes:
+
+- An edit replaces the text everywhere. If two computers edit the same note before they sync, both
+  show the same version afterwards. A person's version wins over an agent's, then the one with
+  the later logical clock. Computer clocks play no part. `fox mem show` lists the other versions.
+  They stay until the note is deleted, at most eight for each note.
+- If two decisions replace the same one, one of them becomes active on every computer and the other
+  is superseded. An agent's replacement of a person's decision stays a proposal.
+- A deletion wins over any edit. An id without text stays behind, so a computer that was offline or
+  restored from a backup cannot bring the note back.
+- Received notes count toward the limit of 200 agent notes. A note that this limit removes
+  here stays on the other computers.
+- With saving off, a project receives nothing until you turn saving on. With showing off,
+  received notes stay hidden.
+- A note saved separately on two computers with the same text stays two notes. The brief shows
+  it once.
+
+### Packets for programs
+
+A packet is JSON Lines. `hello` carries the format number, a random device id, and the key, name
+and `have` cursor of each project that is on. `project` starts the notes of one project and says
+where they begin. `note` and `deleted` carry one record each. `end` gives the number of notes
+and whether there are `more`. A packet holds up to 500 notes (`--max` for fewer) and about 1 MiB.
+
+To sync, run `changes` on one computer and `apply` on the other, then the same in the other
+direction. Repeat while either `apply` answers `"again": true`. The first packets only
+introduce the projects. The cursors travel in the packets, so there is nothing to store. If a packet
+is cut, `apply` uses its complete lines, answers `"complete": false`, and the next one continues
+there. Applying a packet twice changes nothing.
+
 ## Project identity and removal
 
 A checkout keeps its project record when moved on the same filesystem or mounted

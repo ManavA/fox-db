@@ -876,6 +876,13 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    if v < 52 {
+        in_tx(c, || {
+            crate::memsync::upgrade(c)?;
+            c.pragma_update(None, "user_version", 52)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1179,7 +1186,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 51;
+pub const LATEST: i64 = 52;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

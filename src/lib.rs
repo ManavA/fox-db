@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod memcheck;
 mod memory;
 mod memstale;
+mod memsync;
 pub mod notes;
 pub mod orch;
 pub mod outbox;

@@ -27,7 +27,7 @@ fn upgrades_both_schema_histories_without_changing_memory() {
     fs::write(repo.path().join("widget.ts"), "export type Widget = string;\n").unwrap();
 
     for (version, main) in
-        [(43, false), (44, false), (45, true), (45, false), (46, false), (47, false), (48, false), (49, false), (50, false)]
+        [(43, false), (44, false), (45, true), (45, false), (46, false), (47, false), (48, false), (49, false), (50, false), (51, false)]
     {
         let store = home.path().join(format!("{version}-{main}"));
         fox(repo.path(), &store, &["index", "--no-global"]);
@@ -41,6 +41,11 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         assert_eq!((before.0.len(), before.1.len()), (1, 1));
 
         // Restore the schema of each source store while keeping the data written by the CLI.
+        db.execute_batch(
+            "DROP TABLE sync_note; DROP TABLE sync_space; DROP TABLE sync_peer; DROP TABLE sync_cursor; DROP TABLE sync_mark;
+             DELETE FROM meta WHERE k GLOB 'sync_*';",
+        )
+        .unwrap();
         if version < 50 {
             db.execute_batch(
                 "DROP INDEX project_file_identity; DROP INDEX project_repo_identity;
@@ -66,7 +71,7 @@ fn upgrades_both_schema_histories_without_changing_memory() {
                 )
                 .unwrap();
             }
-        } else if revision_exists {
+        } else if revision_exists && version < 51 {
             db.execute_batch("DROP INDEX ts_file_parser_revision; ALTER TABLE ts_file DROP COLUMN parser_revision;").unwrap();
         }
         let original = rows(&db, "SELECT hash FROM ts_file WHERE path = 'example.js'");
@@ -77,8 +82,12 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         fox(repo.path(), &store, &["status"]);
         let db = Connection::open(&path).unwrap();
         let upgraded: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(upgraded, 51, "source schema {version}, main {main}");
+        assert_eq!(upgraded, 52, "source schema {version}, main {main}");
         assert_eq!((rows(&db, note), rows(&db, handoff)), before);
+        assert_eq!(
+            rows(&db, "SELECT length(gid), node_id = (SELECT id FROM node WHERE kind = 'memory') FROM sync_note"),
+            vec![vec![Value::Integer(32), Value::Integer(1)]]
+        );
         assert_eq!(
             rows(&db, "SELECT path FROM ts_file ORDER BY path"),
             vec![vec![Value::Text("example.js".into())], vec![Value::Text("widget.ts".into())]]

@@ -99,6 +99,7 @@ pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<(
     for table in ["id_range", "handoff", "agent", "dispatch_access"] {
         tx.execute(&format!("UPDATE {table} SET project_id = ?2 WHERE project_id = ?1"), [id, heir])?;
     }
+    crate::memsync::move_project(tx, id, heir)?;
     // The generation stays: a later project can get this id, and a warm cache keys on both.
     tx.execute("DELETE FROM meta WHERE (k GLOB '*:' || ?1 OR k GLOB 'toodeep:' || ?1 || ':*') AND k != 'gen:' || ?1", [id])?;
     db::bump_project(tx, id)?;

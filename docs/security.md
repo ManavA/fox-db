@@ -76,6 +76,15 @@ harness, and network attackers.
   program through those settings. The filter, merge driver and hook overrides need git 2.31 or newer.
 - **Clang stays the compiler on your PATH.** fox replays only `clang`/`clang++` from your PATH,
   with an allowlist of flags (no plugins, response files or outputs).
+- **Memory sync has no network code and distrusts its input.** `fox mem sync` only writes and
+  reads change packets. The program that carries them must authenticate and encrypt the
+  connection. Sync is off by default, needs a person at the CLI and touches only projects that
+  are on at both ends. A packet leaves out project paths, host names, session ids and agent
+  names, and local paths in the text become `[path]`. The secret checks run when a packet is
+  written and again when it is read. A packet with an unknown field, a bad line or more than
+  4 MiB or 500 notes is refused whole. A note with a path outside the checkout, a denied
+  file, detected private data or an invalid field is refused on its own. A packet cannot turn an
+  agent's version into a person's, or reach a note of another project.
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
   one shipped in a repo.
 
@@ -86,6 +95,10 @@ harness, and network attackers.
   not prevent it. Text inside a file you ask `fox_read` for is returned as the file's content.
 - **Secrets, fully.** The deny list and the redaction of notes and sessions are best effort. A
   secret in a file with an ordinary name is indexed and readable like any other text.
+- **A dishonest computer of your own.** Sync takes the other computer's word for who wrote a new
+  note or edit, and a deletion there deletes here. Pair only computers you control. The other
+  computer also sees the names of the projects you turned on. A user or host name written
+  inside a note's text travels with it.
 - **Cross-project reads by handle.** A handle (`f:`, `d:`, `g:` and the like) names a row of any
   indexed project or of your Claude memory, not only the current project. This is by design: the
   store is one per user.

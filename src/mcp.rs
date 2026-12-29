@@ -915,6 +915,7 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
         params![id, crate::inventory::split_ident(&title), format!("~note/{date}"), text],
     )?;
     tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
+    crate::memsync::born(&tx, id)?;
     let evicted = crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
     db::bump_generation(&tx)?;
     if evicted {

@@ -17,6 +17,9 @@ handoffs. Path-only records may need [reattaching](shared-memory.md#project-iden
 Older releases can still query the store. Use the current binary
 for indexing and memory hooks after upgrading.
 
+Schema 52 adds the tables of [memory sync](shared-memory.md#sync-between-your-computers)
+and gives each note an id that is the same on every computer. It leaves the notes unchanged.
+
 Code parsing and C call proof preparation run before taking SQLite's write
 lock. The first batch stays in memory and later batches go into a temporary
 file. The indexer checks the project's generation under the write lock before
