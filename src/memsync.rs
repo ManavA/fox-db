@@ -90,6 +90,9 @@ struct Version {
     person: bool,
     confirmed: i64,
     body: Body,
+    /// The computer that said so, if a person did not write it here. It never leaves this store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_at: Option<String>,
 }
 
 /// The first version's content is the note's own row, so an edit leaves no second copy of old text.
@@ -298,7 +301,7 @@ fn content(note: &Note) -> Result<(bool, Body)> {
         .map(|s| Proof {
             kind: s.kind.clone(),
             reference: s.reference.clone(),
-            person: person && s.author == "person",
+            person: person && memory::is_person(&s.author),
             date: s.date.clone(),
         })
         .collect();
@@ -561,7 +564,7 @@ fn save_state(c: &Connection, gid: &str, id: i64, versions: &[Version]) -> Resul
 }
 
 fn versions(state: &State, note: &Note, person: bool, body: Body) -> Vec<Version> {
-    let first = Version { stamp: state.top.clone(), person, confirmed: note.confirmed_at, body };
+    let first = Version { stamp: state.top.clone(), person, confirmed: note.confirmed_at, body, person_at: note.person_at.clone() };
     std::iter::once(first).chain(state.others.iter().cloned()).collect()
 }
 
@@ -725,11 +728,15 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
 }
 
 /// The versions of note `id` that lost to its present text: who wrote each, its text and reason.
-pub(crate) fn others(c: &Connection, id: i64) -> Result<Vec<(bool, String, Option<String>)>> {
+pub(crate) fn others(c: &Connection, id: i64) -> Result<Vec<(String, String, Option<String>)>> {
     let Some(state) = by_node(c, id)?.and_then(|r| r.state) else { return Ok(vec![]) };
     let Some((_, note)) = memory::load(c, id)? else { return Ok(vec![]) };
     let mut texts: BTreeSet<_> = content(&note).into_iter().map(|(_, b)| (b.text, b.reason)).collect();
-    let others = state.others.into_iter().map(|v| (v.person, v.body.text, v.body.reason));
+    let author = |v: &Version| match &v.person_at {
+        Some(computer) => memory::person_at(computer),
+        None => if v.person { "person" } else { "agent" }.into(),
+    };
+    let others = state.others.into_iter().map(|v| (author(&v), v.body.text, v.body.reason));
     Ok(others.filter(|(_, text, reason)| texts.insert((text.clone(), reason.clone()))).collect())
 }
 
@@ -986,6 +993,7 @@ fn outgoing(c: &Connection, row: Row) -> Result<Option<Line>> {
     let Ok((person, body)) = content(&note) else { return Ok(None) };
     let mut versions = versions(&state, &note, person, body);
     versions.retain(|v| v.stamp.id == state.top.id || tidy(v.body.clone()).is_ok_and(|b| b == v.body));
+    versions.iter_mut().for_each(|v| v.person_at = None);
     let (kind, external) = (note.kind, note.external);
     Ok(Some(Line::Note(Box::new(Record { id, seq, origin, born, link, proposal, kind, external, versions }))))
 }
@@ -1121,6 +1129,7 @@ fn check(mut r: Record, space: i64) -> Result<Record> {
         ensure!(v.body.durable || (!v.person && r.kind == "fact"), "bad plain note");
         ensure!(r.kind != "decision" || v.body.reason.is_some(), "a decision needs its reason");
         ensure!(v.confirmed >= 0, "bad date");
+        ensure!(v.person_at.is_none(), "bad version");
         r.external |= v.body.sources.first().is_some_and(|p| matches!(p.kind.as_str(), "web" | "issue" | "tool"));
         v.body = tidy(v.body.clone())?;
     }
@@ -1129,27 +1138,30 @@ fn check(mut r: Record, space: i64) -> Result<Record> {
     Ok(r)
 }
 
-fn to_note(old: Option<Note>, kind: &str, external: bool, v: &Version, p: Option<&Project>) -> Note {
+fn to_note(old: Option<Note>, (kind, external): (&str, bool), v: &Version, p: Option<&Project>, sender: &str) -> Note {
     let name = p.map_or(String::new(), |p| p.name.clone());
-    let kept = old.as_ref().map_or(&[][..], |n| &n.sources);
+    let mut kept: Vec<Option<&Source>> = old.iter().flat_map(|n| &n.sources).map(Some).collect();
     let sources = v
         .body
         .sources
         .iter()
-        .map(|s| {
-            // This computer's own entries keep the session and name they were saved with.
-            let own = kept.iter().find(|k| {
+        .enumerate()
+        .map(|(i, s)| {
+            // This computer's own entries keep the session and name they were saved with. An edit on
+            // another computer keeps the first entry only, so of a person's others none is from here.
+            let own = kept.iter_mut().find(|k| {
+                let Some(k) = k.filter(|_| i == 0 || !s.person || v.person_at.is_none()) else { return false };
                 let reference = k.reference.as_deref().filter(|_| k.kind != "session");
                 k.kind == s.kind
                     && k.date == s.date
-                    && (k.author == "person") == s.person
+                    && memory::is_person(&k.author) == s.person
                     && (reference == s.reference.as_deref() || s.reference.is_none())
             });
-            own.cloned().unwrap_or_else(|| Source {
+            own.and_then(Option::take).cloned().unwrap_or_else(|| Source {
                 kind: s.kind.clone(),
                 reference: s.reference.clone(),
                 session: None,
-                author: if s.person { "person" } else { "agent" }.into(),
+                author: if s.person { memory::person_at(sender) } else { "agent".into() },
                 date: s.date.clone(),
                 project: name.clone(),
             })
@@ -1189,6 +1201,7 @@ fn to_note(old: Option<Note>, kind: &str, external: bool, v: &Version, p: Option
         confirmed_at: v.confirmed.min(db::now()),
         used_at: old.as_ref().and_then(|n| n.used_at),
         person: Some(v.person),
+        person_at: v.person_at.clone(),
         proposed_for: old.as_ref().and_then(|n| n.proposed_for),
     }
 }
@@ -1230,14 +1243,18 @@ enum Put {
     Refused(&'static str),
 }
 
-fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put> {
+fn put(c: &Connection, mut r: Record, space: i64, p: Option<&Project>, name: &str) -> Result<Put> {
+    for v in r.versions.iter_mut().filter(|v| v.person) {
+        v.person_at = Some(name.into());
+    }
+    let form = (r.kind.as_str(), r.external);
     let top = &r.versions[0];
     let Some(row) = by_gid(c, &r.id)? else {
         if full(c, space)? {
             return Ok(Put::Refused("this project already holds the most notes sync allows"));
         }
         let pid = p.map_or_else(|| project::global(c).map(|g| g.id), |p| Ok(p.id))?;
-        let id = memory::insert(c, pid, &r.id, &to_note(None, &r.kind, r.external, top, p))?;
+        let id = memory::insert(c, pid, &r.id, &to_note(None, form, top, p, name))?;
         c.execute(
             "INSERT INTO sync_note(gid, node_id, space, origin, born, link, proposal, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![r.id, id, space, r.origin, r.born, r.link, r.proposal, top.person],
@@ -1263,7 +1280,7 @@ fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put
         }
         let pid = p.map_or_else(|| project::global(c).map(|g| g.id), |p| Ok(p.id))?;
         join(c, &by_gid(c, &r.id)?.context("note without a record")?, &birth)?;
-        let id = memory::insert(c, pid, &r.id, &to_note(None, &r.kind, r.external, top, p))?;
+        let id = memory::insert(c, pid, &r.id, &to_note(None, form, top, p, name))?;
         save_state(c, &r.id, id, &r.versions)?;
         return Ok(Put::Added);
     };
@@ -1271,7 +1288,7 @@ fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put
     let (Some(state), Ok((person, body))) = (&row.state, content(&note)) else {
         return Ok(Put::Refused("this computer's copy cannot be shared"));
     };
-    if (note.kind.as_str(), note.external) != (r.kind.as_str(), r.external) {
+    if (note.kind.as_str(), note.external) != form {
         return Ok(Put::Refused("the note's kind changed"));
     }
     let ours = versions(state, &note, person, body);
@@ -1283,13 +1300,19 @@ fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put
         return Ok(Put::Refused("a version changed its content or author"));
     }
     join(c, &row, &birth)?;
-    let merged = merge(ours.iter().cloned().chain(r.versions).collect());
+    let mut merged = merge(ours.iter().cloned().chain(r.versions.iter().cloned()).collect());
+    // A later confirmation there does not change who wrote a version that is already here.
+    for v in &mut merged {
+        if let Some(known) = ours.iter().find(|o| o.stamp.id == v.stamp.id) {
+            v.person_at.clone_from(&known.person_at);
+        }
+    }
     if merged.len() == ours.len() && merged.iter().zip(&ours).all(|(a, b)| a.stamp == b.stamp && a.body == b.body) {
         return Ok(Put::Unchanged);
     }
-    if (merged[0].person, &merged[0].body) != (ours[0].person, &ours[0].body) {
+    if (merged[0].person, &merged[0].person_at, &merged[0].body) != (ours[0].person, &ours[0].person_at, &ours[0].body) {
         let edited = written(&merged[0]) != written(&ours[0]);
-        memory::overwrite(c, node, &to_note(Some(note), &r.kind, r.external, &merged[0], p), edited)?;
+        memory::overwrite(c, node, &to_note(Some(note), form, &merged[0], p, name), edited)?;
     }
     save_state(c, &r.id, node, &merged)?;
     Ok(Put::Updated)
@@ -1377,8 +1400,9 @@ struct Section {
     joined: bool,
 }
 
-pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> {
+pub(crate) fn apply(c: &Connection, peer: &str, name: Option<&str>, input: &[u8]) -> Result<String> {
     check_peer(peer)?;
+    let name = name.and_then(|name| memory::clean(name, 100).ok()).unwrap_or_else(|| peer.into());
     let lines = parse(input)?;
     let cfg = config::get();
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
@@ -1447,7 +1471,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 let i = section.as_ref().expect("checked").space;
                 let seq = r.seq;
                 let result = match check(*r, spaces[i].id) {
-                    Ok(r) => put(&tx, r, spaces[i].id, projects[i].as_ref())?,
+                    Ok(r) => put(&tx, r, spaces[i].id, projects[i].as_ref(), &name)?,
                     Err(why) => {
                         done.reasons.insert(why.to_string());
                         Put::Refused("")
@@ -1621,7 +1645,7 @@ pub(crate) fn cli(a: &crate::cli::Args, c: &Connection, loc: &project::Located) 
             use std::io::Read;
             let mut input = vec![];
             std::io::stdin().lock().take(MAX_PACKET as u64 + 1).read_to_end(&mut input)?;
-            apply(c, peer()?, &input)
+            apply(c, peer()?, a.opt.get("name").map(String::as_str), &input)
         }
         _ => bail!("usage: fox mem sync on|off|status|map|changes|apply"),
     }

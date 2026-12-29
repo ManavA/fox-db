@@ -99,15 +99,16 @@ harness, and network attackers.
   not prevent it. Text inside a file you ask `fox_read` for is returned as the file's content.
 - **Secrets, fully.** The deny list and the redaction of notes and sessions are best effort. A
   secret in a file with an ordinary name is indexed and readable like any other text.
-- **A dishonest computer of your own.** Sync takes the other computer's word for who wrote a new
-  note or a new version. Such a computer can claim that a person confirmed or edited an agent's
-  note, and the note then counts as a person's here. fox cannot tell this from a real
-  confirmation, which is also a new version. It can also claim that one decision replaces another,
-  even between two decisions you already have. If such claims form a circle, every computer
-  ignores the claim of the oldest one, so one decision stays active. A deletion there deletes here. Pair only computers
-  you control. The other
-  computer also sees the names of the projects you turned on. A user or host name written
-  inside a note's text travels with it.
+- **A dishonest computer of your own.** Such a computer can claim that a person wrote, confirmed or
+  edited an agent's note. fox cannot check that, so it names the computer: the author is
+  `person at "Desk"`, never the plain `person` that stands for you at this computer. Such a note
+  still ranks as a person's: it wins over an agent's version, and its decisions and preferences
+  reach the brief with that author. It becomes yours when you save the same text or edit it here.
+  Such a computer can also change and delete the shared notes, and claim that one decision
+  replaces another, even between two decisions you already have. If such claims form a circle,
+  every computer ignores the claim of the oldest one, so one decision stays active. Pair only
+  computers you control. The other computer also sees the names of the projects you turned on. A
+  user or host name written inside a note's text travels with it.
 - **Cross-project reads by handle.** A handle (`f:`, `d:`, `g:` and the like) names a row of any
   indexed project or of your Claude memory, not only the current project. This is by design: the
   store is one per user.

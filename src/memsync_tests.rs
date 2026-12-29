@@ -108,7 +108,7 @@ impl Store {
     }
 
     fn take(&self, from: &Store, packet: &str) -> serde_json::Value {
-        serde_json::from_str(&apply(&self.c, from.name, packet.as_bytes()).unwrap()).unwrap()
+        serde_json::from_str(&apply(&self.c, from.name, Some(from.name), packet.as_bytes()).unwrap()).unwrap()
     }
 
     fn view(&self) -> View {
@@ -217,7 +217,7 @@ fn two_edits_give_the_same_winner_and_keep_the_other_text() {
     let all: BTreeSet<String> = others.into_iter().chain([text]).collect();
     assert_eq!(all, ["Port is four", "Port is three", "Port is two"].map(String::from).into());
     let shown = memory::read(&a.c, id, &a.root, 500, 0, false).unwrap().unwrap();
-    assert_eq!(shown.matches("Other version (person)").count(), 2, "{shown}");
+    assert_eq!(shown.matches("Other version (person").count(), 2, "{shown}");
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn a_hostile_packet_changes_nothing_it_may_not() {
     let send = |note: &serde_json::Value, key: &str| {
         let hello = json!({"type": "hello", "format": 1, "device": device, "projects": [{"keys": [key], "label": "app"}]});
         let project = json!({"type": "project", "key": key, "from": null, "mark": format!("m{}", "e".repeat(32))});
-        apply(&b.c, "evil", format!("{hello}\n{project}\n{note}\n{}\n", json!({"type": "end", "notes": 1, "more": false})).as_bytes())
+        apply(&b.c, "evil", None, format!("{hello}\n{project}\n{note}\n{}\n", json!({"type": "end", "notes": 1, "more": false})).as_bytes())
     };
     let rows = || b.c.query_row("SELECT group_concat(meta) FROM node WHERE kind = 'memory'", [], |r| r.get::<_, String>(0)).unwrap();
     let before = rows();
@@ -461,9 +461,9 @@ fn a_hostile_packet_changes_nothing_it_may_not() {
     unknown["scope"] = json!("all");
     assert!(send(&unknown, &key).is_err());
     assert!(send(&with("/seq", json!("1")), &key).is_err());
-    assert!(apply(&b.c, "../x", b"").is_err());
-    assert!(apply(&b.c, "evil", &vec![b'x'; MAX_PACKET + 1]).is_err());
-    assert!(apply(&b.c, "evil", b"{\"type\":\"end\",\"notes\":0,\"more\":false}\n").is_err());
+    assert!(apply(&b.c, "../x", None, b"").is_err());
+    assert!(apply(&b.c, "evil", None, &vec![b'x'; MAX_PACKET + 1]).is_err());
+    assert!(apply(&b.c, "evil", None, b"{\"type\":\"end\",\"notes\":0,\"more\":false}\n").is_err());
 
     // The same version cannot turn from an agent's into a person's, or change its text.
     let state = rec.state.unwrap();
@@ -608,7 +608,7 @@ fn forge(to: &Store, id: &str, clock: i64, person: bool, text: &str) -> serde_js
         json!({"type": "end", "notes": 1, "more": false}),
     ];
     let packet: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    serde_json::from_str(&apply(&to.c, "evil", packet.as_bytes()).unwrap()).unwrap()
+    serde_json::from_str(&apply(&to.c, "evil", None, packet.as_bytes()).unwrap()).unwrap()
 }
 
 #[test]
@@ -1118,7 +1118,7 @@ fn edits_hold_against_many_versions_at_the_highest_clock() {
     lines.push(json!({"type": "end", "notes": 10, "more": false}));
     let packet: String = lines.iter().map(|l| format!("{l}\n")).collect();
     for s in [&a, &b] {
-        let done: serde_json::Value = serde_json::from_str(&apply(&s.c, "evil", packet.as_bytes()).unwrap()).unwrap();
+        let done: serde_json::Value = serde_json::from_str(&apply(&s.c, "evil", None, packet.as_bytes()).unwrap()).unwrap();
         assert_eq!(done["refused"], 0, "{done}");
     }
     let node = |s: &Store| by_gid(&s.c, &mine).unwrap().unwrap().node.unwrap();
@@ -1129,7 +1129,7 @@ fn edits_hold_against_many_versions_at_the_highest_clock() {
         // The other computer hears the false versions again, until a note's history has room for
         // no more. After that they count as new.
         if round < 40 {
-            apply(&to.c, "evil", packet.as_bytes()).unwrap();
+            apply(&to.c, "evil", None, packet.as_bytes()).unwrap();
         }
         if round % 5 == 0 {
             from.write(to);
@@ -1203,6 +1203,7 @@ fn version(id: u8, clock: i64, person: bool, text: &str, past: &[(i64, u8)]) -> 
         stamp: Stamp { id: name(id), clock, device: format!("d{:032x}", id), past: past.iter().map(|(c, i)| (*c, name(*i))).collect() },
         person,
         confirmed: 0,
+        person_at: None,
         body: Body { durable: true, text: text.into(), reason: None, error: None, file: None, fingerprint: None, sources: vec![] },
     }
 }
@@ -1432,4 +1433,86 @@ fn three_computers_agree_after_any_history() {
         }
     }
     assert!(seen.iter().all(|&n| n > 0), "restores, clones, deletions, proposals, reverts, confirmations: {seen:?}");
+}
+
+#[test]
+fn what_a_person_wrote_elsewhere_never_counts_as_the_person_here() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let show = |s: &Store, id: i64, json: bool| memory::read(&s.c, id, &s.root, 2000, 0, json).unwrap().unwrap();
+    let here = a.note("Use tabs");
+    let decision = a.decide("Ship on Monday", None, true);
+    let helped = b.save(draft("Builds need the flag"), false);
+    sync(&a, &b);
+    a.edit(a.find("Builds need the flag").unwrap(), "Builds need the blue flag");
+    sync(&a, &b);
+
+    let there = b.find("Use tabs").unwrap();
+    for id in [there, b.find("Ship on Monday").unwrap(), helped] {
+        let (text, record) = (show(&b, id, false), show(&b, id, true));
+        assert!(text.contains("person at \"one\" session evidence") && !text.contains("· person ·"), "{text}");
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!((&record["person"], &record["person_at"]), (&json!(false), &json!("one")), "{record}");
+        assert!(record["sources"].as_array().unwrap().iter().all(|s| s["author"] != "person"), "{record}");
+    }
+    let brief = memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root).unwrap().join("\n");
+    assert!(brief.contains("person at \"one\"") && !brief.contains("(person session"), "{brief}");
+    let export = memory::list(&b.c, Some(&b.p), &b.root, false, true).unwrap();
+    assert!(!export.contains("\"person\":true"), "{export}");
+    for id in [here, decision] {
+        assert!(show(&a, id, false).contains("· person session evidence"));
+    }
+
+    // Saving it here is this person's word, and the first writer's own note stays theirs.
+    b.note("Use tabs");
+    assert!(show(&b, there, false).contains("· person session evidence"));
+    sync(&a, &b);
+    let text = show(&a, here, false);
+    assert!(text.contains("· person session evidence") && text.contains("person at \"two\""), "{text}");
+
+    // The same day and kind of evidence, but another person's edit.
+    b.edit(there, "Use wide tabs");
+    sync(&a, &b);
+    let text = show(&a, here, false);
+    assert!(text.contains("person at \"two\" session evidence") && text.matches("· person · session").count() == 1, "{text}");
+    a.edit(here, "Use tabs");
+    sync(&a, &b);
+
+    // Two texts at once: the one that lost keeps its writer too.
+    a.edit(here, "Use spaces");
+    b.edit(there, "Use both");
+    sync(&a, &b);
+    let texts = [show(&a, here, false), show(&b, there, false)];
+    assert!(texts[0].matches("person at \"two\"").count() > 0 && texts[1].matches("person at \"one\"").count() > 0, "{texts:?}");
+    let own = |s: &str, name: &str| s.contains(&format!("person at \"{name}\""));
+    let lost = |s: &str| s.lines().find(|l| l.starts_with("Other version")).unwrap().to_string();
+    assert!(own(&lost(&texts[0]), "two") != own(&lost(&texts[1]), "one"), "{texts:?}");
+}
+
+#[test]
+fn an_agent_cannot_call_itself_a_person() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, _] = computers(&tmp);
+    let id = a.note("Use tabs");
+    for name in ["person", "person at \"one\""] {
+        memory::save(&a.c, &a.p, &a.root, draft("Use tabs"), name, None, false).unwrap();
+        let record = memory::read(&a.c, id, &a.root, 2000, 0, true).unwrap().unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        let people = record["sources"].as_array().unwrap().iter().filter(|s| s["author"].as_str().unwrap().starts_with("person")).count();
+        assert_eq!(people, 1, "{record}");
+    }
+}
+
+#[test]
+fn a_packet_cannot_name_this_computer_as_the_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    a.note("Trust me");
+    b.take(&a, &a.write(&b));
+    a.take(&b, &b.write(&a));
+    let packet = a.write(&b).replace(&device(&a.c).unwrap(), &device(&b.c).unwrap());
+    apply(&b.c, "a", Some("this computer \"\n· person"), packet.as_bytes()).unwrap();
+    let id = b.find("Trust me").unwrap();
+    let text = memory::read(&b.c, id, &b.root, 2000, 0, false).unwrap().unwrap();
+    assert!(text.contains(r#"person at "this computer \" · person""#), "{text}");
 }

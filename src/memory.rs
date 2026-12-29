@@ -62,8 +62,38 @@ pub(crate) struct Note {
     pub used_at: Option<i64>,
     #[serde(default)]
     pub person: Option<bool>,
+    /// The computer that says a person wrote it. None when the person did so here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_at: Option<String>,
     #[serde(default)]
     pub proposed_for: Option<i64>,
+}
+
+/// The author of what a person wrote, as another computer says.
+pub(crate) fn person_at(computer: &str) -> String {
+    format!("person at {}", quote(computer))
+}
+
+pub(crate) fn is_person(author: &str) -> bool {
+    author == "person" || author.starts_with("person at \"")
+}
+
+fn author(note: &Note) -> String {
+    match (note.person, &note.person_at) {
+        (Some(true), Some(computer)) => person_at(computer),
+        (Some(true), None) => "person".into(),
+        (Some(false), _) => "agent".into(),
+        (None, _) => "unverified".into(),
+    }
+}
+
+/// For programs, `person` means the person at this computer.
+fn exported(note: &Note) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(note)?;
+    if note.person_at.is_some() {
+        value["person"] = false.into();
+    }
+    Ok(value)
 }
 
 fn allowed<'a>(value: Option<&'a str>, fallback: &'a str, choices: &[&str]) -> Result<&'a str> {
@@ -199,7 +229,8 @@ pub(crate) fn save(
         kind: source.into(),
         reference,
         session: session.map(|s| clean(s, 100)).transpose()?,
-        author: clean(author, 100)?,
+        // An agent can choose its own name.
+        author: if !person && is_person(author) { "agent".into() } else { clean(author, 100)? },
         date: date.clone(),
         project: p.name.clone(),
     };
@@ -246,6 +277,7 @@ pub(crate) fn save(
         confirmed_at: now,
         used_at: None,
         person: Some(person),
+        person_at: None,
         proposed_for,
     };
     let key = dedup_key(pid, &note)?;
@@ -271,6 +303,9 @@ pub(crate) fn save(
         }
         existing.fingerprint = note.fingerprint;
         existing.confirmed_at = now;
+        if person {
+            existing.person_at = None;
+        }
         tx.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![serde_json::to_string(&existing)?, id])?;
         let evicted = trim_agent_notes(&tx, pid, (!person).then_some(id))?;
         db::bump_generation(&tx)?;
@@ -454,6 +489,7 @@ pub(crate) fn edit(c: &Connection, p: &project::Project, id: i64, text: &str) ->
     }
     note.text = text;
     note.person = Some(true);
+    note.person_at = None;
     note.confirmed_at = db::now();
     note.sources.push(Source {
         kind: "session".into(),
@@ -516,7 +552,7 @@ pub(crate) fn list(c: &Connection, p: Option<&project::Project>, cwd: &Path, all
         let pid = row.get(1)?;
         let note = decode_note(&row.get::<_, String>(2)?, pid)?;
         if export {
-            let mut value = serde_json::to_value(&note)?;
+            let mut value = exported(&note)?;
             value["handle"] = query::handle("memory", id).into();
             out.push_str(&serde_json::to_string(&value)?);
         } else {
@@ -565,6 +601,7 @@ pub(crate) fn decode_note(meta: &str, pid: i64) -> Result<Note> {
         confirmed_at: value["ts"].as_i64().unwrap_or(0),
         used_at: None,
         person: Some(false),
+        person_at: None,
         proposed_for: None,
     })
 }
@@ -622,12 +659,8 @@ fn headline(id: i64, note: &Note, root: Option<&Path>) -> String {
 }
 
 fn source_label(note: &Note) -> String {
-    let author = match note.person {
-        Some(true) => "person",
-        Some(false) => "agent",
-        None => "unverified",
-    };
-    note.sources.first().map_or_else(|| author.into(), |s| format!("{author} {} evidence", s.kind))
+    let author = author(note);
+    note.sources.first().map_or_else(|| author.clone(), |s| format!("{author} {} evidence", s.kind))
 }
 
 pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: usize, json: bool) -> Result<Option<String>> {
@@ -642,23 +675,18 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     if !local {
         note.project.clear();
         note.file = None;
+        let author = author(&note);
         for source in &mut note.sources {
             source.reference = None;
             source.project.clear();
             source.session = None;
-            source.author = match note.person {
-                Some(true) => "person",
-                Some(false) => "agent",
-                None => "unverified",
-            }
-            .into();
+            source.author.clone_from(&author);
         }
     }
     let proposals = proposals(c, pid, id)?;
     let others = crate::memsync::others(c, id)?;
-    let writer = |person: bool| if person { "person" } else { "agent" };
     if json {
-        let mut record = serde_json::to_value(&note)?;
+        let mut record = exported(&note)?;
         let end = cursor.saturating_add((budget / 80).clamp(1, 10)).min(note.sources.len());
         let start = cursor.min(end);
         record["sources"] = serde_json::to_value(&note.sources[start..end])?;
@@ -670,7 +698,7 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
         record["superseded_by"] = note.superseded_by.map(|id| query::handle("memory", id)).into();
         record["proposed_for"] = note.proposed_for.map(|id| query::handle("memory", id)).into();
         record["proposals"] = serde_json::to_value(&proposals)?;
-        let other = |(person, text, reason): &(bool, String, Option<String>)| serde_json::json!({"author": writer(*person), "text": text, "reason": reason});
+        let other = |(author, text, reason): &(String, String, Option<String>)| serde_json::json!({"author": author, "text": text, "reason": reason});
         record["other_versions"] = others.iter().map(other).collect::<Vec<_>>().into();
         if !local {
             record.as_object_mut().expect("note object").remove("project");
@@ -716,9 +744,9 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     for (handle, proposal) in &proposals {
         out.line(&format!("{handle} proposal (agent evidence): {}", quote(proposal)));
     }
-    for (person, text, reason) in &others {
+    for (author, text, reason) in &others {
         let reason = reason.as_deref().map(|r| format!(" Reason: {}", quote(r))).unwrap_or_default();
-        out.line(&format!("Other version ({}): {}{reason}", writer(*person), quote(text)));
+        out.line(&format!("Other version ({author}): {}{reason}", quote(text)));
     }
     let more = cursor.saturating_add(10);
     if more < note.sources.len() {

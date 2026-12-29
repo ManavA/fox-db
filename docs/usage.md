@@ -128,7 +128,7 @@ fox mem read [query|h:ID] [--kind K] [--json]
 fox mem pickup h:ID [--by NAME]
 fox mem check
 fox mem stale
-fox mem sync on|off [PROJECT] | status | map KEY | changes --peer ID | apply --peer ID   (docs/shared-memory.md)
+fox mem sync on|off [PROJECT] | status | map KEY | changes --peer ID | apply --peer ID [--name NAME]   (docs/shared-memory.md)
 fox hook session-start|subagent-start|subagent-report|subagent-stop|stop|pre-compact [--harness claude|codex|dsh]
 fox drift [doc.md]
 fox pack <doc.md> [--budget TOKENS]

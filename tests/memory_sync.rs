@@ -56,7 +56,7 @@ impl Computer {
     }
 
     fn take(&self, packet: &str) -> Value {
-        serde_json::from_str(&self.person(&["mem", "sync", "apply", "--peer", "other"], packet).unwrap()).unwrap()
+        serde_json::from_str(&self.person(&["mem", "sync", "apply", "--peer", "other", "--name", "Desk"], packet).unwrap()).unwrap()
     }
 
     fn write(&self) -> String {
@@ -112,9 +112,11 @@ fn a_note_reaches_the_other_computers_brief_and_recall() {
     sync(&a, &b);
     let list = b.run(&["mem", "list"]);
     assert!(list.contains("active") && list.contains("Release builds need the blue flag"), "{list}");
-    assert!(b.run(&["find", "blue flag", "--kind", "recall"]).contains("blue flag"));
+    assert!(list.contains("person at \"Desk\""), "{list}");
+    assert!(b.run(&["find", "blue flag", "--kind", "recall"]).contains("person at \"Desk\""));
     b.run(&["index", "--quiet", "--no-global"]);
-    assert!(b.run(&["mem", "brief"]).contains("blue flag"));
+    let brief = b.run(&["mem", "brief"]);
+    assert!(brief.contains("blue flag") && brief.contains("person at \"Desk\""), "{brief}");
     let status: Value = serde_json::from_str(&b.run(&["mem", "sync", "status", "--json"])).unwrap();
     assert_eq!(
         (&status["projects"][0]["notes"], &status["projects"][0]["peers"][0], &status["all"]["on"]),

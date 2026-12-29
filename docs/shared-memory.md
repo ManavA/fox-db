@@ -114,7 +114,7 @@ program carries them over its own secure connection.
   projects of other computers that match none here. Add `--json` for programs.
 - `fox mem sync changes --peer ID` prints what that computer lacks.
   `fox mem sync apply --peer ID` reads such a packet from standard input and prints counts.
-  `ID` is any fixed name for the other computer.
+  `ID` is any fixed name for the other computer. `apply --name NAME` gives the name that notes show.
 
 A project is recognized by its first commit and its `origin` remote, without login or protocol.
 Its folder does not matter. A plain folder, a shallow clone or a fork with another remote waits.
@@ -132,6 +132,9 @@ What happens to notes:
   show the same version afterwards. A person's version wins over an agent's, then the one with
   the later logical clock. Computer clocks play no part. `fox mem show` lists the other versions.
   They stay until the note is deleted, at most eight for each note.
+- What a person wrote on another computer has the author `person at "NAME"` here, in the brief, in
+  recall and in `fox mem show`. Only what you wrote or confirmed at this computer says `person`.
+  With `--json`, such a note has `"person": false` and `person_at`.
 - If two decisions replace the same one, one of them becomes active on every computer and the other
   is superseded. An agent's replacement of a person's decision stays a proposal.
 - A deletion wins over any edit. An id without text stays behind, so a computer that was offline or

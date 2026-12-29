@@ -43,7 +43,7 @@ pub const USAGE: &str = "usage:
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem sync on|off [PROJECT] [--scope all]   share notes with your other computers (off by default)
   fox mem sync status [--json]             fox mem sync map KEY [PROJECT]
-  fox mem sync changes --peer ID [--max N]  write what that computer lacks     fox mem sync apply --peer ID   read it from stdin
+  fox mem sync changes --peer ID [--max N]  write what that computer lacks     fox mem sync apply --peer ID [--name NAME]   read it from stdin
   fox mem check                            memory lines citing symbols, paths or flags that are gone
   fox mem stale                            indexed auto-memory references missing from indexed code
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
@@ -142,7 +142,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             | "--repo" | "--label" | "--model" | "--effort" | "--packet" | "--timeout" | "--since" | "--topic" | "--id" | "--role"
             | "--pid" | "--status" | "--report" | "--handoff" | "--set" | "--gate" | "--project" | "--backend" | "--workspace"
             | "--mode" | "--base" | "--jobs" | "--memory" | "--max" | "--focus" | "--interval" | "--scope" | "--reason"
-            | "--source-type" | "--peer" | "--source-ref" | "--file" | "--error" | "--supersedes" => {
+            | "--source-type" | "--peer" | "--name" | "--source-ref" | "--file" | "--error" | "--supersedes" => {
                 let k = x.trim_start_matches('-').to_string();
                 let v = val(&x)?;
                 a.opt.insert(k, v);
