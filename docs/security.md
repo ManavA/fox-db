@@ -84,9 +84,10 @@ harness, and network attackers.
   written and again when it is read. A packet with an unknown field, a bad line or more than
   4 MiB or 500 notes is refused whole. A note with a path outside the checkout, a denied
   file, detected private data or an invalid field is refused on its own. A packet cannot change
-  the text, evidence or author of a version this computer already has, or reach a note of
-  another project. It moves the logical clock by a limited step, so a false clock cannot block
-  later edits.
+  the text, reason, error marker, file name or author of a version this computer already has.
+  A confirmation of that version can replace its list of sources and the fingerprint of its
+  file. A packet cannot reach a note of another project. Logical clocks are compared only within one
+  note or one group of linked decisions, so a false clock cannot block later edits.
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
   one shipped in a repo.
 
@@ -100,7 +101,9 @@ harness, and network attackers.
 - **A dishonest computer of your own.** Sync takes the other computer's word for who wrote a new
   note or a new version. Such a computer can claim that a person confirmed or edited an agent's
   note, and the note then counts as a person's here. fox cannot tell this from a real
-  confirmation, which is also a new version. A deletion there deletes here. Pair only computers
+  confirmation, which is also a new version. It can also claim that one decision replaces another,
+  even between two decisions you already have. If such claims form a circle, every computer
+  ignores the claim of the oldest one, so one decision stays active. A deletion there deletes here. Pair only computers
   you control. The other
   computer also sees the names of the projects you turned on. A user or host name written
   inside a note's text travels with it.

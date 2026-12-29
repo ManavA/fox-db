@@ -137,6 +137,9 @@ What happens to notes:
 - A deletion wins over any edit. An id without text stays behind, so a computer that was offline or
   restored from a backup cannot bring the note back. A decision that was deleted before the
   upgrade to schema 52 has no such id and can return from an older backup.
+- Rarely, two copies of one store that were used separately before the upgrade to schema 52 give
+  different notes the same id. Such notes become one, and `fox mem show` lists the other text.
+  Deleting it deletes both.
 - Received notes count toward the limit of 200 agent notes. A note that this limit removes
   here stays on the other computers.
 - With saving off, a project receives nothing until you turn saving on. With showing off,
@@ -155,8 +158,7 @@ To sync, run `changes` on one computer and `apply` on the other, then the same i
 direction. Repeat while either `apply` answers `"again": true`. The first packets only
 introduce the projects. The cursors travel in the packets, so there is nothing to store. If a packet
 is cut, `apply` uses its complete lines, answers `"complete": false`, and the next one continues
-there. Applying a packet twice changes nothing. `deferred` counts notes whose logical clock is
-far ahead of this computer's. They are asked for again, a step closer each time.
+there. Applying a packet twice changes nothing.
 
 ## Project identity and removal
 

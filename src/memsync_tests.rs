@@ -612,27 +612,31 @@ fn forge(to: &Store, id: &str, clock: i64, person: bool, text: &str) -> serde_js
 }
 
 #[test]
-fn a_clock_far_ahead_is_refused_and_cannot_poison_later_edits() {
+fn a_false_clock_cannot_block_later_edits() {
     let tmp = tempfile::tempdir().unwrap();
     let [a, b] = computers(&tmp);
     let id = a.note("Before");
+    let old = a.decide("Use one", None, true);
     sync(&a, &b);
-    for (clock, how) in [(1 << 48, "deferred"), (1 << 52, "deferred"), ((1 << 52) + 1, "refused"), (i64::MAX, "refused")] {
-        let done = forge(&a, &"b".repeat(32), clock, true, "Poison");
-        assert_eq!((&done[how], &done["added"], done["cursor"] == json!({})), (&json!(1), &json!(0), how == "deferred"), "{clock}: {done}");
+    for clock in [(1 << 52) + 1, i64::MAX] {
+        assert_eq!(forge(&a, &"b".repeat(32), clock, true, "Poison")["refused"], 1, "{clock}");
     }
-    assert!(a.find("Poison").is_none());
+    for _ in 0..2000 {
+        forge(&a, &"b".repeat(32), 1 << 52, true, "Poison");
+    }
     a.edit(id, "After");
-    a.note("New here");
+    a.decide("Use two", Some(old), true);
     sync(&a, &b);
-    assert!(b.find("After").is_some() && b.find("New here").is_some());
-    // An honest computer with a long history is heard, and answered.
-    b.c.execute("UPDATE meta SET v = 5 * 16777216 WHERE k = 'sync_clock'", []).unwrap();
-    b.edit(b.find("After").unwrap(), "Much later");
+    for text in ["After", "Use two", "Poison"] {
+        assert!(b.find(text).is_some(), "{text}");
+    }
+    // The note with the false clock can still be edited, again and again, from both ends.
+    a.edit(a.find("Poison").unwrap(), "Cured");
     sync(&a, &b);
-    a.edit(id, "Answer");
+    b.edit(b.find("Cured").unwrap(), "Cured twice");
     sync(&a, &b);
-    assert!(b.find("Answer").is_some());
+    assert!(a.find("Cured twice").is_some());
+    assert_eq!(a.view(), b.view());
 }
 
 #[test]
@@ -835,6 +839,179 @@ fn a_store_copied_before_the_first_sync_shares_its_versions() {
     sync(&a, &b);
     assert_eq!(b.get(id).text, "Edited once more");
     assert!(others(&b.c, id).unwrap().is_empty() && others(&a.c, id).unwrap().is_empty());
+}
+
+/// One exchange each way, whatever is refused.
+fn exchange(a: &Store, b: &Store) {
+    for _ in 0..3 {
+        b.take(a, &a.write(b));
+        a.take(b, &b.write(a));
+    }
+}
+
+#[test]
+fn changes_made_while_one_side_had_merged_two_projects_arrive_later() {
+    for older in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = computers(&tmp);
+        let side = |s: &Store| {
+            let root = tmp.path().join(s.name).join("side");
+            std::fs::create_dir(&root).unwrap();
+            let p = project::ensure(&s.c, &project::locate(&root)).unwrap();
+            set(&s.c, Some(&p), true).unwrap();
+            (p, root)
+        };
+        let ((p, root), (q, _)) = (side(&a), side(&b));
+        let key = spaces(&a.c).unwrap().iter().find(|s| s.id == p.id).unwrap().keys[0].clone();
+        map(&b.c, &key, &q).unwrap();
+        let save = |text: &str| memory::save(&a.c, &p, &root, draft(text), "person", None, true).unwrap();
+        let (edited, deleted) = (save("First text"), save("Doomed text"));
+        exchange(&a, &b);
+        assert!(b.find("First text").is_some() && b.find("Doomed text").is_some());
+        let merge_into_main = |s: &Store, from: i64| {
+            if older {
+                s.c.execute("UPDATE node SET project_id = ?1 WHERE project_id = ?2", [s.p.id, from]).unwrap();
+                s.c.execute("DELETE FROM project WHERE id = ?1", [from]).unwrap();
+            } else {
+                crate::prune::drop_project_rows(&s.c, from, s.p.id).unwrap();
+            }
+        };
+        merge_into_main(&a, p.id);
+        a.edit(edited, "Second text");
+        a.delete(deleted);
+        exchange(&a, &b);
+        merge_into_main(&b, q.id);
+        sync(&a, &b);
+        assert!(b.find("Second text").is_some() && b.find("Doomed text").is_none(), "older: {older}");
+    }
+}
+
+#[test]
+fn unrelated_stores_never_give_two_notes_one_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let ids = |c: &Connection| -> BTreeSet<String> {
+        c.prepare("SELECT gid FROM sync_note").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    for s in [&a, &b] {
+        for name in ["pruned", "attached"] {
+            let root = tmp.path().join(s.name).join(name);
+            std::fs::create_dir(&root).unwrap();
+            let p = project::ensure(&s.c, &project::locate(&root)).unwrap();
+            memory::save(&s.c, &p, &root, draft(&format!("{name} on {}", s.name)), "person", None, true).unwrap();
+            let all = Draft { scope: Some("all".into()), ..draft(&format!("{name} for all on {}", s.name)) };
+            memory::save(&s.c, &p, &root, all, "person", None, true).unwrap();
+            crate::prune::drop_project_rows(&s.c, p.id, s.p.id).unwrap();
+        }
+        s.note(&format!("No key on {}", s.name));
+        // This project has no key of its own either: its file system knows no birth times.
+        s.c.execute("UPDATE project SET restore_key = NULL, identity = '1:2:0' WHERE id = ?1", [s.p.id]).unwrap();
+        downgrade(&s.c);
+        db::migrate(&s.c).unwrap();
+        assert_eq!(ids(&s.c).len(), 5);
+    }
+    assert!(ids(&a.c).is_disjoint(&ids(&b.c)));
+}
+
+#[test]
+fn a_moved_notes_id_comes_from_the_project_that_took_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, _] = computers(&tmp);
+    let root = tmp.path().join("one/side");
+    std::fs::create_dir(&root).unwrap();
+    let p = project::ensure(&a.c, &project::locate(&root)).unwrap();
+    let id = memory::save(&a.c, &p, &root, draft("Moved"), "person", None, true).unwrap();
+    crate::prune::drop_project_rows(&a.c, p.id, a.p.id).unwrap();
+    downgrade(&a.c);
+    let backup = copy(&a.c);
+    db::migrate(&a.c).unwrap();
+    db::migrate(&backup).unwrap();
+    assert_eq!(gid_of(&a.c, Some(id)).unwrap(), gid_of(&backup, Some(id)).unwrap());
+}
+
+#[test]
+fn decisions_linked_in_a_circle_leave_one_active_everywhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let old = a.decide("Use one", None, true);
+    let new = a.decide("Use two", Some(old), true);
+    sync(&a, &b);
+    let (first, second) = (gid_of(&a.c, Some(old)).unwrap().unwrap(), gid_of(&a.c, Some(new)).unwrap().unwrap());
+    b.c.execute("UPDATE sync_cursor SET ack = NULL", []).unwrap();
+    let packet: String = b
+        .write(&a)
+        .lines()
+        .map(|line| {
+            let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
+            if line["id"] == first.as_str() {
+                line["link"] = json!(second);
+            }
+            format!("{line}\n")
+        })
+        .collect();
+    a.take(&b, &packet);
+    sync(&a, &b);
+    assert_eq!(a.view(), b.view());
+    for s in [&a, &b] {
+        let get = |text: &str| s.get(s.find(text).unwrap());
+        assert!(get("Use two").superseded_by.is_none(), "{}", s.name);
+        assert!(get("Use one").superseded_by.is_some() && get("Use one").supersedes.is_none(), "{}", s.name);
+    }
+}
+
+#[test]
+fn hiding_paths_twice_changes_nothing_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let text = "Read \"/srv/my dir\"/conf/app.toml first";
+    let id = a.note(text);
+    sync(&a, &b);
+    let there = b.c.query_row("SELECT id FROM node WHERE kind = 'memory'", [], |r| r.get(0)).unwrap();
+    b.save(Draft { source_type: Some("commit".into()), source_ref: Some("abcdef1".into()), ..draft(&b.get(there).text) }, true);
+    sync(&a, &b);
+    assert_eq!((a.get(id).text.as_str(), a.get(id).sources.len()), (text, 2));
+
+    let parts = [
+        "/", "srv", "\"", "'", "`", " ", "  ", "\\", "[path]", "~", "..", "C:", "a.b", "-I", "=", "(", ")", "*", "|", "\u{a0}", "\n",
+        "GET", "file://", "x", ",",
+    ];
+    let mut x = 7u64;
+    let mut pick = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 20) as usize % n
+    };
+    for durable in [true, false] {
+        for _ in 0..20_000 {
+            let text: String = (0..1 + pick(12)).map(|_| parts[pick(parts.len())]).collect();
+            let body = Body { durable, text: text.clone(), reason: None, error: None, file: None, fingerprint: None, sources: vec![] };
+            if let Ok(once) = tidy(body) {
+                assert_eq!(tidy(once.clone()).ok().as_ref(), Some(&once), "{text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn confirmations_on_both_sides_end_the_same() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    a.note("Use tabs");
+    sync(&a, &b);
+    let evidence = |s: &Store| {
+        let sources = s.get(s.find("Use tabs").unwrap()).sources;
+        sources.into_iter().map(|s| s.reference).collect::<Vec<_>>()
+    };
+    for round in 1..4 {
+        for (s, side) in [(&a, "a"), (&b, "b")] {
+            let commit = format!("abcdef{side}{round}");
+            s.save(Draft { source_type: Some("commit".into()), source_ref: Some(commit), ..draft("Use tabs") }, true);
+        }
+        sync(&a, &b);
+        assert_eq!(evidence(&a), evidence(&b));
+        assert!(evidence(&a).len() > round);
+    }
 }
 
 fn version(id: u8, clock: i64, person: bool, text: &str, past: &[(i64, u8)]) -> Version {

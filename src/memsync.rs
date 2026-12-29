@@ -29,9 +29,6 @@ const MAX_KEYS: usize = 16;
 const MAX_OTHERS: usize = 8;
 const MAX_PAST: usize = 64;
 const MAX_CLOCK: i64 = 1 << 52;
-/// How far one packet can move this computer's clock. No honest history is this long, and a
-/// dishonest peer would need hundreds of millions of packets to use the clock up.
-const CLOCK_STEP: i64 = 1 << 24;
 const MAX_SPACE_ROWS: i64 = 20_000;
 const MAX_MARKS: i64 = 1000;
 
@@ -41,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sync_note(
   link TEXT, proposal INTEGER NOT NULL, person INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
   state TEXT, seen TEXT, seq INTEGER, held INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sync_note_seq ON sync_note(space, seq);
+CREATE INDEX IF NOT EXISTS sync_note_link ON sync_note(link) WHERE link IS NOT NULL;
 CREATE TABLE IF NOT EXISTS sync_space(space INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, keys TEXT NOT NULL, label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_peer(peer TEXT PRIMARY KEY, offers TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sync_cursor(peer TEXT NOT NULL, space INTEGER NOT NULL, have TEXT, ack TEXT, PRIMARY KEY(peer, space)) WITHOUT ROWID;
@@ -172,18 +170,16 @@ fn next(c: &Connection, counter: &str) -> Result<i64> {
     Ok(c.query_row("INSERT INTO meta(k, v) VALUES (?1, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1 RETURNING v", [counter], |r| r.get(0))?)
 }
 
-fn tick(c: &Connection) -> Result<i64> {
-    let sql = "INSERT INTO meta(k, v) VALUES ('sync_clock', 1) ON CONFLICT(k) DO UPDATE SET v = MIN(v + 1, ?1) RETURNING v";
-    Ok(c.query_row(sql, [MAX_CLOCK], |r| r.get(0))?)
-}
-
-fn clock(c: &Connection) -> Result<i64> {
-    Ok(c.query_row("SELECT v FROM meta WHERE k = 'sync_clock'", [], |r| r.get(0)).optional()?.unwrap_or(0))
-}
-
-fn observe(c: &Connection, clock: i64) -> Result<()> {
-    c.execute("INSERT INTO meta(k, v) VALUES ('sync_clock', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [clock])?;
-    Ok(())
+/// The logical birth of a note that links to `link`: later than every decision connected to it.
+/// Clocks are compared only within one note or one group of decisions, so a false one from a peer
+/// stays there.
+fn birth(c: &Connection, link: Option<&str>) -> Result<i64> {
+    let sql = "WITH RECURSIVE near(gid) AS (
+            VALUES(?1)
+            UNION SELECT n.link FROM near JOIN sync_note n ON n.gid = near.gid WHERE n.link IS NOT NULL
+            UNION SELECT n.gid FROM near JOIN sync_note n ON n.link = near.gid)
+        SELECT MIN(COALESCE(MAX(born), 0) + 1, ?2) FROM sync_note WHERE gid IN (SELECT gid FROM near)";
+    Ok(c.prepare_cached(sql)?.query_row(params![link, MAX_CLOCK], |r| r.get(0))?)
 }
 
 fn device(c: &Connection) -> Result<String> {
@@ -230,22 +226,38 @@ fn merge(mut all: Vec<Version>) -> Vec<Version> {
     live
 }
 
-fn hide(text: &str) -> String {
-    crate::recall::hide_private_paths(&query::strip_controls(text))
+/// Hide local paths. Hiding one can leave the rest of another, so repeat until nothing changes:
+/// every computer must get the same text from the shared one.
+fn hide(text: &str) -> Result<String> {
+    let mut text = query::strip_controls(text).into_owned();
+    for _ in 0..20 {
+        let mut next = crate::recall::hide_private_paths(&text);
+        while next.contains("[path][path]") {
+            next = next.replace("[path][path]", "[path]");
+        }
+        if next == text {
+            return Ok(text);
+        }
+        text = next;
+    }
+    bail!("cannot hide the local paths in this text")
 }
 
 /// The form of a note's content that may leave or enter this store. An error means it may not.
 fn tidy(b: Body) -> Result<Body> {
     ensure!(b.sources.len() <= memory::MAX_SOURCES, "too many sources");
     if !b.durable {
-        let text = hide(&b.text);
+        let text = hide(&b.text)?;
         crate::redact::check_private(&text)?;
         ensure!(!text.trim().is_empty() && text.chars().count() <= 4000, "note text must contain 1 to 4000 characters");
         ensure!(b.reason.is_none() && b.error.is_none() && b.file.is_none() && b.sources.is_empty(), "a plain note has only text");
         return Ok(Body { text, fingerprint: None, ..b });
     }
     // Hiding a path can lengthen the text a little.
-    let field = |s: &str, limit: usize| memory::clean(&hide(s), limit * 2);
+    let field = |s: &str, limit: usize| {
+        let flat = query::one_line(s).split_whitespace().collect::<Vec<_>>().join(" ");
+        memory::clean(&hide(&flat)?, limit * 2)
+    };
     let error = b.error.as_deref().map(|s| field(s, 120)).transpose()?;
     memory::check_error_marker(error.as_deref())?;
     ensure!(b.fingerprint.as_deref().is_none_or(|f| is_hex(f, 64) && b.file.is_some()), "bad file fingerprint");
@@ -259,7 +271,7 @@ fn tidy(b: Body) -> Result<Body> {
         let reference = match (s.kind.as_str(), s.reference) {
             (_, None) | ("session", _) => None,
             ("file", Some(r)) => Some(memory::file_ref(&r)?),
-            (_, Some(r)) => Some(memory::clean(&r, 160)?).filter(|r| hide(r) == *r),
+            (_, Some(r)) => Some(memory::clean(&r, 160)?).filter(|r| hide(r).is_ok_and(|h| h == *r)),
         };
         sources.push(Proof { reference, ..s });
     }
@@ -373,6 +385,7 @@ fn gid_of(c: &Connection, id: Option<i64>) -> Result<Option<String>> {
 
 fn record(c: &Connection, gid: &str, id: i64, note: &Note, space: i64) -> Result<()> {
     let proposal = note.proposed_for.is_some();
+    let link = gid_of(c, note.proposed_for.or(note.supersedes))?;
     c.execute(
         "INSERT OR IGNORE INTO sync_note(gid, node_id, space, origin, born, link, proposal, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
@@ -380,8 +393,8 @@ fn record(c: &Connection, gid: &str, id: i64, note: &Note, space: i64) -> Result
             id,
             space,
             device(c)?,
-            tick(c)?,
-            gid_of(c, note.proposed_for.or(note.supersedes))?,
+            birth(c, link.as_deref())?,
+            link,
             proposal,
             note.person != Some(false)
         ],
@@ -407,10 +420,17 @@ pub(crate) fn born(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// A key that no other store's project has. Without a birth time, the directory's identity is only
+/// a device and file number.
+fn project_key(c: &Connection, id: i64) -> Result<Option<String>> {
+    let sql = "SELECT COALESCE(restore_key, CASE WHEN identity NOT LIKE '%:0' THEN identity END) FROM project WHERE id = ?1";
+    Ok(c.query_row(sql, [id], |r| r.get(0)).optional()?.flatten())
+}
+
 /// The id of a note from an older store. A backup from before the upgrade gets the same one, so
 /// it uses only what an edit leaves alone. A plain note and one a person typed have no evidence
 /// that tells them apart after an edit, so theirs is left out.
-fn lasting(salt: Option<&str>, id: i64, kind: &str, note: Option<&Note>) -> String {
+fn lasting(salt: &str, id: i64, kind: &str, note: Option<&Note>) -> String {
     let first = note.filter(|n| n.person.is_some()).and_then(|n| n.sources.first());
     let evidence = first
         .filter(|s| s.session.is_some() || s.reference.is_some() || s.author != "person")
@@ -433,11 +453,13 @@ pub(crate) fn upgrade(c: &Connection) -> Result<()> {
         if note.scope == "machine" {
             continue;
         }
-        let salt: Option<String> = c
-            .query_row("SELECT COALESCE(restore_key, identity) FROM project WHERE id = ?1", [note.origin], |r| r.get(0))
-            .optional()?
-            .flatten();
-        let gid = lasting(salt.as_deref(), id, &note.kind, Some(&note));
+        // The row number and kind repeat in unrelated stores. Only a project's own key tells the
+        // stores apart. The project a note came from may be gone, then the one that took it counts.
+        let salt = match project_key(c, note.origin)? {
+            Some(key) => Some(key),
+            None => project_key(c, pid)?,
+        };
+        let gid = salt.as_deref().map_or_else(|| random(c, 16), |salt| Ok(lasting(salt, id, &note.kind, Some(&note))))?;
         let space = if note.scope == "all" { ALL } else { pid };
         record(c, &gid, id, &note, space)?;
         if let Some(by) = note.superseded_by {
@@ -448,9 +470,10 @@ pub(crate) fn upgrade(c: &Connection) -> Result<()> {
         // Its replacement was deleted before notes had ids. Without a trace of that one, the old
         // decision would look active on another computer.
         if gid_of(c, Some(by))?.is_none() {
+            let gone = salt.map_or_else(|| random(c, 16), |salt| Ok(lasting(&salt, by, "decision", None)))?;
             c.execute(
                 "INSERT OR IGNORE INTO sync_note(gid, space, origin, born, link, proposal, person, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, 1)",
-                params![lasting(salt.as_deref(), by, "decision", None), space, device(c)?, tick(c)?, gid],
+                params![gone, space, device(c)?, birth(c, Some(&gid))?, gid],
             )?;
         }
     }
@@ -544,13 +567,13 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
             Some(state) if row.seen.as_deref() == Some(&digest) => state,
             Some(mut state) => {
                 let edited = row.seen.as_deref().and_then(|s| s.split('.').next()) != digest.split('.').next();
-                let clock = tick(c)?;
+                let known = state.others.iter().map(|v| v.stamp.clock).chain([state.top.clock]).max().unwrap_or(0);
                 if edited {
                     let old = (state.top.clock, state.top.id.clone());
                     state.top.id = successor(&old.1, &digest);
                     add_past(&mut state.top, [old]);
                 }
-                state.top.clock = clock;
+                state.top.clock = (known + 1).min(MAX_CLOCK);
                 state.top.device.clone_from(&device);
                 state
             }
@@ -558,12 +581,16 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
                 // Each edit adds a source. Of two copies made before the note was first shared,
                 // the edited one is therefore the later. Equal copies get the same version.
                 let clock = body.sources.len().max(1) as i64;
-                observe(c, clock)?;
                 let id = successor(&row.gid, &digest);
                 State { top: Stamp { id, clock, device: device.clone(), past: vec![] }, others: vec![] }
             }
         };
-        save_state(c, &row.gid, id, &merge(versions(&state, &note, person, body)))?;
+        let id_here = state.top.id.clone();
+        let present = versions(&state, &note, person, body);
+        // At the clock's limit another version can rank first. The next packet settles that; until
+        // then the record must describe the text that is here.
+        let merged = Some(merge(present.clone())).filter(|m| m[0].stamp.id == id_here).unwrap_or(present);
+        save_state(c, &row.gid, id, &merged)?;
     }
     let lost: Vec<(String, i64, bool)> = c
         .prepare_cached(
@@ -592,7 +619,23 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
     let at: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.gid.as_str(), i)).collect();
     let parent: Vec<Option<usize>> = rows.iter().map(|r| r.link.as_deref().and_then(|l| at.get(l).copied())).collect();
     // An agent can only propose to replace a person's decision.
-    let replaces = |i: usize| parent[i].filter(|&p| !rows[i].proposal && (rows[i].person || !rows[p].person));
+    let claims = |i: usize| parent[i].filter(|&p| !rows[i].proposal && (rows[i].person || !rows[p].person));
+    // Only a dishonest peer links decisions in a circle. The oldest of them then replaces nothing.
+    let mut circular = vec![false; rows.len()];
+    let mut visited = vec![usize::MAX; rows.len()];
+    for start in 0..rows.len() {
+        let mut at = Some(start);
+        while let Some(i) = at.filter(|&i| visited[i] == usize::MAX) {
+            visited[i] = start;
+            at = claims(i);
+        }
+        if let Some(first) = at.filter(|&i| visited[i] == start) {
+            let circle = std::iter::successors(claims(first), |&i| claims(i).filter(|_| i != first));
+            let oldest = circle.min_by_key(|&i| (rows[i].born, &rows[i].origin, &rows[i].gid)).unwrap_or(first);
+            circular[oldest] = true;
+        }
+    }
+    let replaces = |i: usize| claims(i).filter(|_| !circular[i]);
     let mut group: Vec<usize> = (0..rows.len()).collect();
     fn root(group: &mut [usize], mut i: usize) -> usize {
         while group[i] != i {
@@ -632,7 +675,11 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
         };
         let target = parent[i].and_then(|p| rows[p].node).or(note.supersedes).or(note.proposed_for);
         let proposes = rows[i].proposal || (parent[i].is_some() && replaces(i).is_none());
-        let (supersedes, proposed_for) = if proposes { (None, target.or(Some(0))) } else { (target, None) };
+        let (supersedes, proposed_for) = match (circular[i], proposes) {
+            (true, _) => (None, None),
+            (_, true) => (None, target.or(Some(0))),
+            _ => (target, None),
+        };
         if (superseded_by, supersedes, proposed_for) != (note.superseded_by, note.supersedes, note.proposed_for) {
             c.execute(
                 "UPDATE node SET meta = json_set(meta, '$.superseded_by', ?2, '$.supersedes', ?3, '$.proposed_for', ?4) WHERE id = ?1",
@@ -686,14 +733,31 @@ fn pairs(spaces: &[Space], offers: &[Offer]) -> Vec<(usize, usize, String)> {
     pairs
 }
 
+/// Move records of one project into another. The next packet sends them again from there, and
+/// peers send again what was refused while the note was still elsewhere here.
+fn take_over(c: &Connection, from: i64, to: i64, which: &str, gone: bool) -> Result<()> {
+    c.execute(
+        &format!(
+            "UPDATE sync_note SET space = ?2, seq = NULL,
+                held = held OR NOT EXISTS(SELECT 1 FROM sync_space WHERE space = ?1 AND enabled = 1) WHERE space = ?1 AND ({which})"
+        ),
+        params![from, to, gone],
+    )?;
+    c.execute("UPDATE sync_cursor SET have = NULL WHERE space = ?1", [to])?;
+    Ok(())
+}
+
 /// Follow what an older fox did to projects without knowing these tables.
 fn settle(c: &Connection) -> Result<()> {
-    c.execute(
-        "UPDATE sync_note SET held = held OR NOT EXISTS(SELECT 1 FROM sync_space s WHERE s.space = sync_note.space AND s.enabled = 1),
-            space = (SELECT project_id FROM node WHERE id = node_id), seq = NULL
-         WHERE space != 0 AND EXISTS(SELECT 1 FROM node WHERE id = node_id AND project_id != space)",
-        [],
-    )?;
+    let moves: Vec<(i64, i64)> = c
+        .prepare_cached("SELECT DISTINCT s.space, n.project_id FROM sync_note s JOIN node n ON n.id = s.node_id WHERE s.space != 0 AND n.project_id != s.space")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (from, to) in moves {
+        let gone = project::by_id(c, from).is_none();
+        let rows = "(?3 AND node_id IS NULL) OR node_id IN (SELECT id FROM node WHERE project_id = ?2)";
+        take_over(c, from, to, rows, gone)?;
+    }
     for table in ["sync_space", "sync_cursor", "sync_mark"] {
         c.execute(&format!("DELETE FROM {table} WHERE space != 0 AND space NOT IN (SELECT id FROM project)"), [])?;
     }
@@ -818,13 +882,9 @@ fn map(c: &Connection, key: &str, p: &Project) -> Result<String> {
     Ok(format!("mapped {key} to {}\n", p.name))
 }
 
-/// The rows of a project that merges into another. The next packet sends them again from there.
+/// A project merges into another.
 pub(crate) fn move_project(c: &Connection, from: i64, to: i64) -> Result<()> {
-    c.execute(
-        "UPDATE sync_note SET space = ?2, seq = NULL,
-            held = held OR NOT EXISTS(SELECT 1 FROM sync_space WHERE space = ?1 AND enabled = 1) WHERE space = ?1",
-        [from, to],
-    )?;
+    take_over(c, from, to, "?3", true)?;
     for table in ["sync_space", "sync_cursor", "sync_mark"] {
         c.execute(&format!("DELETE FROM {table} WHERE space = ?1"), [from])?;
     }
@@ -1096,12 +1156,6 @@ fn to_note(old: Option<Note>, kind: &str, external: bool, v: &Version, p: Option
     }
 }
 
-/// The highest clock in a record. A store holds none above its own clock.
-fn latest(r: &Record) -> i64 {
-    let clocks = r.versions.iter().flat_map(|v| v.stamp.past.iter().map(|p| p.0).chain([v.stamp.clock]));
-    clocks.chain([r.born]).max().expect("a birth")
-}
-
 struct Birth<'a> {
     origin: &'a str,
     born: i64,
@@ -1136,13 +1190,10 @@ enum Put {
     Unchanged,
     /// Its project here has not taken it over yet.
     Skipped,
-    /// Its clock is this far ahead.
-    Early(i64),
     Refused(&'static str),
 }
 
 fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put> {
-    observe(c, latest(&r))?;
     let top = &r.versions[0];
     let Some(row) = by_gid(c, &r.id)? else {
         if full(c, space)? {
@@ -1212,7 +1263,6 @@ fn full(c: &Connection, space: i64) -> Result<bool> {
 }
 
 fn put_deleted(c: &Connection, g: &Gone, space: i64) -> Result<Put> {
-    observe(c, g.born)?;
     let Some(row) = by_gid(c, &g.id)? else {
         if full(c, space)? {
             return Ok(Put::Refused("this project already holds the most notes sync allows"));
@@ -1250,8 +1300,6 @@ struct Applied {
     /// Notes of projects that are not on here, or where saving is off.
     skipped: usize,
     refused: usize,
-    /// Notes whose clock is too far ahead for one step. The peer is asked for them again.
-    deferred: usize,
     reasons: BTreeSet<String>,
     /// The peer's projects that match none here.
     waiting: Vec<Waiting>,
@@ -1288,10 +1336,6 @@ struct Section {
     mark: String,
     last: i64,
     start: i64,
-    /// Everything up to here was dealt with.
-    reached: i64,
-    /// A note was put off, so the cursor stays before it.
-    early: bool,
     /// It starts where this computer stopped, so nothing before it is missing.
     joined: bool,
 }
@@ -1315,13 +1359,12 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
     let mut done = Applied::default();
     let mut section: Option<Section> = None;
     let mut erase = false;
-    let (mut moved, mut early) = (false, false);
+    let mut moved = false;
     let mut theirs = offers(&tx, peer)?;
     let mut paired = pairs(&spaces, &theirs);
-    let limit = (clock(&tx)? + CLOCK_STEP).min(MAX_CLOCK);
     let close = |tx: &Connection, section: Option<Section>, done: &mut Applied| -> Result<()> {
-        if let Some(s) = section.filter(|s| s.joined && s.reached > s.start) {
-            let token = format!("{}.{}", s.mark, s.reached);
+        if let Some(s) = section.filter(|s| s.joined && s.last > s.start) {
+            let token = format!("{}.{}", s.mark, s.last);
             set_cursor(tx, peer, spaces[s.space].id, "have", Some(&token))?;
             done.cursor.insert(s.key, token);
         }
@@ -1350,16 +1393,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 if let Some(i) = pair.map(|p| p.0).filter(|&i| open[i]) {
                     let have = cursor(&tx, peer, spaces[i].id, "have")?;
                     let last = from.as_deref().and_then(token).map_or(0, |t| t.1);
-                    section = Some(Section {
-                        space: i,
-                        key,
-                        mark,
-                        last,
-                        start: last,
-                        reached: last,
-                        joined: from.is_none() || from == have,
-                        early: false,
-                    });
+                    section = Some(Section { space: i, key, mark, last, start: last, joined: from.is_none() || from == have });
                 }
                 continue;
             }
@@ -1376,7 +1410,6 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 let i = section.as_ref().expect("checked").space;
                 let seq = r.seq;
                 let result = match check(*r, spaces[i].id) {
-                    Ok(r) if latest(&r) > limit => Put::Early(latest(&r)),
                     Ok(r) => put(&tx, r, spaces[i].id, projects[i].as_ref())?,
                     Err(why) => {
                         done.reasons.insert(why.to_string());
@@ -1388,7 +1421,6 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
             Line::Deleted(g) => {
                 let i = section.as_ref().expect("checked").space;
                 let result = match check_birth(&g.id, &g.origin, g.born, g.link.as_deref(), g.proposal) {
-                    Ok(()) if g.born > limit => Put::Early(g.born),
                     Ok(()) => put_deleted(&tx, &g, spaces[i].id)?,
                     Err(why) => {
                         done.reasons.insert(why.to_string());
@@ -1401,17 +1433,6 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
         let section = section.as_mut().expect("checked");
         ensure!(seq > section.last, "packet notes are out of order");
         section.last = seq;
-        if let Put::Early(clock) = result {
-            section.early = true;
-            done.deferred += 1;
-            // Nothing is lost if the peer is honest: it is asked again, and each time this clock
-            // is a step closer.
-            observe(&tx, limit)?;
-            moved |= clock <= limit + 64 * CLOCK_STEP;
-        }
-        if !section.early {
-            section.reached = seq;
-        }
         match result {
             Put::Added => done.added += 1,
             Put::Updated => {
@@ -1423,7 +1444,6 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 done.deleted += 1;
             }
             Put::Unchanged => done.unchanged += 1,
-            Put::Early(_) => early = true,
             Put::Skipped => done.skipped += 1,
             Put::Refused(why) => {
                 done.refused += 1;
@@ -1441,7 +1461,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
         }
     }
     moved |= !done.cursor.is_empty();
-    done.again = moved && (done.more || early || pending(&tx, peer, &spaces, &theirs)?);
+    done.again = moved && (done.more || pending(&tx, peer, &spaces, &theirs)?);
     if done.added + done.updated + done.deleted > 0 {
         tx.execute("DELETE FROM seen WHERE hash = 'SubagentStart'", [])?;
         db::bump_generation(&tx)?;
