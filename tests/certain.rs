@@ -736,3 +736,30 @@ fn a_changed_python_layout_takes_the_certain_label_away() {
         .unwrap();
     assert!(callers().contains("1 guessed by name"), "{}", callers());
 }
+
+#[test]
+fn a_go_package_name_counts_until_a_local_variable_hides_it() {
+    check(
+        "markup/markup.go:Resolve",
+        &[
+            ("go.mod", "module example.com/m\n"),
+            ("markup/markup.go", "package markup\n\nfunc Resolve(s string) string { return s }\n"),
+            ("helpers/content.go", "package helpers\n\ntype Spec struct{}\n\nfunc (c *Spec) Resolve(s string) string { return s }\n"),
+            (
+                "page/page.go",
+                "package page\n\nimport (\n\t\"example.com/m/helpers\"\n\t\"example.com/m/markup\"\n)\n\n\
+                 func late(s *helpers.Spec, x string) {\n\tx = markup.Resolve(x) /*!*/\n\tvar markup string\n\tmarkup = s.Resolve(x) /*?*/\n\t_ = markup\n}\n\n\
+                 func short(x string) {\n\tmarkup := markup.Resolve(x) /*!*/\n\t_ = markup\n}\n\n\
+                 func after(x string) {\n\tmarkup := helpers.Spec{}\n\tmarkup.Resolve(x) /*?*/\n}\n\n\
+                 func param(markup helpers.Spec, x string) {\n\tmarkup.Resolve(x) /*?*/\n\tif x != \"\" {\n\t\tmarkup := 1\n\t\t_ = markup\n\t}\n}\n\n\
+                 func ranged(xs []helpers.Spec) {\n\tfor _, markup := range xs {\n\t\tmarkup.Resolve(\"\") /*?*/\n\t}\n}\n\n\
+                 func inner(x string) {\n\tf := func(markup helpers.Spec) { markup.Resolve(x) } /*?*/\n\tf(helpers.Spec{})\n\tmarkup.Resolve(x) /*!*/\n}\n\n\
+                 func looped(xs []string) {\n\tfor range xs {\n\t\tmarkup.Resolve(\"\") /*!*/\n\t\tmarkup := 1\n\t\t_ = markup\n\t}\n}\n",
+            ),
+            (
+                "page/hidden.go",
+                "package page\n\nimport \"example.com/m/helpers\"\n\nfunc file(x string) {\n\tmarkup.Resolve(x) /*?*/\n}\n\nvar markup = helpers.Spec{}\n",
+            ),
+        ],
+    );
+}

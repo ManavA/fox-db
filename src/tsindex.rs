@@ -971,6 +971,18 @@ fn is_scope(k: &str, c_lang: bool, rust: bool) -> bool {
         || c_lang && matches!(k, "compound_statement" | "for_statement" | "for_range_loop")
 }
 
+/// The statement after which a Rust or Go local is visible. `None` for a parameter, which the
+/// whole function sees.
+fn declared_by<'a, 't>(anc: &'a [tree_sitter::Node<'t>], rust: bool) -> Option<&'a tree_sitter::Node<'t>> {
+    if rust {
+        return anc.iter().rev().find(|a| a.kind() == "let_declaration");
+    }
+    anc.iter()
+        .rev()
+        .take_while(|a| !FN_KINDS.contains(&a.kind()))
+        .find(|a| matches!(a.kind(), "short_var_declaration" | "var_spec" | "const_spec" | "range_clause" | "receive_statement"))
+}
+
 /// C: is the innermost parameter list among `anc` (ancestors, parent last) another declarator's
 /// (a prototype, a function-pointer variable or a cast inside a body), not the parameters of the
 /// function definition it belongs to? Its names are declared nowhere in the body.
@@ -1201,8 +1213,8 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                 if let Some(t) = decl_types.as_mut() {
                     t.declare(scope, name, n, &anc, src);
                 }
-                if rust {
-                    match anc.iter().rev().find(|a| a.kind() == "let_declaration") {
+                if rust || fam == Some(tsrecv::Fam::Go) && scope != 0 {
+                    match declared_by(&anc, rust) {
                         Some(d) if fresh => {
                             let_from[scope].insert(name.to_string(), d.end_byte());
                         }
@@ -1589,6 +1601,9 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                     "struct" => tsrecv::go_embeds(node, src),
                     _ => None,
                 };
+            }
+            if l.family == "js" && kind == FIELD {
+                ty = nn.parent().and_then(|field| tsrecv::js_field_type(field, src));
             }
             let proto = cpp && !field_fn && kind == "method" && node.kind() == "field_declaration";
             let virt = cpp && !field_fn && kind == "method" && cpp_virtual(node);
@@ -2784,7 +2799,7 @@ fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
 }
 
 // Bump the affected languages when extraction changes for unchanged source.
-const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 2), ("tsx", 2), ("javascript", 1), ("python", 1)];
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 2), ("tsx", 2), ("javascript", 1), ("python", 1), ("go", 1)];
 
 fn parser_revision(lang: &str) -> i64 {
     PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)

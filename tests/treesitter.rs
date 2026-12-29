@@ -5174,3 +5174,34 @@ fn a_schema_44_store_gets_go_receiver_types() {
     tsindex::index_project(&mut c, &p).unwrap();
     assert_eq!(rows(&c), full);
 }
+
+/// TypeScript: `env.graph.prune()` reaches the class that the field `graph` of `env`'s class is
+/// declared with, as a guess. Without a declared type it is no better than the names suggest.
+#[test]
+fn a_typescript_call_through_a_declared_field_is_a_guess_for_the_fields_class() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[
+        ("graph.ts", "export class EnvGraph {\n  prune() {}\n}\n"),
+        ("mixed.ts", "export class Graph {\n  prune() {}\n}\nexport class Other {\n  prune() {}\n}\n"),
+        ("env.ts", "import { EnvGraph } from './graph';\nexport class Env {\n  graph: EnvGraph;\n  loose;\n}\n"),
+        ("same.ts", "import type { Far } from 'pkg';\nexport class Env {\n  graph: Far;\n}\n"),
+        (
+            "use.ts",
+            "import type { Env } from './env';\nexport function typed(env: Env) {\n  env.graph.prune();\n}\nexport function loose(env: Env) {\n  env.loose.prune();\n}\n",
+        ),
+        ("far.ts", "import type { Env } from './same';\nexport function far(env: Env) {\n  env.graph.prune();\n}\n"),
+    ]);
+    let callers = |class: &str| fox_code(&p, &format!("{class}.prune"), "callers", 4000);
+    let out = callers("EnvGraph");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess")), "{out}");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess by name")), "{out}");
+    assert!(row_of(&out, "loose").is_none_or(|row| row.contains("guess 1 of 3")), "{out}");
+    assert!(row_of(&out, "far").is_none(), "{out}");
+    let out = callers("Graph");
+    assert!(row_of(&out, "typed").is_none(), "{out}");
+
+    let env = "import { Graph } from './mixed';\nexport class Env {\n  graph: Graph;\n  loose;\n}\n";
+    reindex_matches_full(repo.path(), &p, &[("env.ts", env)]);
+    let out = callers("Graph");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess")), "{out}");
+}

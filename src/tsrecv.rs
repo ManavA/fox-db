@@ -266,8 +266,12 @@ impl Typed {
                 super::js_new(object).and_then(|c| c.utf8_text(src).ok()).filter(|n| !self.hidden.contains(*n)).map(|n| format!("jt:{n}"))
             }
             "member_expression" => {
-                let this = object.child_by_field_name("object").filter(|o| o.kind() == "this")?;
+                let base = object.child_by_field_name("object")?;
                 let prop = object.child_by_field_name("property").filter(|p| p.kind() == "property_identifier")?;
+                if base.kind() == "identifier" {
+                    return Some(format!("{}.{}", self.recv.get(&base.start_byte())?, text(prop, src)?));
+                }
+                let this = Some(base).filter(|o| o.kind() == "this")?;
                 let class = self.classes.get(*self.this_at.get(&this.start_byte())?)?;
                 class.get(prop.utf8_text(src).ok()?).cloned()
             }
@@ -401,6 +405,12 @@ fn js_annot(a: Node, src: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(format!("jt:{}", text(name, src)?))
+}
+
+/// TypeScript: the class or interface a class field is declared with.
+pub(super) fn js_field_type(field: Node, src: &[u8]) -> Option<String> {
+    let annotation = field.child_by_field_name("type").filter(|_| field.kind() == "public_field_definition")?;
+    js_annot(annotation, src)?.strip_prefix("jt:").map(str::to_string)
 }
 
 fn js_new_type(v: Node, src: &[u8]) -> Option<String> {
@@ -657,6 +667,22 @@ pub(super) fn js(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> Optio
     hits.first().map(|&h| Hit::At(h, hits.len() as i64))
 }
 
+/// The target of a call through a field of a typed receiver (`jt:Owner.field`): the method of the
+/// class the field is declared with. It stays a guess for the reasons [`js`] gives.
+fn js_field(r: &RefRow, fetch: &mut dyn FnMut(&str) -> Vec<Sym>, cands: &[Cand], imp: Option<&FileImports>) -> Option<Hit> {
+    let (owner, field) = r.rtype.as_deref()?.strip_prefix("jt:")?.split_once('.')?;
+    let near = |path: &str, s: &Cand| path == r.path || imp.and_then(|i| i.source("js", owner, &r.path, s)) == Some(Source::Match);
+    let mut fields = fetch(field)
+        .into_iter()
+        .filter(|(c, _)| c.family == "js" && c.kind == FIELD && c.parent == owner && near(&c.path, c))
+        .filter_map(|(c, class)| Some((c.path, class?)));
+    let (Some((path, class)), None) = (fields.next(), fields.next()) else { return None };
+    let methods = || cands.iter().filter(|s| s.family == "js" && s.kind == "method" && s.parent == class);
+    let own: Vec<&Cand> = methods().filter(|s| s.path == path).collect();
+    let hits = if own.is_empty() { methods().collect() } else { own };
+    if let [only] = hits[..] { Some(Hit::At(only.id, 1)) } else { None }
+}
+
 /// The targets of every typed call among `refs`, by index.
 pub(super) fn targets(
     tx: &Connection,
@@ -684,13 +710,30 @@ pub(super) fn targets(
             }
         }
     }
+    let mut q = tx.prepare_cached(&format!(
+        "SELECT {CAND_COLS} FROM node WHERE project_id = ?1 AND kind = 'symbol' AND name = ?2 COLLATE NOCASE AND source = 'treesitter'"
+    ))?;
+    let mut known: HashMap<String, Vec<Sym>> = HashMap::new();
+    let mut fetch = |n: &str| -> Vec<Sym> {
+        if let Some(symbols) = known.get(n) {
+            return symbols.clone();
+        }
+        let symbols: Vec<Sym> = q
+            .query_map(params![pid, n], map_cand)
+            .map(|it| it.flatten().filter(|(name, ..)| name == n).map(|(_, c, ty, _)| (c, ty)).collect())
+            .unwrap_or_default();
+        known.insert(n.to_string(), symbols.clone());
+        symbols
+    };
     for (i, r) in refs.iter().enumerate() {
         let js_file = crate::lang::for_path(&r.path).is_some_and(|l| l.family == "js");
         if js_file
             && has(r, &["jt:"])
             && !js_local_proof(r.via.as_deref())
             && js_import_marker(r.via.as_deref()).is_none()
-            && let Some(x) = js(r, cands.get(&r.name).map(Vec::as_slice).unwrap_or(&[]), imports.get(&r.path))
+            && let cands = cands.get(&r.name).map(Vec::as_slice).unwrap_or(&[])
+            && let imports = imports.get(&r.path)
+            && let Some(x) = js(r, cands, imports).or_else(|| js_field(r, &mut fetch, cands, imports))
         {
             out.insert(i, x);
         }

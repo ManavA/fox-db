@@ -9,7 +9,9 @@
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
 - More TypeScript and JavaScript calls are `certain`, so `fox check` can block on them. fox now reads a `tsconfig.json` with comments, `extends`, `paths` or `baseUrl`, files with backslashes, functions that are also passed as values, module functions without `export`, and declared functions in import cycles.
 - Python imports from a source directory (`src/`, or the one that `pyproject.toml`, `setup.cfg` or `setup.py` states) can be `certain`. A `setattr`, `patch` or `monkeypatch` in any file still turns Python certainty off for the whole project.
-- The store moves to schema 53. Schema 52 gives each note a lasting id. After the upgrade, JavaScript, TypeScript and Python files are parsed again once.
+- Go callers: a package name counts until a local variable of the same name is declared. Before, `markup.Resolve(x)` followed by `var markup string` went to the wrong method.
+- TypeScript callers: `env.graph.prune()` is listed as a guess when the class of `env` declares `graph` with a class that has one `prune`. Before, it was only an unresolved mention.
+- The store moves to schema 53. Schema 52 gives each note a lasting id. After the upgrade, JavaScript, TypeScript, Python and Go files are parsed again once.
 
 ## 0.4.2 (2026-12-28)
 
