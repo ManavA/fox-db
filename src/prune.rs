@@ -70,14 +70,35 @@ pub(crate) fn adopt(c: &Connection, loc: &project::Located) {
 
 fn try_adopt(c: &Connection, loc: &project::Located) -> Result<()> {
     let Some(identity) = loc.common_dir.as_deref().and_then(project::directory_identity) else { return Ok(()) };
-    let from: Vec<i64> = c
+    let settings = &crate::config::get().memory.projects;
+    let turned_off = |id: i64, name: &str| {
+        settings.get(name).is_some_and(|entry| entry.capture == Some(false) || entry.show == Some(false))
+            && c.query_row("SELECT 1 FROM meta WHERE k = ?1", [moved_key(id)], |_| Ok(())).is_err()
+    };
+    // A worktree that was moved is a plain folder until `git worktree repair`.
+    let repaired = |root: &Path, known: Option<String>| {
+        known.is_some() && project::directory_identity(root) == known && {
+            let now = project::locate_checkout(root);
+            now.linked_root.is_some() && now.common_dir == loc.common_dir
+        }
+    };
+    let from: Vec<(i64, String)> = c
         .prepare_cached(&format!(
-            "SELECT p.id FROM project p WHERE ({}) = ?1 AND (EXISTS(SELECT 1 FROM node WHERE project_id = p.id AND {WRITTEN})
-             OR EXISTS(SELECT 1 FROM handoff WHERE project_id = p.id))",
+            "SELECT p.id, p.name, EXISTS(SELECT 1 FROM node WHERE project_id = p.id AND {WRITTEN})
+             OR EXISTS(SELECT 1 FROM handoff WHERE project_id = p.id)
+             OR EXISTS(SELECT 1 FROM meta WHERE k IN ('memory:capture:' || p.id, 'memory:show:' || p.id)),
+             p.kind = 'dir', p.root, {}
+             FROM project p WHERE ({}) = ?1 OR p.kind = 'dir'",
+            project::IDENTITY,
             project::REPO_IDENTITY
         ))?
-        .query_map([identity], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+        .query_map([identity], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<Vec<((i64, String), bool, bool, String, Option<String>)>>>()?
+        .into_iter()
+        .filter(|((id, name), has, ..)| *has || turned_off(*id, name))
+        .filter(|(_, _, plain, root, known)| !plain || repaired(Path::new(root), known.clone()))
+        .map(|(project, ..)| project)
+        .collect();
     if from.is_empty() || !c.is_autocommit() {
         return Ok(());
     }
@@ -92,18 +113,44 @@ fn try_adopt(c: &Connection, loc: &project::Located) -> Result<()> {
     };
     let main = project::ensure(w, &loc.main())?.id;
     let tx = Transaction::new_unchecked(w, TransactionBehavior::Immediate)?;
-    for id in from {
+    for (id, name) in from {
         move_written(&tx, id, main)?;
+        // The person's file can name the worktree's project too. That counts once, so that it can
+        // be turned on again.
+        if turned_off(id, &name)
+            && let Some(entry) = settings.get(&name)
+        {
+            for (setting, value) in [("capture", entry.capture), ("show", entry.show)] {
+                if value == Some(false) {
+                    tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('memory:' || ?1 || ':' || ?2, 0)", params![setting, main])?;
+                }
+            }
+            tx.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, 1)", [moved_key(id)])?;
+        }
         tx.execute("UPDATE claude_import_scope SET project_id = ?2 WHERE project_id = ?1", [id, main])?;
     }
     tx.commit()?;
     Ok(())
 }
 
+fn moved_key(id: i64) -> String {
+    format!("memory:moved:{id}")
+}
+
 const WRITTEN: &str = "kind IN ('memory', 'session')";
 
 /// Give the notes, digests, handoffs and agents of project `id` to `heir`.
 fn move_written(tx: &Connection, id: i64, heir: i64) -> Result<()> {
+    crate::memory::rekey(tx, id, heir)?;
+    for setting in ["capture", "show"] {
+        // What was off in one of them stays off.
+        tx.execute(
+            "INSERT INTO meta(k, v) SELECT 'memory:' || ?1 || ':' || ?3, 0 WHERE EXISTS(SELECT 1 FROM meta WHERE k = 'memory:' || ?1 || ':' || ?2 AND v = 0)
+             ON CONFLICT(k) DO UPDATE SET v = 0",
+            params![setting, id, heir],
+        )?;
+        tx.execute("DELETE FROM meta WHERE k = 'memory:' || ?1 || ':' || ?2", params![setting, id])?;
+    }
     db::sync_ranges_tx(tx)?;
     // Search reads a project's rows through its id ranges.
     tx.execute(
@@ -187,6 +234,7 @@ pub(crate) fn remove_project_files(id: i64) {
         db::home().join("vectors").join(format!("p{id}.stamp")),
         crate::walkcache::record_path(id),
         crate::handles::record_path(id),
+        crate::tree::path(id),
         crate::fresh::settled_path(id),
         crate::bg::lock_path(id),
     ] {

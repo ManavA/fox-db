@@ -14,7 +14,7 @@
 //! record (a filesystem with coarse times could hide a change there). Smaller trees never write a
 //! record and always walk.
 
-use crate::inventory::{DirNote, Entry, Keep, Walk, mtime_ms, walk};
+use crate::inventory::{DirNote, Entry, Keep, Walk, ctime_ns, mtime_ms, walk};
 use crate::project::Project;
 use crate::tiers::Overrides;
 use rayon::prelude::*;
@@ -60,7 +60,7 @@ fn stamp(p: &Path) -> Option<(i128, u64)> {
 
 /// Files outside the tree whose change can change what the walk keeps: the tier overrides, git's
 /// global config files and global excludes file. Each with its stamp (None when absent).
-fn outside(ov_path: &Path) -> Stamped {
+fn outside(root: &Path, ov_path: &Path) -> Stamped {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -70,9 +70,7 @@ fn outside(ov_path: &Path) -> Stamped {
     if let Some(g) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         ps.push(PathBuf::from(g));
     }
-    if let Some(x) = ignore::gitignore::gitconfig_excludes_path() {
-        ps.push(x);
-    }
+    ps.extend(crate::rules::outside_files(root));
     ps.into_iter().map(|p| (p.clone(), stamp(&p))).collect()
 }
 
@@ -230,6 +228,9 @@ fn under(rel: &str, d: &str) -> bool {
 
 /// Turn a walk into a record (None when a path cannot be written down).
 fn record(root: &Path, w: &Walk, taken: i128, outside: Stamped, filegen: i64) -> Option<Record> {
+    if !w.unnamed.is_empty() {
+        return None;
+    }
     let mut by_dir: HashMap<&str, (Files, Vec<DirNote>)> = HashMap::new();
     for e in &w.entries {
         let (d, name) = e.rel.rsplit_once('/').unwrap_or(("", &e.rel));
@@ -298,9 +299,9 @@ fn scan_in_with_limit(
     max_files: Option<usize>,
 ) -> anyhow::Result<Scan> {
     let taken = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0);
-    let outside = outside(ov_path);
+    let outside = outside(root, ov_path);
     let mut sc = Scan {
-        walk: Walk { entries: vec![], notes: vec![], dirs: vec![] },
+        walk: Walk { entries: vec![], notes: vec![], dirs: vec![], unnamed: vec![] },
         prev: None,
         dirty: 0,
         rec: rec.to_path_buf(),
@@ -418,7 +419,7 @@ fn fast(root: &Path, ov: &Arc<Overrides>, r: &Record, outside_now: &[(PathBuf, O
         .map(|(d, f)| {
             let rel = if d.is_empty() { f.to_string() } else { format!("{d}/{f}") };
             let md = std::fs::symlink_metadata(root.join(&rel)).ok().filter(|m| m.is_file())?;
-            Some(Entry { rel, size: md.len(), mtime: mtime_ms(&md) })
+            Some(Entry { rel, size: md.len(), mtime: mtime_ms(&md), ctime: ctime_ns(&md) })
         })
         .collect();
     if stats.iter().any(Option::is_none) {
@@ -428,17 +429,20 @@ fn fast(root: &Path, ov: &Arc<Overrides>, r: &Record, outside_now: &[(PathBuf, O
     let mut notes: Vec<DirNote> = r.dirs.iter().filter(|x| !in_dirty(&x.0)).flat_map(|x| x.3.iter().cloned()).collect();
     notes.retain(|n| !in_dirty(note_rel(n)));
     let mut dirs: Vec<String> = r.dirs.iter().filter(|x| !in_dirty(&x.0)).map(|x| x.0.clone()).collect();
+    // A walk with any of these is not recorded, so only the changed subtrees can have them.
+    let mut unnamed = vec![];
     if !top.is_empty() {
         // The same walker, entering only the changed subtrees and the directories above them.
         let tops: Vec<String> = top.iter().map(|t| t.to_string()).collect();
         let keep: Keep = Arc::new(move |rel: &str| tops.iter().any(|t| under(rel, t) || under(t, rel)));
         let w = walk(root, ov, Some(keep));
         entries.extend(w.entries.into_iter().filter(|e| in_dirty(parent(&e.rel))));
+        unnamed = w.unnamed;
         notes.extend(w.notes.into_iter().filter(|n| in_dirty(note_rel(n))));
         dirs.extend(w.dirs.into_iter().filter(|d| !d.is_empty() && in_dirty(d)));
         trace(&format!("walk record: {} changed dirs walked again", top.len()));
     }
-    Some((Walk { entries, notes, dirs }, top.len()))
+    Some((Walk { entries, notes, dirs, unnamed }, top.len()))
 }
 
 #[cfg(test)]
@@ -481,7 +485,7 @@ mod tests {
         // `quick`: whether the record must serve (no full walk) for this change.
         let check = |label: &str, quick: bool| {
             let r = Record::read(&rec).unwrap();
-            let got = fast(&root, &ov, &r, &outside(&ovp)).map(|x| x.0);
+            let got = fast(&root, &ov, &r, &outside(&root, &ovp)).map(|x| x.0);
             assert_eq!(got.is_some(), quick, "{label}");
             let f = full();
             if let Some(g) = &got {

@@ -102,31 +102,47 @@ pub fn no_global() -> bool {
     std::env::var(NO_GLOBAL).is_ok_and(|v| !matches!(v.as_str(), "" | "0"))
 }
 
+/// Whether the process that `marker` names is alive.
+pub(crate) fn runs(marker: &Path) -> bool {
+    marked(marker).is_some_and(|(_, runs)| runs)
+}
+
+/// Start a detached program and name it in `marker`, unless `needless` says there is no need.
+/// Of processes that ask at once, one decides at a time. True when this one started it.
+pub(crate) fn start_once(
+    marker: &Path,
+    needless: impl FnOnce() -> bool,
+    program: impl FnOnce() -> Option<std::process::Command>,
+) -> std::io::Result<bool> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(marker.with_extension("turn"))?;
+    turn.lock()?;
+    if needless() {
+        return Ok(false);
+    }
+    let mut program = program().ok_or_else(|| std::io::Error::other("this program cannot start `fox`"))?;
+    let mut child = program.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+    let pid = i64::from(child.id());
+    let start = crate::procinfo::start(pid).map(|s| s.to_string()).unwrap_or_default();
+    let _ = std::fs::write(marker, format!("{pid} {start}"));
+    // A server outlives the run: an ended child must not look alive.
+    std::thread::spawn(move || child.wait());
+    Ok(true)
+}
+
 /// Spawn a detached `fox index` for the project unless one is already running; true when it
 /// started. `no_global` is the caller's setting: foxd answers for clients whose environment is
 /// not its own.
 pub fn spawn_background_index(p: &project::Project, no_global: bool) -> bool {
-    let lp = lock_path(p.id);
-    let _ = std::fs::create_dir_all(lp.parent().unwrap());
-    if index_started(&lp) {
-        return false;
-    }
-    let Some(exe) = fox_exe() else { return false };
-    use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(exe)
-        .args(["index", "--quiet"])
-        .arg(&p.root)
-        .env(NO_GLOBAL, if no_global { "1" } else { "0" })
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn();
-    let Ok(mut child) = child else { return false };
-    let pid = i64::from(child.id());
-    let start = crate::procinfo::start(pid).map(|s| s.to_string()).unwrap_or_default();
-    let _ = std::fs::write(&lp, format!("{pid} {start}"));
-    // A server outlives the run: an ended child must not look alive.
-    std::thread::spawn(move || child.wait());
-    true
+    let marker = lock_path(p.id);
+    let program = || {
+        let mut run = std::process::Command::new(fox_exe()?);
+        run.args(["index", "--quiet"]).arg(&p.root).env(NO_GLOBAL, if no_global { "1" } else { "0" });
+        Some(run)
+    };
+    start_once(&marker, || index_started(&marker), program).unwrap_or(false)
 }

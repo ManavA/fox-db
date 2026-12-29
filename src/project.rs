@@ -482,6 +482,13 @@ pub(crate) fn evidence_roots(c: &Connection, note: i64, root: &Path) -> Vec<Path
     std::iter::once(locate_checkout(root).main().root).chain(saved.map(PathBuf::from)).collect()
 }
 
+/// The projects of every checkout of the repository at `loc`.
+pub(crate) fn checkouts(c: &Connection, loc: &Located) -> Result<Vec<i64>> {
+    let Some(identity) = loc.common_dir.as_deref().and_then(directory_identity) else { return Ok(vec![]) };
+    let mut q = c.prepare_cached(&format!("SELECT id FROM project WHERE ({IDENTITY}) = ?1 OR ({REPO_IDENTITY}) = ?1"))?;
+    Ok(q.query_map([identity], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The repository's main checkout.
 pub(crate) fn main_checkout(c: &Connection, loc: &Located) -> Result<Option<Project>> {
     let Some(common) = &loc.common_dir else { return Ok(None) };

@@ -115,10 +115,15 @@ identity and harness information. It shares the store with processes running
 under the same operating-system account.
 
 A newer Fox can recognize more kinds of secrets than the one that saved a note.
-`fox mem scrub` lists the notes, handoffs and session digests of the whole store
-that hold text Fox now hides, and changes nothing. `fox mem scrub --yes` replaces
-that text with `[redacted]` in the store and its search index. It keeps the rows.
-Replace the secrets themselves as well.
+`fox mem scrub` lists the saved text of the whole store that holds something Fox
+now hides, and changes nothing. It reads notes with their other versions,
+proposals, handoffs, session digests, and the tasks and plans of agents.
+`fox mem scrub --yes` replaces that text with `[redacted]` in the store and its
+search index, and keeps the rows. `fox mem scrub --yes ID...` does so only for the
+rows you name. Run it on each of your computers. Memory imported from Claude Code
+is a copy of your own files, so edit those. Replace the secrets themselves as well.
+A Mailchimp key looks like a content hash with a region (`<hash>-us12`), so Fox
+hides both.
 
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.

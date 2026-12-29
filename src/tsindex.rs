@@ -45,6 +45,9 @@ pub struct Def {
     start: usize,
     end: usize,
     signature: Option<(std::ops::Range<usize>, i64)>,
+    /// Short hashes of the signature and of the whole text, see [`marks`].
+    #[serde(default)]
+    mark: String,
     /// Index of the enclosing definition in `Parsed::defs`.
     pub container: Option<usize>,
     /// Explicit container name from a `@container` capture (Go receivers, C++ `A::f`).
@@ -1422,6 +1425,80 @@ impl Def {
     }
 }
 
+/// Two definitions of one name are told apart by these: the first half stands for the signature and
+/// what holds the definition, the second for its text.
+fn marks(defs: &mut [Def], src: &[u8], root: tree_sitter::Node) {
+    let holders = holders(defs, src, root);
+    let short = |text: &[u8]| content_hash(text)[..8].to_string();
+    for (def, holder) in defs.iter_mut().zip(holders) {
+        let text = &src[def.start.min(src.len())..def.end.min(src.len()).max(def.start.min(src.len()))];
+        let first_line = || text.split(|b| *b == b'\n').next().unwrap_or_default();
+        let signature = def.signature.as_ref().and_then(|(range, _)| src.get(range.clone())).unwrap_or_else(first_line);
+        def.mark = format!("{}{}", short(&[&holder.to_le_bytes(), signature.trim_ascii()].concat()), short(text));
+    }
+}
+
+/// For each definition a hash of the headers around it: `impl Display for P`, `const a =`,
+/// `namespace A`, `#ifdef X`, and the attributes before it or before one of these.
+fn holders(defs: &[Def], src: &[u8], root: tree_sitter::Node) -> Vec<u64> {
+    const SMALL: usize = 200;
+    let add = |hash: u64, text: &[u8]| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hash, text).hash(&mut h);
+        h.finish()
+    };
+    let mut order: Vec<usize> = (0..defs.len()).collect();
+    order.sort_unstable_by_key(|&i| (defs[i].start, std::cmp::Reverse(defs[i].end)));
+    let mut found = vec![0; defs.len()];
+    let mut open = vec![(root, 0, 0..order.len())];
+    while let Some((node, outer, span)) = open.pop() {
+        let kind = node.kind();
+        // Its children are members: those before one say nothing about it.
+        let members = node == root
+            || ["body", "block", "object", "statements", "body_statement"].iter().any(|end| kind.ends_with(end))
+            || kind.ends_with("_list") && !kind.contains("argument");
+        let scope = kind.starts_with("preproc") || kind.contains("namespace");
+        let mut before = add(outer, kind.as_bytes());
+        let mut attributes = None;
+        let mut next = span.start;
+        let mut cursor = node.walk();
+        let mut more = cursor.goto_first_child();
+        while more && next < span.end {
+            let child = cursor.node();
+            let range = child.byte_range();
+            while next < span.end && defs[order[next]].start < range.start {
+                found[order[next]] = before;
+                next += 1;
+            }
+            let first = next;
+            while next < span.end && defs[order[next]].start < range.end && defs[order[next]].end <= range.end {
+                next += 1;
+            }
+            if first < next {
+                let here = attributes.map_or(before, |from| add(before, &src[from..range.start]));
+                let same = |i: &usize| defs[*i].start == range.start && defs[*i].end == range.end;
+                let own = order[first..next].iter().take_while(|i| same(i)).count();
+                order[first..first + own].iter().for_each(|&i| found[i] = here);
+                if first + own < next {
+                    open.push((child, here, first + own..next));
+                }
+            }
+            if ["attribute", "decorator", "annotation"].iter().any(|word| child.kind().contains(word)) {
+                attributes.get_or_insert(range.start);
+            } else if !child.is_extra() {
+                attributes = None;
+            }
+            if !members {
+                let part = !child.is_named() || cursor.field_id().is_some() || !scope && first == next && range.len() <= SMALL;
+                before = add(before, if part { &src[range] } else { child.kind().as_bytes() });
+            }
+            more = cursor.goto_next_sibling();
+        }
+        order[next..span.end].iter().for_each(|&i| found[i] = before);
+    }
+    found
+}
+
 fn signature_end(node: tree_sitter::Node, last: tree_sitter::Node) -> Option<usize> {
     if node.has_error() {
         return None;
@@ -1637,6 +1714,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 None
             };
             out.defs.push(Def {
+                mark: String::new(),
                 signature,
                 kind,
                 name,
@@ -1764,6 +1842,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         out.defs.retain(|d| stubs.get(&d.start).is_none_or(|k| !real.contains(k)));
     }
     nest(&mut out, rust);
+    marks(&mut out.defs, src, tree.root_node());
     if l.family == "js" {
         mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
     } else if l.family == "python" {
@@ -3471,7 +3550,7 @@ fn store_file(
     for (i, d) in p.defs.iter().enumerate() {
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
-        let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1});
+        let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1, "h": d.mark});
         if lang == "rust" && (d.kind == "method" || is_type_kind(&d.kind)) {
             meta["rs_start"] = d.start.into();
         }

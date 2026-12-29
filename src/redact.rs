@@ -635,7 +635,7 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
             anyhow::bail!("memory field contains private data ({})", rule.name);
         }
     }
-    if patterns().iter().any(|re| re.is_match(&text))
+    if patterns().iter().any(|re| re.find_iter(&text).any(|hit| !harmless(&text, &hit)))
         || long_run().find_iter(&text).any(|hit| !is_name(hit.as_str()))
         || !broken_tokens(&text).is_empty()
     {
@@ -644,15 +644,48 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A match of a token pattern that is something else: words behind a published prefix
+/// (`gsk_buff_head_init`), or a content hash in the name of an image.
+fn harmless(text: &str, hit: &regex::Match<'_>) -> bool {
+    let found = hit.as_str();
+    let plain = |part: &str| {
+        (2..=16).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
+            || (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !found.starts_with("sk-") && found.split(['_', '-']).count() >= 4 && found.split(['_', '-']).all(plain) {
+        return true;
+    }
+    // `key-<hash>.png`; anything else after the dot can be the next sentence.
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Regex::new(r"(?i)^\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff?)(?:[^.\w]|\.?$|\.\s)").unwrap());
+    found.strip_prefix("key-").is_some_and(is_hash) && image.is_match(&text[hit.end()..])
+}
+
 pub fn redact(text: &str) -> String {
+    hide(text, |_| true)
+}
+
+/// [`redact`] for text that may name people and folders: only credentials.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    hide(text, |rule| rule.name.starts_with("credential"))
+}
+
+fn hide(text: &str, wanted: impl Fn(&Rule) -> bool) -> String {
     let mut text = without_invisible(text);
     for range in broken_tokens(&text).into_iter().rev() {
         text.replace_range(range, "[redacted]");
     }
     for pattern in patterns() {
-        text = pattern.replace_all(&text, "[redacted]").into_owned();
+        text = pattern
+            .replace_all(
+                &text,
+                |hit: &regex::Captures<'_>| {
+                    if harmless(&text, &hit.get(0).expect("match")) { hit[0].to_owned() } else { "[redacted]".to_owned() }
+                },
+            )
+            .into_owned();
     }
-    for rule in private_rules() {
+    for rule in private_rules().iter().filter(|rule| wanted(rule)) {
         text = rule
             .pattern
             .replace_all(
@@ -1006,8 +1039,24 @@ mod tests {
             "re_export_the_symbols_of_this_module",
             "key-value-store",
             "xai-grok",
+            concat!("see key", "-d41d8cd98f00b204e9800998ecf8427e.png"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.JPEG, then"),
+            "gsk_buff_head_init_and_queue_xmit",
+            "glrt-statistic-over-window-size-128",
         ] {
             assert_eq!(redact(harmless), harmless);
+            assert!(check_private(harmless).is_ok(), "{harmless}");
+        }
+        for secret in [
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e"),
+            concat!("sent with key", "-d41d8cd98f00b204e9800998ecf8427e. Then"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.Then"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.pngs"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.example.com"),
+            concat!("we moved on from d41d8cd98f00b204e9800998ecf8427e", "-us12 today"),
+            concat!("gsk", "_buff_head_Zk3Lq9Xv7Rt2_queue"),
+        ] {
+            assert!(redact(secret).contains("[redacted]") && check_private(secret).is_err(), "{secret}");
         }
     }
 

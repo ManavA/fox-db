@@ -40,7 +40,7 @@ pub const USAGE: &str = "usage:
   fox mem edit HANDLE <text>               fox mem delete HANDLE
   fox mem restore HANDLE                    take a note back from the archive
   fox mem attach PROJECT
-  fox mem scrub [--yes]                     saved text with a secret that Fox now recognizes; --yes replaces it
+  fox mem scrub [--yes [ID...]]             saved text with a secret that Fox now recognizes; --yes replaces it
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem sessions [on|off|delete] [--all]  digests of sessions, kept when a session stops
@@ -277,7 +277,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         return crate::memsync::cli(a, &c, &loc.main());
     }
     if verb == "scrub" {
-        return crate::scrub::run(&c, a.flags.contains("yes"));
+        return crate::scrub::run(&c, &a.pos[2..], a.flags.contains("yes"));
     }
     if verb == "attach" {
         let name = a.opt.get("project").map(String::as_str).map_or_else(argument, Ok)?;
@@ -920,7 +920,7 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             &owned
         }
     };
-    let Some(p) = crate::fresh::project(c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project_of(c, cwd, &sym)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
     if a.flags.contains("json") && !sym.trim().is_empty() && matches!(a.rel.as_str(), "callers" | "impact") {

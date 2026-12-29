@@ -242,7 +242,7 @@ impl Filter {
         let kind_sql = if s.kinds.is_empty() || s.kinds.iter().any(|k| k == "memory") {
             match c.map(crate::memory::has_archive) {
                 Some(Ok(false)) => kind_sql,
-                _ => format!("{kind_sql} AND NOT {}", crate::memory::IS_ARCHIVED),
+                _ => format!("{kind_sql} AND NOT {}", crate::memory::is_archived(c)),
             }
         } else {
             kind_sql
@@ -1238,8 +1238,8 @@ fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window:
 const ARCHIVE_ROWS: usize = 5;
 
 /// Lets only archived notes through.
-fn archive_filter(f: &Filter) -> Filter {
-    Filter { kind_sql: format!(" AND {}", crate::memory::IS_ARCHIVED), symbols: false, ..f.clone() }
+fn archive_filter(c: &Connection, f: &Filter) -> Filter {
+    Filter { kind_sql: format!(" AND {}", crate::memory::is_archived(Some(c))), symbols: false, ..f.clone() }
 }
 
 /// How near the notes and sessions in scope are to the question, by the model.
@@ -1712,7 +1712,7 @@ fn ranked(
     }
     if old {
         // Without weight: the rows of the archive are taken out again below.
-        let (t, sc, f) = (t.clone(), sc.clone(), archive_filter(&f));
+        let (t, sc, f) = (t.clone(), sc.clone(), archive_filter(c, &f));
         arms.push((0.0, Box::new(move |c: &Connection| Sqlite::with_filter(c, &sc, &f).keyword(&t, Field::Body, &sc, ARM_K))));
     }
     let archive_arm = arms.len() - 1;
@@ -1815,7 +1815,7 @@ fn ranked(
         weak.retain(|w| !hits.iter().any(|h| h.id == w.id));
     }
     if old && memory_showing {
-        let f = archive_filter(&f);
+        let f = archive_filter(c, &f);
         let more = near_ids(c, near.as_ref(), &f)?.into_iter().filter(|id| !old_ids.contains(id)).collect::<Vec<_>>();
         old_ids.extend(more);
         let mut rows = load_hits(c, &old_ids, &f)?;

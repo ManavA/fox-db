@@ -305,3 +305,23 @@ fn a_store_that_cannot_be_upgraded_is_not_called_missing() {
         assert!(text.contains("older build") && text.contains("cannot be upgraded") && !text.contains("no store yet"), "{text}");
     }
 }
+
+#[test]
+fn a_read_only_store_without_the_archive_indexes_is_searched() {
+    let lab = Lab::new(&["repo"]);
+    let old = lab.note("repo", "Heron counts the lantern", &[]);
+    let new = lab.note("repo", "Heron paints the lantern", &[]);
+    let c = lab.db();
+    c.execute("UPDATE node SET meta = json_set(meta, '$.archived', 5, '$.person', NULL) WHERE id = ?1", [id(&old)]).unwrap();
+    c.execute_batch("DROP INDEX memory_archived; DROP INDEX memory_writerless").unwrap();
+    c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    drop(c);
+    fs::set_permissions(lab.store(), fs::Permissions::from_mode(0o555)).unwrap();
+    let mcp = lab.mcp("repo", "fox_memory", json!({"op": "recall", "q": "heron lantern"}));
+    let cli = lab.fox("repo", &["find", "heron lantern", "--kind", "recall"]);
+    fs::set_permissions(lab.store(), fs::Permissions::from_mode(0o755)).unwrap();
+    for out in [mcp, String::from_utf8_lossy(&[cli.stdout, cli.stderr].concat()).into_owned()] {
+        assert!(row(&out, &new).is_some() && row(&out, &old).is_some_and(|l| l.contains("archived")), "{out}");
+        assert!(!out.contains("no such index"), "{out}");
+    }
+}

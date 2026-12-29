@@ -78,9 +78,6 @@ const TIME_MAX: Duration = Duration::from_millis(2000);
 /// Most source bytes one accounting parses to tell comments and strings from code; past it,
 /// lines that need a parse are counted as not parsed.
 const PARSE_MAX: u64 = 16 << 20;
-/// Most entries the freshness walk takes before it gives up proving freshness.
-const WALK_MAX: usize = 400_000;
-
 /// A line of a file: (path, line).
 pub type Line = (String, i64);
 /// A reference on a line: (kind, target, ambiguity).
@@ -97,6 +94,8 @@ struct Fresh {
     pending: bool,
     /// The project's files could not all be checked.
     unproven: bool,
+    /// Left out of the index for their names.
+    unnamed: Vec<String>,
 }
 
 /// The accounting of one answer: counts, and the few rows it lists.
@@ -557,11 +556,17 @@ fn doc_lines(c: &Connection, p: &Project, name: &str) -> Result<(usize, bool, Ve
     Ok((n, capped, read))
 }
 
-/// Files changed or added since indexing, per (store, project, generation): every indexed code
-/// file whose size or time moved, and every code file the index does not know in a directory
-/// created or changed since then (found by a walk with the index's ignore rules that enters only
-/// those directories and the ones above them). None when the walk ran past [`WALK_MAX`].
-type Changed = Arc<Option<Vec<(String, u64)>>>;
+/// Code files changed or added since indexing, per (store, project, generation). None when the
+/// tree could not be compared in time.
+type Changed = Arc<Option<Unread>>;
+
+#[derive(Hash)]
+struct Unread {
+    files: Vec<(String, u64)>,
+    /// Left out of the index for their names.
+    unnamed: Vec<String>,
+}
+
 /// (store, project, generation).
 type WalkKey = (String, i64, i64);
 static WALKS: Mutex<Vec<(WalkKey, Changed, Instant)>> = Mutex::new(Vec::new());
@@ -585,77 +590,23 @@ fn refresh_changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, 
     v
 }
 
-fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Vec<(String, u64)>> {
-    let since = crate::fresh::walked(c, p.id).unwrap_or(0);
-    let mut q = c.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file'").ok()?;
-    let files: Vec<String> = q.query_map([p.id], |r| r.get::<_, String>(0)).ok()?.flatten().collect();
-    let known: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let mut dirs: HashSet<String> = HashSet::from([String::new()]);
-    for f in &files {
-        let mut d = f.as_str();
-        while let Some((up, _)) = d.rsplit_once('/') {
-            if !dirs.insert(up.to_string()) {
-                break;
-            }
-            d = up;
-        }
-    }
-    let dirs: Vec<String> = dirs.into_iter().collect();
-    let root = p.root.clone();
-    let (moved_dirs, mut out): (Vec<String>, Vec<(String, u64)>) = pool().install(|| {
-        use rayon::prelude::*;
-        let moved: Vec<String> = dirs
-            .par_iter()
-            .filter(|d| std::fs::metadata(root.join(d.as_str())).is_ok_and(|md| crate::inventory::mtime_ms(&md) >= since))
-            .cloned()
-            .collect();
-        let edited: Vec<(String, u64)> = indexed
-            .par_iter()
-            .filter_map(|(f, (size, mtime, _))| {
-                let md = std::fs::metadata(root.join(f)).ok()?;
-                (md.len() as i64 != *size || crate::inventory::mtime_ms(&md) != *mtime).then(|| (f.clone(), md.len()))
-            })
-            .collect();
-        (moved, edited)
-    });
-    // An ignore rule that changed may have let in files the index never saw: walk everything.
-    let ov_path = crate::db::home().join("projects").join(format!("{}.toml", p.name));
-    let mut sources: Vec<std::path::PathBuf> = vec![ov_path, p.root.join(".git/info/exclude")];
-    sources.extend(ignore::gitignore::gitconfig_excludes_path());
-    let ignores_moved = sources
-        .iter()
-        .chain(dirs.iter().flat_map(|d| [root.join(d).join(".gitignore"), root.join(d).join(".ignore")]).collect::<Vec<_>>().iter())
-        .any(|f| std::fs::metadata(f).is_ok_and(|md| crate::inventory::mtime_ms(&md) >= since));
-    if ignores_moved {
-        let ov = Arc::new(crate::inventory::overrides_of(c, p));
-        let w = crate::inventory::walk(&p.root, &ov, None);
-        if w.entries.len() > WALK_MAX {
-            return None;
-        }
-        out.extend(w.entries.into_iter().filter(|e| !known.contains(e.rel.as_str()) && family(&e.rel).is_some()).map(|e| (e.rel, e.size)));
-    } else if !moved_dirs.is_empty() {
-        let known_dirs: HashSet<String> = dirs.iter().cloned().collect();
-        let enter: HashSet<String> = moved_dirs
+fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Unread> {
+    let look = crate::fresh::look(c, p, crate::fresh::CHANGED_WAIT).ok()??;
+    let mut paths: HashSet<String> = look
+        .found
+        .into_iter()
+        .filter(|(path, change)| *change != crate::fresh::Change::Gone && family(path).is_some())
+        .map(|(path, _)| path)
+        .collect();
+    // Files that the pass over the code has not read as the inventory has them.
+    paths.extend(
+        indexed
             .iter()
-            .flat_map(|d| {
-                let mut v = vec![d.clone()];
-                let mut x = d.as_str();
-                while let Some((up, _)) = x.rsplit_once('/') {
-                    v.push(up.to_string());
-                    x = up;
-                }
-                v
-            })
-            .collect();
-        let keep: crate::inventory::Keep = Arc::new(move |rel: &str| !known_dirs.contains(rel) || enter.contains(rel));
-        let ov = Arc::new(crate::inventory::overrides_of(c, p));
-        let w = crate::inventory::walk(&p.root, &ov, Some(keep));
-        if w.entries.len() > WALK_MAX {
-            return None;
-        }
-        out.extend(w.entries.into_iter().filter(|e| !known.contains(e.rel.as_str()) && family(&e.rel).is_some()).map(|e| (e.rel, e.size)));
-    }
-    Some(out)
+            .filter(|(path, (size, mtime, _))| look.tree.files.get(*path).is_some_and(|f| (f.size, f.mtime) != (*size, *mtime)))
+            .map(|(path, _)| path.clone()),
+    );
+    let size = |path: String| std::fs::metadata(p.root.join(&path)).ok().map(|md| (path, md.len()));
+    Some(Unread { files: paths.into_iter().filter_map(size).collect(), unnamed: look.tree.unnamed })
 }
 
 /// A Python binding proof also depends on other modules that could write it.
@@ -685,7 +636,11 @@ pub(crate) fn python_proof_current(c: &Connection, p: &Project) -> bool {
     }
     let key = (c.path().unwrap_or_default().to_string(), p.id, crate::db::generation(c));
     let files = refresh_changed(c, p, &indexed, key);
-    if files.as_ref().as_ref().is_none_or(|files| files.iter().any(|(f, _)| f.ends_with(".py") && !indexed.contains_key(f))) {
+    if files
+        .as_ref()
+        .as_ref()
+        .is_none_or(|unread| !unread.unnamed.is_empty() || unread.files.iter().any(|(f, _)| f.ends_with(".py") && !indexed.contains_key(f)))
+    {
         return false;
     }
     pool().install(|| {
@@ -724,10 +679,12 @@ fn freshness(
         }
     }
     let ch = changed(c, p, indexed);
-    let Some(entries) = ch.as_ref() else {
+    let Some(Unread { files: entries, unnamed }) = ch.as_ref() else {
         out.unproven = true;
         return;
     };
+    // A folder has no language, so it can hold any.
+    out.unnamed = unnamed.iter().filter(|path| crate::lang::for_path(path).is_none() || in_fam(path)).cloned().collect();
     let scanned: HashSet<&str> = scanned.iter().map(String::as_str).collect();
     let todo: Vec<&(String, u64)> =
         entries.iter().filter(|(rel, _)| in_fam(rel) && !scanned.contains(rel.as_str()) && !crate::tiers::is_denied_path(rel)).collect();
@@ -1219,6 +1176,12 @@ impl Ledger {
             format!("{incomplete}: {} too big to index name it ({})", plural(f.too_big.len(), "file", "files"), f.too_big[0])
         } else if f.unproven {
             format!("{incomplete}: the project is too big to prove no file changed since indexing")
+        } else if let Some(first) = f.unnamed.first() {
+            format!(
+                "{incomplete}: {} left out because the index cannot hold the name ({})",
+                plural(f.unnamed.len(), "file or folder was", "files or folders were"),
+                crate::query::one_line(first)
+            )
         } else if u + np > 0 {
             let u = u + np;
             match self.mode {
@@ -1263,6 +1226,7 @@ impl Ledger {
             && f.too_big.is_empty()
             && !f.pending
             && !f.unproven
+            && f.unnamed.is_empty()
             && self.capped.is_none()
             && self.guessed == 0
             && [Cat::Unresolved, Cat::Unparsed, Cat::NotCall].into_iter().all(|cat| self.n(cat) == 0)

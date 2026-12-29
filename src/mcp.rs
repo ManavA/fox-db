@@ -523,16 +523,15 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
         return answer(name, a);
     }
     let cwd = std::env::current_dir()?;
-    let note = fresh::prepare(&cwd, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
+    let (current, note) = fresh::prepare_for(&cwd, target, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
     let mut a = a.clone();
-    if let Some(current) = fresh::current_target(&cwd, target) {
+    if let Some(current) = current {
         a["target"] = current.into();
     }
     let text = match (answer(name, &a), &note) {
         (Err(e), Some(note)) => bail!("{e:#}\n{note}"),
         (text, _) => text?,
     };
-    let note = note.or_else(|| fresh::handle_note(&db::open_ro_without_migration()?, &cwd, target));
     Ok(fresh::with_note(text, note))
 }
 

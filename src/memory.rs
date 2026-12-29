@@ -74,9 +74,21 @@ pub(crate) struct Note {
     pub archived: Option<i64>,
 }
 
-/// How SQL asks whether the note `n` is archived without reading its text.
-pub(crate) const IS_ARCHIVED: &str = "EXISTS (SELECT 1 FROM node a INDEXED BY memory_archived
-    WHERE a.project_id = n.project_id AND a.id = n.id AND a.kind = 'memory' AND instr(a.meta, '\"archived\":') > 0)";
+/// How SQL asks whether the note `n` is archived, without reading its text where the store has the
+/// index of the archive.
+pub(crate) fn is_archived(c: Option<&Connection>) -> String {
+    let hint = c.map_or("", archive_hint);
+    format!(
+        "EXISTS (SELECT 1 FROM node a {hint} WHERE a.project_id = n.project_id AND a.id = n.id
+         AND a.kind = 'memory' AND instr(a.meta, '\"archived\":') > 0)"
+    )
+}
+
+/// A store that an early build moved to this schema lacks the index until its next write.
+fn archive_hint(c: &Connection) -> &'static str {
+    let has = c.prepare_cached("SELECT 1 FROM sqlite_master WHERE name = 'memory_archived'").and_then(|mut q| q.exists([]));
+    if has.unwrap_or(false) { "INDEXED BY memory_archived" } else { "" }
+}
 
 /// The end of a row for a plain text note, whose kind and status are not shown.
 pub(crate) fn mark(h: &query::Hit) -> &'static str {
@@ -418,6 +430,35 @@ fn dedup_key(pid: i64, note: &Note, person: Option<bool>) -> Result<String> {
     Ok(format!("durable:{pid}:{}", crate::tsindex::content_hash(&body)))
 }
 
+/// Give the notes of project `from` the keys they would have in project `to`, before they move, so
+/// saving one of them again finds it.
+pub(crate) fn rekey(c: &Connection, from: i64, to: i64) -> Result<()> {
+    let rows: Vec<(i64, i64, String, String)> = c
+        .prepare(
+            "SELECT id, project_id, key, meta FROM node WHERE kind = 'memory' AND source = 'note' AND json_valid(meta)
+             AND (project_id = ?1 OR json_extract(meta, '$.origin') = ?1) ORDER BY id",
+        )?
+        .query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, pid, key, meta) in rows {
+        let now = if pid == from { to } else { pid };
+        let key = if let Some(replaces) = key.strip_prefix(&format!("durable:{pid}:")).and_then(|rest| Some(rest.split_once(':')?.1)) {
+            let mut note = decode_note(&meta, pid)?;
+            give_writer_back(c, id, pid, &mut note)?;
+            note.origin = if note.origin == from { to } else { note.origin };
+            format!("{}:{replaces}", dedup_key(now, &note, note.person)?)
+        } else if let Some(hash) = key.strip_prefix(&format!("note:{from}:")) {
+            crate::memsync::born(c, id)?;
+            format!("note:{to}:{hash}")
+        } else {
+            continue;
+        };
+        // The same text can be saved in both. Then the other project's note keeps that key.
+        c.execute("UPDATE OR IGNORE node SET key = ?1 WHERE id = ?2", params![key, id])?;
+    }
+    Ok(())
+}
+
 fn row_meta(note: &Note) -> Result<String> {
     let mut meta = if note.durable {
         serde_json::to_value(note)?
@@ -531,7 +572,7 @@ pub(crate) fn archive_old_notes(c: &Connection, pid: i64, saved: Option<i64>) ->
 }
 
 pub(crate) fn has_archive(c: &Connection) -> Result<bool> {
-    Ok(c.prepare_cached(&format!("SELECT 1 FROM node INDEXED BY memory_archived WHERE {IN_ARCHIVE}"))?.exists([])?)
+    Ok(c.prepare_cached(&format!("SELECT 1 FROM node {} WHERE {IN_ARCHIVE}", archive_hint(c)))?.exists([])?)
 }
 
 /// The time that makes a note saved `now` the last one, when other notes bear a later time.
