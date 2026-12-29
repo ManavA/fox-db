@@ -190,6 +190,16 @@ fn is_name(m: &str) -> bool {
     flips * 4 < bare.len() && !m.split(['_', '-']).any(switches_often) && rough(m) < ROUGH
 }
 
+/// `signing key sha512:...`: the text before says that the value is a secret.
+fn called_secret(before: &str) -> bool {
+    static SECRET: OnceLock<Regex> = OnceLock::new();
+    SECRET
+        .get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|[^a-z0-9])(?:key|secret|token|password|passwd|pwd|passphrase|credentials?|hmac|seed|salt)["'\x60]?[ \t]*(?:is|was|:|=|->)?[ \t]*["'\x60]?(?:sha[0-9]+:)?$"#).unwrap()
+        })
+        .is_match(before.rsplit(['\r', '\n']).next().unwrap_or_default())
+}
+
 /// [`is_name`] for a run at `start`, or a digest that says what it is, or the `traceparent` of a request.
 fn known_run(text: &str, start: usize, run: &str) -> bool {
     static TRACE: OnceLock<Regex> = OnceLock::new();
@@ -198,9 +208,17 @@ fn known_run(text: &str, start: usize, run: &str) -> bool {
         text[..start].strip_suffix(algorithm).is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
     };
     is_name(run)
-        || (run.len() == 128 && named("sha512:") || run.len() == 96 && named("sha384:")) && hex()
-        || !text[..start].ends_with(['"', '\'', '\x60'])
+        || (run.len() == 128 && named("sha512:") || run.len() == 96 && named("sha384:")) && hex() && !called_secret(&text[..start])
+        || !called_secret(&text[..start])
+            && !text[..start].ends_with(['"', '\'', '\x60'])
             && TRACE.get_or_init(|| Regex::new(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$").unwrap()).is_match(run)
+}
+
+/// One word of a shell command, quoted or not.
+macro_rules! shell_word {
+    () => {
+        r#"(?P<value>(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s"'\x60])+)"#
+    };
 }
 
 struct Rule {
@@ -213,7 +231,7 @@ fn private_rules() -> &'static [Rule] {
     RULES.get_or_init(|| {
         [
             ("credential assignment", concat!(
-                r#"(?i)\b(?P<label>(?:[a-z0-9]+[_-])*(?:(?-i:[A-Z0-9]+PASSWORD|SSHPASS|PGPASS|DBPASS)|(?:db|pg|sql|user|admin|root|redis|smtp|ftp|ldap|sudo)?p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
+                r#"(?i)\b(?P<label>(?:_(?:authToken|auth|password)|(?:[a-z0-9]+[_-])*(?:(?-i:[A-Z0-9]+PASSWORD|REDISCLI_AUTH|SSHPASS|PGPASS|DBPASS)|(?:db|pg|sql|user|admin|root|redis|smtp|ftp|ldap|sudo)?p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey))"#,
                 r#"(?:[_-][a-z0-9]+)*)\\*["'\x60]?[ \t]*(?P<separator>[:=]|->)[ \t]*(?:\\\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+|set[ \t]+)?"#,
                 // JSON inside a string: `\"value\"`, with `\\\"` for a quote in the value.
                 r#"(?P<value>\\"(?:[^"\\\r\n]|\\\\\\"|\\\\|\\[^"\\\r\n])+\\"|\\+["'][^\\"'\r\n][^\r\n]*?\\+["']|"(?:[^"\\\r\n]|\\.)+"|"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|&(?:'[a-z_][a-z0-9_]*[ \t]+(?:mut[ \t]+)?|mut[ \t]+)(?:str|String)\b|[^\s"',;]+)"#,
@@ -221,6 +239,16 @@ fn private_rules() -> &'static [Rule] {
             ("credential option", concat!(
                 r"(?i)--?(?:[a-z0-9]+-)*(?:password|passwd|passphrase|secret|token|(?:api|secret|access|auth)-?key)",
                 r#"(?P<gap>[ \t]*\\\r?\n[ \t]*|[ \t]+)(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;]+)"#,
+            )),
+            ("credential command", concat!(r"\bsshpass(?:[ \t]+-(?:[veV]|P[ \t]*\S+))*[ \t]+-v?p[ \t]*", shell_word!())),
+            ("credential command", concat!(r"(?i:\b(?:plink|pscp|psftp|putty|kitty|ssh|scp|sftp)(?:\.exe)?)\b[^\r\n|;]*?[ \t]-pw(?:[ \t]+|=)", shell_word!())),
+            ("credential command", concat!(r"\bopenssl\b[^\r\n|;]*?[ \t]-[kK][ \t]+", shell_word!())),
+            ("credential command", concat!(r"\b(?:docker|podman)[ \t]+login\b[^\r\n|;]*?[ \t]-p[ \t]*", shell_word!())),
+            ("credential command", concat!(r"\bredis-cli\b[^\r\n|;]*?[ \t]-a[ \t]+", shell_word!())),
+            ("credential command", concat!(r"--password-stdin\b[^\r\n|;]*?<<<[ \t]*", shell_word!())),
+            ("credential command", concat!(
+                r"\b(?:echo|printf)[ \t]+(?P<value>[^\r\n|]+?)[ \t]*\|[^\r\n|]*?",
+                r"(?:--(?:password|passphrase|token)-stdin|--with-token|--passphrase-fd|-pass(?:in)?[ \t]+stdin|\bsudo[ \t]+(?:-\w+[ \t]+)*-S)\b",
             )),
             ("credential phrase", concat!(
                 r"(?i)\bpassphrase[ \t]+(?:(?:is|was|equals|should be)[ \t]+)?",
@@ -270,19 +298,121 @@ fn read_elsewhere(rest: &str) -> bool {
             r#"^(?:(?:os\.environ|process\.env|ENV)\[(?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\]"#,
             r#"|(?:os\.environ\.get|os\.getenv|getenv|System\.getenv|ENV\.fetch|Deno\.env\.get|(?:std::)?env::var)\((?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\)"#,
             r"|(?:process|import\.meta)\.env\.[A-Z][A-Z0-9_]*",
-            r"|await[ \t]+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\((?:[A-Za-z_$.]+(?:,[ \t]*[A-Za-z_$.]+)*)?\))",
+            r"|await[ \t]+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(\))",
             r"[?!]?[)\]},;.]*$",
         ))
         .unwrap()
     })
     .is_match(rest)
+        && rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.bytes().any(|b| b.is_ascii_lowercase())).all(variable_name)
+}
+
+/// `S3_BUCKET_KEY`, unlike a value that only looks like the name of a variable.
+fn variable_name(name: &str) -> bool {
+    name.split('_').all(|part| {
+        let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        part.len() <= 6
+            && part.len() - letters.len() <= 3
+            && letters.bytes().all(|b| b.is_ascii_alphabetic())
+            && (letters.len() == part.len() || letters.len() <= 5)
+            || wordy(part)
+    })
+}
+
+/// A quoted argument that reads as a password or a key and not as a name.
+fn value_like(text: &str) -> bool {
+    static CIPHER: OnceLock<Regex> = OnceLock::new();
+    let has = |test: fn(&u8) -> bool| text.as_bytes().iter().any(test);
+    let mixed = has(u8::is_ascii_digit) && has(u8::is_ascii_alphabetic);
+    if text.contains(char::is_whitespace)
+        || CIPHER.get_or_init(|| Regex::new(r"(?i)^(?:aes|sha|rsa|hs|rs|es|md|hmac|oauth|pbkdf|utf|base)-?[0-9]").unwrap()).is_match(text)
+    {
+        return false;
+    }
+    mixed && text.len() >= 8 && text.bytes().all(|b| b.is_ascii_alphanumeric())
+        || mixed && text.len() >= 12 && rough(text) >= ROUGH && !is_uuid(text)
+}
+
+fn quoted_text() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#""[^"\r\n]*"|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60"#).unwrap())
+}
+
+/// The keys written into calls such as `getToken("...")`, `decrypt("...")` or `getenv("NAME", "...")`.
+fn call_arguments(text: &str) -> Vec<std::ops::Range<usize>> {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static SECRET: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b[\w.:$]*(?:token|secret|passw|passphrase|credential|login|auth|crypt|api_?key|(?P<env>getenv|environ\.get|env\.get|env\.fetch|env::var))\w*",
+            r#"\((?P<args>(?:"[^"\r\n]*"|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60|[^)"'\x60])*)"#,
+        ))
+        .unwrap()
+    });
+    let secret = SECRET.get_or_init(|| Regex::new(r"(?i)token|secret|passw|pwd|key|credential").unwrap());
+    let mut found = vec![];
+    for hit in call.captures_iter(text) {
+        let args = hit.name("args").expect("args");
+        let mut named = false;
+        for (i, literal) in quoted_text().find_iter(args.as_str()).enumerate() {
+            let value = literal.as_str().trim_matches(['"', '\'', '\x60', '\\']);
+            let default = i == 1 && named && value.len() >= 4 && !value.starts_with('/');
+            if default || value_like(value) {
+                found.push(args.start() + literal.start()..args.start() + literal.end());
+            }
+            named = i == 0 && hit.name("env").is_some() && secret.is_match(value);
+        }
+    }
+    found
+}
+
+/// The end of the unquoted expression at `start`: its calls are closed, and a literal it falls back
+/// to belongs to it.
+fn expression_end(text: &str, start: usize) -> usize {
+    static FALLBACK: OnceLock<Regex> = OnceLock::new();
+    let fallback = FALLBACK.get_or_init(|| {
+        Regex::new(r#"^[ \t]*(?:\|\||\?\?|\?|:|\+|or\b|else\b)[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60)"#).unwrap()
+    });
+    let line_end = text[start..].find(['\r', '\n']).map_or(text.len(), |at| start + at);
+    let prefix = text[start..].strip_prefix("await").map_or(0, |rest| 5 + rest.len() - rest.trim_start_matches([' ', '\t']).len());
+    let (mut depth, mut quote, mut skip_to) = (0usize, None, start + prefix);
+    for (i, c) in text[start..].char_indices().map(|(i, c)| (start + i, c)) {
+        if i < skip_to {
+            continue;
+        }
+        if i - start > 2_000 {
+            break;
+        }
+        if let Some(open) = quote {
+            match c {
+                '\\' => skip_to = i + 2,
+                _ if c == open => quote = None,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' if depth > 0 || i > start => depth += 1,
+            ')' | ']' | '}' if depth > 0 => depth -= 1,
+            '"' | '\'' | '\x60' if depth > 0 => quote = Some(c),
+            _ if depth > 0 => {}
+            _ if c.is_whitespace() || "()[]{}\"'\x60,;|?".contains(c) => match fallback.find(&text[i..]) {
+                Some(more) => skip_to = i + more.end(),
+                None => return i,
+            },
+            _ => {}
+        }
+    }
+    if depth > 0 || quote.is_some() { line_end } else { text.len().min(start + 2_000) }
 }
 
 /// `PASSWORD_MIN_LENGTH = 14`: a number that limits secrets.
 fn limit(label: &str, value: &str, after: &str) -> bool {
     static LIMIT: OnceLock<Regex> = OnceLock::new();
+    static TIME: OnceLock<Regex> = OnceLock::new();
     let value = value.trim_end_matches('.');
-    (1..=5).contains(&value.len())
+    let time = TIME.get_or_init(|| Regex::new(r"(?i)[_-](?:ttl|timeout|expiry|rotation|max[_-]age)(?:[_-]|$)").unwrap());
+    (1..=if time.is_match(label) { 5 } else { 4 }).contains(&value.len())
         && after.lines().next().unwrap_or_default().trim_end().chars().all(|c| ")]},;.".contains(c))
         && value.bytes().all(|b| b.is_ascii_digit())
         && LIMIT
@@ -348,6 +478,13 @@ fn explained(hit: &regex::Captures<'_>, after: &str) -> bool {
         && ["token", "secret", "key"].iter().any(|word| label.ends_with(word))
         && OPENERS.contains(&hit["value"].to_ascii_lowercase().as_str())
         && after.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// A word of a shell command that names where the secret is, or a placeholder.
+fn shell_reference(word: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#"^(?:"?\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}|\([^"]*\)?)"?|"?<[A-Za-z][\w -]*>"?|\[redacted\]|-[A-Za-z]+|["']?%s(?:\\n)?["']?)$"#).unwrap())
+        .is_match(word)
 }
 
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
@@ -423,9 +560,11 @@ fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bo
     }
     if !quoted
         && value.ends_with(')')
-        && value
-            .split_once('(')
-            .is_some_and(|(function, _)| !function.is_empty() && function.chars().all(|ch| ch.is_alphanumeric() || "_.:".contains(ch)))
+        && value.split_once('(').is_some_and(|(function, args)| {
+            !function.is_empty()
+                && function.chars().all(|ch| ch.is_alphanumeric() || "_.:".contains(ch))
+                && !args.split(|ch: char| !ch.is_alphanumeric()).any(value_like)
+        })
     {
         return false;
     }
@@ -615,7 +754,20 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 && !before.trim_end().ends_with("export")
                 && !before.ends_with(['?', '&'])
                 && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
-            let from_value = &text[hit.name("value").expect("value").start()..];
+            let at = hit.name("value").expect("value");
+            let from_value = &text[at.start()..];
+            // The start of a member that is given its own name: `self._password = password`.
+            if hit["label"].strip_prefix('_').is_some_and(|name| name == &hit["value"]) {
+                return false;
+            }
+            if !at.as_str().starts_with(['"', '\'', '\x60', '\\'])
+                && let Some(more) = text.get(at.end()..expression_end(text, at.start()))
+                && !more.contains(['(', '[', '{'])
+                && quoted_text().is_match(more)
+                && at.as_str().ends_with(')')
+            {
+                return true;
+            }
             let elsewhere = read_elsewhere(from_value.lines().next().unwrap_or_default().trim_end());
             !status_count
                 && !elsewhere
@@ -629,6 +781,7 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
             let cased = value.chars().skip(1).any(char::is_uppercase) && value.chars().any(char::is_lowercase);
             own && !value.starts_with(['-', '<']) && credential_value(hit, !cased && !hit["gap"].contains('\n'), false)
         }
+        "credential command" => !hit["value"].split_whitespace().all(shell_reference) && !shell_reference(&hit["value"]),
         "credential phrase" => {
             !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
         }
@@ -719,18 +872,36 @@ fn broken_tokens(text: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
-pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
-    let text = without_invisible(text);
-    for rule in private_rules() {
-        if rule.pattern.captures_iter(&text).any(|hit| private_match(rule, &text, &hit)) {
-            anyhow::bail!("memory field contains private data ({})", rule.name);
+/// Everything private in `text`, as far as its rule is `wanted`. Notes are refused for it; handoffs,
+/// digests and hooks hide it.
+fn private_spans(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(std::ops::Range<usize>, &'static str)> {
+    let mut found = vec![];
+    for rule in private_rules().iter().filter(|rule| wanted(rule.name)) {
+        for hit in rule.pattern.captures_iter(text).filter(|hit| private_match(rule, text, hit)) {
+            let mut span = hit.get(0).expect("match").range();
+            if let Some(value) = hit.name("value") {
+                if rule.name == "credential command" {
+                    span = value.range();
+                } else if rule.name == "credential assignment" && !value.as_str().starts_with(['"', '\'', '\x60', '\\']) {
+                    span.end = span.end.max(expression_end(text, value.start()));
+                }
+            }
+            found.push((span, rule.name));
         }
     }
-    if patterns().iter().any(|re| re.find_iter(&text).any(|hit| !harmless(&text, &hit)))
-        || long_run().find_iter(&text).any(|hit| !known_run(&text, hit.start(), hit.as_str()))
-        || !broken_tokens(&text).is_empty()
-    {
-        anyhow::bail!("memory field contains private data (credential or opaque token)");
+    let token = "credential or opaque token";
+    found.extend(call_arguments(text).into_iter().map(|span| (span, token)));
+    for pattern in patterns() {
+        found.extend(pattern.find_iter(text).filter(|hit| !harmless(text, hit)).map(|hit| (hit.range(), token)));
+    }
+    found.extend(long_run().find_iter(text).filter(|hit| !known_run(text, hit.start(), hit.as_str())).map(|hit| (hit.range(), token)));
+    found.extend(broken_tokens(text).into_iter().map(|span| (span, token)));
+    found
+}
+
+pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
+    if let Some((_, rule)) = private_spans(&without_invisible(text), |_| true).first() {
+        anyhow::bail!("memory field contains private data ({rule})");
     }
     Ok(())
 }
@@ -758,41 +929,24 @@ pub fn redact(text: &str) -> String {
 
 /// [`redact`] for text that may name people and folders: only credentials.
 pub(crate) fn redact_credentials(text: &str) -> String {
-    hide(text, |rule| rule.name.starts_with("credential"))
+    hide(text, |rule| rule.starts_with("credential"))
 }
 
-fn hide(text: &str, wanted: impl Fn(&Rule) -> bool) -> String {
+fn hide(text: &str, wanted: impl Fn(&str) -> bool) -> String {
     let mut text = without_invisible(text);
-    for range in broken_tokens(&text).into_iter().rev() {
-        text.replace_range(range, "[redacted]");
+    let mut spans: Vec<_> = private_spans(&text, wanted).into_iter().map(|(span, _)| span).collect();
+    spans.sort_by_key(|span| span.start);
+    spans.dedup_by(|next, last| {
+        let joined = next.start <= last.end;
+        if joined {
+            last.end = last.end.max(next.end);
+        }
+        joined
+    });
+    for span in spans.into_iter().rev() {
+        text.replace_range(span, "[redacted]");
     }
-    for pattern in patterns() {
-        text = pattern
-            .replace_all(
-                &text,
-                |hit: &regex::Captures<'_>| {
-                    if harmless(&text, &hit.get(0).expect("match")) { hit[0].to_owned() } else { "[redacted]".to_owned() }
-                },
-            )
-            .into_owned();
-    }
-    for rule in private_rules().iter().filter(|rule| wanted(rule)) {
-        text = rule
-            .pattern
-            .replace_all(
-                &text,
-                |hit: &regex::Captures<'_>| {
-                    if private_match(rule, &text, hit) { "[redacted]".to_owned() } else { hit[0].to_owned() }
-                },
-            )
-            .into_owned();
-    }
-    long_run()
-        .replace_all(&text, |hit: &regex::Captures<'_>| {
-            let run = hit.get(0).expect("match");
-            if known_run(&text, run.start(), run.as_str()) { hit[0].to_owned() } else { "[redacted]".to_owned() }
-        })
-        .into_owned()
+    text
 }
 
 #[cfg(test)]
@@ -1293,6 +1447,13 @@ mod tests {
     }
 
     #[test]
+    fn the_temporary_folder_of_macos_is_a_path() {
+        let text = "changes to /private/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/.tmpRkSjfQ/link/src/lib.rs:3";
+        assert_eq!(redact(text), text);
+        assert!(check_private(text).is_ok());
+    }
+
+    #[test]
     fn references_limits_and_digests_are_no_secrets() {
         let hex = concat!("0a1b2c3d", "4e5f6789");
         let harmless = [
@@ -1320,15 +1481,30 @@ mod tests {
             "token = System.getenv(\"CI_TOKEN\");".into(),
             "let token = std::env::var(\"CI_TOKEN\")?;".into(),
             "const token = await getToken()".into(),
-            "let secret = await vault.read(path);".into(),
-            "token: await this.auth.refresh(user, scope)".into(),
+            "let secret = await vault.read();".into(),
+            "token: await this.auth.refresh()".into(),
             "run ssh -i ~/.ssh/id_ed25519 deploy@build.example.org".into(),
             "ssh -p 2222 root@build.example.org uptime".into(),
             "ssh -v -i $HOME/.ssh/id_rsa root@build.example.org".into(),
             "sftp -P 2222 -i ~/.ssh/id_ecdsa git@build.example.org".into(),
         ];
-        for text in &harmless {
-            assert_eq!(redact(text), *text);
+        let reads = [
+            "sshpass -e ssh -p 2222 root@build.example.org",
+            "sshpass -f key.txt ssh deploy@build.example.org",
+            "echo \"$REGISTRY_PW\" | docker login -u ci --password-stdin",
+            "docker run -p 8080:80 app",
+            "openssl x509 -in cert.pem -noout",
+            "getToken(\"github\")",
+            "get_secret('prod/db-password')",
+            "os.getenv(\"ACME_API_KEY\")",
+            "os.getenv(\"PORT\", \"8080\")",
+            "token = process.env.AUTH0_TOKEN",
+            "TOKEN_TTL_SECONDS=86400",
+            "self._password = password",
+            "_auth = None",
+        ];
+        for text in harmless.iter().map(String::as_str).chain(reads) {
+            assert_eq!(redact(text), text);
             assert!(check_private(text).is_ok(), "{text}");
         }
         let v = concat!("Zk3Lq9Xv7R", "t2Wm5Yb8Nc");
@@ -1362,24 +1538,59 @@ mod tests {
             (format!("api_key = get('X', '00-{}-{hex}-01')", hex.repeat(2)), hex),
             ("password: await hunter22".into(), "hunter22"),
             ("ssh -i ~/.ssh/acme_prod_key deploy@build.example.org".into(), "acme_prod_key"),
+            (format!("sshpass -p{v} ssh root@build.example.org"), v),
+            (format!("sshpass -p'{v} x' ssh root@build.example.org"), v),
+            (format!("sshpass -v -p \"two {v}\" ssh root@build.example.org"), v),
+            ("sshpass -phunter ssh deploy@build.example.org".into(), "hunter"),
+            ("SSHPASS=hunter sshpass -e ssh root@build.example.org".into(), "hunter"),
+            ("ssh -pw hunter root@build.example.org".into(), "hunter"),
+            ("plink.exe -ssh -pw 'correct horse' root@build.example.org".into(), "correct horse"),
+            ("pscp -P 22 -pw hunter a.tar root@build.example.org:/srv".into(), "hunter"),
+            ("PuTTY -load prod -pw hunter".into(), "hunter"),
+            ("echo hunter | docker login -u ci --password-stdin".into(), "hunter"),
+            ("printf '%s' \"correct horse\" | docker login -u ci --password-stdin".into(), "correct horse"),
+            ("docker login --password-stdin <<< hunter".into(), "hunter"),
+            ("docker login -u ci -p hunter".into(), "hunter"),
+            ("echo hunter | sudo -S reboot".into(), "hunter"),
+            ("REDISCLI_AUTH=hunter redis-cli ping".into(), "hunter"),
+            ("redis-cli -a hunter ping".into(), "hunter"),
+            ("openssl enc -aes-256-cbc -k hunter -in a".into(), "hunter"),
+            (format!("openssl enc -aes-128-cbc -K {} -in a", hex.repeat(2)), hex),
+            ("_password=hunter".into(), "hunter"),
+            ("_auth: hunter".into(), "hunter"),
+            ("\"_auth\": \"hunter\"".into(), "hunter"),
+            (format!("getToken(\"{v}\")"), v),
+            (format!("token = getToken(\"{v}\")"), v),
+            (format!("const t = decrypt('{v}', iv)"), v),
+            (format!("os.getenv(\"K\", \"{v}\")"), v),
+            ("os.getenv(\"DB_PASSWORD\", \"hunter\")".into(), "hunter"),
+            ("token = read_token() or 'correct horse'".into(), "correct horse"),
+            ("api_key = await getToken(correcthorse)".into(), "correcthorse"),
+            ("api_key = await login(name, correcthorse)".into(), "correcthorse"),
+            ("token = login(hunter22)".into(), "hunter22"),
+            (format!("api_key = process.env.{}", v.to_uppercase()), "ZK3LQ9XV7RT2WM5YB8NC"),
+            ("PASSWORD_LENGTH=93847".into(), "93847"),
+            (format!("signing key sha512:{}", hex.repeat(8)), hex),
+            (format!("signing_key = \"sha512:{}\"", hex.repeat(8)), hex),
             ("PASSWORD_MIN_LENGTH = 14 hunter22".into(), "14"),
             ("PASSWORD_MIN_LENGTH = 14, correct horse".into(), "14"),
-            ("api_key = os.environ['ACME_API_KEY'] in prod, correct horse".into(), "correct horse"),
-            ("password = await ask() # correct horse".into(), "correct horse"),
             ("cat ~/.ssh/id_rsa; pass hunter22".into(), "id_rsa"),
             ("ssh rowan.ash@build.example.org".into(), "rowan.ash"),
             ("ssh is broken, ask deploy@build.example.org".into(), "deploy@build"),
             ("ssh -i ~/.ssh/id_ed25519/../../papers/tax x".into(), "papers"),
             (format!("sshpass -p {v} ssh deploy@build.example.org"), v),
         ];
-        for (text, value) in &secret {
+        // What follows the code may be the secret: a note is refused, a handoff keeps the prose.
+        for text in ["api_key = os.environ['ACME_API_KEY'] in prod, correct horse", "password = await ask() # correct horse"] {
             assert!(check_private(text).is_err(), "{text}");
+        }
+        let mut wrong = vec![];
+        for (text, value) in &secret {
             let out = redact(text);
-            assert!(out.contains("[redacted]"), "{text}: {out}");
-            // Of an expression only the start is masked in text that is kept; saving it is refused.
-            if !text.contains("env") && !text.contains("await") {
-                assert!(!out.contains(value), "{text}: {out}");
+            if out.contains(value) || check_private(text).is_ok() || redact(&out) != out {
+                wrong.push(format!("{text}  ->  {out}"));
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
