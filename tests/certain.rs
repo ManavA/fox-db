@@ -941,6 +941,45 @@ fn a_go_receiver_of_another_type_proves_no_method() {
 
 /// The import path of a Go package is its module's path and its directory there.
 #[test]
+fn a_go_import_reaches_the_package_in_a_module_root() {
+    let call = |import: &str, name: &str| format!("package b\n\nimport \"{import}\"\n\nfunc Go() {{ {name}.Load() }}");
+    let load = |name: &str| format!("package {name}\n\nfunc Load() {{}}\n");
+    for (module, name) in [
+        ("example.com/m", "m"),
+        ("example.com/m/v2", "m"),
+        ("example.com/go-m", "m"),
+        ("gopkg.in/yaml.v3", "yaml"),
+        ("example.com/m.go", "m"),
+    ] {
+        let go_mod = format!("module {module}\n\ngo 1.24\n");
+        let library = load(name);
+        let user = call(module, name);
+        let test = format!("package {name}_test\n\nfunc Load() {{}}\n");
+        check("m.go:Load", &[("go.mod", &go_mod), ("a_test.go", &test), ("m.go", &library), ("b/b.go", &format!("{user} /*!*/\n"))]);
+        let nested = [
+            ("go.mod", "module example.com/top\n\nrequire MODULE v0.0.0\n\nreplace MODULE => ./lib\n".replace("MODULE", module)),
+            ("lib/go.mod", go_mod.clone()),
+            ("lib/m.go", library.clone()),
+            ("b/b.go", format!("{user} /*!*/\n")),
+        ];
+        check("lib/m.go:Load", &nested.each_ref().map(|(path, text)| (*path, text.as_str())));
+        let elsewhere = [("go.mod", "module example.com/other\n".to_string()), ("m.go", library), ("b/b.go", format!("{user} /*?*/\n"))];
+        check("m.go:Load", &elsewhere.each_ref().map(|(path, text)| (*path, text.as_str())));
+    }
+    // The name an import gives is the package's own, not the last part of its path.
+    check(
+        "m.go:Load",
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.24\n"),
+            ("m.go", &load("other")),
+            ("b/b.go", &format!("{} /*?*/\n", call("example.com/m", "m"))),
+            ("c/c.go", &format!("{} /*!*/\n", call("example.com/m", "other"))),
+            ("d/d.go", "package d\n\nimport \"example.com/m\"\n\nfunc Go(other T) { other.Load() } /*?*/\n"),
+        ],
+    );
+}
+
+#[test]
 fn a_go_import_reaches_only_the_directory_its_path_names() {
     let load = |at: &str| (format!("{at}/e.go"), "package errors\n\nfunc Load() {}\n");
     let case = |sure: bool, import: &str, at: &str, extra: &[(&str, &str)]| {

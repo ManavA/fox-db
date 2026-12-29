@@ -886,7 +886,7 @@ fn go_field_type(root: Node, owner: &str, name: &str, src: &[u8]) -> Option<Stri
 }
 
 /// The name in a Go file's package clause, and the build constraint lines above it.
-fn go_clause(source: &str) -> Option<(String, String)> {
+pub(super) fn go_clause(source: &str) -> Option<(String, String)> {
     let mut rest = source.trim_start_matches('\u{feff}').trim_start();
     loop {
         rest = if rest.starts_with("//") {
@@ -905,7 +905,7 @@ fn go_clause(source: &str) -> Option<(String, String)> {
 }
 
 /// Whether the package that `path` sees can hold `target`: test files are part of their own tests only.
-fn sees_test_file(path: &str, target: &str) -> bool {
+pub(super) fn sees_test_file(path: &str, target: &str) -> bool {
     !target.ends_with("_test.go") || path.ends_with("_test.go") && dir_of(path) == dir_of(target)
 }
 
@@ -1045,9 +1045,19 @@ impl GoMods {
 
     /// Whether `qualifier` in `path` is the package of the file `target`.
     fn qualifies(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, qualifier: &str, target: &str) -> bool {
-        let aliased = matches!(self.imports_named(db, pid, path, qualifier)[..], [(_, _, true)]);
-        self.imports_directory(db, root, pid, path, qualifier, dir_of(target))
-            && (aliased || self.package(db, root, pid, target).as_deref() == Some(qualifier))
+        let named = self.imports_named(db, pid, path, qualifier);
+        if !named.iter().any(|(_, _, aliased)| *aliased) && self.package(db, root, pid, target).as_deref() != Some(qualifier) {
+            return false;
+        }
+        if !named.is_empty() {
+            return self.imports_directory(db, root, pid, path, qualifier, dir_of(target));
+        }
+        // The package's own name is not always the last part of its import path.
+        let imports = &self.imports[&(pid, path.to_string())];
+        let modules = &mut self.modules;
+        imports
+            .iter()
+            .any(|(import, _, aliased)| !aliased && modules.directory(root, dir_of(path), import).as_deref() == Some(dir_of(target)))
     }
 
     fn same_package(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, target: &str) -> bool {

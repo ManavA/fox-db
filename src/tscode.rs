@@ -1893,7 +1893,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
         cands.sort_by_key(|s| crate::tsindex::dir_of(&s.path) != here);
         let mut checked = 0;
         for s in cands {
-            if !go_evidence(c, pid, owner, crate::tsindex::dir_of(&s.path), &mut evidence)? {
+            if !go_evidence(c, p, owner, crate::tsindex::dir_of(&s.path), &mut evidence)? {
                 continue;
             }
             checked += 1;
@@ -1923,7 +1923,7 @@ fn go_dispatch(c: &Connection, p: &Project, owner: &TSym, same: &[(TSym, i64)], 
             let Some(want) = method_set(c, p, &iface, &mut sets, &mut files, 0)? else { continue };
             if !want.methods.is_empty()
                 && want.methods.keys().all(|name| have.methods.contains_key(name))
-                && go_evidence(c, pid, &iface, tdir, &mut evidence)?
+                && go_evidence(c, p, &iface, tdir, &mut evidence)?
             {
                 if !go_signatures_match(c, p, &want, &have, &mut files) {
                     d.guessed.insert(s.id);
@@ -1944,10 +1944,11 @@ struct Evidence {
     named: HashMap<i64, HashMap<String, Vec<String>>>,
     /// Per (interface, directory): the answer.
     done: HashMap<(i64, String), bool>,
+    modules: crate::gomodules::Modules,
 }
 
-fn go_evidence(c: &Connection, pid: i64, iface: &TSym, tdir: &str, ev: &mut Evidence) -> Result<bool> {
-    let dir_of = crate::tsindex::dir_of;
+fn go_evidence(c: &Connection, p: &Project, iface: &TSym, tdir: &str, ev: &mut Evidence) -> Result<bool> {
+    let (pid, dir_of) = (p.id, crate::tsindex::dir_of);
     let idir = dir_of(&iface.path);
     if idir == tdir {
         return Ok(true);
@@ -1968,7 +1969,11 @@ fn go_evidence(c: &Connection, pid: i64, iface: &TSym, tdir: &str, ev: &mut Evid
     let mut found = false;
     for f in ev.named.get(&iface.id).and_then(|by| by.get(tdir)).into_iter().flatten() {
         let mut rows = imports.query_map(params![pid, f], |r| r.get::<_, String>(0))?.flatten();
-        if rows.any(|i| crate::tsindex::go_import_names_dir(i.trim_matches('"'), idir)) {
+        let modules = &mut ev.modules;
+        if rows.any(|import| {
+            let import = import.trim_matches('"');
+            modules.directory(&p.root, tdir, import).map_or_else(|| crate::tsindex::go_import_names_dir(import, idir), |dir| dir == idir)
+        }) {
             found = true;
             break;
         }

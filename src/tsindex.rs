@@ -4209,6 +4209,9 @@ pub(crate) fn go_import_names_dir(imp: &str, dir: &str) -> bool {
 /// domain-qualified path (`example.com/m/models`) ends in the directory's last name. A standard
 /// library path (`log`) is never a project package (`internal/log`).
 fn go_import_is_dir(m: &Import, dir: &str) -> bool {
+    if let Some(named) = &m.dir {
+        return named == dir;
+    }
     let domain = m.raw.contains('/') && m.raw.split('/').next().is_some_and(|f| f.contains('.'));
     go_import_names_dir(&m.raw, dir) || domain && m.last == dir.rsplit('/').next().unwrap_or("")
 }
@@ -4237,6 +4240,9 @@ struct Import {
     raw: String,
     /// Go: the name the package is used by in the file (its alias, else its last segment).
     qual: String,
+    aliased: bool,
+    /// Go: the project directory that the module files say the import names.
+    dir: Option<String>,
 }
 
 impl Import {
@@ -4248,6 +4254,8 @@ impl Import {
             pkg: pkg.trim_end_matches(':').replace(['.', ':'], "/"),
             raw: n.to_string(),
             qual: last.to_string(),
+            aliased: false,
+            dir: None,
         }
     }
 }
@@ -4337,6 +4345,7 @@ impl FileImports {
         self.go_dot |= go && source == Some(".");
         if go {
             // Go: `source` is the import's alias (`ilog "example.com/m/internal/log"`).
+            i.aliased = source.is_some_and(|alias| !alias.is_empty());
             if let Some(alias) = source.filter(|a| matches!(*a, "_" | ".")) {
                 i.qual = alias.to_string();
             } else if let Some(alias) = source.filter(|a| !a.is_empty()) {
@@ -4390,7 +4399,46 @@ impl FileImports {
     /// Go: an import path names directory `dir` itself (`example.com/pkg/b/stats` and
     /// `pkg/b/stats`, either one ending with the other), not only a package with its last name.
     fn names_dir(&self, dir: &str) -> bool {
-        !dir.is_empty() && self.all.iter().any(|m| go_import_names_dir(&m.raw, dir))
+        self.all.iter().any(|m| match &m.dir {
+            Some(named) => named == dir,
+            None => !dir.is_empty() && go_import_names_dir(&m.raw, dir),
+        })
+    }
+    /// Go: find the project directories that the imports of a file in `from` name, and the names
+    /// their packages give themselves.
+    fn locate(&mut self, places: &mut GoPlaces, from: &str) {
+        for m in &mut self.all {
+            m.dir = places.modules.directory(places.root, from, &m.raw);
+            if let Some(dir) = &m.dir
+                && !m.aliased
+                && let Some(name) = places.package(dir)
+            {
+                self.lasts.insert(name.clone());
+                m.qual = name;
+            }
+        }
+    }
+}
+
+struct GoPlaces<'a> {
+    root: &'a std::path::Path,
+    modules: crate::gomodules::Modules,
+    /// By directory: the name in its package clauses.
+    packages: HashMap<String, Option<String>>,
+}
+
+impl GoPlaces<'_> {
+    fn package(&mut self, dir: &str) -> Option<String> {
+        if let Some(name) = self.packages.get(dir) {
+            return name.clone();
+        }
+        let mut files: Vec<_> = std::fs::read_dir(self.root.join(dir)).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+        files.retain(|file| file.to_str().is_some_and(|file| file.ends_with(".go") && !file.ends_with("_test.go")));
+        files.sort_unstable();
+        let clause = |file: &std::path::PathBuf| tsrecv::go_clause(&std::fs::read_to_string(file).ok()?);
+        let name = files.iter().filter_map(clause).find(|(_, limits)| !limits.contains("ignore")).map(|(name, _)| name);
+        self.packages.insert(dir.to_string(), name.clone());
+        name
     }
 }
 
@@ -4833,8 +4881,10 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
 /// A bare Go call names a function or type of its own package, or of a package the file imports
 /// with a dot. A method takes a receiver, and any other name is the language's own.
 fn go_bare_score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
-    let declared =
-        |s: &&Cand| s.family == "go" && s.pid == 0 && s.parent.is_empty() && (is_callable_kind(&s.kind) || is_type_kind(&s.kind));
+    let declared = |s: &&Cand| {
+        let named = s.family == "go" && s.pid == 0 && s.parent.is_empty() && (is_callable_kind(&s.kind) || is_type_kind(&s.kind));
+        named && tsrecv::sees_test_file(&r.path, &s.path)
+    };
     let own: Vec<&Cand> = cands.iter().filter(declared).filter(|s| dir_of(&s.path) == dir_of(&r.path)).collect();
     let same_file: Vec<&Cand> = own.iter().copied().filter(|s| s.path == r.path).collect();
     let dotted = || cands.iter().filter(declared).filter(|s| imp.is_some_and(|i| i.qualifier_names_dir(".", dir_of(&s.path)))).collect();
@@ -5088,6 +5138,9 @@ fn score_name(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i6
             continue;
         }
         if via_hit && s.path == r.path && via.is_some_and(|v| named(v, s) < 20) {
+            continue;
+        }
+        if fam == "go" && !tsrecv::sees_test_file(&r.path, &s.path) {
             continue;
         }
         if pkg_qualified && via.is_some_and(|v| !imp.is_some_and(|i| i.qualifier_names_dir(v, dir_of(&s.path)))) {
@@ -6105,7 +6158,15 @@ fn resolve_with_proofs(
             }
         }
     }
-    trace("resolve: refs loaded", t0);
+    let go = |path: &str| lang::for_path(path).is_some_and(|l| l.family == "go");
+    if imports.keys().any(|path| go(path)) {
+        let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let mut places = GoPlaces { root: std::path::Path::new(&root), modules: Default::default(), packages: HashMap::new() };
+        for (path, found) in imports.iter_mut().filter(|(path, _)| go(path)) {
+            found.locate(&mut places, dir_of(path));
+        }
+        trace("resolve: Go import directories", t0);
+    }
     // 2. Candidates by name (path, then id order: ties break the same way in full and scoped
     //    runs, whatever ids a re-parsed file got), and
     //    the container of every definition involved.
