@@ -179,7 +179,7 @@ fn failure(root: &Path) -> Option<String> {
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    tree::read_regular(&path, 1 << 20)
 }
 
 /// Give the linked worktree at `root` an index, within the limits of automatic indexing.
@@ -330,30 +330,38 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Files outside the tree whose change can alter what a walk takes, the tier rules first.
 pub(crate) fn rule_files(c: &Connection, p: &Project) -> Vec<PathBuf> {
-    let tiers = db::home().join("projects").join(format!("{}.toml", project::settings_name(c, p)));
-    std::iter::once(tiers).chain(crate::rules::outside_files(&p.root)).collect()
+    std::iter::once(tier_rules(c, p)).chain(crate::rules::outside_files(&p.root)).collect()
 }
 
-/// Whether a file with the size and time it had, but another change time, has another text than the
-/// index read. Only code files have a hash to tell. Any other counts as edited, unless its change
-/// time was not known before.
-fn text_changed(c: &Connection, p: &Project, path: &str, before: &tree::Stamp) -> bool {
-    let hash: Option<String> = c
-        .prepare_cached("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2")
+fn tier_rules(c: &Connection, p: &Project) -> PathBuf {
+    db::home().join("projects").join(format!("{}.toml", project::settings_name(c, p)))
+}
+
+/// The hash of the text the index read of a code file. Other files have none.
+fn text_hash(c: &Connection, p: &Project, path: &str) -> Option<String> {
+    c.prepare_cached("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2")
         .and_then(|mut q| q.query_row(params![p.id, path], |r| r.get(0)))
-        .ok();
-    let Some(hash) = hash else { return before.ctime != tree::UNKNOWN };
-    !crate::guard::is_source_file(&p.root, path)
-        || std::fs::read(p.root.join(path)).map_or(true, |text| crate::tsindex::content_hash(&text) != hash)
+        .ok()
+}
+
+/// Whether a file with the size and time it had, but another change time, has another text than
+/// the one with `hash`. Without a hash it counts as edited, unless its change time was not known
+/// `before`.
+fn text_changed(root: &Path, path: &str, before: i64, hash: Option<&str>) -> bool {
+    let Some(hash) = hash else { return before != tree::UNKNOWN };
+    !crate::guard::is_source_file(root, path)
+        || std::fs::read(root.join(path)).map_or(true, |text| crate::tsindex::content_hash(&text) != *hash)
 }
 
 /// The files of a new walk that changed since the last one although their size and time did not.
 pub(crate) fn resaved<'a>(c: &Connection, p: &Project, files: impl Iterator<Item = &'a inventory::Entry>) -> Result<HashSet<String>> {
     let Some(tree) = walked(c, p.id).and_then(|at| Tree::read(p.id, at)) else { return Ok(HashSet::new()) };
     let changed = files.filter(|e| {
-        tree.files
-            .get(&e.rel)
-            .is_some_and(|was| (was.size, was.mtime) == (e.size as i64, e.mtime) && was.ctime != e.ctime && text_changed(c, p, &e.rel, was))
+        tree.files.get(&e.rel).is_some_and(|was| {
+            (was.size, was.mtime) == (e.size as i64, e.mtime)
+                && was.ctime != e.ctime
+                && text_changed(&p.root, &e.rel, was.ctime, text_hash(c, p, &e.rel).as_deref())
+        })
     });
     Ok(changed.map(|e| e.rel.clone()).collect())
 }
@@ -370,9 +378,32 @@ pub(crate) struct Look {
     looked: i64,
 }
 
+/// Whether the folder at `path`, `dir` in the project, holds something that is not known as the
+/// file or folder it is.
+fn has_unknown(path: &Path, dir: &str, files: &HashMap<String, tree::Stamp>, dirs: &HashSet<String>) -> bool {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let mut rel = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let start = rel.len();
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let name = entry.file_name();
+        let (Some(name), Ok(kind)) = (name.to_str(), entry.file_type()) else { return true };
+        rel.truncate(start);
+        rel.push_str(name);
+        let known = if kind.is_dir() { dirs.contains(&rel) } else { kind.is_file() && files.contains_key(&rel) };
+        if !known {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compare the tree at `root` with `tree`. It lists only folders that changed; all of them when
 /// `whole`, or when a rule file changed.
-fn look_around(root: &Path, tree: Tree, whole: bool) -> Look {
+fn look_around(root: &Path, tiers: PathBuf, mut tree: Tree, whole: bool) -> Look {
     let looked = tree::now_ns();
     let at = |dir: &str| if dir.is_empty() { root.to_path_buf() } else { root.join(dir) };
     let (seen, moved): (Vec<(String, tree::Seen)>, Vec<&str>) = crate::account::pool().install(|| {
@@ -395,21 +426,40 @@ fn look_around(root: &Path, tree: Tree, whole: bool) -> Look {
             _ => found.push((path, Change::Edited)),
         }
     }
-    let rules_moved = tree.rules.iter().any(|(path, time)| tree::changed_at(path) != *time);
+    // Git's configuration names some of them, so another file can take the place of one.
+    let rules: Vec<PathBuf> = std::iter::once(tiers).chain(crate::rules::outside_files(root)).collect();
+    let rules_moved =
+        !tree.rules.iter().map(|(path, _)| path).eq(&rules) || tree.rules.iter().any(|(path, time)| tree::changed_at(path) != *time);
+    let moved: HashSet<String> = moved.into_iter().map(str::to_owned).collect();
+    tree.rules = rules.into_iter().map(|path| (path, tree::UNKNOWN)).collect();
     let whole = whole || rules_moved;
     if !whole && moved.is_empty() {
         return Look { found, tree, touched, rules_moved, dirs: None, looked };
     }
+    // A folder changes with every file saved in it. Only a name the record lacks needs the rules.
+    let known: HashSet<String> = tree.dirs.iter().map(|(dir, _)| dir.clone()).collect();
+    if !whole {
+        let gone = |path: &String| moved.contains(path.rsplit_once('/').map_or("", |(dir, _)| dir));
+        tree.unnamed.retain(|path| !gone(path));
+    }
+    let strange: Vec<&String> = if whole {
+        vec![]
+    } else {
+        crate::account::pool().install(|| moved.par_iter().filter(|dir| has_unknown(&at(dir), dir, &tree.files, &known)).collect())
+    };
+    if !whole && strange.is_empty() {
+        return Look { found, touched, rules_moved, dirs: Some(known.into_iter().collect()), looked, tree };
+    }
     let keep = (!whole).then(|| {
         let mut enter: HashSet<String> = HashSet::new();
-        for dir in &moved {
-            let mut dir = *dir;
+        for dir in strange {
+            let mut dir = dir.as_str();
             while enter.insert(dir.to_string()) {
                 let Some((up, _)) = dir.rsplit_once('/') else { break };
                 dir = up;
             }
         }
-        let known: HashSet<String> = tree.dirs.iter().map(|(dir, _)| dir.clone()).collect();
+        let known = known.clone();
         Arc::new(move |rel: &str| !known.contains(rel) || enter.contains(rel)) as inventory::Keep
     });
     let overrides = Arc::new(tree.rules.first().map_or_else(Default::default, |(path, _)| crate::tiers::Overrides::load(path)));
@@ -423,10 +473,24 @@ fn look_around(root: &Path, tree: Tree, whole: bool) -> Look {
     }
     found.extend(taken.iter().filter(|path| !tree.files.contains_key(**path)).map(|path| (path.to_string(), Change::New)));
     let mut dirs: HashSet<String> = walk.dirs.iter().cloned().collect();
-    if !whole {
-        dirs.extend(tree.dirs.iter().map(|(dir, _)| dir.clone()));
+    if whole {
+        tree.unnamed.clear();
+    } else {
+        dirs.extend(known);
     }
+    // The walk also passes the folders above the strange ones, whose names are still on the list.
+    tree.unnamed.extend(walk.unnamed);
+    tree.unnamed.sort();
+    tree.unnamed.dedup();
     Look { found, tree, touched, rules_moved, dirs: Some(dirs.into_iter().collect()), looked }
+}
+
+/// The result of `work`, unless it takes longer than `limit`. A slow disk can hold any call up, and
+/// nothing can interrupt it, so the work goes on in a thread of its own.
+fn within<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(work()));
+    receive.recv_timeout(limit).ok()
 }
 
 /// What an index run of `p` would read again, add or drop. None when finding out takes longer
@@ -439,19 +503,18 @@ pub(crate) fn look(c: &Connection, p: &Project, limit: Duration) -> Result<Optio
         Some(tree) => tree,
         None => Tree {
             walked: at.unwrap_or_default(),
-            rules: rule_files(c, p).into_iter().map(|path| (path, tree::UNKNOWN)).collect(),
+            rules: vec![],
             dirs: vec![],
+            unnamed: vec![],
             files: known_files(c, p.id)?
                 .into_iter()
                 .map(|(path, (size, mtime))| (path, tree::Stamp { size, mtime, ctime: tree::UNKNOWN }))
                 .collect(),
         },
     };
-    let root = p.root.clone();
-    let (send, receive) = std::sync::mpsc::channel();
-    // A slow disk can hold any of these calls up, and nothing can interrupt them.
-    std::thread::spawn(move || send.send(look_around(&root, tree, whole)));
-    let Ok(mut look) = receive.recv_timeout(limit) else { return Ok(None) };
+    let (root, tiers) = (p.root.clone(), tier_rules(c, p));
+    let started = Instant::now();
+    let Some(mut look) = within(limit, move || look_around(&root, tiers, tree, whole)) else { return Ok(None) };
     if look.rules_moved || whole {
         let overrides = crate::tiers::Overrides::load(&look.tree.rules[0].0);
         let mut q = c.prepare("SELECT path, COALESCE(size, 0), tier FROM node WHERE project_id = ?1 AND kind = 'file'")?;
@@ -463,8 +526,18 @@ pub(crate) fn look(c: &Connection, p: &Project, limit: Duration) -> Result<Optio
             }
         }
     }
-    let resaved: Vec<_> = look.touched.iter().filter(|path| text_changed(c, p, path, &look.tree.files[*path])).cloned().collect();
-    look.found.extend(resaved.into_iter().map(|path| (path, Change::Edited)));
+    if !look.touched.is_empty() {
+        let root = p.root.clone();
+        let read: Vec<(String, i64, Option<String>)> =
+            look.touched.iter().map(|path| (path.clone(), look.tree.files[path].ctime, text_hash(c, p, path))).collect();
+        let changed = within(limit.saturating_sub(started.elapsed()), move || {
+            let changed = |(path, before, hash): &(String, i64, Option<String>)| text_changed(&root, path, *before, hash.as_deref());
+            crate::account::pool()
+                .install(|| read.into_par_iter().filter(changed).map(|(path, ..)| (path, Change::Edited)).collect::<Vec<_>>())
+        });
+        let Some(changed) = changed else { return Ok(None) };
+        look.found.extend(changed);
+    }
     Ok(Some(look))
 }
 
@@ -481,18 +554,11 @@ fn settle(p: &Project, look: Look) {
             return;
         }
     }
-    let files: Vec<inventory::Entry> = tree
-        .files
-        .iter()
-        .map(|(rel, was)| {
-            let touched = was.ctime == tree::UNKNOWN || look.touched.contains(rel);
-            let ctime = if touched { tree::changed_at(&p.root.join(rel)) } else { was.ctime };
-            inventory::Entry { rel: rel.clone(), size: was.size as u64, mtime: was.mtime, ctime }
-        })
-        .collect();
-    let rules = tree.rules.into_iter().map(|(path, _)| path).collect();
-    let dirs = look.dirs.unwrap_or_else(|| tree.dirs.into_iter().map(|(dir, _)| dir).collect());
-    Tree::new(&p.root, tree.walked, look.looked, rules, dirs, files.iter()).write(p.id);
+    if let Some(dirs) = look.dirs {
+        tree.dirs = dirs.into_iter().map(|dir| (dir, tree::UNKNOWN)).collect();
+    }
+    tree.stamp_again(&p.root, look.looked, &look.touched.into_iter().collect());
+    tree.write(p.id);
 }
 
 /// Files that an index run left as they were. Trying again at every query would not help.
@@ -520,23 +586,25 @@ fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
     if std::env::var(NO_REFRESH).is_ok_and(|v| !matches!(v.as_str(), "" | "0")) {
         return None;
     }
+    refresh_with(p, wait, |wait| look(c, p, wait))
+}
+
+fn refresh_with(p: &Project, wait: Duration, mut look: impl FnMut(Duration) -> Result<Option<Look>>) -> Option<String> {
     let started = Instant::now();
-    let changes = |wait| look(c, p, wait).ok();
-    let Some(look) = changes(wait)? else {
-        return Some("note: the files could not be compared with the index in time, so this answer may be out of date.".into());
-    };
-    if look.found.is_empty() {
-        settle(p, look);
+    let late = || Some("note: the files could not be compared with the index in time, so this answer may be out of date.".into());
+    let Some(first) = look(wait).ok()? else { return late() };
+    if first.found.is_empty() {
+        settle(p, first);
         return None;
     }
-    let mut found = look.found;
+    let mut found = first.found;
     let out_of_date = |found: &mut Vec<(String, Change)>, next: &str| {
         Some(format!("note: the index is out of date for {}: {}. {next}", files(found.len()), named(found)))
     };
     if !db::can_write() {
         return out_of_date(&mut found, "The store is read-only here.");
     }
-    let skipped = std::fs::read_to_string(settled_path(p.id)).unwrap_or_default();
+    let skipped = tree::read_regular(&settled_path(p.id), 1 << 20).unwrap_or_default();
     // A run that began before the last edit may miss it, so look again after each.
     while !found.is_empty() {
         let before = signature(&p.root, &found);
@@ -547,14 +615,15 @@ fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
         if !bg::await_index(p.id, wait.saturating_sub(started.elapsed())) {
             return out_of_date(&mut found, "It is being updated; ask again soon.");
         }
-        found = changes(CHANGED_WAIT)??.found;
+        let Some(again) = look(CHANGED_WAIT).ok()? else { return late() };
+        found = again.found;
         if signature(&p.root, &found) != before {
             continue;
         }
         if !ours || bg::failed(p.id) {
             return out_of_date(&mut found, "It could not be updated; run `fox index`.");
         }
-        let _ = std::fs::write(settled_path(p.id), before);
+        tree::replace(&settled_path(p.id), &before);
         return None;
     }
     None
@@ -595,5 +664,9 @@ mod tests {
         assert!(look(&c, &p, Duration::ZERO).unwrap().is_none());
         let found = look(&c, &p, CHANGED_WAIT).unwrap().unwrap().found;
         assert_eq!(found, [("a.py".to_string(), Change::New)]);
+        // The first look sees the file, and the one after the index run takes too long.
+        let mut limits = [CHANGED_WAIT, Duration::ZERO].into_iter();
+        let note = refresh_with(&p, CHANGED_WAIT, |_| look(&c, &p, limits.next().unwrap()));
+        assert!(note.is_some_and(|note| note.contains("could not be compared")));
     }
 }

@@ -94,6 +94,8 @@ struct Fresh {
     pending: bool,
     /// The project's files could not all be checked.
     unproven: bool,
+    /// Left out of the index for their names.
+    unnamed: Vec<String>,
 }
 
 /// The accounting of one answer: counts, and the few rows it lists.
@@ -556,7 +558,15 @@ fn doc_lines(c: &Connection, p: &Project, name: &str) -> Result<(usize, bool, Ve
 
 /// Code files changed or added since indexing, per (store, project, generation). None when the
 /// tree could not be compared in time.
-type Changed = Arc<Option<Vec<(String, u64)>>>;
+type Changed = Arc<Option<Unread>>;
+
+#[derive(Hash)]
+struct Unread {
+    files: Vec<(String, u64)>,
+    /// Left out of the index for their names.
+    unnamed: Vec<String>,
+}
+
 /// (store, project, generation).
 type WalkKey = (String, i64, i64);
 static WALKS: Mutex<Vec<(WalkKey, Changed, Instant)>> = Mutex::new(Vec::new());
@@ -580,7 +590,7 @@ fn refresh_changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, 
     v
 }
 
-fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Vec<(String, u64)>> {
+fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Unread> {
     let look = crate::fresh::look(c, p, crate::fresh::CHANGED_WAIT).ok()??;
     let mut paths: HashSet<String> = look
         .found
@@ -596,7 +606,7 @@ fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64,
             .map(|(path, _)| path.clone()),
     );
     let size = |path: String| std::fs::metadata(p.root.join(&path)).ok().map(|md| (path, md.len()));
-    Some(paths.into_iter().filter_map(size).collect())
+    Some(Unread { files: paths.into_iter().filter_map(size).collect(), unnamed: look.tree.unnamed })
 }
 
 /// A Python binding proof also depends on other modules that could write it.
@@ -626,7 +636,11 @@ pub(crate) fn python_proof_current(c: &Connection, p: &Project) -> bool {
     }
     let key = (c.path().unwrap_or_default().to_string(), p.id, crate::db::generation(c));
     let files = refresh_changed(c, p, &indexed, key);
-    if files.as_ref().as_ref().is_none_or(|files| files.iter().any(|(f, _)| f.ends_with(".py") && !indexed.contains_key(f))) {
+    if files
+        .as_ref()
+        .as_ref()
+        .is_none_or(|unread| !unread.unnamed.is_empty() || unread.files.iter().any(|(f, _)| f.ends_with(".py") && !indexed.contains_key(f)))
+    {
         return false;
     }
     pool().install(|| {
@@ -665,10 +679,12 @@ fn freshness(
         }
     }
     let ch = changed(c, p, indexed);
-    let Some(entries) = ch.as_ref() else {
+    let Some(Unread { files: entries, unnamed }) = ch.as_ref() else {
         out.unproven = true;
         return;
     };
+    // A folder has no language, so it can hold any.
+    out.unnamed = unnamed.iter().filter(|path| crate::lang::for_path(path).is_none() || in_fam(path)).cloned().collect();
     let scanned: HashSet<&str> = scanned.iter().map(String::as_str).collect();
     let todo: Vec<&(String, u64)> =
         entries.iter().filter(|(rel, _)| in_fam(rel) && !scanned.contains(rel.as_str()) && !crate::tiers::is_denied_path(rel)).collect();
@@ -1160,6 +1176,12 @@ impl Ledger {
             format!("{incomplete}: {} too big to index name it ({})", plural(f.too_big.len(), "file", "files"), f.too_big[0])
         } else if f.unproven {
             format!("{incomplete}: the project is too big to prove no file changed since indexing")
+        } else if let Some(first) = f.unnamed.first() {
+            format!(
+                "{incomplete}: {} left out because the index cannot hold the name ({})",
+                plural(f.unnamed.len(), "file or folder was", "files or folders were"),
+                crate::query::one_line(first)
+            )
         } else if u + np > 0 {
             let u = u + np;
             match self.mode {
@@ -1204,6 +1226,7 @@ impl Ledger {
             && f.too_big.is_empty()
             && !f.pending
             && !f.unproven
+            && f.unnamed.is_empty()
             && self.capped.is_none()
             && self.guessed == 0
             && [Cat::Unresolved, Cat::Unparsed, Cat::NotCall].into_iter().all(|cat| self.n(cat) == 0)

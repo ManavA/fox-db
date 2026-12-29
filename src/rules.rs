@@ -5,7 +5,6 @@
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,17 +31,6 @@ pub(crate) fn outside_files(root: &Path) -> Vec<PathBuf> {
     exclude.into_iter().chain(ignore::gitignore::gitconfig_excludes_path()).collect()
 }
 
-fn read_regular(path: &Path) -> Option<String> {
-    let mut open = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let file = open.read(true).open(path).ok()?;
-    let md = file.metadata().ok()?;
-    let mut text = Vec::new();
-    (md.is_file() && md.len() <= RULES_MAX).then(|| file.take(RULES_MAX).read_to_end(&mut text).ok())??;
-    Some(String::from_utf8_lossy(&text).into_owned())
-}
-
 fn parse(base: &Path, text: Option<String>) -> Gitignore {
     let Some(text) = text else { return Gitignore::empty() };
     let mut rules = GitignoreBuilder::new(base);
@@ -54,7 +42,7 @@ fn parse(base: &Path, text: Option<String>) -> Gitignore {
 
 impl Rules {
     pub(crate) fn new(root: &Path) -> Rules {
-        let mut outside = outside_files(root).into_iter().map(|path| parse(root, read_regular(&path)));
+        let mut outside = outside_files(root).into_iter().map(|path| parse(root, crate::tree::read_regular(&path, RULES_MAX)));
         let outside = [outside.next().unwrap_or_else(Gitignore::empty), outside.next().unwrap_or_else(Gitignore::empty)];
         Rules { root: root.to_path_buf(), levels: Mutex::default(), outside }
     }

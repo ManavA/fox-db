@@ -1425,29 +1425,78 @@ impl Def {
     }
 }
 
-/// Two definitions of one name in one container are told apart by these. In Rust the header of the
-/// `impl` counts as part of a signature: the `fmt` of `Display` is not that of `Debug`.
-fn marks(defs: &mut [Def], src: &[u8], rust: Option<tree_sitter::Node>) {
-    let mut impls: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = vec![];
-    let mut open: Vec<tree_sitter::Node> = rust.into_iter().collect();
-    while let Some(node) = open.pop() {
-        for child in node.named_children(&mut node.walk()) {
-            let Some(body) = child.child_by_field_name("body") else { continue };
-            match child.kind() {
-                "impl_item" => impls.push((child.byte_range(), child.start_byte()..body.start_byte())),
-                "mod_item" => open.push(body),
-                _ => {}
-            }
-        }
-    }
+/// Two definitions of one name are told apart by these: the first half stands for the signature and
+/// what holds the definition, the second for its text.
+fn marks(defs: &mut [Def], src: &[u8], root: tree_sitter::Node) {
+    let holders = holders(defs, src, root);
     let short = |text: &[u8]| content_hash(text)[..8].to_string();
-    for def in defs {
+    for (def, holder) in defs.iter_mut().zip(holders) {
         let text = &src[def.start.min(src.len())..def.end.min(src.len()).max(def.start.min(src.len()))];
         let first_line = || text.split(|b| *b == b'\n').next().unwrap_or_default();
         let signature = def.signature.as_ref().and_then(|(range, _)| src.get(range.clone())).unwrap_or_else(first_line);
-        let header = impls.iter().find(|(whole, _)| whole.contains(&def.start)).map_or(&[][..], |(_, header)| &src[header.clone()]);
-        def.mark = format!("{}{}", short(&[header, b"\0", signature.trim_ascii()].concat()), short(text));
+        def.mark = format!("{}{}", short(&[&holder.to_le_bytes(), signature.trim_ascii()].concat()), short(text));
     }
+}
+
+/// For each definition a hash of the headers around it: `impl Display for P`, `const a =`,
+/// `namespace A`, `#ifdef X`, and the attributes before it or before one of these.
+fn holders(defs: &[Def], src: &[u8], root: tree_sitter::Node) -> Vec<u64> {
+    const SMALL: usize = 200;
+    let add = |hash: u64, text: &[u8]| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hash, text).hash(&mut h);
+        h.finish()
+    };
+    let mut order: Vec<usize> = (0..defs.len()).collect();
+    order.sort_unstable_by_key(|&i| (defs[i].start, std::cmp::Reverse(defs[i].end)));
+    let mut found = vec![0; defs.len()];
+    let mut open = vec![(root, 0, 0..order.len())];
+    while let Some((node, outer, span)) = open.pop() {
+        let kind = node.kind();
+        // Its children are members: those before one say nothing about it.
+        let members = node == root
+            || ["body", "block", "object", "statements", "body_statement"].iter().any(|end| kind.ends_with(end))
+            || kind.ends_with("_list") && !kind.contains("argument");
+        let scope = kind.starts_with("preproc") || kind.contains("namespace");
+        let mut before = add(outer, kind.as_bytes());
+        let mut attributes = None;
+        let mut next = span.start;
+        let mut cursor = node.walk();
+        let mut more = cursor.goto_first_child();
+        while more && next < span.end {
+            let child = cursor.node();
+            let range = child.byte_range();
+            while next < span.end && defs[order[next]].start < range.start {
+                found[order[next]] = before;
+                next += 1;
+            }
+            let first = next;
+            while next < span.end && defs[order[next]].start < range.end && defs[order[next]].end <= range.end {
+                next += 1;
+            }
+            if first < next {
+                let here = attributes.map_or(before, |from| add(before, &src[from..range.start]));
+                let same = |i: &usize| defs[*i].start == range.start && defs[*i].end == range.end;
+                let own = order[first..next].iter().take_while(|i| same(i)).count();
+                order[first..first + own].iter().for_each(|&i| found[i] = here);
+                if first + own < next {
+                    open.push((child, here, first + own..next));
+                }
+            }
+            if ["attribute", "decorator", "annotation"].iter().any(|word| child.kind().contains(word)) {
+                attributes.get_or_insert(range.start);
+            } else if !child.is_extra() {
+                attributes = None;
+            }
+            if !members {
+                let part = !child.is_named() || cursor.field_id().is_some() || !scope && first == next && range.len() <= SMALL;
+                before = add(before, if part { &src[range] } else { child.kind().as_bytes() });
+            }
+            more = cursor.goto_next_sibling();
+        }
+        order[next..span.end].iter().for_each(|&i| found[i] = before);
+    }
+    found
 }
 
 fn signature_end(node: tree_sitter::Node, last: tree_sitter::Node) -> Option<usize> {
@@ -1793,7 +1842,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         out.defs.retain(|d| stubs.get(&d.start).is_none_or(|k| !real.contains(k)));
     }
     nest(&mut out, rust);
-    marks(&mut out.defs, src, rust.then(|| tree.root_node()));
+    marks(&mut out.defs, src, tree.root_node());
     if l.family == "js" {
         mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
     } else if l.family == "python" {

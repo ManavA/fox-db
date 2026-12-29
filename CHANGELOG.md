@@ -14,7 +14,7 @@
 - `fox index` and `fox watch` in a linked worktree index that worktree, not the main checkout.
 - A query first indexes the files that changed since the last index run, without `fox watch` or the daemon. When that takes too long, the answer names the files it has not seen. No answer lists a call site or definition in a file that is gone.
 - A handle from an older index is followed only to the one definition it certainly names. Otherwise the answer asks you to look the name up again.
-- All checkouts of a repository share the main checkout's notes, handoffs, board posts, session digests, memory settings and `<name>.toml` tier overrides. Records an older build kept under a linked worktree move there, and saving that was off for the worktree stays off. A note about a file stays current while the main checkout or the worktree it was saved in still has that text.
+- All checkouts of a repository share the main checkout's notes, handoffs, board posts, session digests, memory settings and `<name>.toml` tier overrides. Records an older build kept under a linked worktree move there, and saving that was off for the worktree stays off. A note saved in a worktree folder that was moved joins them once `git worktree repair` ran. A note about a file stays current while the main checkout or the worktree it was saved in still has that text.
 - The `fact_gate` hook works in linked worktrees, and the MCP server answers from a store in a read-only sandbox.
 - The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
 

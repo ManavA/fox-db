@@ -221,6 +221,8 @@ pub(crate) struct Walk {
     pub(crate) entries: Vec<Entry>,
     pub(crate) notes: Vec<DirNote>,
     pub(crate) dirs: Vec<String>,
+    /// Folders and code files whose names no path in the store can hold: they are left out.
+    pub(crate) unnamed: Vec<String>,
 }
 
 /// Directory paths a restricted walk may enter (see `walkcache`); None walks everything.
@@ -235,11 +237,12 @@ pub(crate) fn walk(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>) -> Walk
 pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Keep>, max_files: Option<usize>) -> Result<Walk> {
     let notes: Arc<Mutex<Vec<DirNote>>> = Arc::default();
     let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unnamed: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut wb = WalkBuilder::new(root);
     wb.standard_filters(false).follow_links(false);
     let rules = crate::rules::Rules::new(root);
     {
-        let (root, ov, notes, checked) = (root.to_path_buf(), ov.clone(), notes.clone(), checked.clone());
+        let (root, ov, notes, checked, unnamed) = (root.to_path_buf(), ov.clone(), notes.clone(), checked.clone(), unnamed.clone());
         wb.filter_entry(move |e| {
             let rel = rel_of(&root, e.path());
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
@@ -252,6 +255,14 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
             }
             if e.depth() == 0 {
                 return true;
+            }
+            if let Ok(path) = e.path().strip_prefix(&root)
+                && path.as_os_str() != std::ffi::OsStr::new(&rel)
+            {
+                if is_dir || crate::lang::for_path(&rel).is_some() {
+                    unnamed.lock().unwrap().push(path.to_string_lossy().into_owned());
+                }
+                return false;
             }
             if !is_dir {
                 // Neither private files nor project metadata belong in the inventory.
@@ -343,7 +354,8 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
         entries.push(Entry { rel, size: md.len(), mtime: mtime_ms(&md), ctime: ctime_ns(&md) });
     }
     let notes = notes.lock().unwrap().clone();
-    Ok(Walk { entries, notes, dirs })
+    let unnamed = unnamed.lock().unwrap().clone();
+    Ok(Walk { entries, notes, dirs, unnamed })
 }
 
 fn is_log_path(path: &str) -> bool {
@@ -362,6 +374,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
     let (walked, looked) = (crate::fresh::now_ms(), crate::tree::now_ns());
+    let rules = crate::fresh::rule_files(c, p);
     let scan = crate::walkcache::scan(p, &root, &ov, max_files)?;
     trace("inventory walk", t0);
     let recorded = scan.recorded();
@@ -556,8 +569,16 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     let now = if recorded { crate::walkcache::filegen(&tx, p.id) } else { 0 };
     tx.commit()?;
     trace("inventory store", t0);
-    let rules = crate::fresh::rule_files(c, p);
-    crate::tree::Tree::new(&root, walked, looked, rules, scan.walk.dirs.clone(), entries.iter().map(|(e, _)| *e)).write(p.id);
+    crate::tree::Tree::new(
+        &root,
+        walked,
+        looked,
+        rules,
+        scan.walk.dirs.clone(),
+        scan.walk.unnamed.clone(),
+        entries.iter().map(|(e, _)| *e),
+    )
+    .write(p.id);
     crate::walkcache::save(&scan, &root, now, files_moved);
     Ok(())
 }

@@ -49,7 +49,7 @@ impl Identity {
 fn rows(c: &Connection, pid: i64, path: &str) -> Result<Vec<(i64, Identity)>> {
     let mut q = c.prepare_cached(
         "SELECT id, kind, name, COALESCE(json_extract(meta, '$.parent'), ''), COALESCE(json_extract(meta, '$.h'), ''),
-                COALESCE(json_extract(meta, '$.level'), 0), source = 'treesitter', COALESCE(sig, '') FROM node
+                COALESCE(json_extract(meta, '$.level'), 0), COALESCE(sig, '') FROM node
          WHERE project_id = ?1 AND path = ?2 AND kind IN ('symbol', 'file', 'doc_section', 'milestone') ORDER BY line, id",
     )?;
     let mut found = Vec::new();
@@ -66,8 +66,9 @@ fn rows(c: &Connection, pid: i64, path: &str) -> Result<Vec<(i64, Identity)>> {
         let (signature, text) = match mark.split_at_checked(8) {
             Some((signature, text)) => (signature.to_string(), text.to_string()),
             // An index of an older Fox has no marks for its symbols.
-            None if r.get(6)? => (String::new(), String::new()),
-            None => (format!("={}", r.get::<_, String>(7)?), String::new()),
+            // Rows of a compiler's index never do.
+            None if kind == "symbol" => (String::new(), String::new()),
+            None => (format!("={}", r.get::<_, String>(6)?), String::new()),
         };
         found.push((r.get(0)?, Identity { kind, path: path.to_string(), name, container, signature, text }));
     }
@@ -99,6 +100,9 @@ pub(crate) fn keep(c: &Connection, pid: i64, paths: &[&str]) {
     }
     let file = record_path(pid);
     let _ = std::fs::create_dir_all(db::home().join("handles"));
+    if std::fs::metadata(&file).is_ok_and(|md| !md.is_file()) {
+        return;
+    }
     if std::fs::metadata(&file).is_ok_and(|md| md.len() > BYTES_MAX) {
         let old = std::fs::read_to_string(&file).unwrap_or_default();
         let half = old.len() / 2 + old.as_bytes()[old.len() / 2..].iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -133,7 +137,7 @@ pub(crate) fn current(c: &Connection, projects: &[i64], target: &str) -> Option<
     }
     let start = format!("[{id},");
     let replaced = projects.iter().find_map(|&pid| {
-        let record = std::fs::read_to_string(record_path(pid)).ok()?;
+        let record = crate::tree::read_regular(&record_path(pid), u64::MAX)?;
         let line = record.lines().rev().find(|line| line.starts_with(&start))?;
         let (_, was, by_signature, by_text): (i64, Identity, bool, bool) = serde_json::from_str(line).ok()?;
         let rows = rows(c, pid, &was.path).ok()?;

@@ -105,8 +105,8 @@ proposals, handoffs, session digests, and the tasks and plans of agents.
 search index, and keeps the rows. `fox mem scrub --yes ID...` does so only for the
 rows you name. Run it on each of your computers. Memory imported from Claude Code
 is a copy of your own files, so edit those. Replace the secrets themselves as well.
-A Mailchimp key looks like a content hash with a region, so Fox hides it only when
-its line speaks of a key, a token or the like.
+A Mailchimp key looks like a content hash with a region (`<hash>-us12`), so Fox
+hides both.
 
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.

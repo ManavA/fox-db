@@ -75,18 +75,29 @@ fn try_adopt(c: &Connection, loc: &project::Located) -> Result<()> {
         settings.get(name).is_some_and(|entry| entry.capture == Some(false) || entry.show == Some(false))
             && c.query_row("SELECT 1 FROM meta WHERE k = ?1", [moved_key(id)], |_| Ok(())).is_err()
     };
+    // A worktree that was moved is a plain folder until `git worktree repair`.
+    let repaired = |root: &Path, known: Option<String>| {
+        known.is_some() && project::directory_identity(root) == known && {
+            let now = project::locate_checkout(root);
+            now.linked_root.is_some() && now.common_dir == loc.common_dir
+        }
+    };
     let from: Vec<(i64, String)> = c
         .prepare_cached(&format!(
             "SELECT p.id, p.name, EXISTS(SELECT 1 FROM node WHERE project_id = p.id AND {WRITTEN})
              OR EXISTS(SELECT 1 FROM handoff WHERE project_id = p.id)
-             OR EXISTS(SELECT 1 FROM meta WHERE k IN ('memory:capture:' || p.id, 'memory:show:' || p.id))
-             FROM project p WHERE ({}) = ?1",
+             OR EXISTS(SELECT 1 FROM meta WHERE k IN ('memory:capture:' || p.id, 'memory:show:' || p.id)),
+             p.kind = 'dir', p.root, {}
+             FROM project p WHERE ({}) = ?1 OR p.kind = 'dir'",
+            project::IDENTITY,
             project::REPO_IDENTITY
         ))?
-        .query_map([identity], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
-        .collect::<rusqlite::Result<Vec<((i64, String), bool)>>>()?
+        .query_map([identity], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<Vec<((i64, String), bool, bool, String, Option<String>)>>>()?
         .into_iter()
-        .filter_map(|((id, name), has)| (has || turned_off(id, &name)).then_some((id, name)))
+        .filter(|((id, name), has, ..)| *has || turned_off(*id, name))
+        .filter(|(_, _, plain, root, known)| !plain || repaired(Path::new(root), known.clone()))
+        .map(|(project, ..)| project)
         .collect();
     if from.is_empty() || !c.is_autocommit() {
         return Ok(());

@@ -565,7 +565,7 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
 }
 
 /// A match of a token pattern that is something else: words behind a published prefix
-/// (`gsk_buff_head_init`), or a content hash in a file name or before a region.
+/// (`gsk_buff_head_init`), or a content hash in the name of an image.
 fn harmless(text: &str, hit: &regex::Match<'_>) -> bool {
     let found = hit.as_str();
     let plain = |part: &str| {
@@ -575,19 +575,10 @@ fn harmless(text: &str, hit: &regex::Match<'_>) -> bool {
     if !found.starts_with("sk-") && found.split(['_', '-']).count() >= 4 && found.split(['_', '-']).all(plain) {
         return true;
     }
-    if found.strip_prefix("key-").is_some_and(is_hash) {
-        let after = text[hit.end()..].strip_prefix('.').unwrap_or_default();
-        return after.starts_with(|c: char| c.is_ascii_alphabetic());
-    }
-    if found.split_once("-us").is_some_and(|(hash, _)| is_hash(hash)) {
-        // A Mailchimp key looks the same, so only the words of its line can tell.
-        static CONTEXT: OnceLock<Regex> = OnceLock::new();
-        let context = CONTEXT.get_or_init(|| Regex::new(r"(?i)chimp|api|key|token|secret|credential|passw|auth").unwrap());
-        let before = text[..hit.start()].rsplit('\n').next().unwrap_or_default();
-        let after = text[hit.end()..].split('\n').next().unwrap_or_default();
-        return !context.is_match(before) && !context.is_match(after);
-    }
-    false
+    // `key-<hash>.png`; anything else after the dot can be the next sentence.
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Regex::new(r"(?i)^\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff?)(?:[^.\w]|\.?$|\.\s)").unwrap());
+    found.strip_prefix("key-").is_some_and(is_hash) && image.is_match(&text[hit.end()..])
 }
 
 pub fn redact(text: &str) -> String {
@@ -891,7 +882,7 @@ mod tests {
         let failures: Vec<_> = samples
             .iter()
             .filter(|token| {
-                let line = format!("we hit this api key while testing: {token} and moved on");
+                let line = format!("we hit this while testing: {token} and moved on");
                 let tail: String = token.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
                 redact(&line).contains(&tail) || check_private(&line).is_ok()
             })
@@ -912,7 +903,7 @@ mod tests {
             "key-value-store",
             "xai-grok",
             concat!("see key", "-d41d8cd98f00b204e9800998ecf8427e.png"),
-            concat!("bundle d41d8cd98f00b204e9800998ecf8427e", "-us12 is stale"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.JPEG, then"),
             "gsk_buff_head_init_and_queue_xmit",
             "glrt-statistic-over-window-size-128",
         ] {
@@ -922,7 +913,10 @@ mod tests {
         for secret in [
             concat!("key", "-d41d8cd98f00b204e9800998ecf8427e"),
             concat!("sent with key", "-d41d8cd98f00b204e9800998ecf8427e. Then"),
-            concat!("mailchimp d41d8cd98f00b204e9800998ecf8427e", "-us12"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.Then"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.pngs"),
+            concat!("key", "-d41d8cd98f00b204e9800998ecf8427e.example.com"),
+            concat!("we moved on from d41d8cd98f00b204e9800998ecf8427e", "-us12 today"),
             concat!("gsk", "_buff_head_Zk3Lq9Xv7Rt2_queue"),
         ] {
             assert!(redact(secret).contains("[redacted]") && check_private(secret).is_err(), "{secret}");

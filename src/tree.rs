@@ -7,10 +7,10 @@
 
 use crate::inventory::{Entry, ctime_ns, mtime_ms};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &str = "foxdb-tree 1";
+const MAGIC: &str = "foxdb-tree 2";
 /// Kernel file times trail the clock by up to one tick, so a time this close to the look at it
 /// proves nothing. It is written down as [`UNKNOWN`].
 const TICK_NS: i64 = 20_000_000;
@@ -31,6 +31,8 @@ pub(crate) struct Tree {
     pub(crate) rules: Vec<(PathBuf, i64)>,
     pub(crate) dirs: Vec<(String, i64)>,
     pub(crate) files: HashMap<String, Stamp>,
+    /// Folders and code files left out because the index cannot hold their names.
+    pub(crate) unnamed: Vec<String>,
 }
 
 pub(crate) fn path(pid: i64) -> PathBuf {
@@ -58,25 +60,46 @@ impl Tree {
         looked: i64,
         rules: Vec<PathBuf>,
         dirs: Vec<String>,
+        unnamed: Vec<String>,
         files: impl Iterator<Item = &'a Entry>,
     ) -> Tree {
-        let times: Vec<i64> = crate::account::pool().install(|| {
-            dirs.par_iter().map(|dir| settled(changed_at(&if dir.is_empty() { root.into() } else { root.join(dir) }), looked)).collect()
-        });
         let stamp = |e: &Entry| Stamp { size: e.size as i64, mtime: e.mtime, ctime: settled(e.ctime, looked) };
-        Tree {
+        let mut tree = Tree {
             walked,
-            rules: rules.into_iter().map(|path| (settled(changed_at(&path), looked), path)).map(|(time, path)| (path, time)).collect(),
-            dirs: dirs.into_iter().zip(times).collect(),
+            rules: rules.into_iter().map(|path| (path, UNKNOWN)).collect(),
+            dirs: dirs.into_iter().map(|dir| (dir, UNKNOWN)).collect(),
             files: files.map(|e| (e.rel.clone(), stamp(e))).collect(),
+            unnamed,
+        };
+        tree.stamp_folders(root, looked);
+        tree
+    }
+
+    fn stamp_folders(&mut self, root: &Path, looked: i64) {
+        for (path, time) in &mut self.rules {
+            *time = settled(changed_at(path), looked);
+        }
+        let at = |dir: &str| if dir.is_empty() { root.to_path_buf() } else { root.join(dir) };
+        crate::account::pool().install(|| self.dirs.par_iter_mut().for_each(|(dir, time)| *time = settled(changed_at(&at(dir)), looked)));
+    }
+
+    /// Take the times of now for the folders, and for the files that `touched` names or whose
+    /// time was not known. A look that began at `looked` found nothing changed.
+    pub(crate) fn stamp_again(&mut self, root: &Path, looked: i64, touched: &HashSet<String>) {
+        self.stamp_folders(root, looked);
+        for (rel, stamp) in &mut self.files {
+            if stamp.ctime == UNKNOWN || touched.contains(rel) {
+                stamp.ctime = settled(changed_at(&root.join(rel)), looked);
+            }
         }
     }
 
     pub(crate) fn read(pid: i64, walked: i64) -> Option<Tree> {
-        let text = std::fs::read_to_string(path(pid)).ok()?;
+        let text = read_regular(&path(pid), u64::MAX)?;
+        let (text, sum) = text.strip_suffix('\n')?.rsplit_once('\n')?;
         let mut lines = text.lines();
         let head = lines.next()?.strip_prefix(MAGIC)?.trim_start();
-        if head.parse() != Ok(walked) || !text.ends_with("\nend\n") {
+        if head.parse() != Ok(walked) || sum != crate::tsindex::content_hash(text.as_bytes()) {
             return None;
         }
         let mut tree = Tree { walked, files: HashMap::with_capacity(text.len() / 48), ..Tree::default() };
@@ -91,7 +114,8 @@ impl Tree {
                     let stamp = Stamp { size: number()?, mtime: number()?, ctime: number()? };
                     tree.files.insert(name.to_string(), stamp);
                 }
-                _ => {}
+                "u" => tree.unnamed.push(field.next()?.to_string()),
+                _ => return None,
             }
         }
         Some(tree)
@@ -117,12 +141,35 @@ impl Tree {
         for (file, Stamp { size, mtime, ctime }) in &self.files {
             let _ = writeln!(text, "f\t{file}\t{size}\t{mtime}\t{ctime}");
         }
-        text.push_str("end\n");
-        let part = to.with_extension(format!("{}.part", std::process::id()));
-        let _ = std::fs::create_dir_all(to.parent().expect("a folder in the store"));
-        if std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &to)).is_err() {
-            let _ = std::fs::remove_file(part);
+        for name in &self.unnamed {
+            let _ = writeln!(text, "u\t{}", name.replace(['\n', '\r', '\t'], " "));
         }
+        text.pop();
+        let sum = crate::tsindex::content_hash(text.as_bytes());
+        let _ = write!(text, "\n{sum}\n");
+        replace(&to, &text);
+    }
+}
+
+/// The text of a file, when it is a regular one of at most `max` bytes. A pipe or a device has no end.
+pub(crate) fn read_regular(path: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.read(true).open(path).ok()?;
+    let md = file.metadata().ok().filter(|md| md.is_file() && md.len() <= max)?;
+    let mut text = Vec::with_capacity(md.len() as usize + 1);
+    file.take(max).read_to_end(&mut text).ok()?;
+    Some(String::from_utf8(text).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Put `text` in the place of whatever is at `path`. Best effort.
+pub(crate) fn replace(path: &Path, text: &str) {
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    let _ = std::fs::create_dir_all(path.parent().expect("a folder in the store"));
+    if std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, path)).is_err() {
+        let _ = std::fs::remove_file(part);
     }
 }
 

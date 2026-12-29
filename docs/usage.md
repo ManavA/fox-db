@@ -122,10 +122,12 @@ to 3 seconds for it, a hook half a second. When that is not enough, or the store
 first line names the files the index has not seen: `note: the index is out of date for 2 files: …`.
 When the files cannot be compared in that time, the answer says that instead. An edit that keeps
 the size and time of a file is found too. An ignore file counts only when it is a regular file
-inside the project of at most 1 MiB.
+inside the project of at most 1 MiB. A code file whose name is not UTF-8 or has a backslash cannot
+be indexed. Then `fox code` says that it was left out and claims no complete answer.
 
 A handle from an earlier answer keeps working after its file was edited and indexed again, when
-exactly one definition or section there has the same signature and container, or the same text.
+exactly one definition or section there has the same signature inside the same type, namespace,
+object or `cfg`, or the same text.
 Otherwise the answer says that the handle is `from an older index`, and you look the name up
 again. A handle of another checkout shows the code of that checkout, and a note says so. An
 answer never lists a call site or definition in a file that no longer exists. Set

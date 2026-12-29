@@ -1016,3 +1016,173 @@ fn a_worktree_follows_the_tier_rules_of_the_main_checkout_at_once() {
     fs::write(&rules, "skip = [\"src/cart.py\"]\n").unwrap();
     assert!(!lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
 }
+
+// ---------------------------------------------------------------- attacks of the second review
+
+#[test]
+fn a_change_of_the_git_setting_that_names_the_global_ignore_file_is_seen() {
+    let lab = Lab::new();
+    let main = lab.main();
+    write(&main, "gen/made.py", "from price import price\n\n\ndef made_sum():\n    return price(4)\n");
+    assert!(lab.ask(&main, CALLERS).contains("made_sum"));
+    let ignore = lab.dir.path().join("global-ignore");
+    fs::write(&ignore, "gen/\n").unwrap();
+    let config = lab.dir.path().join(".gitconfig");
+    fs::write(&config, format!("[core]\n\texcludesFile = {}\n", ignore.display())).unwrap();
+    assert!(!lab.ask(&main, CALLERS).contains("made_sum"));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    lab.ask(&main, CALLERS);
+    fs::remove_file(&config).unwrap();
+    let answer = lab.ask(&main, CALLERS);
+    assert!(answer.contains("made_sum"), "{answer}");
+}
+
+#[test]
+fn an_old_handle_is_refused_when_what_holds_the_definition_changed() {
+    let cases = [
+        ("src/o.js", 2, "const a = {\n  run() {\n    return 1;\n  },\n};\n", "const b = {\n  run() {\n    return 2;\n  },\n};\n"),
+        ("src/n.cpp", 2, "namespace A {\nint go() {\n  return 1;\n}\n}\n", "namespace B {\nint go() {\n  return 2;\n}\n}\n"),
+        (
+            "src/n.ts",
+            2,
+            "namespace A {\n  function go() {\n    return 1;\n  }\n}\n",
+            "namespace B {\n  function go() {\n    return 2;\n  }\n}\n",
+        ),
+        ("src/c.rs", 2, "#[cfg(unix)]\nfn go() -> u8 {\n    1\n}\n", "#[cfg(windows)]\nfn go() -> u8 {\n    2\n}\n"),
+        (
+            "src/m.rs",
+            3,
+            "#[cfg(unix)]\nmod os {\n    fn go() -> u8 {\n        1\n    }\n}\n",
+            "#[cfg(windows)]\nmod os {\n    fn go() -> u8 {\n        2\n    }\n}\n",
+        ),
+        ("src/c.c", 2, "#ifdef A\nint go(void) {\n  return 1;\n}\n#endif\n", "#ifdef B\nint go(void) {\n  return 2;\n}\n#endif\n"),
+        ("src/d.py", 2, "if A:\n    def go():\n        return 1\n", "if B:\n    def go():\n        return 2\n"),
+        (
+            "src/t.js",
+            2,
+            "describe('a', () => {\n  function go() {\n    return 1;\n  }\n});\n",
+            "describe('b', () => {\n  function go() {\n    return 2;\n  }\n});\n",
+        ),
+    ];
+    let lab = Lab::bare();
+    let main = lab.main();
+    for (path, _, old, _) in cases {
+        write(&main, path, old);
+    }
+    lab.index(&main);
+    let mut shown_other = vec![];
+    let mut lost = vec![];
+    for (path, line, old, new) in cases {
+        let before = handle_at(&lab, path, line);
+        // An edit of the body alone is followed, and so is a line that moved.
+        write(&main, path, &format!("\n{}", old.replace('1', "11")));
+        let text = shown(&lab, &main, &before);
+        if !text.contains("11") {
+            lost.push(format!("{path}: {text}"));
+        }
+        let before = handle_at(&lab, path, line + 1);
+        write(&main, path, new);
+        let text = shown(&lab, &main, &before);
+        if !text.contains("from an older index") {
+            shown_other.push(format!("{path}: {text}"));
+        }
+    }
+    assert!(shown_other.is_empty() && lost.is_empty(), "other: {shown_other:#?} lost: {lost:#?}");
+}
+
+fn only_record(lab: &Lab, folder: &str) -> PathBuf {
+    let files: Vec<_> = fs::read_dir(lab.store().join(folder)).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    files[0].clone()
+}
+
+#[test]
+fn a_record_that_is_a_pipe_or_lost_a_line_misleads_no_answer() {
+    let lab = Lab::new();
+    let main = lab.main();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    lab.ask(&main, CALLERS);
+    let tree = only_record(&lab, "tree");
+
+    // Without its line a folder that got a file would not be looked at.
+    let text = fs::read_to_string(&tree).unwrap();
+    let cut: String = text.split_inclusive('\n').filter(|line| !line.starts_with("d\tsrc\t")).collect();
+    assert!(cut.len() < text.len());
+    fs::write(&tree, cut).unwrap();
+    write(&main, "src/more.py", "from price import price\n\n\ndef more_calls():\n    return price(7)\n");
+    let answer = lab.ask(&main, CALLERS);
+    assert!(answer.contains("more_calls"), "{answer}");
+
+    let old = handle_at(&lab, "src/till.py", 4);
+    write(&main, "src/till.py", "from price import price\n\n\ndef total():\n    return price(3)\n");
+    lab.ask(&main, CALLERS);
+    let pid = tree.file_name().unwrap().to_str().unwrap().to_string();
+    for record in [tree.clone(), only_record(&lab, "handles"), lab.store().join(format!("locks/unindexed-{pid}"))] {
+        let _ = fs::remove_file(&record);
+        assert!(Command::new("mkfifo").arg(&record).status().unwrap().success());
+        write(
+            &main,
+            "src/till.py",
+            &format!("from price import price\n\n\ndef total():\n    return price({})\n", record.as_os_str().len()),
+        );
+        let fox = lab.command(&main);
+        let mut c = Command::new("timeout");
+        c.arg("10").arg(fox.get_program()).args(["code", &old, "--rel", "src"]);
+        let out = c.env_clear().envs(fox.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).current_dir(&main).output().unwrap();
+        assert_ne!(out.status.code(), Some(124), "{record:?} hangs a query");
+        let _ = fs::remove_file(&record);
+    }
+}
+
+#[test]
+fn a_file_whose_name_the_index_cannot_hold_is_mentioned() {
+    use std::os::unix::ffi::OsStrExt;
+    const TAX: &[&str] = &["code", "tax", "--rel", "callers"];
+    for name in [&b"caf\xe9.rs"[..], b"back\\slash.rs", b"d\xe9/inner.rs"] {
+        let lab = Lab::bare();
+        let main = lab.main();
+        write(&main, "src/tax.rs", "pub fn tax() -> u8 {\n    1\n}\n\nfn owed() -> u8 {\n    tax()\n}\n");
+        lab.index(&main);
+        let answer = lab.ask(&main, TAX);
+        assert!(answer.contains("all accounted for"), "{answer}");
+        let file = main.join("src").join(std::ffi::OsStr::from_bytes(name));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fn odd() -> u8 {\n    tax()\n}\n").unwrap();
+        for again in [false, false, true] {
+            if again {
+                lab.index(&main);
+            }
+            let answer = lab.ask(&main, TAX);
+            assert!(answer.contains("cannot hold the name") && !answer.contains("out of date"), "{name:?}: {answer}");
+            let json: Value = serde_json::from_str(&lab.ask(&main, &[TAX, &["--json"]].concat())).unwrap();
+            assert_eq!(json["coverage"]["complete"], false, "{json}");
+        }
+        fs::remove_file(&file).unwrap();
+        if name.contains(&b'/') {
+            fs::remove_dir(file.parent().unwrap()).unwrap();
+        }
+        let answer = lab.ask(&main, TAX);
+        assert!(answer.contains("all accounted for"), "{answer}");
+    }
+}
+
+#[test]
+fn a_note_from_a_moved_worktree_is_there_after_the_repair() {
+    let lab = Lab::new();
+    let main = lab.main();
+    lab.worktree("../wt", &["-b", "wt"]);
+    let moved = main.parent().unwrap().join("wtx");
+    fs::rename(main.parent().unwrap().join("wt"), &moved).unwrap();
+    note(&lab, &moved, "whimbrel moved");
+    note(&lab, &moved.join("src"), "whimbrel below");
+    // A plain folder with notes of its own is no part of the repository.
+    let plain = main.parent().unwrap().join("plain");
+    write(&plain, "a.py", "x = 1\n");
+    note(&lab, &plain, "godwit elsewhere");
+    lab.git(&main, &["worktree", "repair", "../wtx"]);
+    for dir in [&main, &moved, &main] {
+        let list = lab.person(dir, &["mem", "list"]);
+        assert!(list.contains("whimbrel moved") && list.contains("whimbrel below") && !list.contains("godwit"), "{dir:?}: {list}");
+    }
+    assert!(lab.person(&plain, &["mem", "list"]).contains("godwit elsewhere"));
+}
