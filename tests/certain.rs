@@ -459,6 +459,16 @@ fn a_typescript_config_that_leaves_relative_imports_alone_keeps_calls_certain() 
     );
     ts_config(
         true,
+        &[
+            ("tsconfig.json", r#"{"extends": ["conf", "other/base"]}"#),
+            ("node_modules/conf/package.json", r#"{"tsconfig": "./strict.json"}"#),
+            ("node_modules/conf/strict.json", "{}"),
+            ("node_modules/other/package.json", r#"{"exports": {"./base": "./real.json"}}"#),
+            ("node_modules/other/real.json", "{}"),
+        ],
+    );
+    ts_config(
+        true,
         &[("tsconfig.json", r#"{"files": [], "references": [{"path": "./app"}]}"#), ("app/tsconfig.json", r#"{"compilerOptions":{}}"#)],
     );
 }
@@ -472,6 +482,24 @@ fn a_typescript_config_that_can_move_a_relative_import_keeps_calls_guesses() {
         &[("tsconfig.json", r#"{"extends": "./base.json"}"#), ("base.json", r#"{"compilerOptions":{"moduleSuffixes":[".ios",""]}}"#)],
         &[("tsconfig.json", r#"{"extends": "@conf/strict"}"#), ("node_modules/@conf/strict/tsconfig.json", roots)],
         &[("tsconfig.json", r#"{"files": [], "references": [{"path": "./tsconfig.app.json"}]}"#), ("tsconfig.app.json", roots)],
+        // The package says which file its name leads to.
+        &[
+            ("tsconfig.json", r#"{"extends": "@conf/strict"}"#),
+            ("node_modules/@conf/strict/package.json", r#"{"tsconfig": "strict.json"}"#),
+            ("node_modules/@conf/strict/tsconfig.json", "{}"),
+            ("node_modules/@conf/strict/strict.json", roots),
+        ],
+        &[
+            ("tsconfig.json", r#"{"extends": "conf/base"}"#),
+            ("node_modules/conf/package.json", r#"{"exports": {"./base": "./real.json"}}"#),
+            ("node_modules/conf/base.json", "{}"),
+            ("node_modules/conf/real.json", roots),
+        ],
+        &[
+            ("tsconfig.json", r#"{"extends": "conf/base"}"#),
+            ("node_modules/conf/package.json", r#"{"exports": {"./*": {"import": "./real/*.json"}}}"#),
+            ("node_modules/conf/base.json", "{}"),
+        ],
         &[("tsconfig.json", r#"{"compilerOptions":{"paths":{"./util":["./other"]}}}"#)],
         // Settings fox cannot read.
         &[("tsconfig.json", r#"{"extends": "./missing.json"}"#)],
@@ -539,6 +567,20 @@ fn a_typescript_name_that_something_else_can_bind_is_a_guess() {
         "jest.unstable_mockModule('./util', () => ({})); clean('a'); /*?*/",
         "mock.module('./util', {}); clean('a'); /*?*/",
         "import * as util from './util'; vi.spyOn(util, 'clean'); clean('a'); /*?*/",
+        "import * as util from './util'; vi.spyOn(util as any, 'clean'); clean('a'); /*?*/",
+        "const util = require('./util'); jest.spyOn(util, 'clean'); clean('a'); /*?*/",
+        "const util = await import('./util'); vi.spyOn(util, 'clean'); clean('a'); /*?*/",
+        "const { spyOn } = jest; spyOn(util, 'clean'); clean('a'); /*?*/",
+        "const { spyOn: watch } = jest; watch(util, 'clean'); clean('a'); /*?*/",
+        "function f(util: any, name: any) { vi.spyOn(util, name); } clean('a'); /*?*/",
+        "sinon.stub(util, 'clean'); clean('a'); /*?*/",
+        "jest['mock']('./util', () => ({})); clean('a'); /*?*/",
+        "const { mock } = jest; mock('./util', () => ({})); clean('a'); /*?*/",
+        "const { mock: put } = jest; put('./util', () => ({})); clean('a'); /*?*/",
+        "import { mock as put } from 'vitest'; put('./util', () => ({})); clean('a'); /*?*/",
+        "const put = vi.mock; put('./util', () => ({})); clean('a'); /*?*/",
+        "jest.useFakeTimers().mock('./util', () => ({})); clean('a'); /*?*/",
+        "enum E { clean = 1, other = clean('a') } /*?*/",
     ];
     for body in shadows {
         check("util.ts:clean", &[("util.ts", TS_CLEAN), ("app.ts", &format!("import {{ clean }} from './util';\n{body}\n"))]);
@@ -606,6 +648,17 @@ fn a_typescript_import_whose_module_is_in_doubt_is_a_guess() {
             ),
         ],
     );
+}
+
+#[test]
+fn a_typescript_mock_of_something_else_keeps_a_call_certain() {
+    for body in [
+        "vi.spyOn(console, 'error'); clean('a'); /*!*/",
+        "const mock = vi.fn(); mock(); expect(mock.mock.calls[0]).toEqual([]); clean('a'); /*!*/",
+        "import { vi, spyOn } from 'vitest'; spyOn(console, 'warn'); clean('a'); /*!*/",
+    ] {
+        check("util.ts:clean", &[("util.ts", TS_CLEAN), ("app.ts", &format!("import {{ clean }} from './util';\n{body}\n"))]);
+    }
 }
 
 /// `plan` of `<at>/shop/core.py` called through `from shop.core import plan` by a test and by a
@@ -728,6 +781,17 @@ fn a_python_name_that_the_source_directory_does_not_settle_is_a_guess() {
 }
 
 #[test]
+fn a_python_module_named_like_a_standard_one_is_a_guess() {
+    let own = "def token_hex():\n    return 1\n";
+    let call = "from secrets import token_hex\n\n\ndef go():\n    return token_hex()\n";
+    for at in ["src/secrets.py", "secrets.py"] {
+        let files = [("pyproject.toml", "[project]\nname = 'x'\n"), (at, own), ("tests/t.py", call)];
+        let (got, out) = certain_lines(&["token_hex"], &files);
+        assert!(got.is_empty(), "{out}");
+    }
+}
+
+#[test]
 fn a_changed_python_layout_takes_the_certain_label_away() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
@@ -780,6 +844,131 @@ fn a_go_package_name_counts_until_a_local_variable_hides_it() {
             ),
         ],
     );
+}
+
+const GO_MOD: (&str, &str) = ("go.mod", "module example.com/m\n\ngo 1.24\n");
+
+/// A bare Go call takes no receiver, so it never names a method.
+#[test]
+fn a_bare_go_call_reaches_no_method_and_no_other_package() {
+    for (name, call) in [
+        ("close", "close(c)"),
+        ("append", "append(b, 1)"),
+        ("len", "len(b)"),
+        ("copy", "copy(b, b)"),
+        ("string", "string(b)"),
+        ("error", "error(nil)"),
+        ("helper", "helper()"),
+    ] {
+        let files = [
+            GO_MOD,
+            (
+                "a/a.go",
+                &*format!("package a\n\ntype T struct{{}}\n\nfunc (T) {name}() {{}}\n\nfunc Go(b []byte, c chan int) {{ {call} }}\n"),
+            ),
+            ("b/b.go", &*format!("package b\n\nfunc {name}() {{}}\n\nfunc Near() {{\n\t{name}() /*!*/\n}}\n")),
+            ("a/c.go", &*format!("package a\n\nfunc Far(b []byte, c chan int) {{ {call} }}\n")),
+        ];
+        let (lines, out) = certain_lines(&[&format!("a/a.go:{name}")], &files);
+        assert!(lines.is_empty() && out.contains("0 call sites"), "{out}");
+        check(&format!("b/b.go:{name}"), &files);
+    }
+    let load = "package a\n\nfunc Load() {}\n\nfunc Go(Load func()) { Load() } /*?*/\n\n\
+                func Near() { Load() } /*!*/\n\nfunc Kind[Load any](x any) { _ = Load(x) } /*?*/\n\n\
+                func Local() {\n\ttype Load int\n\t_ = Load(1) /*?*/\n}\n";
+    check(
+        "a/a.go:Load",
+        &[
+            GO_MOD,
+            ("a/a.go", load),
+            ("b/b.go", "package b\n\nimport . \"example.com/m/a\"\n\nfunc Go() { Load() } /*!*/\n"),
+            ("c/c.go", "package c\n\nimport . \"example.com/other/a\"\n\nfunc Go() { Load() } /*?*/\n"),
+            ("a/a_test.go", "package a_test\n\nfunc Test() { Load() } /*?*/\n"),
+            ("d/d.go", "package d\n\nimport \"example.com/m/a\"\n\ntype I interface{ Load() }\n\nfunc Go[a I](x a) { a.Load(x) } /*?*/\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_go_function_that_a_build_can_leave_out_is_a_guess() {
+    let not_fast = "//go:build !fast\n\n";
+    for (mark, limit, file, caller) in [
+        ("!", "", "a/load.go", "package a\n"),
+        ("?", not_fast, "a/load.go", "package a\n"),
+        ("?", not_fast, "a/load.go", "//go:build fast\n\npackage a\n\nvar load = other\n"),
+        ("!", not_fast, "a/load.go", "//go:build !fast\n\npackage a\n"),
+        ("?", "", "a/load_freebsd.go", "package a\n"),
+        ("!", "", "a/load_test.go", "package a\n"),
+        ("?", "", "a/load.go", "package a_test\n\nimport . \"example.com/m/a\"\n\nvar load = Load\n"),
+    ] {
+        check(
+            &format!("{file}:load"),
+            &[
+                GO_MOD,
+                (file, &format!("{limit}package a\n\nfunc load() {{}}\n\nfunc Near() {{ load() }} /*!*/\n")),
+                ("a/use_test.go", &format!("{caller}\nfunc Go() {{ load() }} /*{mark}*/\n")),
+            ],
+        );
+    }
+    check(
+        "a/a.go:Int",
+        &[
+            GO_MOD,
+            (
+                "a/a.go",
+                "package a\n\nfunc Int() int { return 1 }\n\ntype T struct{}\n\nfunc (T) N[Int any](n Int) Int { return Int(n) } /*?*/\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_go_receiver_of_another_type_proves_no_method() {
+    check(
+        "Error",
+        &[
+            GO_MOD,
+            (
+                "a/a.go",
+                "package a\n\nimport \"bytes\"\n\ntype flagErr struct{}\n\nfunc (e *flagErr) Error() string { return \"\" }\n\n\
+                 func Go(err error) { err.Error() } /*?*/\n\nfunc make1() error { return nil }\n\n\
+                 func Two() {\n\te := make1()\n\te.Error() /*?*/\n}\n\nfunc buf() *bytes.Buffer { return nil }\n\n\
+                 func Three() {\n\te := buf()\n\te.Error() /*?*/\n\tf := &flagErr{}\n\tf.Error() /*!*/\n}\n",
+            ),
+        ],
+    );
+}
+
+/// The import path of a Go package is its module's path and its directory there.
+#[test]
+fn a_go_import_reaches_only_the_directory_its_path_names() {
+    let load = |at: &str| (format!("{at}/e.go"), "package errors\n\nfunc Load() {}\n");
+    let case = |sure: bool, import: &str, at: &str, extra: &[(&str, &str)]| {
+        let mark = if sure { "/*!*/" } else { "/*?*/" };
+        let call = format!("package b\n\nimport \"{import}\"\n\nfunc Go() {{ errors.Load() }} {mark}\n");
+        let (path, text) = load(at);
+        let mut files = vec![(path.as_str(), text), ("b/b.go", call.as_str())];
+        files.extend_from_slice(extra);
+        if extra.iter().all(|(path, _)| *path != "go.mod") {
+            files.push(GO_MOD);
+        }
+        check(&format!("{path}:Load"), &files);
+    };
+    case(true, "example.com/m/errors", "errors", &[]);
+    case(false, "errors", "errors", &[]);
+    case(false, "github.com/pkg/errors", "errors", &[]);
+    case(false, "example.com/other/errors", "other/errors", &[]);
+    // A module inside the module, a stated replacement, a vendored copy and a workspace.
+    let inner = ("sub/go.mod", "module example.org/sub\n");
+    case(false, "example.com/m/sub/errors", "sub/errors", &[inner]);
+    case(false, "example.org/sub/errors", "sub/errors", &[inner]);
+    let requires = "module example.com/m\n\nrequire (\n\texample.org/sub v0.0.0 // indirect\n)\n\nreplace example.org/sub => ./sub\n";
+    case(true, "example.org/sub/errors", "sub/errors", &[inner, ("go.mod", requires)]);
+    case(false, "example.org/sub/errors", "sub/errors", &[inner, ("go.mod", requires), ("vendor/modules.txt", "")]);
+    let elsewhere = "module example.com/m\n\nreplace example.com/m/errors => ./v\n";
+    case(false, "example.com/m/errors", "errors", &[("go.mod", elsewhere)]);
+    case(true, "example.org/sub/errors", "sub/errors", &[inner, ("go.work", "go 1.24\n\nuse (\n\t.\n\t./sub\n)\n")]);
+    case(false, "example.org/sub/errors", "sub/errors", &[inner, ("go.work", "go 1.24\n\nuse .\n")]);
 }
 
 /// Which calls stay certain beside `extra`: `core` and `twin` call their own module's `target`,
@@ -930,53 +1119,55 @@ fn a_python_package_that_binds_a_submodule_name_leaves_the_target_open() {
     assert_eq!(beside(&[write, any]).0, "");
 }
 
+/// Nothing shows that `self`, `cls` or a class is no module: a method takes any first argument,
+/// and a decorator or metaclass can return anything.
 #[test]
-fn a_python_replacement_on_a_class_or_its_instance_leaves_functions_alone() {
-    let class = |body: &str| format!("class A:\n{body}");
+fn a_python_replacement_on_self_or_a_class_reaches_every_definition_of_the_name() {
+    let class = |body: &str| format!("from pkg import core\n\n\nclass A:\n{body}");
+    let method = |rest: &str| class(&format!("    def put(self, v):\n        self.target = v\n{rest}"));
     python_writes(&[
-        (ALL, "from pkg.core import Box\nBox.target = None\nsetattr(Box, 'target', None)\n"),
-        (ALL, "from unittest.mock import patch\n\n@patch('pkg.core.Box.target')\ndef test(m):\n    pass\n"),
-        (ALL, "from unittest.mock import patch\nfrom pkg.core import Box\n\ndef test():\n    patch.object(Box, 'target')\n"),
-        (ALL, "from pkg.core import Box\n\ndef test(name):\n    setattr(Box, name, None)\n"),
-        (ALL, &class("    target = 1\n\n\nA.target = 2\n")),
-        (ALL, &class("    def __init__(self, target):\n        self.target = target\n")),
-        (ALL, &class("    def put(self, **kw):\n        for k, v in kw.items():\n            setattr(self, k, v)\n")),
-        (ALL, &class("    def put(self, kw):\n        self.__dict__.update(kw)\n        vars(self).update(kw)\n")),
-        (ALL, &class("    def __setattr__(self, k, v):\n        super().__setattr__(k, v)\n        object.__setattr__(self, k, v)\n")),
-        (ALL, &class("    @classmethod\n    def put(cls, k, v):\n        setattr(cls, k, v)\n\n\nA.put('x', 1)\n")),
-        // `self` that is not an instance.
-        ("", "def put(self, k, v):\n    setattr(self, k, v)\n"),
+        ("", &method("")),
+        ("", &method("    go = put\n\n\nA.go(core, 1)\n")),
+        ("", &method("    T = {'x': put}\n\n\nA.T['x'](core, 1)\n")),
+        ("", &method("\n\ngetattr(A, 'put')(core, 1)\n")),
+        ("", &class("    @property\n    def put(self):\n        self.target = 1\n\n\nA.put.fget(core)\n")),
+        ("", &class("    def __new__(cls, *a):\n        cls.target = 1\n\n\nA.__new__(core)\n")),
+        ("", &class("    def put(self, x):\n        match x:\n            case object() as self:\n                self.target = 1\n")),
         ("", "def put(self, v):\n    self.target = v\n"),
-        ("", &class("    @staticmethod\n    def put(self, v):\n        self.target = v\n")),
-        ("", &class("    def put(self, v):\n        self.target = v\n    put = staticmethod(put)\n")),
-        ("", &class("    def put(self, v):\n        import pkg.core as self\n        self.target = v\n")),
-        ("", &class("    def put(self, v):\n        def inner(self):\n            self.target = v\n        inner(v)\n")),
-        ("", &class("    def put(self, v):\n        setattr(self.mod, 'target', v)\n")),
-        // A method called on something that is not an instance.
-        ("", &class("    def put(self, v):\n        self.target = v\n\n\nimport pkg.core\nA.put(pkg.core, None)\n")),
-        ("", &class("    def put(self, k, v):\n        setattr(self, k, v)\n\n\nimport pkg.core\nA.put(pkg.core, 'target', None)\n")),
-        ("", &class("    def put(self, kw):\n        self.__dict__.update(kw)\n\n\nimport pkg.core\nB = A\nB.put(pkg.core, {})\n")),
-        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(m):\n    f = A.put\n    f(m, 'target')\n")),
-        ("", "from pkg import core\n\n\nclass A:\n    def put(self, k):\n        setattr(self, k, 1)\n    put(core, 'target')\n"),
-        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\nimport pkg.core\nB = A\nB.put(self=pkg.core, k='target')\n")),
-        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(m):\n    B = A\n    B.put(m, 'target')\n")),
-        ("", &class("    def put(self, *k):\n        setattr(self, k[0], 1)\n\n\ndef test(b, m):\n    b.put(m, 'target')\n")),
-        (ALL, &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(b, k):\n    b.put(k)\n    b.put('x', 1)\n")),
-        (ALL, &class("    @property\n    def put(self):\n        return self.__dict__\n\n\ndef test(b):\n    return b.put\n")),
-        // The name of a class can be rebound.
-        ("", "class Box:\n    pass\n\n\nfrom pkg import core as Box\nBox.target = None\n"),
+        ("", "class A:\n    pass\n\n\nA.target = 2\n"),
+        ("", "from pkg import core\n\n\n@lambda _: core\nclass A:\n    pass\n\n\nA.target = 2\n"),
+        ("", "from pkg.core import Box\nBox.target = None\n"),
+        ("", "from pkg.core import Box\nsetattr(Box, 'target', None)\n"),
+        ("", "from unittest.mock import patch\n\n@patch('pkg.core.Box.target')\ndef test(m):\n    pass\n"),
+        ("", &class("    def put(self, v):\n        super().__setattr__('target', v)\n")),
+        ("", &class("    def put(self, v):\n        self.__setattr__('target', v)\n")),
+        ("", &class("    def put(self, v):\n        object.__setattr__(self, 'target', v)\n")),
+        // A computed name.
+        ("", &class("    def put(self, k, v):\n        setattr(self, k, v)\n")),
+        ("", &class("    @classmethod\n    def put(cls, k, v):\n        setattr(cls, k, v)\n")),
+        ("", &class("    def put(self, kw):\n        self.__dict__.update(kw)\n")),
+        ("", &class("    def put(self, kw):\n        vars(self).update(kw)\n")),
+        ("", &class("    def __setattr__(self, k, v):\n        super().__setattr__(k, v)\n")),
+        ("", "from pkg.core import Box\n\ndef test(name):\n    setattr(Box, name, None)\n"),
+        // Another name.
+        (ALL, &class("    def put(self, v):\n        self.other = v\n        super().__setattr__('more', v)\n")),
+        (ALL, "from pkg.core import Box\nBox.other = None\nsetattr(Box, 'more', None)\n"),
     ]);
-    // The class is looked up where it is defined.
-    let put = "class setter:\n    def put(self, k, v):\n        setattr(self, k, v)\n";
-    let use_it = "from put import setter as s\n\n\ndef test(m):\n    s.put(m, 'target', None)\n";
-    assert_eq!(beside(&[("put.py", put), ("w.py", use_it)]).0, "");
-    assert_eq!(beside(&[("put.py", put)]).0, ALL);
-    let class = "class A:\n    pass\n\n\ndef put():\n    A.target = None\n";
-    assert_eq!(beside(&[("a.py", class)]).0, ALL);
-    assert_eq!(beside(&[("a.py", class), ("s.py", "import a\nfrom pkg import twin\na.A = twin\n")]).0, "");
-    let swap = "import pkg.core\nfrom pkg import twin\npkg.core.Box = twin\n";
-    let write = "from unittest.mock import patch\n\n@patch('pkg.core.Box.target')\ndef test(m):\n    pass\n";
-    assert_eq!(beside(&[("s.py", swap), ("w.py", write)]).0, "");
+}
+
+#[test]
+fn a_python_call_that_is_given_a_module_and_a_name_may_replace_it() {
+    python_writes(&[
+        (TWIN, "import wrapt\nwrapt.wrap_function_wrapper('pkg.core', 'target', None)\n"),
+        (TWIN, "import wrapt\nfrom pkg import core\nwrapt.wrap_function_wrapper(module=core, name='target', wrapper=None)\n"),
+        (TWIN, "import wrapt\n\n\n@wrapt.patch_function_wrapper('pkg.core', 'target')\ndef wrap(f, i, a, k):\n    pass\n"),
+        (TWIN, "from testfixtures import replace\n\n\n@replace('pkg.core.target', None)\ndef test():\n    pass\n"),
+        (TWIN, "from flexmock import flexmock\nfrom pkg import core\nflexmock(core, target=None)\n"),
+        (TWIN, "from mockito import when\nfrom pkg import core\nwhen(core).target().thenReturn(2)\n"),
+        (TWIN, "import lib\nfrom pkg import core\nlib.patch_all([(core, 'target', 1)])\n"),
+        (ALL, "import lib\nimport other\nlib.replace('other.target', None)\nlib.swap(other, 'target')\nlib.log('target')\n"),
+        (ALL, "import importlib\nm = importlib.import_module('pkg.core')\n"),
+    ]);
 }
 
 #[test]

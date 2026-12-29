@@ -87,6 +87,13 @@ enum Expr {
     Or(Box<Self>, Box<Self>),
 }
 
+/// The systems and architectures that the name of a Go file may limit it to.
+pub(crate) fn file_name_limits(path: &str) -> Vec<&str> {
+    let stem = path.rsplit('/').next().unwrap_or(path).split('.').next().unwrap_or_default();
+    let known = |part: &&str| SYSTEMS.contains(part) || ARCHES.contains(part);
+    stem.strip_suffix("_test").unwrap_or(stem).split('_').skip(1).filter(known).collect()
+}
+
 impl Build {
     pub(super) fn read(project: &Path, path: &str, root: Node<'_>, source: &[u8], imports_c: bool) -> Option<Self> {
         let stem = path.rsplit('/').next()?.strip_suffix(".go")?;

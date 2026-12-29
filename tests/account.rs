@@ -195,6 +195,7 @@ fn a_name_without_a_definition_lists_its_lines() {
 fn go_and_typescript_groups() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(&[
+        ("go.mod", "module example.com\n"),
         ("clock/fake.go", "package clock\n\ntype Fake struct{}\n\n// NewFake makes a Fake.\nfunc NewFake() *Fake { return &Fake{} }\n"),
         ("other/fake.go", "package other\n\nfunc NewFake() int { return 1 }\n"),
         ("srv/srv.go", "package srv\n\nimport \"example.com/clock\"\n\nfunc Run() { _ = clock.NewFake() }\n"),

@@ -335,6 +335,8 @@ pub(crate) fn only_reads(node: Node<'_>) -> bool {
     let is = |parent: Node<'_>, field: &str, child: Node<'_>| parent.child_by_field_name(field) == Some(child);
     let Some(mut parent) = node.parent() else { return false };
     match node.kind() {
+        // An enum's members are names inside its body.
+        "property_identifier" if matches!(parent.kind(), "enum_body" | "enum_assignment") => return !is(parent, "name", node),
         "property_identifier"
         | "private_property_identifier"
         | "statement_identifier"
@@ -488,7 +490,31 @@ fn extended_config(root: &Path, directory: &Path, base: &str) -> Option<PathBuf>
     if base.starts_with(['/', '.']) || base.contains(['\\', ':']) {
         return None;
     }
-    directory.ancestors().find_map(|dir| existing(within(&dir.join("node_modules"), base)?))
+    // The nearest installed copy of the package answers, by what its `package.json` says.
+    let names = if base.starts_with('@') { 2 } else { 1 };
+    let end = base.match_indices('/').nth(names - 1).map_or(base.len(), |(at, _)| at);
+    let (package, inside) = (&base[..end], base[end..].trim_start_matches('/'));
+    let home = directory.ancestors().map(|dir| dir.join("node_modules").join(package)).find(|home| root.join(home).exists())?;
+    let manifest = |dir: &Path| {
+        let file = root.join(dir).join("package.json");
+        if file.exists() { read_config(&file) } else { Some(serde_json::json!({})) }
+    };
+    let settings = manifest(&home)?;
+    if let Some(exports) = settings.get("exports") {
+        // Conditions and patterns are left to the compiler.
+        let key = if inside.is_empty() { ".".to_string() } else { format!("./{inside}") };
+        let to = exports.get(&key).or(inside.is_empty().then_some(exports))?.as_str()?;
+        return Some(within(&home, to)?).filter(|file| root.join(file).is_file());
+    }
+    let at = within(&home, inside)?;
+    if inside.is_empty() || !root.join(&at).is_file() && root.join(&at).is_dir() {
+        let settings = if inside.is_empty() { settings } else { manifest(&at)? };
+        if let Some(named) = settings.get("tsconfig") {
+            return Some(within(&at, named.as_str()?)?).filter(|file| root.join(file).is_file());
+        }
+        return Some(at.join("tsconfig.json")).filter(|file| root.join(file).is_file());
+    }
+    existing(at)
 }
 
 /// A config file is JSON with comments and trailing commas.

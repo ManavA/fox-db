@@ -19,18 +19,12 @@ pub(super) const SEEDED_GLOBALS: &str = "+";
 pub(super) const LOOKUP: &str = "!";
 /// Every name of an object, where a record of a write holds a name.
 pub(super) const ANY: &str = "*";
-/// `OWN method name least most`: a method that takes that many positional arguments, `self`
-/// included, writes `name` on its own instance or class.
-pub(super) const OWN: &str = "=";
-/// `UNBOUND method positional keywords`: a use that may give the method something else as `self`.
-/// The counts are [`ANY`] when the use does not show them.
-pub(super) const UNBOUND: &str = "@";
-/// `CLASS name`: a class this module binds once.
-pub(super) const CLASS: &str = "#";
-/// The object of a write to a class of the same file.
-pub(super) const HERE: &str = "-";
 /// `BINDS name`: a name a package's `__init__.py` may bind.
 pub(super) const BINDS: &str = "^";
+/// Marks a write through a call, which can reach the import system through an object of any kind.
+pub(super) const CALLED: &str = "!";
+/// Marks a call that is given a module and a name, and may replace that name.
+pub(super) const PASSED: &str = "?";
 
 pub(crate) fn is_proof(via: &str) -> bool {
     via == LOCAL || via == LOCAL_LATER || via.starts_with(IMPORT)
@@ -235,7 +229,10 @@ fn setup_cfg_roots(text: &str) -> Option<Vec<String>> {
             ("options", "package_dir") => {
                 for map in value.split(',').map(str::trim).filter(|map| !map.is_empty()) {
                     let (package, source) = map.split_once('=')?;
-                    out.push(Some(source.trim().to_string()).filter(|_| package.trim().is_empty())?);
+                    if !package.trim().is_empty() {
+                        return None;
+                    }
+                    out.push(source.trim().to_string());
                 }
             }
             ("options.packages.find" | "options.packages.find_namespace", "where") => out.push(value.to_string()),
@@ -293,16 +290,39 @@ pub(crate) fn unshadowed(root: &Path, layouts: &mut Layouts, caller: &str, via: 
     true
 }
 
-// CPython can resolve built-in, frozen and startup modules before searching the checkout.
-pub(super) fn runtime_module(name: &str) -> bool {
-    const MODULES: &str = "__main__ _abc _ast _codecs _collections _collections_abc _frozen_importlib
-        _frozen_importlib_external _functools _imp _io _locale _operator _signal _sitebuiltins _sre
-        _stat _string _suggestions _symtable _sysconfig _thread _tokenize _tracemalloc _typing _warnings
-        _weakref abc atexit builtins codecs encodings errno faulthandler gc genericpath importlib io
-        itertools marshal nt ntpath os posix posixpath pwd runpy site sitecustomize stat sys time
-        types usercustomize winreg zipimport";
-    MODULES.split_whitespace().any(|module| module == name)
+/// Whether an import of `name` may find a module that comes with Python instead of the project's.
+pub(super) fn standard_module(name: &str) -> bool {
+    listed(STANDARD_MODULES, name)
 }
+
+// Every version's names, and the modules CPython loads as it starts.
+const STANDARD_MODULES: &str = "__future__ __main__ _abc _aix_support _android_support _apple_support _ast _asyncio _bisect _blake2 _bz2
+    _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc
+    _colorize _compat_pickle _compression _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm _decimal
+    _dummy_threading _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq
+    _imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5
+    _multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle
+    _posixshmem _posixsubprocess _py_abc _pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random
+    _remote_debugging _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat
+    _statistics _string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter
+    _tokenize _tracemalloc _typing _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo abc aifc
+    annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb binascii
+    binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys
+    compileall compression concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses
+    dataclasses datetime dbm decimal difflib dis distutils doctest dummy_threading email encodings ensurepip enum
+    errno faulthandler fcntl filecmp fileinput fnmatch formatter fractions ftplib functools gc genericpath getopt
+    getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib imghdr imp importlib
+    inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma macpath mailbox mailcap
+    marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path
+    numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle pickletools pipes pkgutil platform
+    plistlib poplib posix posixpath pprint profile profiling pstats pty pwd py_compile pyclbr pydoc pydoc_data
+    pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors
+    shelve shlex shutil signal site sitecustomize smtpd smtplib sndhdr socket socketserver spwd sqlite3
+    sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symbol
+    symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios test textwrap this threading time
+    timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing
+    unicodedata unittest urllib usercustomize uu uuid venv warnings wave weakref webbrowser winreg winsound
+    wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo";
 
 const BUILTINS: &str = "abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr
     classmethod compile complex copyright credits delattr dict dir divmod display enumerate eval exec
@@ -628,6 +648,31 @@ fn binds<'t>(node: Node<'t>, parent: Node<'t>, ancestors: &[Node<'t>], name: &st
     }
 }
 
+/// Whether a module's own code may bind `name`.
+pub(crate) fn module_binds(source: &[u8], name: &str) -> bool {
+    let mut parser = tree_sitter::Parser::new();
+    let language = crate::lang::for_path("module.py").map(|lang| lang.language());
+    let Some(tree) = language.and_then(|language| parser.set_language(&language).ok()).and_then(|()| parser.parse(source, None)) else {
+        return true;
+    };
+    crate::tsjs::named_nodes(tree.root_node()).into_iter().any(|node| {
+        let Some(parent) = node.parent().filter(|_| node.kind() == "identifier") else { return node.kind() == "wildcard_import" };
+        let text = node.utf8_text(source);
+        if text != Ok(name) && text != Ok("__getattr__") {
+            return false;
+        }
+        let mut above: Vec<Node> = std::iter::successors(Some(parent), Node::parent).collect();
+        above.reverse();
+        let outermost = |nodes: &[Node]| !nodes.iter().any(|a| opens_scope(a.kind()));
+        if matches!(parent.kind(), "function_definition" | "class_definition") && field(parent, "name", node) {
+            return outermost(&above[..above.len() - 1]);
+        }
+        text == Ok(name)
+            && (parent.kind() == "global_statement"
+                || outermost(&above) && (parent.kind() == "aliased_import" || binds(node, parent, &above, name)))
+    })
+}
+
 /// `hasattr(sys, "name")` for a name outside the import system: the builtin only reads.
 fn probes(node: Node, parent: Node, src: &[u8]) -> bool {
     parent.kind() == "argument_list"
@@ -671,18 +716,9 @@ enum Name<'a> {
     Any,
 }
 
-/// A method that a caller can give another first argument than an instance.
-#[derive(Clone, Copy)]
-struct Method<'a> {
-    name: &'a str,
-    least: usize,
-    most: Option<usize>,
-}
-
 /// The object a replacement writes to.
+#[derive(Clone, Copy)]
 enum Object<'t, 'a> {
-    /// `self` or `cls` in this method.
-    Own(Method<'a>),
     Expression(Node<'t>),
     /// The module or class a string names.
     Path(&'a str),
@@ -691,21 +727,29 @@ enum Object<'t, 'a> {
 struct Write<'t, 'a> {
     object: Object<'t, 'a>,
     name: Name<'a>,
-    /// Written through a call, which can reach the import system through an object of any kind.
-    call: bool,
+    how: How,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Assigned,
+    /// See [`CALLED`].
+    Called,
+    /// See [`PASSED`].
+    Passed,
 }
 
 /// What the names of a file stand for, for the names it binds only once.
 #[derive(Default)]
 struct Receivers<'a> {
     imports: HashMap<&'a str, String>,
-    classes: HashSet<&'a str>,
     unclear: HashSet<&'a str>,
+    /// Names that several imports bind to different things.
+    several: HashSet<&'a str>,
 }
 
 enum Receiver {
-    /// A dotted path, or [`HERE`] for a class of this file, and the name in this file that leads
-    /// to it.
+    /// A dotted path, and the name in this file that leads to it.
     Import(String, String),
     Unknown,
 }
@@ -731,12 +775,6 @@ impl<'a> Receivers<'a> {
             | "binary_operator"
             | "pair" => return,
             "assignment" if field(parent, "right", node) => return,
-            "class_definition" if field(parent, "name", node) => {
-                if !self.classes.insert(name) {
-                    self.unclear.insert(name);
-                }
-                return;
-            }
             "dotted_name" => match above(2) {
                 Some(import) if import.kind() == "import_statement" => {
                     if parent.named_child(0) != Some(node) {
@@ -768,27 +806,33 @@ impl<'a> Receivers<'a> {
             Some(path) if self.imports.get(name).is_none_or(|known| *known == path) => {
                 self.imports.insert(name, path);
             }
-            _ => {
+            import => {
                 self.unclear.insert(name);
+                if import.is_some() {
+                    self.several.insert(name);
+                }
             }
         }
     }
 
-    fn receiver(&self, node: Node, src: &[u8]) -> Receiver {
+    /// `clear`: only for names the file binds once.
+    fn receiver(&self, node: Node, clear: bool, src: &[u8]) -> Receiver {
         match node.kind() {
             "identifier" => {
                 let name = node.utf8_text(src).unwrap_or_default();
-                match (self.imports.get(name), self.classes.contains(name)) {
-                    _ if self.unclear.contains(name) => Receiver::Unknown,
-                    (Some(path), false) => Receiver::Import(path.clone(), name.to_string()),
-                    (None, true) => Receiver::Import(HERE.to_string(), name.to_string()),
+                match self.imports.get(name) {
+                    Some(path) if !self.unclear.contains(name) || !clear && !self.several.contains(name) => {
+                        Receiver::Import(path.clone(), name.to_string())
+                    }
                     _ => Receiver::Unknown,
                 }
             }
-            "attribute" => match (node.child_by_field_name("object").map(|object| self.receiver(object, src)), attribute_name(node, src)) {
-                (Some(Receiver::Import(path, root)), Some(name)) if path != HERE => Receiver::Import(format!("{path}.{name}"), root),
-                _ => Receiver::Unknown,
-            },
+            "attribute" => {
+                match (node.child_by_field_name("object").map(|object| self.receiver(object, clear, src)), attribute_name(node, src)) {
+                    (Some(Receiver::Import(path, root)), Some(name)) => Receiver::Import(format!("{path}.{name}"), root),
+                    _ => Receiver::Unknown,
+                }
+            }
             _ => Receiver::Unknown,
         }
     }
@@ -802,25 +846,25 @@ fn record(write: &Write, receivers: &Receivers, clear: bool, src: &[u8], writes:
         Name::Any => ANY,
     };
     let receiver = match write.object {
-        Object::Own(Method { name: "", .. }) => return,
-        Object::Own(Method { name: method, least, most }) => {
-            let most = most.map_or(ANY.to_string(), |most| most.to_string());
-            writes.insert(format!("{OWN}\t{method}\t{name}\t{least}\t{most}"));
-            return;
-        }
         Object::Path(path) => Receiver::Import(path.to_string(), String::new()),
-        Object::Expression(node) if clear => receivers.receiver(node, src),
+        // What a call is given is worth a guess even when the name may stand for something else.
+        Object::Expression(node) if clear || write.how == How::Passed => receivers.receiver(node, write.how != How::Passed, src),
         Object::Expression(_) => Receiver::Unknown,
     };
     // An assignment that spells a flagged name is judged where the name stands.
-    let judged = !write.call && FLAGGED.contains(&name);
+    let judged = write.how == How::Assigned && FLAGGED.contains(&name);
     let namespace = TRUSTED_BUILTINS.contains(&name) || (name.starts_with("__") && dangerous(name) && !judged);
     let line = match receiver {
         Receiver::Import(path, root) if !namespace => {
             let first = path.split('.').next().unwrap_or_default();
             let library = path.starts_with("importlib.metadata") || path.starts_with("importlib.resources");
             if !listed(IMPORT_MODULES, first) || library {
-                format!("{name}\t{path}\t{root}\t{}", if write.call { "!" } else { "" })
+                let how = match write.how {
+                    How::Assigned => "",
+                    How::Called => CALLED,
+                    How::Passed => PASSED,
+                };
+                format!("{name}\t{path}\t{root}\t{how}")
             } else if path == "sys" && matches!(name, "path" | "modules") {
                 LOOKUP.to_string()
             } else if matches!(first, "sys" | "builtins") && name != ANY && !import_name(name) {
@@ -829,7 +873,7 @@ fn record(write: &Write, receivers: &Receivers, clear: bool, src: &[u8], writes:
                 UNKNOWN_WRITE.to_string()
             }
         }
-        _ if namespace || (write.call && (name == ANY || import_name(name))) => UNKNOWN_WRITE.to_string(),
+        _ if namespace || (write.how == How::Called && (name == ANY || import_name(name))) => UNKNOWN_WRITE.to_string(),
         _ => name.to_string(),
     };
     writes.insert(line);
@@ -842,93 +886,6 @@ fn imported(import: Node, name: &str, src: &[u8]) -> Option<String> {
     module.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')).then(|| format!("{module}{dot}{name}"))
 }
 
-/// The method whose first parameter is `name`, when `name` is `self` or `cls` there. Its name is
-/// empty for a class method or property, whose first argument no caller chooses.
-fn own_method<'a>(name: &str, ancestors: &[Node<'a>], src: &'a [u8]) -> Option<Method<'a>> {
-    if !matches!(name, "self" | "cls") {
-        return None;
-    }
-    for scope in ancestors.windows(2).rev() {
-        let [owner, inside] = scope else { continue };
-        if !matches!(owner.kind(), "function_definition" | "lambda") || !field(*owner, "body", *inside) {
-            continue;
-        }
-        let Some(parameters) = owner.child_by_field_name("parameters") else { continue };
-        let names = |parameter: Node| {
-            let bound = match parameter.kind() {
-                "identifier" => Some(parameter),
-                "default_parameter" | "typed_default_parameter" => parameter.child_by_field_name("name"),
-                _ => parameter.named_child(0),
-            };
-            bound.is_some_and(|bound| bound.utf8_text(src) == Ok(name))
-        };
-        if !parameters.named_children(&mut parameters.walk()).any(names) {
-            continue;
-        }
-        let first = parameters.named_child(0).is_some_and(|first| matches!(first.kind(), "identifier" | "typed_parameter") && names(first));
-        let decorated = owner.parent().filter(|p| p.kind() == "decorated_definition");
-        let has = |test: fn(&str) -> bool| {
-            decorated.is_some_and(|d| d.named_children(&mut d.walk()).any(|c| c.kind() == "decorator" && c.utf8_text(src).is_ok_and(test)))
-        };
-        if !first || has(|text| text.contains("staticmethod")) || !in_class(*owner) {
-            return None;
-        }
-        let own_name = owner.child_by_field_name("name")?.utf8_text(src).ok()?;
-        // Python itself passes the class or instance to these.
-        let passed = matches!(own_name, "__new__" | "__init_subclass__")
-            || has(|text| {
-                matches!(text, "@classmethod" | "@property" | "@cached_property" | "@functools.cached_property")
-                    || text.ends_with(".setter")
-            });
-        let mut method = Method { name: if passed { "" } else { own_name }, least: 0, most: Some(0) };
-        for parameter in parameters.named_children(&mut parameters.walk()) {
-            let kind = match parameter.kind() {
-                "typed_parameter" => parameter.named_child(0).map_or("", |inner| inner.kind()),
-                kind => kind,
-            };
-            match kind {
-                "identifier" => {
-                    method.least += 1;
-                    method.most = method.most.map(|most| most + 1);
-                }
-                "default_parameter" | "typed_default_parameter" => method.most = method.most.map(|most| most + 1),
-                "list_splat_pattern" => method.most = None,
-                _ => {}
-            }
-        }
-        return Some(method);
-    }
-    None
-}
-
-/// Whether an argument can be a module or class: not a literal, a display or an operation.
-fn may_be_module(node: Node) -> bool {
-    matches!(
-        node.kind(),
-        "identifier"
-            | "attribute"
-            | "call"
-            | "subscript"
-            | "parenthesized_expression"
-            | "conditional_expression"
-            | "boolean_operator"
-            | "named_expression"
-            | "await"
-    )
-}
-
-/// `self`, `cls` or `type(self)`.
-fn own<'a>(node: Node<'a>, ancestors: &[Node<'a>], src: &'a [u8]) -> Option<Method<'a>> {
-    match node.kind() {
-        "identifier" => own_method(node.utf8_text(src).ok()?, ancestors, src),
-        "call" if calls_builtin(node, "type", src) => match plain(node)?.as_slice() {
-            [only] if only.kind() == "identifier" => own(*only, ancestors, src),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// The object and name in the string `"package.module.name"`.
 fn dotted(text: &str) -> Option<(&str, &str)> {
     text.rsplit_once('.').filter(|(path, name)| path.split('.').all(identifier) && identifier(name))
@@ -936,11 +893,11 @@ fn dotted(text: &str) -> Option<(&str, &str)> {
 
 /// The replacements that a use of `setattr`, `delattr`, `__setattr__`, `__delattr__` or `patch`
 /// makes. `None` when its arguments do not tell.
-fn replacements<'a>(node: Node<'a>, name: &str, parent: Node<'a>, ancestors: &[Node<'a>], src: &'a [u8]) -> Option<Vec<Write<'a, 'a>>> {
+fn replacements<'a>(node: Node<'a>, name: &str, parent: Node<'a>, src: &'a [u8]) -> Option<Vec<Write<'a, 'a>>> {
     let attribute = parent.kind() == "attribute" && field(parent, "attribute", node);
     let callee = if attribute { parent } else { node };
-    let object = |node: Node<'a>| own(node, ancestors, src).map_or(Object::Expression(node), Object::Own);
-    let write = |object: Object<'a, 'a>, name: Name<'a>| Write { object, name, call: true };
+    let object = Object::Expression;
+    let write = |object: Object<'a, 'a>, name: Name<'a>| Write { object, name, how: How::Called };
     let named = |node: Node<'a>| literal(node, src).map_or(Name::Any, Name::Is);
     let text = |node: Node| matches!(node.kind(), "string" | "concatenated_string");
     let path = |node: Node<'a>| literal(node, src).and_then(dotted).map(|(path, name)| vec![write(Object::Path(path), Name::Is(name))]);
@@ -950,12 +907,10 @@ fn replacements<'a>(node: Node<'a>, name: &str, parent: Node<'a>, ancestors: &[N
         let on = if attribute { parent.child_by_field_name("object") } else { None };
         let bare = !attribute || on.is_some_and(|on| on.kind() == "identifier" && on.utf8_text(src) == Ok("builtins"));
         if name.starts_with("__") {
-            let on = on?;
-            if on.kind() == "identifier" && on.utf8_text(src) == Ok("object") {
-                return Some(vec![write(object(*call.positional.first()?), named(*call.positional.get(1)?))]);
-            }
-            let method = if calls_builtin(on, "super", src) { own_method("self", ancestors, src) } else { own(on, ancestors, src) }?;
-            return Some(vec![write(Object::Own(method), named(*call.positional.first()?))]);
+            // `object.__setattr__(x, name, value)`, or a bound method that has its object.
+            let unbound = call.positional.len() == if set { 3 } else { 2 };
+            let (on, name) = if unbound { (call.positional[0], call.positional[1]) } else { (on?, *call.positional.first()?) };
+            return Some(vec![write(object(on), named(name))]);
         }
         if bare {
             return Some(vec![write(object(*call.positional.first()?), named(*call.positional.get(1)?))]);
@@ -1012,24 +967,63 @@ fn replacements<'a>(node: Node<'a>, name: &str, parent: Node<'a>, ancestors: &[N
     }
 }
 
-/// What a flagged use that [`exempt`] does not know writes. `None` when that has no bound.
-fn flagged<'a>(node: Node<'a>, name: &str, parent: Node<'a>, ancestors: &[Node<'a>], src: &'a [u8]) -> Option<Vec<Write<'a, 'a>>> {
-    let any = |object: Node<'a>| own(object, ancestors, src).map(|m| vec![Write { object: Object::Own(m), name: Name::Any, call: true }]);
-    let attribute = parent.kind() == "attribute" && field(parent, "attribute", node);
-    match name {
-        "setattr" | "delattr" | "__setattr__" | "__delattr__" | "patch" => replacements(node, name, parent, ancestors, src),
-        "__dict__" if attribute => any(parent.child_by_field_name("object")?),
-        "vars" if !attribute => match plain(called(node)?)?.as_slice() {
-            [object] => any(*object),
-            _ => None,
-        },
-        // Whatever the name, an instance gives up nothing but its own attributes.
-        "getattr" if !attribute => match plain(called(node)?)?.as_slice() {
-            [object, _] | [object, _, _] => any(*object),
-            _ => None,
-        },
-        _ => None,
+// Calls that take a module or a name and replace no attribute.
+const READERS: &str = "getattr hasattr import_module importorskip find_spec getLogger setitem delitem setenv delenv";
+
+/// The objects and the names that one call or tuple holds.
+struct Handed<'t> {
+    objects: Vec<Object<'t, 't>>,
+    names: Vec<&'t str>,
+    /// How many of `names` are strings; the others are keywords and attributes.
+    strings: usize,
+}
+
+/// What the call or tuple `list` puts side by side: `replace(module, "name", new)`,
+/// `replace("package.module.name")`, `stub(module, name=new)`, `when(module).name()`.
+fn handed_over<'t>(list: Node<'t>, src: &'t [u8]) -> Vec<Handed<'t>> {
+    let call = list.parent().filter(|_| list.kind() == "argument_list");
+    let callee = call.and_then(|call| call.child_by_field_name("function"));
+    let known = callee.is_some_and(|f| {
+        let text = f.utf8_text(src).unwrap_or_default();
+        let last = text.rsplit('.').next().unwrap_or_default();
+        listed(READERS, last)
+            || matches!(last, "setattr" | "delattr" | "__setattr__" | "__delattr__")
+            || text.split('.').any(|part| part == "patch")
+    });
+    if known {
+        return vec![];
     }
+    let (mut objects, mut names, mut other_names, mut out) = (vec![], vec![], vec![], vec![]);
+    for child in list.named_children(&mut list.walk()) {
+        let mut value = child;
+        if child.kind() == "keyword_argument" {
+            other_names.extend(child.child_by_field_name("name").and_then(|name| name.utf8_text(src).ok()));
+            let Some(given) = child.child_by_field_name("value") else { continue };
+            value = given;
+        }
+        match value.kind() {
+            "identifier" | "attribute" => objects.push(Object::Expression(value)),
+            "string" => {
+                let Some(text) = literal(value, src) else { continue };
+                if let Some((path, name)) = dotted(text) {
+                    out.push(Handed { objects: vec![Object::Path(path)], names: vec![name], strings: 1 });
+                }
+                if text.split('.').all(identifier) && (text.contains('.') || list.named_child(0) == Some(child)) {
+                    objects.push(Object::Path(text));
+                }
+                if identifier(text) {
+                    names.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    let member = call.and_then(|call| call.parent()).filter(|p| p.kind() == "attribute");
+    other_names.extend(member.and_then(|member| attribute_name(member, src)));
+    let strings = names.len();
+    names.append(&mut other_names);
+    out.push(Handed { objects, names, strings });
+    out
 }
 
 /// Whether `node` is the object of a replacement call, which reads it and keeps nothing.
@@ -1077,10 +1071,9 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
 
     let mut writes = HashSet::new();
     let mut replacements_seen: Vec<Write> = Vec::new();
-    let mut passed: Vec<Write> = Vec::new();
+    let mut handed: Vec<Handed> = Vec::new();
     let mut receivers = Receivers::default();
     let mut binds_any = false;
-    let mut own_unclear = false;
     let mut patches_modules = false;
     let mut moves_directory = false;
     let mut sys_names = HashSet::from(["sys"]);
@@ -1125,6 +1118,9 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
         {
             sys_names.insert(alias);
         }
+        if matches!(node.kind(), "argument_list" | "tuple") {
+            handed.extend(handed_over(node, src));
+        }
         if node.kind() == "identifier"
             && let Ok(name) = node.utf8_text(src)
             && let Some(&parent) = ancestors.last()
@@ -1134,7 +1130,10 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 writes.insert(UNKNOWN_WRITE.to_string());
             }
             if FLAGGED.contains(&name) && !exempt(node, name, parent, &ancestors, src, &mut uses_len) {
-                match flagged(node, name, parent, &ancestors, src) {
+                let found = matches!(name, "setattr" | "delattr" | "__setattr__" | "__delattr__" | "patch")
+                    .then(|| replacements(node, name, parent, src))
+                    .flatten();
+                match found {
                     Some(found) => replacements_seen.extend(found),
                     None if name == "syspath_prepend" => {
                         writes.insert(LOOKUP.to_string());
@@ -1152,17 +1151,6 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
             }
             if !member && !keyword {
                 match name {
-                    "self" | "cls" => {
-                        let parameter = matches!(
-                            parent.kind(),
-                            "parameters" | "lambda_parameters" | "typed_parameter" | "default_parameter" | "typed_default_parameter"
-                        );
-                        let bound = matches!(parent.kind(), "aliased_import" | "dotted_name")
-                            || (parent.kind() == "augmented_assignment" && field(parent, "left", node))
-                            || binds(node, parent, &ancestors, name);
-                        own_unclear |= bound && !parameter;
-                    }
-                    "staticmethod" => own_unclear |= parent.kind() != "decorator",
                     // `monkeypatch.context()` lends the fixture's `chdir` to another name.
                     "monkeypatch" | "MonkeyPatch" => patches_modules = true,
                     _ => {}
@@ -1186,47 +1174,13 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
             if member && name == "chdir" && parent.child_by_field_name("object").is_none_or(|object| object.utf8_text(src) != Ok("os")) {
                 moves_directory = true;
             }
-            let called_as = called(if member { parent } else { node });
-            let first = called_as.and_then(Args::of).and_then(|args| args.get(0, "self", src));
-            // `mocker.spy(module, "name")`, `stubs.Set(module, "name", new)`: a call that gets a module
-            // and a name may replace that name.
-            if let Some(args) = called_as.and_then(Args::of)
-                && let [object, second, ..] = args.positional[..]
-                && !matches!(name, "getattr" | "hasattr" | "setattr" | "delattr")
+            // `mocker.spy(module, "name")` may leave the name out of sight.
+            if name == "spy"
+                && let Some(call) = called(if member { parent } else { node })
+                && let Some([object, second, ..]) = Args::of(call).as_ref().map(|args| &args.positional[..])
             {
-                let text = literal(second, src);
-                if name == "spy" {
-                    let object = own(object, &ancestors, src).map_or(Object::Expression(object), Object::Own);
-                    replacements_seen.push(Write { object, name: text.map_or(Name::Any, Name::Is), call: true });
-                } else if let Some(text) = text {
-                    passed.push(Write { object: Object::Expression(object), name: Name::Is(text), call: false });
-                }
-            }
-            let in_class_body = || {
-                ancestors
-                    .iter()
-                    .rev()
-                    .find(|a| opens_scope(a.kind()) || a.kind() == "decorator")
-                    .is_some_and(|a| a.kind() == "class_definition")
-            };
-            let object = if member { parent.child_by_field_name("object") } else { None };
-            let bound = |object: Node| own(object, &ancestors, src).is_some() || calls_builtin(object, "super", src);
-            if word(name)
-                && (member || (called_as.is_some() && in_class_body()))
-                && !(member && writes_attribute(parent, &ancestors[..ancestors.len() - 1]))
-                && !object.is_some_and(bound)
-                && first.is_none_or(|first| may_be_module(first) && own(first, &ancestors, src).is_none())
-            {
-                match called_as.and_then(Args::of) {
-                    Some(args) if !args.splat => {
-                        if first.is_some() {
-                            writes.insert(format!("{UNBOUND}\t{name}\t{}\t{}", args.positional.len(), args.keywords.len()));
-                        }
-                    }
-                    _ => {
-                        writes.insert(format!("{UNBOUND}\t{name}\t{ANY}\t{ANY}"));
-                    }
-                }
+                let name = literal(*second, src).map_or(Name::Any, Name::Is);
+                replacements_seen.push(Write { object: Object::Expression(*object), name, how: How::Called });
             }
             match name {
                 "globals" | "locals" => {
@@ -1279,8 +1233,7 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
                 }
                 if writes_attribute(parent, &ancestors[..ancestors.len() - 1]) {
                     let object = parent.child_by_field_name("object").unwrap_or(parent);
-                    let object = own(object, &ancestors, src).map_or(Object::Expression(object), Object::Own);
-                    replacements_seen.push(Write { object, name: Name::Is(name), call: false });
+                    replacements_seen.push(Write { object: Object::Expression(object), name: Name::Is(name), how: How::Assigned });
                 }
             } else if let Some(&(binding, end, kind)) = bindings.get(name)
                 && node.start_byte() != binding
@@ -1343,28 +1296,26 @@ pub(super) fn mark(root: Node, src: &[u8], defs: &mut [Def], refs: &mut [Ref]) -
         }
     }
     for write in &replacements_seen {
-        if own_unclear && matches!(write.object, Object::Own(_)) {
-            // Without `self` to go by, the object is unknown.
-            writes.insert(match write.name {
-                Name::Is(name) if !import_name(name) || !write.call => name.to_string(),
-                _ => UNKNOWN_WRITE.to_string(),
-            });
-            continue;
-        }
         record(write, &receivers, !blocked, src, &mut writes);
     }
-    for write in &passed {
-        if let Object::Expression(object) = write.object
-            && let Receiver::Import(path, _) = receivers.receiver(object, src)
-            && !import_path(&path)
-        {
-            record(write, &receivers, !blocked, src, &mut writes);
+    for Handed { objects, names, strings } in &handed {
+        for &object in objects {
+            let names = match object {
+                Object::Path(_) => &names[..],
+                Object::Expression(node) => match receivers.receiver(node, false, src) {
+                    Receiver::Import(path, _) if import_path(&path) => continue,
+                    Receiver::Import(..) => &names[..],
+                    // A variable can hold a module; only a spelled name is worth the doubt.
+                    Receiver::Unknown => &names[..*strings],
+                },
+            };
+            for &name in names {
+                let itself = matches!(object, Object::Path(path) if path == name);
+                if !itself && !dangerous(name) {
+                    record(&Write { object, name: Name::Is(name), how: How::Passed }, &receivers, !blocked, src, &mut writes);
+                }
+            }
         }
-    }
-    for class in
-        receivers.classes.iter().filter(|class| !blocked && !receivers.unclear.contains(*class) && !receivers.imports.contains_key(*class))
-    {
-        writes.insert(format!("{CLASS}\t{class}"));
     }
     if binds_any {
         writes.insert(format!("{BINDS}\t{ANY}"));

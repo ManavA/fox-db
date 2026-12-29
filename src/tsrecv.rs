@@ -9,6 +9,8 @@ use tree_sitter::Node;
 /// A name declared twice in one scope, or in a form whose type is not read.
 const CONFLICT: &str = "?";
 pub(super) const GO_PKG: &str = "gp";
+/// A bare Go call whose name a function around it also gives to a type.
+pub(super) const GO_UNCLEAR: &str = "g?";
 const GO_FNS: &[&str] = &["function_declaration", "method_declaration", "func_literal"];
 /// Nodes whose extent bounds a Go local: blocks, statements with their own block, case clauses.
 const GO_BLOCKS: &[&str] = &[
@@ -79,6 +81,11 @@ pub(super) struct Scopes<'t> {
     hidden_types: HashSet<String>,
     /// Names declared in a function scope: no package qualifier or package-level function.
     local_names: HashSet<String>,
+    /// Go: per top-level declaration, its extent and the types and type parameters of its functions.
+    inner_types: Vec<(std::ops::Range<usize>, HashSet<String>)>,
+    /// Go: names in syntax the grammar does not know, such as a method's type parameters. They can
+    /// declare anything, and the function they belong to may be cut apart.
+    unread: HashSet<String>,
     /// JS: open `this` contexts, (depth, class index) with None where `this` is no instance.
     this_ctx: Vec<(usize, Option<usize>)>,
     /// JS: per class body, its typed fields.
@@ -95,6 +102,10 @@ pub(super) struct Typed {
     this_at: HashMap<usize, usize>,
     classes: Vec<HashMap<String, String>>,
     hidden: HashSet<String>,
+    inner_types: Vec<(std::ops::Range<usize>, HashSet<String>)>,
+    /// Go: names in syntax the grammar does not know, such as a method's type parameters. They can
+    /// declare anything, and the function they belong to may be cut apart.
+    unread: HashSet<String>,
 }
 
 impl<'t> Scopes<'t> {
@@ -104,6 +115,8 @@ impl<'t> Scopes<'t> {
             decls: vec![HashMap::new()],
             hidden_types: HashSet::new(),
             local_names: HashSet::new(),
+            inner_types: vec![],
+            unread: HashSet::new(),
             this_ctx: vec![],
             classes: vec![],
             this_at: HashMap::new(),
@@ -150,6 +163,19 @@ impl<'t> Scopes<'t> {
             _ => {}
         }
         if self.fam != Fam::Js {
+            if anc.len() == 1 {
+                self.inner_types.push((n.byte_range(), HashSet::new()));
+            }
+            if matches!(n.kind(), "identifier" | "type_identifier") {
+                if anc.iter().any(|a| a.is_error()) {
+                    self.unread.extend(text(n));
+                } else if go_declares_type(n, anc)
+                    && in_fn(GO_FNS)
+                    && let Some((_, names)) = self.inner_types.last_mut()
+                {
+                    names.extend(text(n));
+                }
+            }
             return;
         }
         let depth = anc.len();
@@ -239,23 +265,49 @@ impl<'t> Scopes<'t> {
         for c in classes.iter_mut() {
             c.retain(|_, t| t != CONFLICT && !self.hidden_types.contains(t.trim_start_matches("jt:")));
         }
-        Typed { recv, this_at: self.this_at, classes, hidden: self.hidden_types }
+        Typed { recv, this_at: self.this_at, classes, hidden: self.hidden_types, inner_types: self.inner_types, unread: self.unread }
+    }
+}
+
+/// Go: whether `n` declares a type or type parameter, whose scope the walk over locals leaves out.
+fn go_declares_type(n: Node, anc: &[Node]) -> bool {
+    let Some(parent) = anc.last() else { return false };
+    match parent.kind() {
+        "type_parameter_declaration" => n.kind() == "identifier",
+        "type_spec" | "type_alias" => parent.child_by_field_name("name") == Some(n),
+        // The type parameters of a method's receiver.
+        "type_arguments" | "type_elem" => anc.iter().any(|a| a.kind() == "method_declaration") && !anc.iter().any(|a| a.kind() == "block"),
+        _ => false,
     }
 }
 
 impl Typed {
+    /// Go: whether a function around `at` declares a type of its name, before or after `at`, or may.
+    pub(super) fn names_inner_type(&self, at: Node, src: &[u8]) -> bool {
+        let i = self.inner_types.partition_point(|(extent, _)| extent.end <= at.start_byte());
+        let types = self.inner_types.get(i).map(|(_, names)| names);
+        at.utf8_text(src).is_ok_and(|name| self.unread.contains(name) || types.is_some_and(|names| names.contains(name)))
+    }
+
     /// Go: the `rtype` of a call through bare name `operand`, `local` when it names a parameter
     /// or local of the file, or through a field of a typed one (`gf:Owner|field`).
     pub(super) fn go(&self, operand: Node, local: bool, src: &[u8]) -> Option<String> {
         if operand.kind() == "selector_expression" {
             let base = operand.child_by_field_name("operand")?;
-            let owner = self.recv.get(&base.start_byte()).filter(|_| base.kind() == "identifier")?.strip_prefix("gt:")?;
+            let owner = self.go(base, true, src).filter(|_| base.kind() == "identifier")?;
+            let owner = owner.strip_prefix("gt:")?;
             return Some(format!("gf:{owner}|{}", text(operand.child_by_field_name("field")?, src)?));
         }
         if operand.kind() != "identifier" {
             return None;
         }
-        self.recv.get(&operand.start_byte()).cloned().or_else(|| (!local).then(|| GO_PKG.to_string()))
+        if operand.utf8_text(src).is_ok_and(|name| self.hidden.contains(name)) {
+            return None;
+        }
+        self.recv
+            .get(&operand.start_byte())
+            .cloned()
+            .or_else(|| (!local && !self.names_inner_type(operand, src)).then(|| GO_PKG.to_string()))
     }
 
     /// JS: the `rtype` of a call through `object`.
@@ -790,14 +842,17 @@ pub(super) fn rescope(tx: &Connection, pid: i64, paths: &HashSet<String>, names:
 /// one it is the path's last segment, which the package need not be called.
 type GoImport = (String, String, bool);
 
-/// Go module files read for call proofs, by directory: the nearest `go.mod` directory
-/// and its module path; and each file's imports and each target's path, as read once.
+/// A definition's file, and whether the package itself declares it.
+type GoTarget = (String, bool);
+
+/// What the proofs of Go calls read, each thing once: module files, each file's imports and
+/// package clause, and each target.
 #[derive(Default)]
 pub(crate) struct GoMods {
-    near: HashMap<(std::path::PathBuf, String), Option<(String, String)>>,
+    modules: crate::gomodules::Modules,
     imports: HashMap<(i64, String), Vec<GoImport>>,
-    paths: HashMap<i64, Option<String>>,
-    packages: HashMap<(i64, String), Option<String>>,
+    targets: HashMap<i64, Option<GoTarget>>,
+    clauses: HashMap<(i64, String), Option<(String, String)>>,
     factories: HashMap<(i64, String, String), Option<String>>,
     fields: HashMap<(i64, String, String, String), Option<GoField>>,
 }
@@ -830,54 +885,50 @@ fn go_field_type(root: Node, owner: &str, name: &str, src: &[u8]) -> Option<Stri
     (!param).then_some(declared)
 }
 
-/// The module path of the `go.mod` in `root`'s directory `dir`.
-fn module_path(root: &std::path::Path, dir: &str) -> Option<String> {
-    let rel = if dir.is_empty() { "go.mod".to_string() } else { format!("{dir}/go.mod") };
-    let text = crate::guard::read_text(root, &rel, 1 << 20, false)?;
-    text.lines()
-        .find_map(|l| l.trim().strip_prefix("module").filter(|r| r.starts_with([' ', '\t'])))
-        .map(|m| m.split("//").next().unwrap_or("").trim().trim_matches('"').to_string())
-        .filter(|m| !m.is_empty())
+/// The name in a Go file's package clause, and the build constraint lines above it.
+fn go_clause(source: &str) -> Option<(String, String)> {
+    let mut rest = source.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        rest = if rest.starts_with("//") {
+            rest.split_once('\n')?.1
+        } else if rest.starts_with("/*") {
+            rest.split_once("*/")?.1
+        } else {
+            let name = rest.strip_prefix("package")?.trim_start();
+            let name = name.split(|c: char| !c.is_alphanumeric() && c != '_').next().filter(|name| !name.is_empty())?;
+            let above = source[..source.len() - rest.len()].lines().map(str::trim);
+            let limits: Vec<&str> = above.filter(|line| line.contains("go:build") || line.contains("+build")).collect();
+            return Some((name.to_string(), limits.join("\n")));
+        }
+        .trim_start();
+    }
 }
 
 impl GoMods {
-    /// The nearest `go.mod` at or above project directory `dir`: its directory and module path.
-    /// Above the project root, the root stands for its own package path in that module.
-    fn nearest(&mut self, root: &std::path::Path, dir: &str) -> Option<(String, String)> {
-        let key = (root.to_path_buf(), dir.to_string());
-        if let Some(v) = self.near.get(&key) {
-            return v.clone();
-        }
-        let file = root.join(dir).join("go.mod");
-        let found = if file.exists() {
-            module_path(root, dir).map(|m| (dir.to_string(), m))
-        } else if !dir.is_empty() {
-            self.nearest(root, dir_of(dir))
-        } else {
-            root.ancestors().skip(1).find(|a| a.join("go.mod").exists()).and_then(|a| {
-                let m = module_path(a, "")?;
-                let rel = root.strip_prefix(a).ok()?.to_str()?.replace('\\', "/");
-                Some((String::new(), format!("{m}/{rel}")))
-            })
-        };
-        self.near.insert(key, found.clone());
-        found
+    fn clause(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str) -> Option<(String, String)> {
+        self.clauses
+            .entry((pid, path.to_string()))
+            .or_insert_with(|| go_clause(&String::from_utf8(crate::tsjs::indexed_source(db, root, pid, path)?).ok()?))
+            .clone()
     }
 
     fn package(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str) -> Option<String> {
-        self.packages
-            .entry((pid, path.to_string()))
-            .or_insert_with(|| {
-                let source = crate::tsjs::indexed_source(db, root, pid, path)?;
-                let mut parser = tree_sitter::Parser::new();
-                parser.set_language(&crate::lang::for_path(path)?.language()).ok()?;
-                let tree = parser.parse(&source, None)?;
-                let tree = tree.root_node();
-                let mut cursor = tree.walk();
-                let package = tree.named_children(&mut cursor).find(|node| node.kind() == "package_clause")?;
-                text(package.named_child(0)?, &source)
-            })
-            .clone()
+        self.clause(db, root, pid, path).map(|(name, _)| name)
+    }
+
+    /// Whether every build with the Go file `path` that has the package of `target` has that file
+    /// too. Without it, another file can give the name to something else.
+    fn built_together(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, target: &str) -> bool {
+        if path == target {
+            return true;
+        }
+        if target.ends_with("_test.go") && !(path.ends_with("_test.go") && dir_of(path) == dir_of(target)) {
+            return false;
+        }
+        let limits = (crate::tscode::go_build::file_name_limits(target), self.clause(db, root, pid, target).map(|(_, lines)| lines));
+        limits == (vec![], Some(String::new()))
+            || limits.1.is_some()
+                && limits == (crate::tscode::go_build::file_name_limits(path), self.clause(db, root, pid, path).map(|(_, lines)| lines))
     }
 
     fn factory_path(&mut self, db: &Connection, pid: i64, dir: &str, name: &str) -> Option<String> {
@@ -910,7 +961,7 @@ impl GoMods {
                 .into_iter()
                 .map(|(name, via)| {
                     let i = super::Import::parse(&name);
-                    let alias = via.filter(|a| !a.is_empty() && a != "_" && a != ".");
+                    let alias = via.filter(|a| !a.is_empty());
                     let aliased = alias.is_some();
                     (i.raw, alias.unwrap_or(i.last), aliased)
                 })
@@ -919,23 +970,48 @@ impl GoMods {
         imports.iter().filter(|(_, name, _)| name == qualifier).cloned().collect()
     }
 
-    /// The path of definition `id`.
-    fn path_of(&mut self, db: &Connection, id: i64) -> Option<String> {
-        self.paths.entry(id).or_insert_with(|| db.query_row("SELECT path FROM node WHERE id = ?1", [id], |r| r.get(0)).ok()).clone()
+    fn target(&mut self, db: &Connection, id: i64) -> Option<GoTarget> {
+        self.targets
+            .entry(id)
+            .or_insert_with(|| {
+                db.query_row(
+                    "SELECT path, COALESCE(json_extract(meta,'$.pid'),0) = 0 AND COALESCE(json_extract(meta,'$.parent'),'') = ''
+                     FROM node WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok()
+            })
+            .clone()
     }
 
-    /// Check a package-qualified Go call (`util.Parse()`): when the file imports `qualifier`
-    /// without an alias, the target's package must be called that.
-    fn package_call_proven(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, dst: i64, qualifier: &str) -> bool {
-        let imports = self.imports_named(db, pid, path, qualifier);
-        if imports.iter().all(|(_, _, aliased)| *aliased) {
-            return true;
-        }
-        self.path_of(db, dst).and_then(|target| self.package(db, root, pid, &target)).as_deref() == Some(qualifier)
+    fn exports(&self, db: &Connection, id: i64) -> bool {
+        let name = db.query_row("SELECT name FROM node WHERE id = ?1", [id], |r| r.get::<_, String>(0));
+        name.is_ok_and(|name| name.starts_with(char::is_uppercase))
     }
 
-    /// Check the live files behind a Go call. An imported receiver also needs a
-    /// module path that matches its import.
+    /// Whether the one import that `path` calls `name` is the package in `dir`.
+    fn imports_directory(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, name: &str, dir: &str) -> bool {
+        let imports = self.imports_named(db, pid, path, name);
+        let [(import, ..)] = &imports[..] else { return false };
+        self.modules.directory(root, dir_of(path), import).as_deref() == Some(dir)
+    }
+
+    /// Whether `qualifier` in `path` is the package of the file `target`.
+    fn qualifies(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, qualifier: &str, target: &str) -> bool {
+        let aliased = matches!(self.imports_named(db, pid, path, qualifier)[..], [(_, _, true)]);
+        self.imports_directory(db, root, pid, path, qualifier, dir_of(target))
+            && (aliased || self.package(db, root, pid, target).as_deref() == Some(qualifier))
+    }
+
+    fn same_package(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str, target: &str) -> bool {
+        path == target
+            || dir_of(path) == dir_of(target)
+                && self.package(db, root, pid, path).is_some_and(|own| self.package(db, root, pid, target).as_ref() == Some(&own))
+    }
+
+    /// Check the live files behind a Go call: a bare name is one its own package declares or a
+    /// dot import brings in, and a qualifier is an import whose path leads to the target.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_proven(
         &mut self,
@@ -947,46 +1023,35 @@ impl GoMods {
         via: Option<&str>,
         rtype: Option<&str>,
     ) -> bool {
-        if rtype == Some(GO_PKG)
-            && let Some(qualifier) = via
-        {
-            return self.package_call_proven(db, root, pid, path, dst, qualifier);
-        }
-        if let Some((owner, field)) = rtype.and_then(|t| t.strip_prefix("gf:")?.split_once('|')) {
-            return self.field_call_proven(db, root, pid, path, dst, owner, field);
-        }
-        let Some(spec) = rtype.and_then(|t| t.strip_prefix("gt:").or_else(|| t.strip_prefix("gr:"))) else { return true };
-        let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
-        let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
-        let Some(target) = self.path_of(db, dst) else { return false };
-        let Some(target_package) = self.package(db, root, pid, &target) else { return false };
-        let Some(caller_package) = self.package(db, root, pid, path) else { return false };
-        if qualifier.is_none() && (caller_package != target_package || dir_of(path) != dir_of(&target)) {
+        let Some((target, declared)) = self.target(db, dst) else { return false };
+        if !self.built_together(db, root, pid, path, &target) {
             return false;
         }
+        let Some(rtype) = rtype else {
+            return via.is_none()
+                && declared
+                && (self.same_package(db, root, pid, path, &target)
+                    || self.exports(db, dst) && self.imports_directory(db, root, pid, path, ".", dir_of(&target)));
+        };
+        if rtype == GO_PKG {
+            return declared && via.is_some_and(|qualifier| self.qualifies(db, root, pid, path, qualifier, &target));
+        }
+        if let Some((owner, field)) = rtype.strip_prefix("gf:").and_then(|t| t.split_once('|')) {
+            return self.field_call_proven(db, root, pid, path, dst, owner, field);
+        }
+        let Some(spec) = rtype.strip_prefix("gt:").or_else(|| rtype.strip_prefix("gr:")) else { return false };
+        let (binding, result) = spec.split_once('#').map_or((spec, None), |(name, result)| (name, Some(result)));
+        let (qualifier, name) = binding.split_once('.').map_or((None, binding), |(q, name)| (Some(q), name));
         if result.is_some() {
             let Some(factory) = self.factory_path(db, pid, dir_of(&target), name) else { return false };
-            if self.package(db, root, pid, &factory).as_deref() != Some(&target_package) {
+            if !self.same_package(db, root, pid, &factory, &target) {
                 return false;
             }
         }
-        let Some(q) = qualifier else { return true };
-        let imports = self.imports_named(db, pid, path, q);
-        let [(raw, _, aliased)] = &imports[..] else { return false };
-        if !aliased && target_package != q {
-            return false;
+        match qualifier {
+            None => self.same_package(db, root, pid, path, &target),
+            Some(qualifier) => self.qualifies(db, root, pid, path, qualifier, &target),
         }
-        let dir = dir_of(&target);
-        let (Some((g, module)), Some((dg, _))) = (self.nearest(root, dir_of(path)), self.nearest(root, dir)) else { return false };
-        if g != dg {
-            return false;
-        }
-        let rel = if g.is_empty() {
-            dir
-        } else {
-            dir.strip_prefix(g.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(if dir == g { "" } else { "\0" })
-        };
-        *raw == if rel.is_empty() { module } else { format!("{module}/{rel}") }
     }
 
     /// Go: `x.field.F()` with `x` of struct type `owner`: the field's declared type holds `dst`.

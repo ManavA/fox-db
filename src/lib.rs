@@ -16,6 +16,7 @@ pub mod db;
 pub mod docref;
 pub mod eval;
 pub mod gitsnap;
+mod gomodules;
 pub mod graph;
 pub mod guard;
 pub mod handoff;

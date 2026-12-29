@@ -85,6 +85,9 @@ const WALK_MAX: usize = 400_000;
 pub type Line = (String, i64);
 /// A reference on a line: (kind, target, ambiguity).
 type RefAt = (String, i64, i64);
+/// The target of a bare Go call that no function or type answers: a method is not among those it
+/// can mean.
+const NO_METHOD: i64 = -1;
 
 /// How fresh the index is for this name.
 #[derive(Clone, Default)]
@@ -338,13 +341,22 @@ fn build(
         defs.entry(path).or_default().push(Def { id, line, decl, kind, qname });
     }
     let mut refs: HashMap<Line, Vec<RefAt>> = HashMap::new();
-    let mut q = c.prepare_cached("SELECT path, line, kind, dst, amb FROM ts_ref WHERE project_id = ?1 AND name = ?2")?;
-    for (path, line, kind, dst, amb) in q
+    let mut q = c.prepare_cached("SELECT path, line, kind, dst, amb, recv FROM ts_ref WHERE project_id = ?1 AND name = ?2")?;
+    let method = top.is_some_and(|t| t.parent.as_deref().is_some_and(|parent| !parent.is_empty()));
+    for (path, line, kind, dst, amb, recv) in q
         .query_map(params![pid, name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
         })?
         .flatten()
     {
+        let dst = if method && dst == 0 && kind == "call" && !recv && path.ends_with(".go") { NO_METHOD } else { dst };
         refs.entry((path, line)).or_default().push((kind, dst, amb));
     }
     // C: a function stored in the target member names it on that line (`.read_folio = foo,`):
@@ -894,7 +906,7 @@ fn scan_file(cx: &Ctx, p: &Project, path: &str, raw: &[u8]) -> FileOut {
         if renamed_import(raw_line, name) {
             unresolved = Some(" renamed import");
         }
-        for r in rs {
+        for r in rs.iter().filter(|r| r.1 != NO_METHOD) {
             if r.1 == cx.top_id {
                 if cx.mode == Mode::Calls && r.0 != "call" {
                     not_call = true;

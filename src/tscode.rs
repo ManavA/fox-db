@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[path = "tsgo_build.rs"]
-mod go_build;
+pub(crate) mod go_build;
 
 #[derive(Debug, Clone)]
 pub struct TSym {
