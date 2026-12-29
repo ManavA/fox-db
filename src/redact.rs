@@ -198,9 +198,14 @@ fn private_rules() -> &'static [Rule] {
     RULES.get_or_init(|| {
         [
             ("credential assignment", concat!(
-                r#"(?i)\b(?P<label>(?:[a-z0-9]+[_-])*(?:p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
-                r#"(?:[_-][a-z0-9]+)*)["'\x60]?[ \t]*(?P<separator>[:=]|->)[ \t]*(?:set[ \t]+)?"#,
-                r#"(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|&(?:'[a-z_][a-z0-9_]*[ \t]+(?:mut[ \t]+)?|mut[ \t]+)(?:str|String)\b|[^\s"',;]+)"#,
+                r#"(?i)\b(?P<label>(?:[a-z0-9]+[_-])*(?:(?-i:[A-Z0-9]+PASSWORD|SSHPASS|PGPASS|DBPASS)|(?:db|pg|sql|user|admin|root|redis|smtp|ftp|ldap|sudo)?p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey)"#,
+                r#"(?:[_-][a-z0-9]+)*)\\*["'\x60]?[ \t]*(?P<separator>[:=]|->)[ \t]*(?:\\\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+|set[ \t]+)?"#,
+                // JSON inside a string: `\"value\"`, with `\\\"` for a quote in the value.
+                r#"(?P<value>\\"(?:[^"\\\r\n]|\\\\\\"|\\\\|\\[^"\\\r\n])+\\"|\\+["'][^\\"'\r\n][^\r\n]*?\\+["']|"(?:[^"\\\r\n]|\\.)+"|"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|&(?:'[a-z_][a-z0-9_]*[ \t]+(?:mut[ \t]+)?|mut[ \t]+)(?:str|String)\b|[^\s"',;]+)"#,
+            )),
+            ("credential option", concat!(
+                r"(?i)--?(?:[a-z0-9]+-)*(?:password|passwd|passphrase|secret|token|(?:api|secret|access|auth)-?key)",
+                r#"(?P<gap>[ \t]*\\\r?\n[ \t]*|[ \t]+)(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;]+)"#,
             )),
             ("credential phrase", concat!(
                 r"(?i)\bpassphrase[ \t]+(?:(?:is|was|equals|should be)[ \t]+)?",
@@ -300,8 +305,15 @@ fn explained(hit: &regex::Captures<'_>, after: &str) -> bool {
 }
 
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
-    let raw = &hit["value"];
-    if variable_reference(raw) {
+    let unescaped;
+    let raw = match &hit["value"] {
+        value if value.starts_with('\\') => {
+            unescaped = value.replace('\\', "");
+            &unescaped
+        }
+        value => value,
+    };
+    if raw.is_empty() || variable_reference(raw) {
         return false;
     }
     let quoted = raw.starts_with(['"', '\'', '\x60']);
@@ -520,6 +532,12 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
             !status_count && !explained(hit, after) && credential_value(hit, false, source)
         }
+        "credential option" => {
+            let value = &hit["value"];
+            let own = before.chars().next_back().is_none_or(|c| c.is_whitespace() || "\"'\x60([".contains(c));
+            let cased = value.chars().skip(1).any(char::is_uppercase) && value.chars().any(char::is_lowercase);
+            own && !value.starts_with(['-', '<']) && credential_value(hit, !cased && !hit["gap"].contains('\n'), false)
+        }
         "credential phrase" => {
             !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
         }
@@ -549,6 +567,67 @@ fn without_invisible(text: &str) -> String {
         .collect()
 }
 
+/// Where a line break splits a token, as a terminal does with a long line. The parts count only when
+/// they look like one token: joined they have a known format, or both are random.
+fn broken_tokens(text: &str) -> Vec<std::ops::Range<usize>> {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        Regex::new(r"\b(?:gh[pousr]_|github_pat_|npm_|sk-|[sr]k_(?:live|test)_|glpat-|xox[abprs]-|eyJ|AIza|AKIA|ASIA|hf_|whsec_|gsk_|glsa_|dckr_[po]at_|shp(?:at|ca|pa|ss)_|lin_api_|SG\.|ya29\.|GOCSPX-|pypi-|hv[sbr]\.)").unwrap()
+    });
+    let part = |c: char| c.is_ascii_alphanumeric() || "_-+/=.~".contains(c);
+    let whole = |token: &str| patterns().iter().any(|re| re.find(token).is_some_and(|m| m.start() == 0 && m.end() == token.len()));
+    let mixed = |s: &str| {
+        let has = |test: fn(&u8) -> bool| s.as_bytes().iter().any(test);
+        has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_digit) && rough(s) >= ROUGH
+    };
+    let rest =
+        |s: &str| s.len() >= 4 && rough(s) >= ROUGH && s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_alphabetic());
+    let mut lines = vec![];
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        lines.push((at, line.trim_end_matches(['\n', '\r'])));
+        at += line.len();
+    }
+    let mut found: Vec<std::ops::Range<usize>> = vec![];
+    for (i, (at, line)) in lines.iter().enumerate() {
+        let tail = &line[line.trim_end_matches(part).len()..];
+        if tail.is_empty() {
+            continue;
+        }
+        let known = prefix.find(tail).map(|m| m.start());
+        let start = line.len() - tail.len() + known.unwrap_or(0);
+        let mut joined = line[start..].to_string();
+        let mut end = None;
+        for (next_at, next) in lines.iter().skip(i + 1).take(4) {
+            let head = &next[..next.len() - next.trim_start_matches(part).len()];
+            if head.is_empty() {
+                break;
+            }
+            let complete = whole(&joined) || (joined.len() >= 40 && !is_name(&joined));
+            let one = if complete {
+                rest(head)
+            } else if known.is_some() {
+                whole(&format!("{joined}{head}"))
+            } else {
+                joined.len() >= 12 && head.len() >= 12 && joined.len() + head.len() >= 40 && mixed(&joined) && mixed(head)
+            };
+            joined.push_str(head);
+            if one {
+                end = Some(next_at + head.len());
+            }
+            if head.len() < next.len() {
+                break;
+            }
+        }
+        let Some(end) = end else { continue };
+        match found.last_mut() {
+            Some(last) if last.end >= at + start => last.end = last.end.max(end),
+            _ => found.push(at + start..end),
+        }
+    }
+    found
+}
+
 pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
     let text = without_invisible(text);
     for rule in private_rules() {
@@ -556,7 +635,10 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
             anyhow::bail!("memory field contains private data ({})", rule.name);
         }
     }
-    if patterns().iter().any(|re| re.is_match(&text)) || long_run().find_iter(&text).any(|hit| !is_name(hit.as_str())) {
+    if patterns().iter().any(|re| re.is_match(&text))
+        || long_run().find_iter(&text).any(|hit| !is_name(hit.as_str()))
+        || !broken_tokens(&text).is_empty()
+    {
         anyhow::bail!("memory field contains private data (credential or opaque token)");
     }
     Ok(())
@@ -564,6 +646,9 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
 
 pub fn redact(text: &str) -> String {
     let mut text = without_invisible(text);
+    for range in broken_tokens(&text).into_iter().rev() {
+        text.replace_range(range, "[redacted]");
+    }
     for pattern in patterns() {
         text = pattern.replace_all(&text, "[redacted]").into_owned();
     }
@@ -695,6 +780,60 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn credentials_across_lines_options_and_escapes_are_removed() {
+        let ghp = concat!("ghp_", "Zq7Lm2Xv9Kd4Tn8R\nb1Wc6Yh3Pf5Js0Ga2Ue4");
+        let long = concat!("ghp_", "Zq7Lm2Xv9Kd4Tn8Rb1Wc6Yh3\nPf5Js0Ga2Ue4 and then");
+        let key = "found Qm7Zx2Lr9Vb4Nt8K\nw3Hs6Yd1Gf5Jc0Pa8Ue2Rk7M in it";
+        for (text, private) in [
+            ("PGPASSWORD=lantern psql -h db", "lantern"),
+            ("dbPassword=lantern", "lantern"),
+            ("SSHPASS=lantern ssh host", "lantern"),
+            ("tool --secret-key \\\n  lantern --verbose", "lantern"),
+            ("tool --secret-key \\\r\n  lantern", "lantern"),
+            ("tool --api-key ab12cd34 run", "ab12cd34"),
+            ("tool --password 'two words'", "two words"),
+            ("export DB_PASS=\\\nlantern", "lantern"),
+            ("export API_KEY=\\\n  \"lantern\"", "lantern"),
+            ("password: |\n  lantern", "lantern"),
+            (r#"{\"password\":\"lantern\"}"#, "lantern"),
+            (r#"{\"password\": \"lan\\\"tern\", \"port\": 5}"#, "tern"),
+            (r#"{\\\"api_key\\\":\\\"lantern\\\"}"#, "lantern"),
+            (r#"{"password": "lan\"tern", "port": 5}"#, "tern"),
+            (ghp, "b1Wc6Yh3"),
+            (long, "Pf5Js0Ga2"),
+            (key, "w3Hs6Yd1"),
+        ] {
+            let redacted = redact(text);
+            assert!(!redacted.contains(private), "{text:?} -> {redacted:?}");
+            assert!(check_private(text).is_err(), "accepted {text:?}");
+        }
+        assert!(redact(long).ends_with(" and then"), "{}", redact(long));
+        assert!(redact(r#"{\"password\":\"lantern\",\"port\":5}"#).contains("port"));
+        for text in [
+            "the --password flag is required",
+            "pass --token to log in",
+            "tool --password-stdin < file",
+            "tool --secret-key \\\n  --verbose",
+            "tool --token $TOKEN \\\n  --verbose",
+            "tool --token \"$TOKEN\" run",
+            "tool --secret-key <key>",
+            "--token-file config/token.txt",
+            "make lint \\\n  test",
+            "token = \\\n    read_token()",
+            r#"{\"token\": null, \"password\": \"string\"}"#,
+            "bypass=always and compass: north",
+            "3cc4fd6a9b0e1d2c3f4f1b2a0c5d6e7f8a9b0c1d\n891204c6e91a453a834b994c34ce72370a1b2c3d",
+            "3cc4fd6a9b0e1d2c3f4f1b2a0c5d6e7f8a9b0c1d\nmerged",
+            "the task-\nlist and the sk-\nlearn package",
+            "src/PlayerV2ViewModel\nsrc/HTTPServerFactory2Test",
+            "running 40 tests\nerror: SlotTakenError at slot 9",
+        ] {
+            assert_eq!(redact(text), text);
+            assert!(check_private(text).is_ok(), "refused {text:?}");
+        }
     }
 
     #[test]
