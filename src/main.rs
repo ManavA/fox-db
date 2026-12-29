@@ -58,8 +58,7 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     let target = a.pos.get(1).map(PathBuf::from).unwrap_or_else(cwd);
     std::fs::metadata(&target).with_context(|| format!("cannot read project root {}", target.display()))?;
     let mut c = db::open_rw()?;
-    let loc = project::locate(&target);
-    let p = project::ensure(&c, &loc)?;
+    let p = project::ensure(&c, &project::locate_checkout(&target))?;
     let _lock = foxdb::bg::lock_index_run(p.id)?;
     let out = index_once(a, &mut c, &p);
     let _ = std::fs::remove_file(lock_path(p.id));
@@ -89,7 +88,7 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
 fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     let target = a.pos.get(2).map(PathBuf::from).unwrap_or_else(cwd);
     let mut c = db::open_rw()?;
-    let p = project::ensure(&c, &project::locate(&target))?;
+    let p = project::ensure(&c, &project::locate_checkout(&target))?;
     let _lock = foxdb::bg::lock_index_run(p.id)?;
     match a.opt.get("backend").map(String::as_str).unwrap_or("tantivy") {
         "fts5" => {
@@ -198,8 +197,20 @@ fn cmd_code(a: &Args) -> anyhow::Result<String> {
 
 fn cmd_status() -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { return Ok(format!("no store yet at {}", db::db_path().display())) };
-    let cur = project::find(&c, &project::locate(&cwd()))?;
+    let cur = foxdb::fresh::project(&c, &cwd())?;
     query::status(&c, cur.as_ref())
+}
+
+/// Give a linked worktree its index before a query, and return what the answer must say about itself.
+fn fresh_note(argv: &[String]) -> Option<String> {
+    use foxdb::fresh;
+    let verb = argv.first()?.as_str();
+    if !matches!(verb, "find" | "code" | "map" | "why" | "packet" | "notes" | "drift" | "pack" | "context") {
+        return None;
+    }
+    db::allow_lockless_reads();
+    let note = fresh::prepare(&cwd(), fresh::FIRST_WAIT);
+    note.or_else(|| fresh::handle_note(&db::open_ro()?, &cwd(), argv.get(1).filter(|_| verb == "code")?))
 }
 
 fn main() -> ExitCode {
@@ -208,16 +219,18 @@ fn main() -> ExitCode {
         println!("fox {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    let note = fresh_note(&argv);
     // Read verbs go to a running foxd first (warm graph, prepared statements, result cache).
     if let Some(r) = foxdb::daemon::call(&argv, &cwd()) {
         if r.code == 0 {
-            print!("{}", r.text);
-            if !r.text.ends_with('\n') {
+            let text = foxdb::fresh::with_note(r.text, note);
+            print!("{text}");
+            if !text.ends_with('\n') {
                 println!();
             }
             return ExitCode::SUCCESS;
         }
-        eprintln!("fox: {}", r.text);
+        eprintln!("{}fox: {}", note.map(|n| n + "\n").unwrap_or_default(), r.text);
         return ExitCode::FAILURE;
     }
     let a = match parse(argv) {
@@ -473,9 +486,7 @@ fn main() -> ExitCode {
             Some("vectors") => cli::vectors(&a, &cwd()),
             Some("ingest") if a.pos.get(1).map(String::as_str) == Some("sessions") => cli::ingest(&a),
             Some("mcp") => foxdb::mcp::serve_cli().map(|_| String::new()),
-            Some("_mcp-index") => {
-                foxdb::mcp::index_current_project(a.pos.get(1).is_some_and(|arg| arg == "migrate")).map(|_| String::new())
-            }
+            Some("_mcp-index") => foxdb::mcp::index_current_project(a.pos.get(1).map(String::as_str)).map(|_| String::new()),
             Some("daemon") => match a.pos.get(1).map(String::as_str) {
                 Some("status") => Ok(if foxdb::daemon::ping() {
                     format!("foxd running at {}", foxdb::daemon::socket_path().display())
@@ -492,7 +503,7 @@ fn main() -> ExitCode {
             },
             Some("watch") => {
                 let target = a.pos.get(1).map(PathBuf::from).unwrap_or_else(cwd);
-                let loc = project::locate(&target);
+                let loc = project::locate_checkout(&target);
                 db::open_rw().and_then(|c| project::ensure(&c, &loc)).and_then(|p| watch::run(&p)).map(|_| String::new())
             }
             _ => return None,
@@ -511,7 +522,10 @@ fn main() -> ExitCode {
             r = Err(anyhow::anyhow!("the store changed while being read without locks (read-only sandbox); run the command again"));
         }
     }
-    match r {
+    if let (Err(_), Some(note)) = (&r, &note) {
+        eprintln!("{note}");
+    }
+    match r.map(|s| foxdb::fresh::with_note(s, note)) {
         Ok(s) => {
             if !(s.is_empty() || a.quiet && verb.first() == Some(&"index")) {
                 print!("{s}");

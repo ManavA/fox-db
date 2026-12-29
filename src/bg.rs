@@ -41,6 +41,22 @@ pub fn be_gentle() {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(threads.min(GENTLE_THREADS)).build_global();
 }
 
+/// Threads of the first index of a linked worktree: an agent waits for it, beside others.
+pub(crate) const FIRST_INDEX_THREADS: usize = 8;
+
+/// The `fox` program beside this one. None in a test binary, which cannot index.
+pub(crate) fn fox_exe() -> Option<PathBuf> {
+    let mut exe = std::env::current_exe().ok()?;
+    if exe.parent().is_some_and(|dir| dir.ends_with("deps")) {
+        return None;
+    }
+    // foxd and fox-bench live next to fox; indexing is fox's job.
+    if exe.file_name().is_some_and(|n| n == "foxd" || n == "fox-bench") {
+        exe.set_file_name("fox");
+    }
+    Some(exe)
+}
+
 /// Whether the index run that `marker` names still runs, or ended without removing it (a success
 /// removes it) less than a minute ago: one that always fails must not start at every command.
 fn index_started(marker: &Path) -> bool {
@@ -68,11 +84,7 @@ pub fn spawn_background_index(p: &project::Project, no_global: bool) {
     if index_started(&lp) {
         return;
     }
-    let Ok(mut exe) = std::env::current_exe() else { return };
-    // foxd and fox-bench live next to fox; indexing is fox's job.
-    if exe.file_name().is_some_and(|n| n == "foxd" || n == "fox-bench") {
-        exe.set_file_name("fox");
-    }
+    let Some(exe) = fox_exe() else { return };
     use std::os::unix::process::CommandExt;
     let child = std::process::Command::new(exe)
         .args(["index", "--quiet"])

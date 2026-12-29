@@ -15,6 +15,7 @@ pub mod daemon;
 pub mod db;
 pub mod docref;
 pub mod eval;
+pub mod fresh;
 pub mod gitsnap;
 pub mod graph;
 pub mod guard;

@@ -167,6 +167,8 @@ fn current_project(c: Option<&Connection>) -> Option<project::Project> {
 const INDEXING_HINT: &str = "foxdb is waiting for the first project index; retry or use Grep and Read in the meantime";
 const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const INDEX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+/// The first index of a linked worktree goes on after the caller stopped waiting for it.
+const WORKTREE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const INDEX_DEADLINE_EXIT: i32 = 124;
 
 thread_local! {
@@ -192,12 +194,9 @@ fn indexed_project(ro: Option<Connection>) -> Result<(Connection, project::Proje
     let cwd = std::env::current_dir()?;
     let loc = project::locate_checkout(&cwd);
     if let Some(c) = ro
-        && let Some(p) = project::find(&c, &loc)?
+        && let Some(p) = crate::fresh::project(&c, &cwd)?.filter(|p| p.indexed_at.is_some())
     {
-        check_checkout_root(&loc, &p)?;
-        if p.indexed_at.is_some() {
-            return Ok((c, p));
-        }
+        return Ok((c, p));
     }
     check_auto_root(&loc.root)?;
 
@@ -232,7 +231,7 @@ fn await_index(loc: Option<&project::Located>, store: std::path::PathBuf) -> Res
                 let use_process = PROCESS_INDEX_WORKER.get();
                 let checkout = loc.cloned();
                 std::thread::Builder::new().name("fox-cold-index".into()).spawn(move || {
-                    let result = if use_process { run_index_worker(checkout.is_none(), None) } else { prepare_store(checkout.as_ref()) };
+                    let result = if use_process { run_index_worker(checkout.is_none()) } else { prepare_store(checkout.as_ref()) };
                     let _ = tx.send(result);
                     drop(active);
                 })?;
@@ -266,18 +265,14 @@ pub(crate) fn checkout_project(c: &Connection, cwd: &std::path::Path) -> Result<
     if let Some(p) = project::find(c, &loc)?.filter(|p| p.indexed_at.is_some()) {
         return Ok(Some(p));
     }
-    check_auto_root(&loc.root)?;
-    run_index_worker(false, Some(&loc.root)).context("this linked worktree has no index of its own")?;
+    crate::fresh::first_index(&loc.root, WORKTREE_DEADLINE)
+        .map_err(|reason| anyhow::anyhow!("this linked worktree has no index of its own: {reason}"))?;
     project::find(c, &loc)
 }
 
-/// `checkout`: index that directory with few threads, instead of the current one.
-fn run_index_worker(migrate_only: bool, checkout: Option<&std::path::Path>) -> Result<()> {
+fn run_index_worker(migrate_only: bool) -> Result<()> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("_mcp-index");
-    if let Some(root) = checkout {
-        command.current_dir(root).env("RAYON_NUM_THREADS", bg::GENTLE_THREADS.to_string());
-    }
     if migrate_only {
         command.arg("migrate");
     }
@@ -298,15 +293,26 @@ fn run_index_worker(migrate_only: bool, checkout: Option<&std::path::Path>) -> R
 
 /// Private worker entry point. A process deadline also covers blocking file reads and parsers.
 #[doc(hidden)]
-pub fn index_current_project(migrate_only: bool) -> Result<()> {
+pub fn index_current_project(mode: Option<&str>) -> Result<()> {
+    let loc = project::locate_checkout(&std::env::current_dir()?);
+    // Nobody may be left to read why the first index of a worktree failed.
+    let worktree = (mode == Some("worktree")).then(|| loc.root.clone());
+    let deadline = if worktree.is_some() { WORKTREE_DEADLINE } else { INDEX_DEADLINE };
     let (_done, watchdog) = std::sync::mpsc::channel::<()>();
+    let late = worktree.clone();
     std::thread::Builder::new().name("fox-index-deadline".into()).spawn(move || {
-        if matches!(watchdog.recv_timeout(INDEX_DEADLINE), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        if matches!(watchdog.recv_timeout(deadline), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            if let Some(root) = late {
+                crate::fresh::record_failure(&root, "automatic indexing reached its time limit; run `fox index` there");
+            }
             std::process::exit(INDEX_DEADLINE_EXIT);
         }
     })?;
-    let checkout = if migrate_only { None } else { Some(project::locate_checkout(&std::env::current_dir()?)) };
-    prepare_store(checkout.as_ref())
+    let result = prepare_store((mode != Some("migrate")).then_some(&loc));
+    if let (Err(e), Some(root)) = (&result, &worktree) {
+        crate::fresh::record_failure(root, &format!("{e:#}"));
+    }
+    result
 }
 
 fn prepare_store(checkout: Option<&project::Located>) -> Result<()> {
@@ -325,6 +331,8 @@ fn index_checkout(loc: &project::Located) -> Result<()> {
     check_checkout_root(loc, &p)?;
     if p.indexed_at.is_none() {
         check_auto_root(&p.root)?;
+        let beside = loc.linked_root.is_some() && project::main_checkout(&c, loc)?.is_some_and(|main| main.indexed_at.is_some());
+        db::KEEP_STATISTICS.store(beside, std::sync::atomic::Ordering::Relaxed);
         crate::inventory::index_auto(&mut c, &p, crate::config::get().index.auto_max_files)?;
     }
     Ok(())
@@ -462,6 +470,28 @@ pub fn while_indexing(p: Option<&project::Project>, out: String) -> String {
 }
 
 pub fn call_tool(name: &str, a: &Value) -> Result<String> {
+    use crate::fresh;
+    let target = arg_s(a, "target").unwrap_or("");
+    let asks_code = match name {
+        "fox_find" => arg_s(a, "project").is_none(),
+        "fox_graph" => arg_s(a, "rel") != Some("ready"),
+        "fox_read" => !["g:", "h:", "x:"].iter().any(|kind| target.starts_with(kind)),
+        _ => false,
+    };
+    if !asks_code {
+        return answer(name, a);
+    }
+    let cwd = std::env::current_dir()?;
+    let note = fresh::prepare(&cwd, fresh::FIRST_WAIT);
+    let text = match (answer(name, a), &note) {
+        (Err(e), Some(note)) => bail!("{e:#}\n{note}"),
+        (text, _) => text?,
+    };
+    let note = note.or_else(|| fresh::handle_note(&db::open_ro_without_migration()?, &cwd, target));
+    Ok(fresh::with_note(text, note))
+}
+
+fn answer(name: &str, a: &Value) -> Result<String> {
     let budget = arg_n(a, "budget").unwrap_or(DEFAULT_BUDGET);
     let cursor = arg_n(a, "cursor").unwrap_or(0);
     let ro = match name {

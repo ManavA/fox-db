@@ -643,8 +643,7 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         Some(c) => c,
         None => anyhow::bail!("no store yet; run `fox index`"),
     };
-    let loc = project::locate(cwd);
-    let Some(p) = project::find(&c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let doc = a.pos.get(1).map(|d| {
         let abs = std::fs::canonicalize(cwd.join(d)).unwrap_or_else(|_| cwd.join(d));
         abs.strip_prefix(&p.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| d.clone())
@@ -660,7 +659,7 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 /// `fox notes`: project notes, their links, backlinks and code anchors.
 pub fn notes(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
-    let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let note = a.pos.get(2).map(|d| {
         if d.starts_with("[[") {
             return d.clone();
@@ -727,8 +726,7 @@ set `vectors = true` in {} and run `fox vectors build` in a project",
             let c = db::open_rw()?;
             let p = match a.opt.get("project") {
                 Some(name) => project::by_name(&c, name)?.ok_or_else(|| anyhow::anyhow!("no project named {name}; see fox status"))?,
-                None => project::find(&c, &project::locate(cwd))?
-                    .ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
+                None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
             };
             let s = crate::vectors::refresh(&c, &p, true)?;
             let mut out = if s.current {
@@ -761,7 +759,7 @@ pub fn scip(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let mut c = db::open_rw()?;
     let p = match a.opt.get("project") {
         Some(name) => project::by_name(&c, name)?.ok_or_else(|| anyhow::anyhow!("no project named {name}; see fox status"))?,
-        None => project::find(&c, &project::locate(cwd))?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
+        None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
     };
     let s = crate::scip::import(&mut c, &p, &cwd.join(file), a.flags.contains("trust-mtime"))?;
     let mut out = format!(
@@ -802,7 +800,7 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     if q.trim().is_empty() {
         anyhow::bail!("find needs a query\n{USAGE}");
     }
-    let loc = project::locate(cwd);
+    let loc = project::locate_checkout(cwd);
     let owned;
     let c: &Connection = match &served {
         Some(s) => s.ro,
@@ -817,11 +815,14 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             &owned
         }
     };
-    let cur = project::find(c, &loc)?;
-    let can_index = loc.kind != "huge" && !db::rw_forbidden();
+    let cur = crate::fresh::project(c, cwd)?;
+    // A linked worktree got its index before this, or a note that says why not (see `fresh`).
+    let can_index = loc.kind != "huge" && loc.linked_root.is_none() && !db::rw_forbidden();
     if can_index {
         match &cur {
-            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => spawn_background_index(p, a.no_global),
+            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => {
+                spawn_background_index(p, a.no_global);
+            }
             None => {
                 // Auto-register and index in the background; this query searches everything known.
                 if let Ok(w) = db::open_rw()
@@ -833,7 +834,7 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             _ => {}
         }
     }
-    let viewer = project::find(c, &project::locate_checkout(cwd))?;
+    let viewer = project::find(c, &loc)?;
     let cur = if matches!(a.kind.as_str(), "memory" | "recall") { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
     let mut served = served;
@@ -846,7 +847,6 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
 
 pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {
     let sym = a.pos[1..].join(" ");
-    let loc = project::locate(cwd);
     let owned;
     let c: &Connection = match &served {
         Some(s) => s.ro,
@@ -856,7 +856,7 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             &owned
         }
     };
-    let Some(p) = project::find(c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
     if a.flags.contains("json") && !sym.trim().is_empty() && matches!(a.rel.as_str(), "callers" | "impact") {
@@ -909,7 +909,7 @@ pub fn question_packet(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
     let p = match opt(a, "project") {
         Some(n) => project::by_name(&c, n)?.ok_or_else(|| anyhow::anyhow!("no indexed project named {n:?}"))?,
-        None => project::find(&c, &project::locate(cwd))?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index`"))?,
+        None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index`"))?,
     };
     crate::qpacket::run(&c, &p, &q, a.budget.unwrap_or(crate::qpacket::DEFAULT_BUDGET))
 }
@@ -924,7 +924,7 @@ pub fn eval(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let set = crate::eval::load(Path::new(set_path))?;
     let repo = a.opt.get("repo").map(std::path::PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
     let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet: run `fox index` in the repo first"))?;
-    let p = project::find(&c, &project::locate(&repo))?
+    let p = crate::fresh::project(&c, &repo)?
         .ok_or_else(|| anyhow::anyhow!("{} is not indexed: run `fox index` there first", repo.display()))?;
     let k = if a.limit == 20 { 50 } else { a.limit.max(1) };
     let r = crate::eval::run(&c, &p, &set, k)?;

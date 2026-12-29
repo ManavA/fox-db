@@ -604,8 +604,12 @@ fn stop_check(cfg: &crate::config::Config, input: &Value) -> Option<String> {
 }
 
 fn missed_callers(cwd: &Path) -> Option<String> {
+    // Leave time for the check, and for the look at other checkouts.
+    if !crate::fresh::has_own_index(cwd, deadline("stop") / 3) {
+        return None;
+    }
     let mut w = db::open_rw_hook().ok()?;
-    let p = project::find(&w, &project::locate(cwd)).ok()??;
+    let p = crate::fresh::project(&w, cwd).ok()??;
     let r = crate::check::run(&mut w, &p, cwd, true).ok()?;
     r.blocks().then(|| format!("{}Update these call sites, or say why each needs no change.", crate::check::render(&r)))
 }
@@ -880,7 +884,13 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
 
 fn prompt(cfg: &crate::config::Config, input: &Value) -> Result<String> {
     if cfg.hooks.task_context {
-        crate::retrieve::context(&cwd_of(input), input["prompt"].as_str().unwrap_or_default(), 400)
+        let cwd = cwd_of(input);
+        let (own, note) = crate::fresh::prepare_hook(&cwd);
+        if !own {
+            return Ok(String::new());
+        }
+        let text = crate::retrieve::context(&cwd, input["prompt"].as_str().unwrap_or_default(), 400)?;
+        Ok(crate::fresh::with_note(text, note))
     } else {
         crate::toolhook::prompt_context(input)
     }

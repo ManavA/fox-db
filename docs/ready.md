@@ -56,7 +56,7 @@ The change is all work on the branch, committed or not, since one base commit:
 
 ## Linked worktrees
 
-`fox ready`, `fox check` and `fox tests` work in a linked worktree without setup. On first use Fox gives the worktree its own index, within the limits of automatic indexing (20,000 files, 128 MiB of content, 20 seconds). Past a limit they exit 1 and name the command to run, `fox index`. From then on every `fox` command in that worktree uses its own index, board posts included.
+`fox ready`, `fox check` and `fox tests` work in a linked worktree without setup. On first use Fox gives the worktree its own index, within the limits of automatic indexing (20,000 files, 128 MiB of content, 2 minutes). Past a limit they exit 1 and name the command to run, `fox index`. Every other query does the same, see [linked worktrees](usage.md#linked-worktrees). Board posts written in the worktree belong to it.
 
 When the directory of a linked worktree is gone, the next index run of the repository drops its rows. Board posts, notes and session digests written there move to the main checkout's project. A moved or locked worktree keeps its rows.
 

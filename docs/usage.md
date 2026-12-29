@@ -92,10 +92,25 @@ older codanna row format (`~c:` caller definitions, not call sites).
 
 Per-project tier overrides go in `~/.foxdb/projects/<name>.toml` (globs that force a path
 to be skipped, name-only, text or code). Projects are not listed anywhere: a project is
-registered the first time `fox` or the MCP server runs inside it. CLI indexing uses
-the Git common directory by default. MCP registers linked worktrees separately so it
-can search the checked-out files. A separately registered worktree has its own
-`<name>.toml` tier overrides. Its index also serves CLI queries.
+registered the first time `fox` or the MCP server runs inside it.
+
+### Linked worktrees
+
+Each linked worktree has an index of its own, and `fox index` in a worktree indexes that
+worktree. The first query there builds the index, within the limits of automatic indexing
+(20,000 files, 128 MiB of content), and waits up to 20 seconds for it. This works without an
+index of the main checkout, for a detached HEAD, and for worktrees inside the project folder or
+inside each other. Agents that ask at the same time share one run. A worktree has its own
+`<name>.toml` tier overrides.
+
+When the worktree cannot have an index yet, because the store is read-only, a limit is passed or
+the first run takes longer, the first line of the answer says so. It reads `note: answered from
+the main checkout, not from this worktree`, and gives the reason and the files that differ. JSON
+answers carry the note in `coverage.notes`. Hooks print nothing until the worktree has its index.
+
+An index takes about as much room in the store as that of the main checkout. When the folder of a
+worktree is gone, the next index run in the repository drops its rows, and SQLite uses the space
+again.
 
 ## CLI
 

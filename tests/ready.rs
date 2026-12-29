@@ -595,6 +595,16 @@ fn stop(lab: &Lab, dir: &Path, active: bool, deadline_ms: &str) -> String {
 }
 
 #[test]
+fn the_stop_gate_checks_a_worktree_that_has_no_index_yet() {
+    let lab = Lab::new();
+    fs::write(lab.home.path().join("store/config.toml"), "[hooks]\nstop_check = true\n").unwrap();
+    let dir = lab.worktree("one");
+    edit(&dir, "src/math.rs", "add(a: i32, b: i32)", "add(a: i32, b: i32, c: i32)");
+    let out = stop(&lab, &dir, false, "24000");
+    assert!(out.contains("block") && out.contains("src/till.rs:4"), "{out}");
+}
+
+#[test]
 fn the_stop_gate_blocks_once_on_a_certain_conflict_with_another_checkout() {
     let lab = Lab::new();
     let (x, y) = (lab.worktree("x"), lab.worktree("y"));

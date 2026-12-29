@@ -257,7 +257,7 @@ fn a_linked_worktree_focuses_on_its_own_diff() {
     write(&side, "src/ui.rs", &format!("pub fn added() {{}}\n\n{UI}"));
     let m = json(home.path(), &side, &["--focus", "diff"]);
     assert_eq!(ids(&m)[0], "src/ui", "{m}");
-    assert!(m["coverage"]["notes"].to_string().contains("another checkout"), "{m}");
+    assert!(m["symbols"].to_string().contains("\"added\""), "{m}");
     assert_eq!(json(home.path(), &side.join("src"), &["--focus", "ui.rs"])["focus"], "src/ui.rs");
 }
 
