@@ -869,6 +869,12 @@ answers exactly as without it. `fox vectors status` shows the setting, the model
 project's index; `fox vectors build` rebuilds a damaged one. To stop using it, set
 `vectors = false` (or delete `~/.foxdb/vectors/`).
 
+The arm also reads memory. `fox_memory op=recall` (and `--kind memory` or `recall`) then orders notes
+and sessions by meaning and shared words together. At most four rows come in by meaning alone. `fox mem read QUERY` adds
+up to four board entries. Here a question of two words is enough. Their vectors lie in
+`~/.foxdb/vectors/notes.db`, about 300 bytes each. The first question after a change embeds what
+is new, and deleting a note deletes its vector.
+
 ## Session transcripts
 
 `fox ingest sessions [--since-days N]` reads Claude Code transcripts

@@ -1987,3 +1987,31 @@ fn a_replaced_decision_is_folded_under_the_active_one() {
     let out = recall("chat with guests");
     assert!(at(&out, &other) < at(&out, &first) && at(&out, &first).is_some(), "{out}");
 }
+
+#[test]
+fn recall_reads_word_forms_and_drops_rows_that_share_one_common_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let store = tmp.path().join("store");
+    std::fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        let out = fox(&root, tmp.path(), &store).args(args).env("FOXDB_AGENT", "fixture-agent").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let note = |text: &str| run(&["mem", "note", text]).split_whitespace().nth(1).unwrap().to_string();
+    run(&["index", "--quiet", "--no-global"]);
+    let translation = note("Translations are stored beside the templates");
+    for place in ["gate", "crane", "office", "slipway", "pontoon", "workshop"] {
+        note(&format!("The harbour {place} opens at seven"));
+    }
+    let recall = |q: &str| run(&["find", q, "--kind", "recall", "--budget", "2000"]);
+    let rows = |out: &str| out.lines().filter(|l| l.starts_with("g:")).map(String::from).collect::<Vec<_>>();
+
+    let found = rows(&recall("Where do we store a translation?"));
+    assert!(found.first().is_some_and(|l| l.starts_with(&format!("{translation} "))), "{found:?}");
+    let noise = rows(&recall("Which harbour engineer approved the lighthouse paint contract?"));
+    assert!(noise.len() <= 3, "{noise:?}");
+    let all = rows(&recall("When does the harbour open?"));
+    assert_eq!(all.len(), 6, "{all:?}");
+}

@@ -102,13 +102,32 @@ pub fn read(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>, budge
 
 fn newest<T>(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>, row: Row<T>) -> Result<Vec<T>> {
     let like = q.map(|q| format!("%{}%", q.replace('%', "")));
-    let mut s = c.prepare_cached(
+    let near = near(c, pid, kind, q)?;
+    let near = near.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut s = c.prepare(&format!(
         "SELECT id, kind, title, created_at, COALESCE(agent, harness, ''), claimed_by, evidence, topic, body, parent_id FROM handoff
-         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR title LIKE ?3 OR body LIKE ?3)
+         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR title LIKE ?3 OR body LIKE ?3 OR id IN ({near}))
            AND scope IS NOT 'snapshot'
          ORDER BY id DESC LIMIT 200",
-    )?;
+    ))?;
     Ok(s.query_map(params![pid, kind, like], row)?.flatten().collect())
+}
+
+/// Entries that answer a question in other words, with the vector arm on.
+#[cfg(feature = "vectors")]
+fn near(c: &Connection, pid: i64, kind: Option<&str>, q: Option<&str>) -> Result<Vec<i64>> {
+    let Some(q) = q.filter(|q| crate::search::route(q) == crate::search::Route::Text) else { return Ok(vec![]) };
+    let mut s = c.prepare_cached(
+        "SELECT id, title || char(10) || body FROM handoff
+         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2) AND scope IS NOT 'snapshot' ORDER BY id DESC LIMIT 2000",
+    )?;
+    let rows = s.query_map(params![pid, kind], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(crate::notevec::of_handoffs(c, q, rows))
+}
+
+#[cfg(not(feature = "vectors"))]
+fn near(_: &Connection, _: i64, _: Option<&str>, _: Option<&str>) -> Result<Vec<i64>> {
+    Ok(vec![])
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`.
@@ -526,6 +545,8 @@ pub(crate) fn delete(c: &Connection, id: i64, project: &crate::project::Project)
     db::bump_generation(&tx)?;
     db::mark_memory_purge(&tx)?;
     tx.commit()?;
+    #[cfg(feature = "vectors")]
+    crate::notevec::forget("handoff", id);
     anyhow::ensure!(db::finish_memory_purge(c)?, "handoff removed; close other store readers and reopen the store to finish cleanup");
     Ok(())
 }

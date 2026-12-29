@@ -466,6 +466,8 @@ fn clear_index(c: &Connection, id: i64) -> Result<()> {
 pub(crate) fn remove(c: &Connection, id: i64) -> Result<()> {
     clear_index(c, id)?;
     c.execute("DELETE FROM node WHERE id = ?1", [id])?;
+    #[cfg(feature = "vectors")]
+    crate::notevec::forget("node", id);
     Ok(())
 }
 

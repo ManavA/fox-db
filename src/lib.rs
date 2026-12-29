@@ -10,6 +10,7 @@ pub mod codanna;
 pub mod code;
 mod code_json;
 pub mod config;
+mod coverage;
 pub mod crew;
 pub mod daemon;
 pub mod db;
@@ -31,6 +32,8 @@ mod memory;
 mod memstale;
 mod memsync;
 pub mod notes;
+#[cfg(feature = "vectors")]
+mod notevec;
 pub mod orch;
 pub mod outbox;
 pub mod packet;

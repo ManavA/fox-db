@@ -106,6 +106,14 @@ fn stamp_path(pid: i64) -> PathBuf {
     index_dir().join(format!("p{pid}.stamp"))
 }
 
+/// The model in use, as the note vectors record it.
+pub(crate) fn model_name() -> String {
+    match std::env::var("FOXDB_VECTORS_MODEL").ok().filter(|v| !v.is_empty()) {
+        Some(dir) => dir,
+        None => format!("{}@{}", MODEL.name, MODEL.rev),
+    }
+}
+
 /// Are the model's files in place (by size; `setup` checked their digests)?
 pub fn model_present() -> bool {
     if std::env::var_os("FOXDB_VECTORS_MODEL").is_some_and(|v| !v.is_empty()) {
@@ -585,7 +593,7 @@ pub struct Index {
 
 /// Fast 64-bit hash for checksums and text keys (not cryptographic): four independent lanes over
 /// 32-byte blocks, so a 60 MB index checks in a few milliseconds.
-fn hash64(b: &[u8]) -> u64 {
+pub(crate) fn hash64(b: &[u8]) -> u64 {
     const M: u64 = 0x9e37_79b9_7f4a_7c15;
     let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(M).rotate_left(31);
     let mut lanes = [M ^ b.len() as u64, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x0f1e_2d3c_4b5a_6978];
@@ -602,7 +610,7 @@ fn hash64(b: &[u8]) -> u64 {
     h ^ (h >> 29)
 }
 
-fn quantize(v: &[f32]) -> (f32, Vec<i8>) {
+pub(crate) fn quantize(v: &[f32]) -> (f32, Vec<i8>) {
     let max = v.iter().fold(0f32, |m, x| m.max(x.abs()));
     if max == 0.0 {
         return (0.0, vec![0; v.len()]);
@@ -750,7 +758,7 @@ impl VectorBackend for Index {
 // ---------------------------------------------------------------------------------------------
 // Process caches: the query model and each project's loaded index.
 
-fn query_model() -> Option<Arc<Model>> {
+pub(crate) fn query_model() -> Option<Arc<Model>> {
     static M: Mutex<Option<Arc<Model>>> = Mutex::new(None);
     let mut g = M.lock().ok()?;
     if g.is_none() && model_present() {

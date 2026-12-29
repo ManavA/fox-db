@@ -198,6 +198,11 @@ pub fn scope(c: &Connection, cur: Option<&Project>, o: &FindOpts) -> Scope {
 }
 
 impl Filter {
+    /// The scope as conditions that may use the project index.
+    pub(crate) fn projects_sql(&self) -> String {
+        self.scope_sql.replace("(+n.project_id", "(n.project_id")
+    }
+
     /// Render `s` as SQL. With `c`, a scope that is a minority of a shared store also gets the
     /// id ranges its full-text arms read.
     pub fn render(c: Option<&Connection>, s: &Scope) -> Filter {
@@ -406,7 +411,7 @@ impl<'a> Sqlite<'a> {
     }
 }
 
-fn quoted(t: &str, prefix: bool) -> String {
+pub(crate) fn quoted(t: &str, prefix: bool) -> String {
     format!("\"{}\"{}", t.replace('"', ""), if prefix { "*" } else { "" })
 }
 
@@ -1197,11 +1202,79 @@ fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window:
 const ARCHIVE_ROWS: usize = 5;
 
 /// The archived notes that match best.
-fn archive(c: &Connection, s: &Scope, f: &Filter, t: &Terms) -> Result<Vec<Hit>> {
+fn archive(c: &Connection, s: &Scope, f: &Filter, t: &Terms, near: Option<&Near>) -> Result<Vec<Hit>> {
     let f = Filter { kind_sql: format!(" AND n.kind = 'memory' AND {}", crate::memory::ARCHIVED), symbols: false, ..f.clone() };
-    let ids = Sqlite::with_filter(c, s, &f).keyword(t, Field::Body, s, ARM_K)?;
+    let mut ids = Sqlite::with_filter(c, s, &f).keyword(t, Field::Body, s, ARM_K)?;
+    let more = near_ids(c, near, &f)?.into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>();
+    ids.extend(more);
     let mut hits = load_hits(c, &ids, &f)?;
     Ok(ids.iter().filter_map(|id| hits.remove(id)).collect())
+}
+
+/// How near the notes and sessions in scope are to the question, by the model.
+type Near = HashMap<i64, f32>;
+
+#[cfg(feature = "vectors")]
+fn near(c: &Connection, q: &str, f: &Filter) -> Option<Near> {
+    crate::notevec::of_nodes(c, q, &f.projects_sql())
+}
+
+#[cfg(not(feature = "vectors"))]
+fn near(_: &Connection, _: &str, _: &Filter) -> Option<Near> {
+    None
+}
+
+/// The nearest ones that `f` lets through.
+fn near_ids(c: &Connection, near: Option<&Near>, f: &Filter) -> Result<Vec<i64>> {
+    let mut best: Vec<(i64, f32)> = near.into_iter().flatten().map(|x| (*x.0, *x.1)).filter(|x| x.1 >= crate::coverage::NEAR).collect();
+    best.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+    best.truncate(300);
+    let ids: Vec<i64> = best.into_iter().map(|x| x.0).collect();
+    let known = load_hits(c, &ids, f)?;
+    Ok(ids.into_iter().filter(|id| known.contains_key(id)).take(30).collect())
+}
+
+/// The recall rows that answer `q`: they hold enough of its words or, with a model, are near it.
+/// `room` is how many rows may come in by nearness alone.
+fn answers(
+    c: &Connection,
+    (q, words): (&str, &crate::coverage::Question),
+    hits: Vec<Hit>,
+    near: Option<&Near>,
+    room: &mut usize,
+) -> Result<Vec<Hit>> {
+    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+    let held = words.held(c, &ids)?;
+    let Some(near) = near else {
+        let keep = crate::coverage::keep(&held, &ids);
+        return Ok(hits.into_iter().zip(keep).filter(|x| x.1).map(|x| x.0).collect());
+    };
+    let score = |h: Hit| {
+        let held = held.get(&h.id).copied().unwrap_or(0.0);
+        let near = near.get(&h.id).copied().unwrap_or_else(|| heading_near(q, &h));
+        (f64::from(near) + crate::coverage::WEIGHT * held, held, near, h)
+    };
+    let mut scored: Vec<_> = hits.into_iter().map(score).collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let enough = scored.first().map_or(0.0, |best| best.0 * crate::coverage::BESIDE_BEST);
+    scored.retain(|(score, held, near, _)| {
+        *held >= crate::coverage::FLOOR
+            || (*near >= crate::coverage::NEAR && *score >= enough && *room > 0 && {
+                *room -= 1;
+                true
+            })
+    });
+    Ok(scored.into_iter().map(|x| x.3).collect())
+}
+
+#[cfg(feature = "vectors")]
+fn heading_near(q: &str, h: &Hit) -> f32 {
+    if matches!(h.kind.as_str(), "doc_section" | "milestone") { crate::notevec::of_text(q, &h.name) } else { 0.0 }
+}
+
+#[cfg(not(feature = "vectors"))]
+fn heading_near(_: &str, _: &Hit) -> f32 {
+    0.0
 }
 
 type ArmFn<'a> = Box<dyn FnOnce(&Connection) -> Result<Vec<i64>> + Send + 'a>;
@@ -1574,6 +1647,20 @@ fn ranked(
         let (t, sc, f, e) = (t.clone(), sc.clone(), f.clone(), engine.clone());
         arms.push((W_KEYWORD, Box::new(move |c: &Connection| e.keyword(c, &sc, &f, &t, field, ARM_K))));
     }
+    let past = route == Route::Text && pattern.is_none() && matches!(o.kind, "memory" | "recall");
+    let near = if past { near(c, q, &f) } else { None };
+    if past {
+        let (sf, stems) = (f.clone(), crate::coverage::stems(q));
+        arms.push((
+            W_KEYWORD,
+            Box::new(move |c: &Connection| {
+                Ok(fts_keyword(c, "fts_node", &match_expr(&stems, true), &sf, ARM_K)?.into_iter().map(|x| x.0).collect())
+            }),
+        ));
+        // Nearness decides in [`answers`]; here it only brings the rows in.
+        let ids = near_ids(c, near.as_ref(), &f)?;
+        arms.push((0.0, Box::new(move |_: &Connection| Ok(ids))));
+    }
     // Trigram substring of a single token (a path fragment, part of a name). Words skip it:
     // one word of a sentence matched inside paths agreed with the body arm on the wrong rows.
     if route != Route::Text {
@@ -1649,13 +1736,22 @@ fn ranked(
     if spread {
         hits = spread_crowded_files(hits, exact, full_prefix_window);
     }
+    let mut room = crate::coverage::MAX_NEAR;
+    let words = past.then(|| crate::coverage::Question::new(c, q, kinds_for(o.kind), &f)).transpose()?;
+    if let Some(words) = &words {
+        hits = answers(c, (q, words), hits, near.as_ref(), &mut room)?;
+    }
     if hits.iter().any(|h| h.kind == "memory") {
         let fetch = |id| load_hits(c, &[id], &f).ok()?.remove(&id).filter(|h| crate::memory::visible(c, h, refs.viewer));
         hits = crate::memory::newest_first(c, hits, q, fetch)?;
     }
     if matches!(o.kind, "memory" | "recall") && memory_showing {
-        let old = archive(c, &sc, &f, &t)?.into_iter().filter(|h| crate::memory::visible(c, h, refs.viewer));
-        hits.extend(old.take(ARCHIVE_ROWS));
+        let old = archive(c, &sc, &f, &t, near.as_ref())?.into_iter().filter(|h| crate::memory::visible(c, h, refs.viewer));
+        let mut old: Vec<Hit> = old.collect();
+        if let Some(words) = &words {
+            old = answers(c, (q, words), old, near.as_ref(), &mut room)?;
+        }
+        hits.extend(old.into_iter().take(ARCHIVE_ROWS));
     }
     for h in hits.iter_mut().take(show).filter(|h| h.kind == "symbol") {
         h.refs = c

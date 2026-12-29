@@ -164,3 +164,81 @@ fn setup_names_the_model_and_downloads_nothing_without_consent() {
     }
     assert!(!e.home.path().join("fx/models").exists());
 }
+
+/// Run `fox` as a person would: outside this process tree, which may hang below an agent.
+fn person(e: &Env, args: &[&str]) {
+    let log = e.home.path().join("person.log");
+    let _ = fs::remove_file(&log);
+    let script = r#"log=$1; shift; (sleep 0.2; "$@" >"$log.part" 2>&1; echo "rc $?" >>"$log.part"; mv "$log.part" "$log") &"#;
+    let mut c = Command::new("sh");
+    c.env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", e.home.path()).env("FOXDB_HOME", e.home.path().join("fx"));
+    c.env("FOXDB_NO_DAEMON", "1").current_dir(e.repo.path()).args(["-c", script, "sh"]).arg(&log).arg(FOX).args(args);
+    assert!(
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    for _ in 0..200 {
+        if let Ok(out) = fs::read_to_string(&log) {
+            assert!(out.ends_with("rc 0\n"), "{out}");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("no answer from {args:?}");
+}
+
+#[test]
+fn notes_sessions_and_handoffs_answer_a_question_in_other_words() {
+    let e = Env { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
+    tiny_model(&e.home.path().join("model"));
+    write(e.repo.path(), "src/lexer.rs", LEXER);
+    let cwd = e.repo.path().canonicalize().unwrap();
+    let said = |role: &str, text: &str| {
+        let content = if role == "user" { serde_json::json!(text) } else { serde_json::json!([{"type": "text", "text": text}]) };
+        let at = "2026-11-01T10:00:00Z";
+        serde_json::json!({"type": role, "message": {"role": role, "content": content}, "sessionId": "s-1", "cwd": cwd, "timestamp": at})
+            .to_string()
+    };
+    let talk = [said("user", "replica scale"), said("assistant", "scale replica")].join("\n");
+    write(e.home.path(), "no-claude/p/s-1.jsonl", &talk);
+    let run = |args: &[&str], vectors: &str| {
+        let (rc, out, err) = fox(&e, args, vectors);
+        assert_eq!(rc, 0, "{out}{err}");
+        out
+    };
+    run(&["index", "--no-global", "."], "0");
+    run(&["ingest", "sessions"], "0");
+    let handle = |out: String| out.split_whitespace().nth(1).unwrap().to_string();
+    let note = |text: &str| handle(run(&["mem", "note", text], "0"));
+    let wanted = note("scale replica");
+    let other = note("parse tokens");
+    run(&["mem", "post", "scale replica", "--kind", "finding", "--title", "replica"], "0");
+
+    let ask = |q: &str, vectors: &str| run(&["find", q, "--kind", "recall"], vectors);
+    let q = "grow pods";
+    assert!(ask(q, "0").contains("no matches"));
+    assert!(!e.home.path().join("fx/vectors").exists(), "off: nothing is embedded");
+    let on = ask(q, "1");
+    assert!(on.contains(&wanted) && on.contains("x:") && !on.contains(&other), "{on}");
+    // The words still decide where they fit.
+    assert!(ask("parse the tokens", "1").lines().nth(1).unwrap().starts_with(&other));
+    assert!(ask("cache", "1").contains("no matches"));
+    assert!(ask("some unknown thing", "1").contains("no matches"));
+
+    assert!(!run(&["mem", "read", q], "0").contains("replica"));
+    assert!(run(&["mem", "read", q], "1").contains("replica"));
+
+    // An edited text is embedded again, and a deleted note leaves no vector.
+    let side = || rusqlite::Connection::open(e.home.path().join("fx/vectors/notes.db")).unwrap();
+    let id = i64::from_str_radix(wanted.trim_start_matches("g:"), 16).unwrap();
+    let kept = || side().query_row("SELECT COUNT(*) FROM node WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(kept(), 1);
+    person(&e, &["mem", "edit", &wanted, "cache"]);
+    assert!(!ask(q, "1").contains(&wanted));
+    person(&e, &["mem", "delete", &wanted]);
+    assert_eq!(kept(), 0);
+}
