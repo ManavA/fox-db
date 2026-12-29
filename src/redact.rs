@@ -39,6 +39,8 @@ fn patterns() -> &'static [Regex] {
             r"\bsecret_[A-Za-z0-9]{43}\b|\bcio[A-Za-z0-9]{32}\b|\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}\b",
             r"\bpat[A-Za-z0-9]{14}\.[0-9a-f]{64}\b|\b1//0[A-Za-z0-9_-]{30,}",
             r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
+            // An npmrc line: `//registry/:_authToken=...`.
+            r#"(?i):_(?:authToken|password|auth)[ \t]*=[ \t]*["']?[^\s"'$]{6,}|(?:^|\s)_(?:authToken|password|auth)=["']?[A-Za-z0-9+/_.=-]{8,}"#,
             r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
             r"(?i)[?&](?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
         ]
@@ -188,6 +190,19 @@ fn is_name(m: &str) -> bool {
     flips * 4 < bare.len() && !m.split(['_', '-']).any(switches_often) && rough(m) < ROUGH
 }
 
+/// [`is_name`] for a run at `start`, or a digest that says what it is, or the `traceparent` of a request.
+fn known_run(text: &str, start: usize, run: &str) -> bool {
+    static TRACE: OnceLock<Regex> = OnceLock::new();
+    let hex = || run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let named = |algorithm: &str| {
+        text[..start].strip_suffix(algorithm).is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    is_name(run)
+        || (run.len() == 128 && named("sha512:") || run.len() == 96 && named("sha384:")) && hex()
+        || !text[..start].ends_with(['"', '\'', '\x60'])
+            && TRACE.get_or_init(|| Regex::new(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$").unwrap()).is_match(run)
+}
+
 struct Rule {
     name: &'static str,
     pattern: Regex,
@@ -244,6 +259,37 @@ fn credential_reference(value: &str) -> bool {
             let mut bytes = part.bytes();
             bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
+}
+
+/// Code that says where a secret comes from: `os.environ['NAME']`, `process.env.NAME` or
+/// `await getToken()`. `rest` is the line from the value on; a default value in it would be a secret.
+fn read_elsewhere(rest: &str) -> bool {
+    static READ: OnceLock<Regex> = OnceLock::new();
+    READ.get_or_init(|| {
+        Regex::new(concat!(
+            r#"^(?:(?:os\.environ|process\.env|ENV)\[(?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\]"#,
+            r#"|(?:os\.environ\.get|os\.getenv|getenv|System\.getenv|ENV\.fetch|Deno\.env\.get|(?:std::)?env::var)\((?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\)"#,
+            r"|(?:process|import\.meta)\.env\.[A-Z][A-Z0-9_]*",
+            r"|await[ \t]+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\((?:[A-Za-z_$.]+(?:,[ \t]*[A-Za-z_$.]+)*)?\))",
+            r"[?!]?[)\]},;.]*$",
+        ))
+        .unwrap()
+    })
+    .is_match(rest)
+}
+
+/// `PASSWORD_MIN_LENGTH = 14`: a number that limits secrets.
+fn limit(label: &str, value: &str, after: &str) -> bool {
+    static LIMIT: OnceLock<Regex> = OnceLock::new();
+    let value = value.trim_end_matches('.');
+    (1..=5).contains(&value.len())
+        && after.lines().next().unwrap_or_default().trim_end().chars().all(|c| ")]},;.".contains(c))
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && LIMIT
+            .get_or_init(|| {
+                Regex::new(r"(?i)[_-](?:length|len|size|count|ttl|timeout|expiry|rotation|max[_-]age|rounds|retries|attempts|limit)(?:[_-](?:seconds|secs|minutes|hours|days|ms))?$").unwrap()
+            })
+            .is_match(label)
 }
 
 fn credential_type(value: &str) -> bool {
@@ -435,6 +481,17 @@ fn private_home_path(path: &str, before: &str) -> bool {
     let Some(relative) = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|root| path.strip_prefix(*root)) else {
         return true;
     };
+    static KEY_OPTION: OnceLock<Regex> = OnceLock::new();
+    // The names that every ssh key has, where a command names the key to use.
+    if relative.strip_prefix(".ssh/").is_some_and(|file| matches!(file, "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"))
+        && KEY_OPTION
+            .get_or_init(|| {
+                Regex::new(r#"(?:^|[\s\x60"'(])(?:ssh|scp|sftp)(?:[ \t]+-[A-Za-z0-9]+(?:[ \t]+[^\s@-][^\s@]*)?)*[ \t]+-i[ \t]+$"#).unwrap()
+            })
+            .is_match(before)
+    {
+        return false;
+    }
     if ["bin", ".cache", ".cargo"].iter().any(|root| under(relative, root)) {
         return false;
     }
@@ -453,6 +510,9 @@ fn public_email_like_text(value: &str, before: &str, after: &str) -> bool {
     let Some((user, host)) = value.split_once('@') else {
         return false;
     };
+    if ssh_login(user, before) {
+        return true;
+    }
     let Some(suffix) = after.split_whitespace().next().filter(|suffix| !suffix.is_empty()) else {
         return package_version(host, before);
     };
@@ -462,6 +522,31 @@ fn public_email_like_text(value: &str, before: &str, after: &str) -> bool {
     });
     let ssh = preceding.ends_with("ssh://") && remote.starts_with('/') && remote.ends_with(".git");
     (user == "git" && (scp || ssh)) || package_version(host, before)
+}
+
+/// `ssh -i key deploy@host`, for accounts that name a role and no person.
+fn ssh_login(user: &str, before: &str) -> bool {
+    static SSH: OnceLock<Regex> = OnceLock::new();
+    let role = [
+        "admin",
+        "azureuser",
+        "centos",
+        "core",
+        "debian",
+        "deploy",
+        "ec2-user",
+        "fedora",
+        "git",
+        "opc",
+        "root",
+        "runner",
+        "ubuntu",
+        "vagrant",
+    ];
+    role.contains(&user)
+        && SSH
+            .get_or_init(|| Regex::new(r#"(?:^|[\s\x60"'(])(?:ssh|sftp)(?:[ \t]+-[A-Za-z0-9]+(?:[ \t]+[^\s@-][^\s@]*)?)*[ \t]+$"#).unwrap())
+            .is_match(before)
 }
 
 fn package_version(host: &str, before: &str) -> bool {
@@ -530,7 +615,13 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 && !before.trim_end().ends_with("export")
                 && !before.ends_with(['?', '&'])
                 && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
-            !status_count && !explained(hit, after) && credential_value(hit, false, source)
+            let from_value = &text[hit.name("value").expect("value").start()..];
+            let elsewhere = read_elsewhere(from_value.lines().next().unwrap_or_default().trim_end());
+            !status_count
+                && !elsewhere
+                && !limit(&hit["label"], &hit["value"], after)
+                && !explained(hit, after)
+                && credential_value(hit, false, source)
         }
         "credential option" => {
             let value = &hit["value"];
@@ -603,7 +694,7 @@ fn broken_tokens(text: &str) -> Vec<std::ops::Range<usize>> {
             if head.is_empty() {
                 break;
             }
-            let complete = whole(&joined) || (joined.len() >= 40 && !is_name(&joined));
+            let complete = whole(&joined) || (joined.len() >= 40 && !known_run(text, at + start, &joined));
             let one = if complete {
                 rest(head)
             } else if known.is_some() {
@@ -636,7 +727,7 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
         }
     }
     if patterns().iter().any(|re| re.find_iter(&text).any(|hit| !harmless(&text, &hit)))
-        || long_run().find_iter(&text).any(|hit| !is_name(hit.as_str()))
+        || long_run().find_iter(&text).any(|hit| !known_run(&text, hit.start(), hit.as_str()))
         || !broken_tokens(&text).is_empty()
     {
         anyhow::bail!("memory field contains private data (credential or opaque token)");
@@ -697,7 +788,10 @@ fn hide(text: &str, wanted: impl Fn(&Rule) -> bool) -> String {
             .into_owned();
     }
     long_run()
-        .replace_all(&text, |hit: &regex::Captures<'_>| if !is_name(&hit[0]) { "[redacted]".to_owned() } else { hit[0].to_owned() })
+        .replace_all(&text, |hit: &regex::Captures<'_>| {
+            let run = hit.get(0).expect("match");
+            if known_run(&text, run.start(), run.as_str()) { hit[0].to_owned() } else { "[redacted]".to_owned() }
+        })
         .into_owned()
 }
 
@@ -1196,5 +1290,96 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn references_limits_and_digests_are_no_secrets() {
+        let hex = concat!("0a1b2c3d", "4e5f6789");
+        let harmless = [
+            format!("digest sha512:{}", hex.repeat(8)),
+            format!("image acme/app@sha512:{} is pinned", hex.repeat(8)),
+            format!("sha384:{}, checked", hex.repeat(6)),
+            "trace 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+            "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00".into(),
+            "see (00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01).".into(),
+            "PASSWORD_MIN_LENGTH = 14".into(),
+            "password_max_length: 128".into(),
+            "TOKEN_TTL_SECONDS=3600".into(),
+            "secret_rotation_days = 90".into(),
+            "API_KEY_LENGTH=32".into(),
+            "PASSWORD_HASH_ROUNDS = 12".into(),
+            "token_expiry_minutes: 15,".into(),
+            "api_key = os.environ['ACME_API_KEY']".into(),
+            "api_key = os.environ[\"ACME_API_KEY\"]".into(),
+            "password = os.getenv('DB_PASSWORD')".into(),
+            "token = os.environ.get(\"CI_TOKEN\")".into(),
+            "secret = ENV['APP_SECRET']".into(),
+            "secret = ENV.fetch('APP_SECRET')".into(),
+            "apiKey: process.env.ACME_API_KEY,".into(),
+            "const token = process.env['CI_TOKEN'];".into(),
+            "token = System.getenv(\"CI_TOKEN\");".into(),
+            "let token = std::env::var(\"CI_TOKEN\")?;".into(),
+            "const token = await getToken()".into(),
+            "let secret = await vault.read(path);".into(),
+            "token: await this.auth.refresh(user, scope)".into(),
+            "run ssh -i ~/.ssh/id_ed25519 deploy@build.example.org".into(),
+            "ssh -p 2222 root@build.example.org uptime".into(),
+            "ssh -v -i $HOME/.ssh/id_rsa root@build.example.org".into(),
+            "sftp -P 2222 -i ~/.ssh/id_ecdsa git@build.example.org".into(),
+        ];
+        for text in &harmless {
+            assert_eq!(redact(text), *text);
+            assert!(check_private(text).is_ok(), "{text}");
+        }
+        let v = concat!("Zk3Lq9Xv7R", "t2Wm5Yb8Nc");
+        let secret = [
+            (format!("//registry.example.org/:_authToken={v}"), v),
+            (format!("//registry.example.org/:_authToken = \"{v}\""), v),
+            (format!("npm config set //registry.example.org/:_password={v}"), v),
+            (format!("_auth={v}=="), v),
+            (format!("sha512:{v}{v}{v}"), v),
+            (format!("sha512:{}", hex.repeat(5)), hex),
+            (format!("signing blob {}", hex.repeat(8)), hex),
+            (format!("password = sha512:{}", hex.repeat(8)), hex),
+            (format!("token=00-{}-{hex}-01", hex.repeat(2)), hex),
+            (format!("00-{}-{hex}-01-{v}", hex.repeat(2)), v),
+            (format!("7f-{}-{hex}-01", hex.repeat(2)), hex),
+            ("PASSWORD = 14141414".into(), "14141414"),
+            ("DB_PASSWORD=1234".into(), "1234"),
+            ("password_length_hint = hunter22".into(), "hunter22"),
+            ("PASSWORD_MIN_LENGTH_14 = hunter22".into(), "hunter22"),
+            ("TOKEN_TTL=93847562019".into(), "93847562019"),
+            ("api_key = os.environ['ACME_API_KEY'] or 'hunter22'".into(), "hunter22"),
+            ("api_key = os.environ.get('ACME_API_KEY', 'hunter22')".into(), "hunter22"),
+            ("password = os.environ['hunter-22-x']".into(), "hunter-22-x"),
+            ("password = environ[hunter22]".into(), "hunter22"),
+            ("apiKey = process.env.ACME_API_KEY || 'hunter22'".into(), "hunter22"),
+            ("password = process.env.hunter22".into(), "hunter22"),
+            ("token = await login('ann', 'hunter22')".into(), "hunter22"),
+            ("password = awaithunter22".into(), "hunter22"),
+            ("token = await login(hunter22)".into(), "hunter22"),
+            (format!("_authToken=NPM_AUTH_TOKEN={v}"), v),
+            (format!("api_key = get('X', '00-{}-{hex}-01')", hex.repeat(2)), hex),
+            ("password: await hunter22".into(), "hunter22"),
+            ("ssh -i ~/.ssh/acme_prod_key deploy@build.example.org".into(), "acme_prod_key"),
+            ("PASSWORD_MIN_LENGTH = 14 hunter22".into(), "14"),
+            ("PASSWORD_MIN_LENGTH = 14, correct horse".into(), "14"),
+            ("api_key = os.environ['ACME_API_KEY'] in prod, correct horse".into(), "correct horse"),
+            ("password = await ask() # correct horse".into(), "correct horse"),
+            ("cat ~/.ssh/id_rsa; pass hunter22".into(), "id_rsa"),
+            ("ssh rowan.ash@build.example.org".into(), "rowan.ash"),
+            ("ssh is broken, ask deploy@build.example.org".into(), "deploy@build"),
+            ("ssh -i ~/.ssh/id_ed25519/../../papers/tax x".into(), "papers"),
+            (format!("sshpass -p {v} ssh deploy@build.example.org"), v),
+        ];
+        for (text, value) in &secret {
+            assert!(check_private(text).is_err(), "{text}");
+            let out = redact(text);
+            assert!(out.contains("[redacted]"), "{text}: {out}");
+            // Of an expression only the start is masked in text that is kept; saving it is refused.
+            if !text.contains("env") && !text.contains("await") {
+                assert!(!out.contains(value), "{text}: {out}");
+            }
+        }
     }
 }
