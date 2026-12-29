@@ -1981,6 +1981,11 @@ fn a_replaced_decision_is_folded_under_the_active_one() {
     let out = recall("slipway fee");
     assert_eq!(at(&out, &new), Some(1), "{out}");
 
+    // A single digit tells two notes apart as well.
+    let steps = [2, 3, 4].map(|n| note(&format!("Later pontoon step {n}"), &[]));
+    let out = recall("Later pontoon step 3");
+    assert_eq!(at(&out, &steps[1]), Some(1), "{out}");
+
     // Without its replacement, an old decision comes after what still counts.
     let gone = person_cli(&root, tmp.path(), &store, &["mem", "delete", &third]);
     assert!(gone.status.success(), "{}", String::from_utf8_lossy(&gone.stderr));

@@ -916,7 +916,8 @@ fn current(c: &Connection, id: i64) -> Result<Option<i64>> {
 const ALIKE: f64 = 0.5;
 
 /// Give a replaced decision's place to the one that is active now, which names it in its row. One
-/// whose replacement is gone comes last. Of two versions nobody linked, the newer comes first.
+/// whose replacement is gone comes last. Of two versions nobody linked, the one that holds more of
+/// the question comes first, else the newer.
 pub(crate) fn newest_first(
     c: &Connection,
     hits: Vec<query::Hit>,
@@ -939,14 +940,19 @@ pub(crate) fn newest_first(
     let mut placed = std::collections::HashSet::new();
     let order = place.into_iter().chain(last).filter(|id| placed.insert(*id));
     let mut out: Vec<query::Hit> = order.filter_map(|id| known.remove(&id).or_else(|| fetch(id))).collect();
-    let asked = crate::search::terms(question);
+    let asked = crate::search::content_words(question);
+    // A short word or a number counts only whole: 3 is not 35.
+    let holds = |words: &std::collections::HashSet<String>, asked: &String| {
+        let stem = crate::coverage::stem(asked);
+        words.contains(asked) || stem.len() >= 4 && words.iter().any(|w| w.starts_with(stem))
+    };
     let words = |text: &str| crate::search::content_words(text).into_iter().collect::<std::collections::HashSet<_>>();
     let mut notes: Vec<_> = out
         .iter()
         .map(|h| {
             let n = note(h).filter(|n| n.superseded_by.is_none())?;
             let words = words(&n.text);
-            let matched: Vec<bool> = asked.iter().map(|t| words.iter().any(|w| w.starts_with(t.as_str()))).collect();
+            let matched: Vec<bool> = asked.iter().map(|t| holds(&words, t)).collect();
             Some((words, matched, (n.confirmed_at, h.id)))
         })
         .collect();
@@ -954,7 +960,9 @@ pub(crate) fn newest_first(
         let older = |i: &usize| {
             let (Some((a, asked_a, at_a)), Some((b, asked_b, at_b))) = (&notes[*i], &notes[j]) else { return false };
             let shared = a.intersection(b).count() as f64;
-            at_a < at_b && asked_a == asked_b && out[*i].project == out[j].project && shared >= ALIKE * a.union(b).count() as f64
+            let alike = out[*i].project == out[j].project && shared >= ALIKE * a.union(b).count() as f64;
+            let covers = asked_a.iter().zip(asked_b).all(|(a, b)| *b || !a);
+            alike && covers && (asked_a != asked_b || at_a < at_b)
         };
         if let Some(i) = (0..j).find(older) {
             out[i..=j].rotate_right(1);
