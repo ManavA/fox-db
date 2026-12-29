@@ -219,6 +219,8 @@ struct Sites {
     files: HashSet<String>,
     lines: HashSet<account::Line>,
     guessed: usize,
+    /// See [`every_row`].
+    every: Option<Guess>,
     stale: usize,
     weak: usize,
 }
@@ -457,13 +459,14 @@ fn sites(
         }
     }
     let files: HashSet<String> = by.keys().cloned().collect();
+    let every = every_row(by.values().flatten().flat_map(|(site, lines)| lines.iter().map(|_| site.evidence.guess)));
     let mut src = SrcLines::new(root, n <= CODE_SITES_MAX);
     group_by_dir(
         by.into_iter().map(|(path, v)| {
             let count: usize = v.iter().map(|x| x.1.len()).sum();
             let mut rows = vec![];
             for (SiteLine { who, evidence, spelling, caller }, ls) in v {
-                let head = format!("  :{} {who}{}", ls.iter().map(i64::to_string).collect::<Vec<_>>().join(","), evidence.mark());
+                let head = format!("  :{} {who}{}", ls.iter().map(i64::to_string).collect::<Vec<_>>().join(","), evidence.mark(every));
                 let single = ls.len() == 1;
                 if !single {
                     rows.push(head.clone());
@@ -488,7 +491,7 @@ fn sites(
         }),
         lines,
     );
-    Ok(Sites { count: n, files, lines: at, guessed, stale, weak })
+    Ok(Sites { count: n, files, lines: at, guessed, stale, weak, every })
 }
 
 /// Bytes kept for the accounting line that leads `callers`, `refs` and `impact`.
@@ -1051,14 +1054,15 @@ pub(crate) fn run_with_graph(
             let at = lines.len();
             // C: calls through a macro whose body is one call of the target count as its calls.
             let macros = if calls { alias_macros(c, top)? } else { HashMap::new() };
-            let Sites { count: n, files, lines: at_lines, guessed, stale, weak } =
+            let Sites { count: n, files, lines: at_lines, guessed, stale, weak, every } =
                 sites(&mut proofs, p, top, &macros, calls, &mut lines, graph.as_deref_mut())?;
             let g = match (guessed, stale) {
                 (0, _) => String::new(),
                 (n, 0) => format!(", {n} guessed by name"),
                 (n, s) if n == s => format!(", {n} guessed from a stale index"),
                 (n, s) => format!(", {n} guessed ({s} from a stale index)"),
-            } + &weak_note(weak);
+            } + &every_note(every)
+                + &weak_note(weak);
             lines.insert(at, format!("{n} {} in {} files{g}", if calls { "call sites" } else { "refs" }, files.len()));
             let warning = if weak > 0 {
                 Some(format!("may be incomplete: {}", weak_left_out(weak)))
@@ -1291,6 +1295,34 @@ enum Guess {
     Name(i64),
 }
 
+impl Guess {
+    fn mark(self) -> String {
+        match self {
+            Guess::Stale => " guess (stale index)".into(),
+            Guess::Caller => " guess (via a guessed caller)".into(),
+            Guess::Name(n) => guess_note(n),
+        }
+    }
+}
+
+/// Rows from which the header holds the details of a guess that all rows share.
+const EVERY_ROW_MIN: usize = 3;
+
+/// The guess that every row of an answer is, if they are all the same one.
+fn every_row(guesses: impl Iterator<Item = Option<Guess>>) -> Option<Guess> {
+    let guesses: Vec<_> = guesses.collect();
+    let first = *guesses.first()?;
+    (guesses.len() >= EVERY_ROW_MIN && guesses.iter().all(|g| *g == first)).then_some(first).flatten()
+}
+
+/// The detail that a header's count of guesses does not say yet.
+fn every_note(every: Option<Guess>) -> String {
+    match every {
+        Some(Guess::Name(n)) if n > 1 => format!(" (each 1 of {n})"),
+        _ => String::new(),
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct EdgeEvidence {
     guess: Option<Guess>,
@@ -1312,12 +1344,13 @@ impl EdgeEvidence {
         Self { guess, scip: self.scip || previous.scip }
     }
 
-    fn mark(self) -> String {
-        match self.guess {
-            Some(Guess::Stale) => " guess (stale index)".into(),
-            Some(Guess::Caller) => " guess (via a guessed caller)".into(),
-            Some(Guess::Name(n)) => guess_note(n),
-            None => String::new(),
+    /// The mark of a row. A guess always says so on its own row; the header holds the details
+    /// that every row shares.
+    fn mark(self, every: Option<Guess>) -> String {
+        match (self.guess, every) {
+            (None, _) => String::new(),
+            (Some(_), Some(_)) => " guess".into(),
+            (Some(guess), None) => guess.mark(),
         }
     }
 
@@ -1570,6 +1603,10 @@ fn impact(
     if stale > 0 {
         g.push_str(&format!(", {stale} guessed from a stale index"));
     }
+    let every = every_row(levels.iter().flat_map(|l| {
+        l.syms.iter().map(|id| uses[id].evidence.guess).chain(l.tops.values().flat_map(|sites| sites.values().map(|s| s.evidence.guess)))
+    }));
+    g.push_str(&every_note(every));
     let f = if nfiles > 0 { format!(", {nfiles} files at top level") } else { String::new() };
     let weak: Vec<usize> = weak
         .iter()
@@ -1612,7 +1649,7 @@ fn impact(
         for s in v {
             let site = &uses[&s.id];
             let proof = site.evidence;
-            let mark = proof.mark() + site.dispatch.as_deref().unwrap_or("");
+            let mark = proof.mark(every) + site.dispatch.as_deref().unwrap_or("");
             let head = format!("  :{} {} {}{mark}", s.line, s.qname(), s.h());
             let use_line = site.line.filter(|_| d == 0);
             let (code, use_line) = match use_line.and_then(|u| src.line(&s.path, u, &top.name).map(|code| (code, u))) {
@@ -1630,7 +1667,7 @@ fn impact(
         for (path, sites) in &lvl.tops {
             for (&line, site) in sites {
                 let proof = site.evidence;
-                let mark = proof.mark() + site.dispatch.as_deref().unwrap_or("");
+                let mark = proof.mark(every) + site.dispatch.as_deref().unwrap_or("");
                 let head = format!("  :{line} (top){mark}");
                 let code = (d == 0).then(|| src.line(path, line, &top.name)).flatten();
                 let row = with_code(&head, code.as_deref());

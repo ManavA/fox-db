@@ -4522,7 +4522,7 @@ fn call_sites(out: &str) -> Vec<String> {
     let (mut dir, mut file, mut v) = (String::new(), String::new(), vec![]);
     for l in resolved(out).lines() {
         if let Some(row) = l.strip_prefix("  :") {
-            let guess = if row.contains(" guess ") { " guess" } else { "" };
+            let guess = if row.contains(" guess") { " guess" } else { "" };
             for line in row.split_whitespace().next().unwrap_or("").split(',') {
                 v.push(format!("{dir}{file}:{line}{guess}"));
             }

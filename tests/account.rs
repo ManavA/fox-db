@@ -570,8 +570,9 @@ fn go_receiver_type_parameters_and_signature_parameters_prove_no_type() {
     let out = fox_code(&p, "Widget.Run", "callers", 2000);
     let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap_or("").to_string();
     for other in ["Box.call c:", "viaFuncType c:", "viaIface c:"] {
-        assert!(row(other).is_empty() || row(other).contains("guess"), "{other}: {out}");
+        assert!(row(other).contains(" guess | "), "{other}: {out}");
     }
+    assert!(out.contains(", 3 guessed by name (each 1 of 3)\n"), "{out}");
     assert!(!ends_complete(&out), "{out}");
 }
 
@@ -895,4 +896,36 @@ fn go_and_typescript_have_no_store_group() {
     assert!(!out.contains("store a function") && !out.contains("README"), "{out}");
     let out = fox_code(&p, "Tick", "callers", 2000);
     assert!(!out.contains("store a function") && !out.contains("README"), "{out}");
+}
+
+/// The header holds what the guesses share; each row still says that it is one.
+#[test]
+fn the_details_that_all_guesses_share_are_said_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = "def one(x):\n    x.fetch_page(1)\n\n\ndef two(x):\n    x.fetch_page(2)\n\n\ndef three(x):\n    x.fetch_page(3)\n";
+    let class = "class Fetcher:\n    def fetch_page(self, url):\n        return url\n";
+    let (_h, _r, p) = inline_project(&[("lib/fetch.py", class), ("app/run.py", calls)]);
+    for (rel, header) in [("callers", ", 3 guessed by name, likely\n"), ("impact", ", 3 through name guesses\n")] {
+        let out = fox_code(&p, "Fetcher.fetch_page", rel, 2000);
+        assert!(out.contains(header) && out.lines().filter(|l| l.contains(" guess | ")).count() == 3, "{out}");
+        assert!(!out.contains("guess by name | "), "{out}");
+    }
+}
+
+#[test]
+fn equal_import_lines_and_shared_notes_are_listed_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let user = "import { stamp } from './a'\nexport const ops = { f: stamp }\n";
+    let (_h, _r, p) = inline_project(&[
+        ("web/a.ts", "export function stamp(x: number) { return x }\n"),
+        ("web/b.ts", user),
+        ("web/c.ts", user),
+        ("web/d.ts", "import { stamp } from './a'\nexport const all = [stamp]\nexport const some = [1, stamp]\n"),
+        ("lib/other.ts", "export function stamp(x: string) { return x }\nexport const y = [stamp]\nconsole.log(stamp)\n"),
+    ]);
+    let c = db::open_ro().unwrap();
+    let out = code::run(&c, &p, "stamp", &code::CodeOpts { rel: "callers", depth: 2, budget: 4000, cursor: 0, fallback: false }).unwrap();
+    assert_eq!(out.matches("import { stamp } from './a'").count(), 1, "{out}");
+    assert!(out.contains("  web/b.ts:1, web/c.ts:1, web/d.ts:1 | import { stamp } from './a'"), "{out}");
+    assert_eq!(out.matches("export const ops = { f: stamp }").count(), 1, "{out}");
 }

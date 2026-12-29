@@ -312,7 +312,11 @@ const USE_GROUPS: &[&str] = &["references, not calls", "stores a function in it"
 
 fn is_guess(row: &str) -> bool {
     let head = row.split_once(" | ").map_or(row, |x| x.0);
-    head.contains(" guess 1 of ") || head.contains(" guess by name") || head.contains(" guess (via")
+    head.ends_with(" guess")
+        || head.contains(" guess via ")
+        || head.contains(" guess 1 of ")
+        || head.contains(" guess by name")
+        || head.contains(" guess (via")
 }
 
 /// Rank certain rows by depth and ledger group. The trimmer handles marked guesses first.
@@ -782,7 +786,7 @@ mod review_regressions {
     #[test]
     fn guessed_rows_keep_paths_with_spaces() {
         let mut lines = vec![];
-        parse("first.c (1)\n  :1 one c:aa\nfile with spaces.c (1)\n  :2 two c:bb guess by name\n", false, false, &[], &mut lines);
+        parse("first.c (1)\n  :1 one c:aa\nfile with spaces.c (1)\n  :2 two c:bb guess\n", false, false, &[], &mut lines);
         assert!(lines.iter().any(|l| l.text.contains("file with spaces.c:2")));
     }
 

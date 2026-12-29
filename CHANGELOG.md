@@ -12,6 +12,7 @@
 - Go callers: a package name counts until a local variable of the same name is declared. Before, `markup.Resolve(x)` followed by `var markup string` went to the wrong method.
 - TypeScript callers: `env.graph.prune()` is listed as a guess when the class of `env` declares `graph` with a class that has one `prune`. Before, it was only an unresolved mention.
 - A question in words finds code more often: documents and example code rank below the source that does the thing, unless the question asks for documentation.
+- Caller answers are shorter: equal import lines share one row, and a note that every row shares moves to the header or the heading. Each guessed row still says `guess`.
 - The store moves to schema 53. Schema 52 gives each note a lasting id. After the upgrade, JavaScript, TypeScript, Python and Go files are parsed again once.
 
 ## 0.4.2 (2026-12-28)
