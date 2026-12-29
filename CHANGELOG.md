@@ -7,7 +7,8 @@
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
-- The store moves to schema 52. Each note gets a lasting id. Nothing is parsed again.
+- Agent notes above 200 per project move to an archive. Before, the oldest were deleted without a word. The reply to a save says when it happened, recall shows archived notes last, and `fox mem restore` takes one back. Decisions and notes by a person always stay active.
+- The store moves to schema 53. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)
 

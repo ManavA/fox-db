@@ -58,8 +58,14 @@ editing one back into shared context.
 A brief holds up to three active notes and gives preferences priority. Stale file
 notes stay in history. Facts and how-to notes age out of the brief after 30 days
 without confirmation or a match. Notes attributed to web pages, issues or tools
-stay in recall. Project memory keeps up to 200 agent notes, evicting the oldest
-unused notes first. Notes by the person have no retention limit.
+stay in recall.
+
+A project keeps 200 agent notes active, decisions aside. When a save goes over that, the note
+that was saved, confirmed or shown longest ago moves to the archive, and the reply says so.
+Nothing is deleted. Decisions and notes by a person always stay active.
+An archived note leaves the brief, the hooks and `fox mem list`. Recall shows the best five
+matches from the archive after all other rows, marked `archived`. Saving the same note again or
+`fox mem restore g:…` makes it active again. `fox mem delete g:…` removes it for good.
 
 Text-only MCP notes stay in recall. Include `kind` to allow automatic context.
 
@@ -75,6 +81,7 @@ context after a person confirms it with `fox mem edit`.
 ## Manage notes
 
 - `fox mem list` lists handles and status. `fox mem show g:…` opens a record.
+  `fox mem list --archived` lists the archive and `fox mem restore g:…` takes a note back.
 - `fox mem edit g:… "Revised text"` edits the text under the same handle.
   `fox mem delete g:…` removes it from the store and search, including notes
   found in history. Deleting a decision leaves any earlier decisions superseded.
@@ -146,8 +153,11 @@ What happens to notes:
 - Rarely, two copies of one store that were used separately before the upgrade to schema 52 give
   different notes the same id. Such notes become one, and `fox mem show` lists the other text.
   Deleting it deletes both.
-- Received notes count toward the limit of 200 agent notes. A note that this limit removes
-  here stays on the other computers.
+- Received notes count toward the 200 active agent notes. Each computer has its own archive, so
+  a note can be archived here and active there. Its text still syncs, and deleting it deletes it
+  everywhere. An edit by a person makes it active on every computer.
+- fox before schema 53 deletes agent notes above 200 on its own computer only. After the upgrade,
+  such notes come back here from another computer that still has them.
 - With saving off, a project receives nothing until you turn saving on. With showing off,
   received notes stay hidden.
 - A note saved separately on two computers with the same text stays two notes. The brief shows
@@ -202,7 +212,7 @@ Dispatched workers can read the dispatching project's handoffs and session
 digests when it is the parent project. A registration's parent name is for display.
 
 Delete an imported note's source file and run `fox index` to remove it.
-Editing, deleting, or evicting notes also removes old search entries and
+Editing or deleting notes also removes old search entries and
 truncates the write-ahead log. If a reader blocks cleanup, close it and reopen
 the store. `fox handoff delete h:…` also removes the title from board snapshots.
 Exports, independently copied text, and filesystem snapshots retain their copies.
@@ -218,4 +228,6 @@ changing the schema. Older stores remain available to their original fox
 version if the space check stops the upgrade. To roll back, restore a snapshot taken **before**
 upgrading. Close all fox processes and save the store and any write-ahead log
 together for that snapshot. Older builds do not understand decision
-replacements recorded by newer builds.
+replacements recorded by newer builds. A build from before schema 53 that still runs on an
+upgraded store hides archived notes and leaves them alone, but it goes on deleting active agent
+notes above 200, decisions included. Restart those processes.

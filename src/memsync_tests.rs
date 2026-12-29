@@ -72,7 +72,7 @@ impl Store {
 
     fn save(&self, d: Draft, person: bool) -> i64 {
         let author = if person { "person" } else { "helper" };
-        memory::save(&self.c, &self.p, &self.root, d, author, Some("session-secret-1"), person).unwrap()
+        memory::save(&self.c, &self.p, &self.root, d, author, Some("session-secret-1"), person).unwrap().id
     }
 
     fn note(&self, text: &str) -> i64 {
@@ -488,8 +488,14 @@ fn a_hostile_packet_changes_nothing_it_may_not() {
     assert!(!added.chars().any(|c| c.is_control() || c == '\u{202e}'), "{added:?}");
 }
 
+fn archive(s: &Store) -> BTreeSet<String> {
+    let mut stmt = s.c.prepare("SELECT id FROM node WHERE kind = 'memory'").unwrap();
+    let ids: Vec<i64> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    ids.into_iter().map(|id| s.get(id)).filter(|n| n.archived.is_some()).map(|n| n.text).collect()
+}
+
 #[test]
-fn eviction_stays_local_and_the_limit_holds_for_received_notes() {
+fn each_computer_archives_on_its_own_and_no_note_vanishes_or_comes_back() {
     let tmp = tempfile::tempdir().unwrap();
     let [a, b] = computers(&tmp);
     for i in 0..150 {
@@ -497,13 +503,55 @@ fn eviction_stays_local_and_the_limit_holds_for_received_notes() {
         b.save(draft(&format!("Agent two fact {i}")), false);
     }
     let own = b.note("A person's note");
+    let kept = b.decide("Keep every decision", None, false);
     sync(&a, &b);
     let count = |s: &Store, what: &str| -> i64 { s.c.query_row(&format!("SELECT COUNT(*) FROM {what}"), [], |r| r.get(0)).unwrap() };
     for s in [&a, &b] {
-        assert_eq!(count(s, "node WHERE kind = 'memory' AND json_extract(meta, '$.person') = 0"), 200, "{}", s.name);
+        assert_eq!(archive(s).len(), 100, "{}", s.name);
+        assert_eq!(count(s, "node WHERE kind = 'memory'"), 302, "{}", s.name);
         assert_eq!(count(s, "sync_note WHERE deleted = 1"), 0, "{}", s.name);
     }
-    assert_eq!(b.get(own).text, "A person's note");
+    assert_eq!(b.get(own).archived, None);
+    assert_eq!(b.get(kept).archived, None);
+
+    // Another round, and a confirmation there, leave this computer's archive alone.
+    let old = archive(&a).pop_first().unwrap();
+    let there = b.find(&old).unwrap();
+    memory::restore(&b.c, &b.p, there).ok();
+    b.save(draft(&old), false);
+    let before = archive(&a);
+    sync(&a, &b);
+    assert_eq!(archive(&a), before);
+
+    // An edit there by a person takes it out here, and a deletion here holds on both.
+    b.edit(there, "Now a person's text");
+    sync(&a, &b);
+    let here = a.find("Now a person's text").unwrap();
+    assert_eq!(a.get(here).archived, None);
+    let gone = archive(&a).pop_first().unwrap();
+    a.delete(a.find(&gone).unwrap());
+    sync(&a, &b);
+    assert_eq!((a.find(&gone), b.find(&gone)), (None, None));
+}
+
+#[test]
+fn a_note_the_old_limit_removed_comes_back_from_the_other_computer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let lost = a.save(draft("Lost by the old limit"), false);
+    for i in 0..200 {
+        a.save(draft(&format!("Later fact {i}")), false);
+    }
+    sync(&a, &b);
+    evicted(&a.c, lost).unwrap();
+    memory::remove(&a.c, lost).unwrap();
+    sync(&a, &b);
+    assert_eq!(a.find("Lost by the old limit"), None);
+    a.c.execute_batch("DROP INDEX memory_counted; PRAGMA user_version = 52").unwrap();
+    db::migrate(&a.c).unwrap();
+    sync(&a, &b);
+    assert!(a.find("Lost by the old limit").is_some());
+    assert!(a.view().len() == b.view().len());
 }
 
 #[test]
@@ -864,7 +912,7 @@ fn changes_made_while_one_side_had_merged_two_projects_arrive_later() {
         let ((p, root), (q, _)) = (side(&a), side(&b));
         let key = spaces(&a.c).unwrap().iter().find(|s| s.id == p.id).unwrap().keys[0].clone();
         map(&b.c, &key, &q).unwrap();
-        let save = |text: &str| memory::save(&a.c, &p, &root, draft(text), "person", None, true).unwrap();
+        let save = |text: &str| memory::save(&a.c, &p, &root, draft(text), "person", None, true).unwrap().id;
         let (edited, deleted) = (save("First text"), save("Doomed text"));
         exchange(&a, &b);
         assert!(b.find("First text").is_some() && b.find("Doomed text").is_some());
@@ -920,7 +968,7 @@ fn a_moved_notes_id_comes_from_the_project_that_took_it() {
     let root = tmp.path().join("one/side");
     std::fs::create_dir(&root).unwrap();
     let p = project::ensure(&a.c, &project::locate(&root)).unwrap();
-    let id = memory::save(&a.c, &p, &root, draft("Moved"), "person", None, true).unwrap();
+    let id = memory::save(&a.c, &p, &root, draft("Moved"), "person", None, true).unwrap().id;
     crate::prune::drop_project_rows(&a.c, p.id, a.p.id).unwrap();
     downgrade(&a.c);
     let backup = copy(&a.c);
@@ -1457,7 +1505,7 @@ fn what_a_person_wrote_elsewhere_never_counts_as_the_person_here() {
     }
     let brief = memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root).unwrap().join("\n");
     assert!(brief.contains("person at \"one\"") && !brief.contains("(person session"), "{brief}");
-    let export = memory::list(&b.c, Some(&b.p), &b.root, false, true).unwrap();
+    let export = memory::list(&b.c, Some(&b.p), &b.root, false, memory::List::Export).unwrap();
     assert!(!export.contains("\"person\":true"), "{export}");
     for id in [here, decision] {
         assert!(show(&a, id, false).contains("· person session evidence"));

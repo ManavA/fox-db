@@ -723,16 +723,16 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                     crate::redact::check_private(&draft.text)?;
                     let text = draft.text;
                     let text: String = text.chars().take(2000).collect();
-                    let id = save_note_with_capture(&w, p.id, &text, Some(&p))?;
-                    return Ok(saved_note(id, &text));
+                    let saved = save_note_with_capture(&w, p.id, &text, Some(&p))?;
+                    return Ok(saved_note(saved.id, &text) + &saved.notice());
                 }
                 let client = client_name().unwrap_or_else(|| "mcp".into());
                 let author = arg_s(a, "agent").unwrap_or(&client);
                 let session = agent_id(&Value::Null);
                 let len = draft.text.chars().count();
-                let id = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref(), false)?;
-                let suffix = if crate::memory::is_proposal(&w, id)? { "; proposal" } else { "" };
-                Ok(format!("saved {} ({len} chars{suffix})\n", query::handle("memory", id)))
+                let saved = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref(), false)?;
+                let suffix = if crate::memory::is_proposal(&w, saved.id)? { "; proposal" } else { "" };
+                Ok(format!("saved {} ({len} chars{suffix})\n{}", query::handle("memory", saved.id), saved.notice()))
             }
             "post" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for post"))?;
@@ -897,10 +897,10 @@ fn saved_note(id: i64, text: &str) -> String {
 }
 
 pub fn save_note(w: &Connection, pid: i64, text: &str) -> Result<i64> {
-    save_note_with_capture(w, pid, text, None)
+    Ok(save_note_with_capture(w, pid, text, None)?.id)
 }
 
-fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<&project::Project>) -> Result<i64> {
+fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<&project::Project>) -> Result<crate::memory::Saved> {
     let now = db::now();
     let date = crate::mcp::ymd(now);
     let title: String = text.lines().next().unwrap_or("").chars().take(70).collect();
@@ -910,7 +910,15 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
         crate::memory::check_capture(&tx, project)?;
     }
     if let Some(id) = tx.query_row("SELECT id FROM node WHERE key = ?1", [&key], |r| r.get(0)).optional()? {
-        return Ok(id);
+        // Saying it again takes it back from the archive.
+        tx.execute(
+            "UPDATE node SET meta = ?2 WHERE id = ?1 AND json_extract(meta, '$.archived') IS NOT NULL",
+            params![id, json!({"text": text, "ts": now, "person": false}).to_string()],
+        )?;
+        let archived = crate::memory::archive_old_notes(&tx, pid)?;
+        db::bump_generation(&tx)?;
+        tx.commit()?;
+        return Ok(crate::memory::Saved { id, archived });
     }
     tx.execute(
         "INSERT INTO node(project_id, kind, key, name, path, line, tier, source, meta, updated_at) VALUES (?1,'memory',?2,?3,?4,1,2,'note',?5,?6)",
@@ -923,14 +931,11 @@ fn save_note_with_capture(w: &Connection, pid: i64, text: &str, project: Option<
     )?;
     tx.execute("INSERT INTO fts_trigram(rowid, path, name) VALUES (?1,?2,?3)", params![id, format!("~note/{date}"), title])?;
     crate::memsync::born(&tx, id)?;
-    let evicted = crate::memory::trim_agent_notes(&tx, pid, Some(id))?;
+    let archived = crate::memory::archive_old_notes(&tx, pid)?;
     db::bump_generation(&tx)?;
-    if evicted {
-        crate::memory::commit_erasure(tx, w)?;
-    } else {
-        tx.commit()?;
-    }
-    Ok(id)
+    tx.commit()?;
+    db::checkpoint_save(w);
+    Ok(crate::memory::Saved { id, archived })
 }
 
 pub fn ymd(ts: i64) -> String {

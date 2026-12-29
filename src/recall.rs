@@ -194,7 +194,8 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
         let clipped = clip(&safe_text(text), limit);
         if h.kind == "memory" { crate::memory::quote(&clipped) } else { clipped }
     };
-    let head = format!("{id} {} {}", h.kind, excerpt(&h.name, 70));
+    let mark = crate::memory::mark(h);
+    let head = format!("{id} {} {}{mark}", h.kind, excerpt(&h.name, 70));
     let found = matching(rows_of(h), terms);
     let Some(best) = found.first() else {
         return Row { full: head.clone(), skeleton: head, id };
@@ -205,7 +206,7 @@ pub fn row(c: &Connection, h: &Hit, terms: &[String]) -> Row {
     for (d, e) in found.iter().zip(&ev) {
         full += &format!("\n  {}: {}{}", safe_text(&d.kind), excerpt(&d.text, FULL_TEXT), safe_text(e));
     }
-    let skeleton = format!("{id} {}: {}{}", safe_text(&best.kind), excerpt(&best.text, SKELETON_TEXT), safe_text(&ev[0]));
+    let skeleton = format!("{id} {}: {}{}{mark}", safe_text(&best.kind), excerpt(&best.text, SKELETON_TEXT), safe_text(&ev[0]));
     Row { full, skeleton, id }
 }
 

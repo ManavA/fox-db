@@ -36,8 +36,9 @@ pub const USAGE: &str = "usage:
   fox mem post <text> [--kind fact|failed|question|summary|finding|claim|request|decision|report] [--title T] [--evidence E]
   fox mem read [query|h:ID] [--kind K] [--json]          fox mem pickup h:ID [--by NAME]
   fox mem note <text> [--kind KIND] [--scope project|all|machine]
-  fox mem show HANDLE [--json]              fox mem list [--all]
+  fox mem show HANDLE [--json]              fox mem list [--all] [--archived]
   fox mem edit HANDLE <text>               fox mem delete HANDLE
+  fox mem restore HANDLE                    take a note back from the archive
   fox mem attach PROJECT
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
@@ -133,7 +134,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--no-codanna" => a.no_codanna = true,
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
-            "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--no-wait"
+            "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--archived" | "--no-wait"
             | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" | "--mine" | "--watch" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
@@ -250,7 +251,12 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         {
             eprintln!("fox: {hint}");
         }
-        return memory::list(&c, p.as_ref(), cwd, a.all, verb == "export");
+        let what = match verb {
+            "export" => memory::List::Export,
+            _ if a.flags.contains("archived") => memory::List::Archived,
+            _ => memory::List::Active,
+        };
+        return memory::list(&c, p.as_ref(), cwd, a.all, what);
     }
     anyhow::ensure!(loc.kind != "huge" || verb == "sync" || (a.all && matches!(verb, "capture" | "showing")), "not in a project");
     let c = db::open_rw()?;
@@ -291,6 +297,10 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             memory::delete(&c, &p, handle()?)?;
             Ok(format!("deleted {}\n", argument()?))
         }
+        "restore" => {
+            let saved = memory::restore(&c, &p, handle()?)?;
+            Ok(format!("restored {}\n{}", argument()?, saved.notice()))
+        }
         "note" => {
             let note = memory::Draft {
                 text: a.pos[2..].join(" "),
@@ -304,9 +314,9 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
                 supersedes: opt("supersedes"),
             };
             let session = a.opt.get("session").or(a.session.as_ref()).map(String::as_str);
-            let id = memory::save(&c, &p, &loc.root, note, author.as_deref().unwrap_or("person"), session, person)?;
-            let label = if memory::is_proposal(&c, id)? { "saved proposal" } else { "saved" };
-            Ok(format!("{label} {}\n", query::handle("memory", id)))
+            let saved = memory::save(&c, &p, &loc.root, note, author.as_deref().unwrap_or("person"), session, person)?;
+            let label = if memory::is_proposal(&c, saved.id)? { "saved proposal" } else { "saved" };
+            Ok(format!("{label} {}\n{}", query::handle("memory", saved.id), saved.notice()))
         }
         _ => anyhow::bail!("unknown memory command"),
     }

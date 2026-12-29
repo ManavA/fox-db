@@ -206,6 +206,12 @@ impl Filter {
         } else {
             format!(" AND n.kind IN ({})", s.kinds.iter().map(|k| format!("'{}'", k.replace('\'', "''"))).collect::<Vec<_>>().join(","))
         } + " AND NOT (n.kind = 'symbol' AND n.path IS NULL)";
+        // Archived notes come from [`archive`], after everything else.
+        let kind_sql = if s.kinds.is_empty() || s.kinds.iter().any(|k| k == "memory") {
+            format!("{kind_sql} AND NOT (n.kind = 'memory' AND {})", crate::memory::ARCHIVED)
+        } else {
+            kind_sql
+        };
         let mut scope_sql = match s.projects.as_slice() {
             [] => String::new(),
             // Unary `+`: the scope is a filter, never the index to drive the query from.
@@ -1181,6 +1187,17 @@ fn spread_crowded_files(hits: Vec<Hit>, exact: Option<&str>, full_prefix_window:
     head
 }
 
+/// Archived notes shown after the other rows.
+const ARCHIVE_ROWS: usize = 5;
+
+/// The archived notes that match best.
+fn archive(c: &Connection, s: &Scope, f: &Filter, t: &Terms) -> Result<Vec<Hit>> {
+    let f = Filter { kind_sql: format!(" AND n.kind = 'memory' AND {}", crate::memory::ARCHIVED), symbols: false, ..f.clone() };
+    let ids = Sqlite::with_filter(c, s, &f).keyword(t, Field::Body, s, ARM_K)?;
+    let mut hits = load_hits(c, &ids, &f)?;
+    Ok(ids.iter().filter_map(|id| hits.remove(id)).collect())
+}
+
 type ArmFn<'a> = Box<dyn FnOnce(&Connection) -> Result<Vec<i64>> + Send + 'a>;
 
 /// Readers on derived indexes that a long-lived process keeps between searches.
@@ -1625,6 +1642,10 @@ fn ranked(
     }
     if spread {
         hits = spread_crowded_files(hits, exact, full_prefix_window);
+    }
+    if matches!(o.kind, "memory" | "recall") && memory_showing {
+        let old = archive(c, &sc, &f, &t)?.into_iter().filter(|h| crate::memory::visible(c, h, refs.viewer));
+        hits.extend(old.take(ARCHIVE_ROWS));
     }
     for h in hits.iter_mut().take(show).filter(|h| h.kind == "symbol") {
         h.refs = c

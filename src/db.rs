@@ -17,6 +17,7 @@ pub fn db_path() -> PathBuf {
 }
 
 pub(crate) const WAL_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+const SAVE_WAL_LIMIT: u64 = 4 * 1024 * 1024;
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -54,6 +55,14 @@ pub(crate) fn checkpoint_wal(path: &Path, min_bytes: u64) {
 pub(crate) fn checkpoint_index(c: &Connection) {
     if let Some(path) = c.path() {
         checkpoint_wal(Path::new(path), WAL_SIZE_LIMIT);
+    }
+}
+
+/// After a saved note: a long-lived reader keeps SQLite from starting the log again, and every save
+/// gets slower as it grows.
+pub(crate) fn checkpoint_save(c: &Connection) {
+    if let Some(path) = c.path() {
+        checkpoint_wal(Path::new(path), SAVE_WAL_LIMIT);
     }
 }
 
@@ -883,6 +892,15 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    if v < 53 {
+        in_tx(c, || {
+            crate::memory::archive_index(c)?;
+            // Notes the old limit deleted here may be on another computer: ask for them again.
+            c.execute("UPDATE sync_cursor SET have = NULL", [])?;
+            c.pragma_update(None, "user_version", 53)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1186,7 +1204,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 52;
+pub const LATEST: i64 = 53;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

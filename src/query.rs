@@ -248,7 +248,10 @@ fn render_raw(h: &Hit, show_project: bool) -> String {
             };
             format!("{mark}{hd} {} {}  {}:{}{}{}{}", k, clip(&disp, 90), path, h.line.unwrap_or(0), refs, tag, proj)
         }
-        "memory" => format!("{} memory {}  {}:1", handle(&h.kind, h.id), crate::memory::quote(&clip(&h.name, 60)), path),
+        "memory" => {
+            let (id, mark) = (handle(&h.kind, h.id), crate::memory::mark(h));
+            format!("{id} memory {}{mark}  {path}:1", crate::memory::quote(&clip(&h.name, 60)))
+        }
         "session" => {
             let day = meta["started"].as_str().map(|s| s.chars().take(10).collect::<String>()).unwrap_or_default();
             let who = meta["harness"].as_str().unwrap_or("");

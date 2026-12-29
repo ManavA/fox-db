@@ -535,7 +535,7 @@ pub(crate) fn deleted(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The retention limit removed the note here; other computers keep theirs.
+/// An older fox removed the note here by its limit; other computers keep theirs.
 pub(crate) fn evicted(c: &Connection, id: i64) -> Result<()> {
     let Some(row) = by_node(c, id)? else { return Ok(()) };
     if row.state.is_none() && row.link.is_none() {
@@ -1203,6 +1203,8 @@ fn to_note(old: Option<Note>, (kind, external): (&str, bool), v: &Version, p: Op
         person: Some(v.person),
         person_at: v.person_at.clone(),
         proposed_for: old.as_ref().and_then(|n| n.proposed_for),
+        // Each computer has its own archive. What a person wrote never lies there.
+        archived: old.as_ref().and_then(|n| n.archived).filter(|_| !v.person),
     }
 }
 
@@ -1274,10 +1276,7 @@ fn put(c: &Connection, mut r: Record, space: i64, p: Option<&Project>, name: &st
         return Ok(Put::Unchanged);
     }
     let Some(node) = row.node else {
-        // Evicted here: only a version newer than the evicted one brings it back.
-        if row.state.is_some_and(|s| s.top.id == top.stamp.id || s.top.past.iter().any(|(_, id)| *id == top.stamp.id)) {
-            return Ok(Put::Unchanged);
-        }
+        // An older fox removed it here by its limit. If it is an old one, the archive takes it.
         let pid = p.map_or_else(|| project::global(c).map(|g| g.id), |p| Ok(p.id))?;
         join(c, &by_gid(c, &r.id)?.context("note without a record")?, &birth)?;
         let id = memory::insert(c, pid, &r.id, &to_note(None, form, top, p, name))?;
@@ -1351,6 +1350,10 @@ fn put_deleted(c: &Connection, g: &Gone, space: i64) -> Result<Put> {
     Ok(Put::Deleted)
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Default, Serialize)]
 struct Applied {
     added: usize,
@@ -1360,6 +1363,9 @@ struct Applied {
     /// Notes of projects that are not on here, or where saving is off.
     skipped: usize,
     refused: usize,
+    /// Older agent notes of this computer that moved to its archive.
+    #[serde(skip_serializing_if = "is_zero")]
+    archived: usize,
     reasons: BTreeSet<String>,
     /// The peer's projects that match none here.
     waiting: Vec<Waiting>,
@@ -1518,7 +1524,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, name: Option<&str>, input: &[u8]
     for (s, p) in spaces.iter().zip(&projects) {
         relink(&tx, s.id)?;
         if let Some(p) = p {
-            erase |= memory::trim_agent_notes(&tx, p.id, None)?;
+            done.archived += memory::archive_old_notes(&tx, p.id)?;
         }
     }
     moved |= !done.cursor.is_empty();

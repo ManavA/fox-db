@@ -1131,7 +1131,7 @@ fn memory_brief_ranks_preferences_and_skips_stale_notes_before_limiting() {
 }
 
 #[test]
-fn memory_dedup_bounds_sources_and_evicts_only_agent_notes() {
+fn old_agent_notes_move_to_an_archive_and_nothing_is_lost() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     let store = tmp.path().join("store");
@@ -1162,22 +1162,81 @@ fn memory_dedup_bounds_sources_and_evicts_only_agent_notes() {
     let mut hook = fox().args(["hook", "memory-context"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     writeln!(hook.stdin.take().unwrap(), "{}", json!({"file":"lib.rs"})).unwrap();
     assert!(String::from_utf8(hook.wait_with_output().unwrap().stdout).unwrap().contains("Repeated file fact"));
-    for i in 0..201 {
-        let text = if i == 0 { "WagtailEvictionMarker".into() } else { format!("Agent fact {i}") };
-        save(&text, "fixture-session");
+    let decided = fox()
+        .args(["mem", "note", "Agents chose the ledger", "--kind", "decision", "--reason", "it fits"])
+        .env("FOXDB_AGENT", "fixture-agent")
+        .output()
+        .unwrap();
+    assert!(decided.status.success(), "{}", String::from_utf8_lossy(&decided.stderr));
+    // An hour ago, so that the order does not depend on how fast this test runs.
+    c.execute(
+        "UPDATE node SET meta = json_set(meta, '$.confirmed_at', json_extract(meta, '$.confirmed_at') - 3600) WHERE kind = 'memory'",
+        [],
+    )
+    .unwrap();
+    let agent = |args: &[&str]| {
+        let out = fox().args(args).env("FOXDB_AGENT", "fixture-agent").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mut said = String::new();
+    for i in 0..200 {
+        let text = if i == 0 { "WagtailArchiveMarker fact".into() } else { format!("Agent fact {i}") };
+        said = agent(&["mem", "note", &text]);
+        assert_eq!(said.contains("archived"), i == 199, "{i}: {said}");
     }
-    for (text, present) in [("Person note", true), ("Repeated file fact", true), ("WagtailEvictionMarker", false), ("Agent fact 200", true)]
-    {
-        let found: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE kind='memory' AND name=?1)", [text], |r| r.get(0)).unwrap();
-        assert_eq!(found, present, "{text}");
+    assert!(said.contains("archived 1 older note") && said.contains("fox mem list --archived"), "{said}");
+    let state = |text: &str| -> (bool, bool) {
+        c.query_row(
+            "SELECT json_extract(meta, '$.archived') IS NOT NULL, json_extract(meta, '$.person') IS NULL FROM node WHERE kind='memory' AND name=?1",
+            [text],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    // An older fox sharing the store trims rows whose `person` is false.
+    assert_eq!(state("Repeated file fact"), (true, true));
+    for text in ["Person note", "Agents chose the ledger", "WagtailArchiveMarker fact"] {
+        assert_eq!(state(text), (false, false), "{text}");
     }
-    assert_eq!(
-        c.query_row("SELECT count(*) FROM node WHERE kind='memory' AND json_extract(meta,'$.person')=0", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        200
-    );
+    assert!(agent(&["mem", "note", "One more fact"]).contains("archived 1 older note"));
+    assert_eq!(state("WagtailArchiveMarker fact"), (true, true));
+
+    let person = |args: &[&str]| {
+        let out = person_cli(&root, tmp.path(), &store, args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // It leaves the list, the brief and the hooks. Recall shows it after everything else.
+    assert!(!person(&["mem", "list"]).contains("Repeated file fact"));
+    let archived = person(&["mem", "list", "--archived"]);
+    assert_eq!(archived.lines().count(), 2, "{archived}");
+    assert!(archived.contains(&format!("{reused} fact (project) · archived")), "{archived}");
+    assert_eq!(person(&["mem", "export"]).lines().count(), 204);
+    let mut hook = fox().args(["hook", "memory-context"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(hook.stdin.take().unwrap(), "{}", json!({"file":"lib.rs"})).unwrap();
+    assert!(hook.wait_with_output().unwrap().stdout.is_empty());
+    let recall = agent(&["find", "repeated fact agent", "--kind", "recall", "--limit", "100", "--budget", "4000"]);
+    assert!(recall.lines().next_back().unwrap().contains("archived"), "{recall}");
+    assert!(agent(&["mem", "show", &reused]).contains("Repeated file fact"));
+
+    // Saying it again, or a person, brings it back. Another one takes its place.
+    assert!(agent(&["mem", "note", "WagtailArchiveMarker fact"]).contains("archived 1 older note"));
+    assert_eq!(state("WagtailArchiveMarker fact"), (false, false));
+    let refused = fox().args(["mem", "restore", &reused]).env("FOXDB_AGENT", "fixture-agent").output().unwrap();
+    assert!(!refused.status.success());
+    assert!(person(&["mem", "restore", &reused]).contains(&format!("restored {reused}")));
+    assert_eq!(state("Repeated file fact"), (false, false));
+    assert!(agent(&["mem", "show", &reused, "--json"]).contains("\"author\":\"fixture-agent\""));
+
+    // A person can delete an archived note for good.
+    agent(&["mem", "note", "Yet one more fact"]);
+    let archived = person(&["mem", "list", "--archived"]);
+    let (handle, text) = (archived.split(' ').next().unwrap(), archived.lines().next().unwrap().rsplit(": ").next().unwrap());
+    person(&["mem", "delete", handle]);
     drop(c);
-    assert!(!std::fs::read(store.join("fox.db")).unwrap().windows(21).any(|bytes| bytes.eq_ignore_ascii_case(b"WagtailEvictionMarker")));
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    assert!(!c.prepare("SELECT 1 FROM node WHERE name = ?1").unwrap().exists([text]).unwrap());
 }
 
 #[test]
