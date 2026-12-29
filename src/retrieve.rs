@@ -1,5 +1,5 @@
 //! Read-only task routing and source evidence for natural-language packets.
-use crate::project::{self, Project};
+use crate::project::Project;
 use crate::query::{self, FindOpts, Hit};
 use crate::{db, qpacket, search};
 use anyhow::Result;
@@ -62,7 +62,7 @@ pub fn context(cwd: &Path, prompt: &str, budget: usize) -> Result<String> {
         return Ok(String::new());
     }
     let Some(c) = db::open_ro() else { return Ok(String::new()) };
-    let Some(p) = project::find(&c, &project::locate(cwd))? else { return Ok(String::new()) };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { return Ok(String::new()) };
     if graph {
         static SINGLE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)^(?:who calls|what calls|callers of|call sites for|impact of) ([a-z][a-z0-9]*)(?:\(\))?[?.!]?$").unwrap()

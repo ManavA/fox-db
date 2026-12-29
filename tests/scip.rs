@@ -407,7 +407,7 @@ fn go_scip_impact_requires_a_compatible_interface_method() {
 fn assert_go_impact(root: &Path, target: &str, expected: &[(&str, bool)]) {
     let report = |json: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fox"));
-        cmd.current_dir(root).args(["code", target, "--rel", "impact", "--depth", "2"]);
+        cmd.current_dir(root).args(["code", target, "--rel", "impact", "--depth", "2"]).env("FOXDB_NO_REFRESH", "1");
         if json {
             cmd.arg("--json");
         }

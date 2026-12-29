@@ -48,6 +48,9 @@ pub struct Scope {
     pub projects: Vec<i64>,
     pub kinds: Vec<String>,
     pub path_prefix: Option<String>,
+    /// A project of which only the notes and session digests are in scope: the one that holds the
+    /// memory of a linked worktree.
+    pub memory_of: Option<i64>,
 }
 
 /// Normalized query terms, built once per query; backends build their own syntax from them.
@@ -184,6 +187,24 @@ pub fn kinds_for(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// `ranges` and the ids of the notes and digests of project `memory_of`, sorted and merged.
+fn with_memory(c: &Connection, mut ranges: Vec<(i64, i64)>, memory_of: Option<i64>) -> Vec<(i64, i64)> {
+    let Some(pid) = memory_of else { return ranges };
+    let ids = c
+        .prepare_cached("SELECT id FROM node WHERE project_id = ?1 AND kind IN ('memory', 'session')")
+        .and_then(|mut q| q.query_map([pid], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>());
+    ranges.extend(ids.unwrap_or_default().into_iter().map(|id| (id, id)));
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = vec![];
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    merged
+}
+
 /// The scope of a search from the current project and the options: that project plus the
 /// global notes, unless `--all`.
 pub fn scope(c: &Connection, cur: Option<&Project>, o: &FindOpts) -> Scope {
@@ -194,7 +215,7 @@ pub fn scope(c: &Connection, cur: Option<&Project>, o: &FindOpts) -> Scope {
         }
         _ => vec![],
     };
-    Scope { projects, kinds: kinds_for(o.kind).iter().map(|k| k.to_string()).collect(), path_prefix: None }
+    Scope { projects, kinds: kinds_for(o.kind).iter().map(|k| k.to_string()).collect(), path_prefix: None, memory_of: None }
 }
 
 impl Filter {
@@ -217,10 +238,12 @@ impl Filter {
         } else {
             kind_sql
         };
-        let mut scope_sql = match s.projects.as_slice() {
-            [] => String::new(),
-            // Unary `+`: the scope is a filter, never the index to drive the query from.
-            ps => format!(" AND (+n.project_id IN ({}))", ps.iter().map(i64::to_string).collect::<Vec<_>>().join(",")),
+        let projects = s.projects.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        // Unary `+`: the scope is a filter, never the index to drive the query from.
+        let mut scope_sql = match s.memory_of {
+            None if s.projects.is_empty() => String::new(),
+            None => format!(" AND (+n.project_id IN ({projects}))"),
+            Some(id) => format!(" AND (+n.project_id IN ({projects}) OR +n.project_id = {id} AND +n.kind IN ('memory', 'session'))"),
         };
         if let Some(pre) = s.path_prefix.as_deref().filter(|p| !p.is_empty()) {
             let lit = pre.replace('\'', "''");
@@ -230,7 +253,7 @@ impl Filter {
         let other_kinds = s.kinds.is_empty() || s.kinds.iter().any(|k| k != "symbol");
         let mut f = Filter { kind_sql, scope_sql, ranges: None, size: 0, other_kinds, symbols };
         if let (Some(c), false) = (c, s.projects.is_empty())
-            && let Some(rs) = crate::db::ranges(c, &s.projects)
+            && let Some(rs) = crate::db::ranges(c, &s.projects).map(|rs| with_memory(c, rs, s.memory_of))
             && crate::db::minority(c, &rs)
         {
             // A bounded list of slices; if bridging the interleaved saves made them span most
@@ -1503,7 +1526,8 @@ pub fn find(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Res
     let t0 = std::time::Instant::now();
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
     trace("search pool", t0);
-    Ok(find_inner(c, &mut pool, SearchRefs::new(cur), None, cur, q, o)?.0)
+    let viewer = cur.map(|p| crate::project::memory(c, &crate::project::locate_checkout(&p.root))).transpose()?.flatten();
+    Ok(find_inner(c, &mut pool, SearchRefs::new(viewer.as_ref().or(cur)), None, cur, q, o)?.0)
 }
 
 /// Warm search: graph and connections from `w`, and the generation-keyed result cache.
@@ -1607,7 +1631,8 @@ fn find_inner(
 /// `show` symbols carry their reference counts.
 pub fn hits(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts, show: usize) -> Result<Vec<Hit>> {
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
-    ranked(c, &mut pool, SearchRefs::new(cur), None, cur, q, o, show)
+    let viewer = cur.map(|p| crate::project::memory(c, &crate::project::locate_checkout(&p.root))).transpose()?.flatten();
+    ranked(c, &mut pool, SearchRefs::new(viewer.as_ref().or(cur)), None, cur, q, o, show)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1621,7 +1646,12 @@ fn ranked(
     o: &FindOpts,
     show: usize,
 ) -> Result<Vec<Hit>> {
-    let sc = scope(c, cur, o);
+    let mut sc = scope(c, cur, o);
+    // A viewer seen from the same folder holds the memory of the checkout in `cur`.
+    sc.memory_of = match (cur, refs.viewer) {
+        (Some(p), Some(v)) if p.id != v.id && p.root == v.root && !o.all => Some(v.id),
+        _ => None,
+    };
     let engine = Engine::choose(c, &sc, derived);
     let f = Filter::render(Some(c), &sc);
     let t = Terms::new(q);
@@ -1702,6 +1732,12 @@ fn ranked(
     let top = if spread { fused } else { fused.into_iter().take((show * 3 + 30).max(90)).collect() };
     let ids: Vec<i64> = top.iter().map(|x| x.0).collect();
     let mut hits = load_hits(c, &ids, &f)?;
+    if let Some(p) = cur {
+        let of_files = |kind: &str| matches!(kind, "symbol" | "file" | "doc_section" | "milestone");
+        hits.retain(|_, h| {
+            h.project != p.name || !of_files(&h.kind) || !h.path.as_ref().is_some_and(|path| crate::fresh::is_gone(&p.root, path))
+        });
+    }
     let memory_showing = crate::memory::showing(crate::config::get(), c, refs.viewer);
     let parent = crate::handoff::parent_project(c)
         .and_then(|id| crate::project::by_id(c, id))

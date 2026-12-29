@@ -241,4 +241,19 @@ fn notes_sessions_and_handoffs_answer_a_question_in_other_words() {
     assert!(!ask(q, "1").contains(&wanted));
     person(&e, &["mem", "delete", &wanted]);
     assert_eq!(kept(), 0);
+
+    // Neither does a text that held a secret, once it is scrubbed.
+    let left = || {
+        let rows = |table: &str| side().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        (rows("node"), rows("handoff"))
+    };
+    assert_eq!(left(), (2, 1), "a note and a session, and a handoff");
+    let store = rusqlite::Connection::open(e.home.path().join("fx/fox.db")).unwrap();
+    let token = concat!("ghp_", "Zq7Lm2Xv9Kd4Tn8Rb1Wc6Yh3Pf5Js0Ga2Ue4");
+    store.execute("UPDATE node SET meta = json_set(meta, '$.text', ?1) WHERE kind = 'memory'", [token]).unwrap();
+    store.execute("UPDATE node SET meta = json_set(meta, '$.last', ?1) WHERE kind = 'session'", [token]).unwrap();
+    store.execute("UPDATE handoff SET body = ?1", [token]).unwrap();
+    drop(store);
+    person(&e, &["mem", "scrub", "--yes"]);
+    assert_eq!(left(), (0, 0));
 }

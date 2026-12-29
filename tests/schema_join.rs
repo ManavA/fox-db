@@ -82,7 +82,7 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         fox(repo.path(), &store, &["status"]);
         let db = Connection::open(&path).unwrap();
         let upgraded: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(upgraded, 53, "source schema {version}, main {main}");
+        assert_eq!(upgraded, 54, "source schema {version}, main {main}");
         assert_eq!((rows(&db, note), rows(&db, handoff)), before);
         assert_eq!(
             rows(&db, "SELECT length(gid), node_id = (SELECT id FROM node WHERE kind = 'memory') FROM sync_note"),

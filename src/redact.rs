@@ -8,8 +8,8 @@ fn patterns() -> &'static [Regex] {
     static P: OnceLock<Vec<Regex>> = OnceLock::new();
     P.get_or_init(|| {
         [
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
-            r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)",
+            r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}",
             r"\bsk-[A-Za-z0-9_\-]{16,}",
             r"\b[sr]k_(live|test)_[A-Za-z0-9]{16,}",
             r"\bglpat-[A-Za-z0-9_\-]{20,}",
@@ -28,6 +28,16 @@ fn patterns() -> &'static [Regex] {
             r#"(?i)\bcurl\b[^\r\n]*?(?:\s-u\s*|\s--user[=\s]+)["']?[^:\s"']+:[^\s"']+"#,
             r"\b(?:hf_|shpat_|lin_api_|dop_v1_|SG\.|ya29\.|GOCSPX-|xapp-|pypi-)[A-Za-z0-9_.-]{8,}",
             r"\b[0-9]{8,12}:[A-Za-z0-9_-]{25,}\b",
+            // Published prefixes with a body long enough that no name takes the shape.
+            r"\b(?:whsec_|gsk_|r8_|ntn_|glsa_|glc_|sntrys_|sntryu_|sbp_|sb_secret_|napi_|nfp_|bkua_|figd_|rubygems_|lin_oauth_|dckr_[po]at_|CCIPAT_|sq[aup]_|shp(?:ca|pa|ss)_|do[or]_v1_|pscale_(?:tkn|pw|oauth)_|lsv2_[ps][tk]_|shippo_(?:live|test)_|fo1_|fm[12][ar]?_|ATATT3|ATBB|EAACEdEose0cBA)[A-Za-z0-9+/_=.-]{20,}",
+            r"\b(?:gl(?:dt|rt|ptt|cbt|soat|ft|imt|agent|oas)-|GR1348941|xai-|pplx-|tvly-|sq0(?:atp|csp)-|xkeysib-|xsmtpsib-|tskey-[a-z]+-|xoxe[.-]|NR(?:AK|II|AA)-|PMAK-|hv[sbr]\.|sha256~|dp\.(?:pt|st|ct|sa|scim|audit)\.|dt0[a-z][0-9]{2}\.)[A-Za-z0-9_.-]{20,}",
+            r"\bAGE-SECRET-KEY-1[A-Z0-9]{40,}",
+            r"\b[a-z0-9]{14}\.atlasv1\.[A-Za-z0-9_=-]{40,}",
+            r"\b[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}",
+            r"\b(?:HRKU-|pat-[a-z]{2}[0-9]-)[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b",
+            r"\b(?:dapi|key-|SK)[0-9a-f]{32}\b|\b[0-9a-f]{32}-us[0-9]{1,2}\b|\bpul-[0-9a-f]{40}\b",
+            r"\bsecret_[A-Za-z0-9]{43}\b|\bcio[A-Za-z0-9]{32}\b|\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}\b",
+            r"\bpat[A-Za-z0-9]{14}\.[0-9a-f]{64}\b|\b1//0[A-Za-z0-9_-]{30,}",
             r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
             r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
             r"(?i)[?&](?:access_token|token|api[_-]?key|password|client_secret|signature|sig|x-amz-signature|x-goog-signature)=[^\s&#]+",
@@ -240,8 +250,60 @@ fn credential_type(value: &str) -> bool {
     .is_match(value)
 }
 
+/// `$GITHUB_TOKEN`, `${NAME}`, `$(command)`, `%NAME%` or `${{ secrets.NAME }}`: it says where the
+/// secret is. A bare `$name` counts only with a credential word in it, since `$ecret123` is a password.
+fn variable_reference(raw: &str) -> bool {
+    static CI: OnceLock<Regex> = OnceLock::new();
+    static SHELL: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    let value = raw.trim_matches(['"', '\'', '\x60']);
+    if CI
+        .get_or_init(|| Regex::new(r"^\$\{\{(?:[ \t]*(?:secrets|env|vars|github|inputs|steps)\.[\w.-]+[ \t]*\}\})?$").unwrap())
+        .is_match(value)
+    {
+        return true;
+    }
+    // A shell takes single-quoted text as it stands.
+    if raw.starts_with('\'') {
+        return false;
+    }
+    let value = value.trim_end_matches(['.', ')']);
+    SHELL
+        .get_or_init(|| {
+            Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$env:[A-Za-z_][A-Za-z0-9_]*|%[A-Z_][A-Z0-9_]*%|\$\([a-z][\w./-]*)$").unwrap()
+        })
+        .is_match(value)
+        || BARE
+            .get_or_init(|| {
+                let word = "(?:token|secret|key|password|passwd|pwd|pass|pat|auth|credentials?)";
+                Regex::new(&format!(
+                    "^\\$(?:(?:[a-z][a-z0-9]*_)*{word}(?:_[a-z0-9]+)*|(?:[A-Z][A-Z0-9]*_)*{}(?:_[A-Z0-9]+)*)$",
+                    word.to_uppercase()
+                ))
+                .unwrap()
+            })
+            .is_match(value)
+}
+
+/// `token: always keep it in the keychain`. Not for passwords: a passphrase is plain words.
+fn explained(hit: &regex::Captures<'_>, after: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "all", "always", "any", "ask", "avoid", "each", "every", "for", "from", "get", "how", "if", "in", "is", "keep", "must", "one",
+        "only", "our", "pass", "please", "see", "should", "store", "that", "these", "this", "use", "used", "we", "when", "where", "which",
+        "you", "your",
+    ];
+    let label = hit["label"].to_ascii_lowercase();
+    &hit["separator"] == ":"
+        && ["token", "secret", "key"].iter().any(|word| label.ends_with(word))
+        && OPENERS.contains(&hit["value"].to_ascii_lowercase().as_str())
+        && after.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
     let raw = &hit["value"];
+    if variable_reference(raw) {
+        return false;
+    }
     let quoted = raw.starts_with(['"', '\'', '\x60']);
     if source
         && !quoted
@@ -456,7 +518,7 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
                 && !before.trim_end().ends_with("export")
                 && !before.ends_with(['?', '&'])
                 && after.chars().next().is_none_or(|ch| ch.is_whitespace() || ",;)}]".contains(ch));
-            !status_count && credential_value(hit, false, source)
+            !status_count && !explained(hit, after) && credential_value(hit, false, source)
         }
         "credential phrase" => {
             !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
@@ -773,6 +835,83 @@ mod tests {
         }
         for s in ["key Zm9vYmFyYmF6cXV4MTIz/NDU2Nzg5MGFiY2RlZmdoaWprbG1ub3A=", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9rS1"] {
             assert!(redact(s).contains("[redacted]"), "{s} -> {}", redact(s));
+        }
+    }
+
+    /// Published token formats. `~` splits each sample, so no scanner takes this file for a leak.
+    #[test]
+    fn known_token_formats_are_redacted() {
+        let samples = include_str!("../tests/fixtures/token-formats.txt");
+        let samples: Vec<_> = samples.lines().filter(|l| !l.starts_with('#')).map(|l| l.replace('~', "")).collect();
+        assert!(samples.len() >= 60);
+        let failures: Vec<_> = samples
+            .iter()
+            .filter(|token| {
+                let line = format!("we hit this while testing: {token} and moved on");
+                let tail: String = token.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+                redact(&line).contains(&tail) || check_private(&line).is_ok()
+            })
+            .collect();
+        assert!(failures.is_empty(), "kept: {failures:#?}");
+        let azure = concat!("abc8Q", "~k3J9dLw0PzQm4RtYb7XnVc2HsGf6TaEoUi");
+        assert_eq!(redact(azure), "[redacted]");
+        for harmless in [
+            "the glsl-shader-minifier-plugin",
+            "dapi_client_configuration",
+            "tskey-less setup",
+            "whsec_ is the prefix of a webhook secret",
+            "sha256~ digests",
+            "SKIP and SKELETON",
+            "us-east-1 and us12",
+            "shippo_live_mode",
+            "re_export_the_symbols_of_this_module",
+            "key-value-store",
+            "xai-grok",
+        ] {
+            assert_eq!(redact(harmless), harmless);
+        }
+    }
+
+    /// A reference to a variable names where a secret is, and prose after `token:` is no secret.
+    #[test]
+    fn variables_and_prose_survive_and_plain_passwords_do_not() {
+        for s in [
+            "export TOKEN=$GITHUB_TOKEN",
+            "export TOKEN=\"$GITHUB_TOKEN\"",
+            "TOKEN=${GITHUB_TOKEN}",
+            "GH_TOKEN=${{ secrets.GITHUB_TOKEN }}",
+            "GH_TOKEN: ${{secrets.GITHUB_TOKEN}}",
+            "api_key=$api_key",
+            "password=$DB_PASSWORD",
+            "TOKEN=$(gh auth token)",
+            "$TOKEN = $env:GITHUB_TOKEN",
+            "set TOKEN=%GITHUB_TOKEN%",
+            "token: always keep it in the keychain",
+            "secret: only the server may read this",
+            "api key: ask the owner for one",
+        ] {
+            assert_eq!(redact(s), s);
+            assert!(check_private(s).is_ok(), "{s}");
+        }
+        for (s, secret) in [
+            ("password=always", "always"),
+            ("password = always keep", "always"),
+            ("password: keep calm and carry on", "keep"),
+            ("passphrase: only the brave", "only"),
+            ("password=sunshine", "sunshine"),
+            ("token=always keep it", "always"),
+            ("token: always", "always"),
+            ("token: hunter keep it safe", "hunter"),
+            ("token: \"always keep it\"", "always"),
+            ("password=$ecret123", "$ecret123"),
+            ("password=$ecretpass", "$ecretpass"),
+            ("password=Pa$WORD", "Pa$WORD"),
+            ("password=$DB_PASSWORDx9!", "x9!"),
+            ("password=${DB_PASSWORD:-hunter2}", "hunter2"),
+            ("password='$DB_PASSWORD'", "$DB_PASSWORD"),
+        ] {
+            let r = redact(s);
+            assert!(r.contains("[redacted]") && !r.contains(secret), "{s} -> {r}");
         }
     }
 

@@ -669,7 +669,8 @@ pub fn run(c: &Connection, p: &Project, cwd: &Path, what: &str, limit: usize, bu
     if !crate::memory::empty_session() {
         g.sessions()?;
         g.board()?;
-        if crate::memory::showing(crate::config::get(), c, Some(p)) {
+        let memory = crate::project::memory(c, &crate::project::locate_checkout(&root))?;
+        if crate::memory::showing(crate::config::get(), c, memory.as_ref()) {
             g.notes()?;
         }
     }
@@ -734,7 +735,7 @@ pub fn render(w: &Why) -> String {
 /// `fox why <symbol | path[:line]> [--limit N] [--budget N] [--cursor N] [--json]`.
 pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<String> {
     let Some(c) = crate::db::open_ro() else { bail!("no store yet; run `fox index`") };
-    let Some(p) = crate::project::find(&c, &crate::project::locate(cwd))? else { bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { bail!("project not indexed; run `fox index`") };
     let w = run(&c, &p, cwd, &a.pos[1], a.limit, a.budget.unwrap_or(DEFAULT_BUDGET), a.cursor)?;
     if a.flags.contains("json") {
         return Ok(serde_json::to_string(&w)?);

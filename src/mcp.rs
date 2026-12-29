@@ -164,9 +164,23 @@ fn current_project(c: Option<&Connection>) -> Option<project::Project> {
     Some(p)
 }
 
+/// The project that holds the memory of the server's cwd, registered on first use.
+fn memory_project(c: Option<&Connection>) -> Option<project::Project> {
+    let loc = project::locate_checkout(&std::env::current_dir().ok()?);
+    if loc.linked_root.is_none() {
+        return current_project(c);
+    }
+    match c.and_then(|c| project::memory(c, &loc).ok().flatten()) {
+        Some(p) => Some(p),
+        None => project::ensure_memory(&db::open_rw().ok()?, &loc).ok(),
+    }
+}
+
 const INDEXING_HINT: &str = "foxdb is waiting for the first project index; retry or use Grep and Read in the meantime";
 const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const INDEX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+/// The first index of a linked worktree goes on after the caller stopped waiting for it.
+const WORKTREE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const INDEX_DEADLINE_EXIT: i32 = 124;
 
 thread_local! {
@@ -192,12 +206,9 @@ fn indexed_project(ro: Option<Connection>) -> Result<(Connection, project::Proje
     let cwd = std::env::current_dir()?;
     let loc = project::locate_checkout(&cwd);
     if let Some(c) = ro
-        && let Some(p) = project::find(&c, &loc)?
+        && let Some(p) = crate::fresh::project(&c, &cwd)?.filter(|p| p.indexed_at.is_some())
     {
-        check_checkout_root(&loc, &p)?;
-        if p.indexed_at.is_some() {
-            return Ok((c, p));
-        }
+        return Ok((c, p));
     }
     check_auto_root(&loc.root)?;
 
@@ -232,7 +243,7 @@ fn await_index(loc: Option<&project::Located>, store: std::path::PathBuf) -> Res
                 let use_process = PROCESS_INDEX_WORKER.get();
                 let checkout = loc.cloned();
                 std::thread::Builder::new().name("fox-cold-index".into()).spawn(move || {
-                    let result = if use_process { run_index_worker(checkout.is_none(), None) } else { prepare_store(checkout.as_ref()) };
+                    let result = if use_process { run_index_worker(checkout.is_none()) } else { prepare_store(checkout.as_ref()) };
                     let _ = tx.send(result);
                     drop(active);
                 })?;
@@ -266,18 +277,14 @@ pub(crate) fn checkout_project(c: &Connection, cwd: &std::path::Path) -> Result<
     if let Some(p) = project::find(c, &loc)?.filter(|p| p.indexed_at.is_some()) {
         return Ok(Some(p));
     }
-    check_auto_root(&loc.root)?;
-    run_index_worker(false, Some(&loc.root)).context("this linked worktree has no index of its own")?;
+    crate::fresh::first_index(&loc.root, WORKTREE_DEADLINE)
+        .map_err(|reason| anyhow::anyhow!("this linked worktree has no index of its own: {reason}"))?;
     project::find(c, &loc)
 }
 
-/// `checkout`: index that directory with few threads, instead of the current one.
-fn run_index_worker(migrate_only: bool, checkout: Option<&std::path::Path>) -> Result<()> {
+fn run_index_worker(migrate_only: bool) -> Result<()> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("_mcp-index");
-    if let Some(root) = checkout {
-        command.current_dir(root).env("RAYON_NUM_THREADS", bg::GENTLE_THREADS.to_string());
-    }
     if migrate_only {
         command.arg("migrate");
     }
@@ -298,15 +305,26 @@ fn run_index_worker(migrate_only: bool, checkout: Option<&std::path::Path>) -> R
 
 /// Private worker entry point. A process deadline also covers blocking file reads and parsers.
 #[doc(hidden)]
-pub fn index_current_project(migrate_only: bool) -> Result<()> {
+pub fn index_current_project(mode: Option<&str>) -> Result<()> {
+    let loc = project::locate_checkout(&std::env::current_dir()?);
+    // Nobody may be left to read why the first index of a worktree failed.
+    let worktree = (mode == Some("worktree")).then(|| loc.root.clone());
+    let deadline = if worktree.is_some() { WORKTREE_DEADLINE } else { INDEX_DEADLINE };
     let (_done, watchdog) = std::sync::mpsc::channel::<()>();
+    let late = worktree.clone();
     std::thread::Builder::new().name("fox-index-deadline".into()).spawn(move || {
-        if matches!(watchdog.recv_timeout(INDEX_DEADLINE), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        if matches!(watchdog.recv_timeout(deadline), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            if let Some(root) = late {
+                crate::fresh::record_failure(&root, "automatic indexing reached its time limit; run `fox index` there");
+            }
             std::process::exit(INDEX_DEADLINE_EXIT);
         }
     })?;
-    let checkout = if migrate_only { None } else { Some(project::locate_checkout(&std::env::current_dir()?)) };
-    prepare_store(checkout.as_ref())
+    let result = prepare_store((mode != Some("migrate")).then_some(&loc));
+    if let (Err(e), Some(root)) = (&result, &worktree) {
+        crate::fresh::record_failure(root, &format!("{e:#}"));
+    }
+    result
 }
 
 fn prepare_store(checkout: Option<&project::Located>) -> Result<()> {
@@ -325,6 +343,8 @@ fn index_checkout(loc: &project::Located) -> Result<()> {
     check_checkout_root(loc, &p)?;
     if p.indexed_at.is_none() {
         check_auto_root(&p.root)?;
+        let beside = loc.linked_root.is_some() && project::main_checkout(&c, loc)?.is_some_and(|main| main.indexed_at.is_some());
+        db::KEEP_STATISTICS.store(beside, std::sync::atomic::Ordering::Relaxed);
         crate::inventory::index_auto(&mut c, &p, crate::config::get().index.auto_max_files)?;
     }
     Ok(())
@@ -461,7 +481,62 @@ pub fn while_indexing(p: Option<&project::Project>, out: String) -> String {
     out
 }
 
+/// [`call_tool`], recorded for `fox stats`. A store in a read-only sandbox is read without locks, as
+/// the CLI does, for this call only: the server keeps no connection to such a snapshot.
+fn call_on_any_store(name: &str, a: &Value) -> Result<String> {
+    let call = || -> Result<String> {
+        let text = call_tool(name, a)?;
+        Ok(if name == "fox_memory" { text } else { crate::savings::account(cwd_project_id(), name, text) })
+    };
+    if !db::db_path().exists() || db::can_write() {
+        return call();
+    }
+    let read = || {
+        db::reset_lockless();
+        *warm().lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        call()
+    };
+    db::allow_lockless_reads();
+    let mut answer = read();
+    if db::lockless_changed() {
+        answer = read();
+        if db::lockless_changed() {
+            answer = Err(anyhow::anyhow!("the store changed while it was read; ask again"));
+        }
+    }
+    db::forbid_lockless_reads();
+    db::reset_lockless();
+    *warm().lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    answer
+}
+
 pub fn call_tool(name: &str, a: &Value) -> Result<String> {
+    use crate::fresh;
+    let target = arg_s(a, "target").unwrap_or("");
+    let asks_code = match name {
+        "fox_find" => arg_s(a, "project").is_none(),
+        "fox_graph" => arg_s(a, "rel") != Some("ready"),
+        "fox_read" => !["g:", "h:", "x:"].iter().any(|kind| target.starts_with(kind)),
+        _ => false,
+    };
+    if !asks_code {
+        return answer(name, a);
+    }
+    let cwd = std::env::current_dir()?;
+    let note = fresh::prepare(&cwd, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
+    let mut a = a.clone();
+    if let Some(current) = fresh::current_target(&cwd, target) {
+        a["target"] = current.into();
+    }
+    let text = match (answer(name, &a), &note) {
+        (Err(e), Some(note)) => bail!("{e:#}\n{note}"),
+        (text, _) => text?,
+    };
+    let note = note.or_else(|| fresh::handle_note(&db::open_ro_without_migration()?, &cwd, target));
+    Ok(fresh::with_note(text, note))
+}
+
+fn answer(name: &str, a: &Value) -> Result<String> {
     let budget = arg_n(a, "budget").unwrap_or(DEFAULT_BUDGET);
     let cursor = arg_n(a, "cursor").unwrap_or(0);
     let ro = match name {
@@ -487,7 +562,7 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
             let o = query::FindOpts { kind: arg_s(a, "kind").unwrap_or("any"), all, budget, limit: FIND_ROWS, offset: cursor };
             let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
             let loc = project::locate_checkout(&std::env::current_dir()?);
-            let viewer = project::find(&c, &loc).ok().flatten();
+            let viewer = project::memory(&c, &loc).ok().flatten();
             Ok(while_indexing(cur.as_ref(), crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref())?))
         }
         "fox_graph" => {
@@ -539,7 +614,7 @@ fn read_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) ->
             let range = arg_s(a, "lines").and_then(parse_range);
             if handoff.is_some() || session.is_some() {
                 let loc = project::locate_checkout(&std::env::current_dir()?);
-                let viewer = project::find(&c, &loc)?;
+                let viewer = project::memory(&c, &loc)?;
                 if let Some(id) = handoff {
                     crate::handoff::require_access(&c, id, viewer.as_ref())?;
                     return crate::handoff::show(&c, id);
@@ -670,15 +745,14 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "brief" => {
                 let Some(c) = ro else { return Ok("foxdb: no store yet\n".into()) };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
-                let Some(mut p) = project::find(&c, &loc)? else {
+                let Some(p) = project::briefed(&c, &loc)? else {
                     if crate::memory::showing(crate::config::get(), &c, None)
-                        && let Some(hint) = project::attach_hint(&c, &loc, None)?
+                        && let Some(hint) = project::attach_hint(&c, &loc.main(), None)?
                     {
                         return Ok(format!("{hint}\n"));
                     }
                     return Ok("foxdb: project not indexed yet\n".into());
                 };
-                p.root = loc.root;
                 query::brief(
                     &c,
                     &p,
@@ -689,33 +763,36 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             "recall" => {
                 let q = arg_s(a, "q").ok_or_else(|| anyhow::anyhow!("q is required for recall"))?;
                 let Some(c) = ro else { bail!("no store yet") };
-                let loc = project::locate_checkout(&std::env::current_dir()?);
-                let cur = current_project(Some(&c)).map(|p| project::Project { root: loc.root, ..p });
+                let viewer = memory_project(Some(&c));
+                let cur = crate::fresh::project(&c, &std::env::current_dir()?)?.or_else(|| viewer.clone());
                 let o = query::FindOpts { kind: "recall", all: false, budget, limit: FIND_ROWS, offset: cursor };
                 let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
-                crate::search::find_warm(&mut w, &c, cur.as_ref(), q, &o)
+                crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref())
             }
             "context" => {
                 let Some(c) = ro else { return Ok(String::new()) };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
-                let Some(p) = project::find(&c, &loc)? else { return Ok(String::new()) };
+                let Some(p) = project::memory(&c, &loc)? else { return Ok(String::new()) };
                 crate::memory::relevant(&c, &p, &loc.root, arg_s(a, "file"), arg_s(a, "error"))
             }
             "check" => {
                 let Some(c) = ro else { bail!("no store yet") };
-                let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
+                let Some(p) = memory_project(Some(&c)) else { bail!("not in a project") };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
                 if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
                     return Ok(String::new());
                 }
                 let changed = crate::memory::changed(&c, &p, &loc.root)?;
-                let legacy = crate::memcheck::render_capped(&crate::memcheck::check(&c, &p)?, budget * 4);
+                let legacy = crate::memcheck::render_capped(
+                    &crate::memcheck::check(&c, &crate::fresh::project(&c, &loc.root)?.unwrap_or_else(|| p.clone()))?,
+                    budget * 4,
+                );
                 Ok(crate::hook::cap_lines(&format!("{changed}{legacy}"), budget * 4))
             }
             "note" => {
                 let draft: crate::memory::Draft = serde_json::from_value(a.clone()).context("invalid memory note")?;
                 let w = db::open_rw()?;
-                let Some(p) = current_project(Some(&w)) else { bail!("not in a project") };
+                let Some(p) = memory_project(Some(&w)) else { bail!("not in a project") };
                 let loc = project::locate_checkout(&std::env::current_dir()?);
                 if let Some(args) = a.as_object()
                     && args.keys().all(|key| matches!(key.as_str(), "op" | "text" | "budget"))
@@ -731,13 +808,14 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let session = agent_id(&Value::Null);
                 let len = draft.text.chars().count();
                 let saved = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref(), false)?;
+                project::record_note_checkout(&w, saved.id, &loc)?;
                 let suffix = if crate::memory::is_proposal(&w, saved.id)? { "; proposal" } else { "" };
                 Ok(format!("saved {} ({len} chars{suffix})\n{}", query::handle("memory", saved.id), saved.notice()))
             }
             "post" => {
                 let text = arg_s(a, "text").ok_or_else(|| anyhow::anyhow!("text is required for post"))?;
                 let w = db::open_rw()?;
-                let Some(p) = current_project(None) else { bail!("not in a project") };
+                let Some(p) = memory_project(None) else { bail!("not in a project") };
                 let client = client_name();
                 // Unnamed while subagents share this identity: tagged, so the session's own
                 // `since=me` reads (which skip its posts) still show it.
@@ -776,7 +854,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
             }
             "read" => {
                 let Some(c) = ro else { bail!("no store yet") };
-                let Some(p) = current_project(Some(&c)) else { bail!("not in a project") };
+                let Some(p) = memory_project(Some(&c)) else { bail!("not in a project") };
                 if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
                     return Ok(String::new());
                 }
@@ -800,19 +878,19 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let w = db::open_rw()?;
                 let by = agent_id(a).unwrap_or_else(|| "agent".into());
                 let lease = (op == "take").then_some(TAKE_LEASE_SECS);
-                let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
+                let viewer = project::memory(&w, &project::locate_checkout(&std::env::current_dir()?))?;
                 crate::handoff::require_access(&w, id, viewer.as_ref())?;
                 crate::handoff::take(&w, id, &by, lease)
             }
             "packet" => {
                 if let Some(id) = arg_s(a, "id").and_then(crate::handoff::parse_handle) {
                     let Some(c) = ro else { bail!("no store yet") };
-                    let viewer = project::find(&c, &project::locate_checkout(&std::env::current_dir()?))?;
+                    let viewer = project::memory(&c, &project::locate_checkout(&std::env::current_dir()?))?;
                     crate::handoff::require_access(&c, id, viewer.as_ref())?;
                     return crate::packet::render(&c, id, crate::packet::cap_for(harness_of_client().as_deref(), arg_n(a, "budget")));
                 }
                 let w = db::open_rw()?;
-                let Some(p) = current_project(Some(&w)) else { bail!("not in a project") };
+                let Some(p) = memory_project(Some(&w)) else { bail!("not in a project") };
                 let who = agent_id(a);
                 let hc = harness_of_client();
                 let spec = crate::packet::Spec {
@@ -975,9 +1053,7 @@ pub fn handle(msg: &Value) -> Option<Value> {
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            let (text, is_err) = match std::panic::catch_unwind(|| call_tool(name, &args)) {
-                // Recorded for `fox stats`; the answer itself is returned unchanged.
-                Ok(Ok(t)) if name != "fox_memory" => (crate::savings::account(cwd_project_id(), name, t), false),
+            let (text, is_err) = match std::panic::catch_unwind(|| call_on_any_store(name, &args)) {
                 Ok(Ok(t)) => (t, false),
                 Ok(Err(e)) => (format!("fox: {e:#}"), true),
                 Err(_) => ("fox: internal error".to_string(), true),

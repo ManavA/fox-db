@@ -805,7 +805,7 @@ fn ingest_files(c: &mut Connection, files: Vec<(&'static str, PathBuf)>, since_m
     let mut removed = false;
     let mut project_id = |cwd: Option<&str>| match cwd {
         Some(cwd) => *project_of.entry(cwd.to_owned()).or_insert_with(|| {
-            project::find(&tx, &project::locate_checkout(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)
+            project::memory(&tx, &project::locate_checkout(Path::new(cwd))).ok().flatten().map(|p| p.id).unwrap_or(global)
         }),
         None => global,
     };

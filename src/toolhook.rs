@@ -1120,8 +1120,8 @@ fn fact_edit(gate: &mut FactGate<'_>, dir: &Path, tool: &str, input: &Value) -> 
     if !matches!(crate::lang::for_path(rel)?.family, "rust" | "python") {
         return None;
     }
-    let located = project::locate(path.parent()?);
-    if located.git_dir != located.common_dir || located.common_dir.is_some() && located.root != gate.root {
+    let located = project::locate_checkout(path.parent()?);
+    if located.common_dir.is_some() && located.root != gate.root {
         return None;
     }
     let old = gate.source(&path)?.to_owned();
@@ -1279,10 +1279,7 @@ pub fn fact_gate(input: &Value) -> Result<String> {
     }
     let Some(dir) = input["cwd"].as_str().map(PathBuf::from).map(|p| canon(&p)) else { return Ok(String::new()) };
     let Some(db) = crate::db::open_ro_ready() else { return Ok(String::new()) };
-    let located = project::locate(&dir);
-    if located.git_dir != located.common_dir {
-        return Ok(String::new());
-    }
+    let located = project::locate_checkout(&dir);
     let project = if located.common_dir.is_some() { project::find(&db, &located)? } else { project_of(&db, &dir)? };
     let Some(project) = project else { return Ok(String::new()) };
     let root = canon(&project.root);
@@ -1314,8 +1311,8 @@ fn fact_bash(gate: &mut FactGate<'_>, cwd: &Path, command: &str) -> Option<Strin
             if !dir.is_dir() || canon(&dir) != dir || !dir.starts_with(&gate.root) {
                 return None;
             }
-            let located = project::locate(&dir);
-            if located.git_dir != located.common_dir || located.common_dir.is_some() && located.root != gate.root {
+            let located = project::locate_checkout(&dir);
+            if located.common_dir.is_some() && located.root != gate.root {
                 return None;
             }
             (dir, rest)
@@ -1512,9 +1509,19 @@ pub fn grep_context(input: &Value) -> Result<String> {
     }
     let cwd = input["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let Some(shape) = search_shape(command, &cwd) else { return Ok(String::new()) };
+    fresh_answer(&shape.dir, |c, p| Ok(attribute(c, p, &shape, stdout)))
+}
+
+/// What `answer` says from the index of the checkout holding `dir`, with a note on files the index
+/// has not seen. Nothing while a linked worktree waits for its first index.
+fn fresh_answer(dir: &Path, answer: impl FnOnce(&Connection, &Project) -> Result<String>) -> Result<String> {
+    let (own, note) = crate::fresh::prepare_hook(dir);
+    if !own {
+        return Ok(String::new());
+    }
     let Some(c) = crate::db::open_ro() else { return Ok(String::new()) };
-    let Some(p) = project_of(&c, &shape.dir)? else { return Ok(String::new()) };
-    Ok(attribute(&c, &p, &shape, stdout))
+    let Some(p) = project_of(&c, dir)? else { return Ok(String::new()) };
+    Ok(crate::fresh::with_note(answer(&c, &p)?, note))
 }
 
 /// The indexed project holding `dir`. Outside git, `locate` takes the directory itself as the
@@ -1764,8 +1771,10 @@ pub fn prompt_context(input: &Value) -> Result<String> {
         return Ok(String::new());
     }
     let cwd = input["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let Some(c) = crate::db::open_ro() else { return Ok(String::new()) };
-    let Some(p) = project_of(&c, &cwd)? else { return Ok(String::new()) };
+    fresh_answer(&cwd, |c, p| prompt_rows(c, p, &terms))
+}
+
+fn prompt_rows(c: &Connection, p: &Project, terms: &[String]) -> Result<String> {
     let mut rows = vec![];
     let mut seen = std::collections::HashSet::new();
     for t in terms.iter().take(40) {
@@ -1773,7 +1782,7 @@ pub fn prompt_context(input: &Value) -> Result<String> {
             break;
         }
         let row = if is_path_like(t) {
-            one_file(&c, p.id, t).filter(|(id, _)| seen.insert(*id)).map(|(id, path)| {
+            one_file(c, p.id, t).filter(|(id, path)| !crate::fresh::is_gone(&p.root, path) && seen.insert(*id)).map(|(id, path)| {
                 let n: i64 = c
                     .query_row(
                         "SELECT COUNT(*) FROM node WHERE project_id = ?1 AND path = ?2 AND kind = 'symbol' AND source = 'treesitter'",
@@ -1784,9 +1793,9 @@ pub fn prompt_context(input: &Value) -> Result<String> {
                 format!("file {path}  {n} definitions  {}", handle("file", id))
             })
         } else {
-            one_def(&c, p.id, t)
-                .filter(|d| seen.insert(d.id))
-                .map(|d| format!("{} {}  {}:{}  {}  {}", d.kind, d.qname(), d.path, d.line, caller_note(&c, &d), d.h()))
+            one_def(c, p.id, t)
+                .filter(|d| !crate::fresh::is_gone(&p.root, &d.path) && seen.insert(d.id))
+                .map(|d| format!("{} {}  {}:{}  {}  {}", d.kind, d.qname(), d.path, d.line, caller_note(c, &d), d.h()))
         };
         if let Some(r) = row {
             rows.push(r);

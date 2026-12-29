@@ -129,7 +129,8 @@ pub fn resolve(c: &Connection, pid: i64, q: &str) -> Result<Vec<TSym>> {
             t.id,
         )
     });
-    Ok(v.into_iter().map(|x| x.0).collect())
+    let root = crate::project::by_id(c, pid).map(|p| p.root);
+    Ok(v.into_iter().map(|x| x.0).filter(|t| !root.as_ref().is_some_and(|root| crate::fresh::is_gone(root, &t.path))).collect())
 }
 
 /// How well `t` sits where `qual` (a target's text before its last `.`) points: None when it
@@ -236,6 +237,7 @@ pub(crate) struct CallProofFreshness<'a> {
     modules: HashMap<i64, crate::tsjs::Modules<'a>>,
     compile_commands: HashMap<i64, bool>,
     stale: BTreeSet<String>,
+    gone: HashMap<String, bool>,
     go_mods: crate::tsindex::GoMods,
     statics: crate::staticproof::Statics,
 }
@@ -249,6 +251,7 @@ impl<'a> CallProofFreshness<'a> {
             modules: HashMap::new(),
             compile_commands: HashMap::new(),
             stale: BTreeSet::new(),
+            gone: HashMap::new(),
             go_mods: Default::default(),
             statics: Default::default(),
         }
@@ -267,6 +270,13 @@ impl<'a> CallProofFreshness<'a> {
             self.stale.insert(path.to_owned());
         }
         !current
+    }
+    /// The file of a row is gone: no answer lists it.
+    pub(crate) fn gone(&mut self, path: &str) -> bool {
+        match self.gone.get(path) {
+            Some(&gone) => gone,
+            None => *self.gone.entry(path.to_owned()).or_insert(crate::fresh::is_gone(self.root, path)),
+        }
     }
     pub(crate) fn ambiguity(&mut self, path: &str, pid: i64, dst: i64, via: Option<&str>, rtype: Option<&str>, amb: i64) -> i64 {
         if amb != 0 {
@@ -380,7 +390,7 @@ fn sites(
         })?
         .flatten()
     {
-        if macros.contains_key(&src) {
+        if macros.contains_key(&src) || proofs.gone(&path) {
             continue;
         }
         let amb = if interfaces.contains(&dst) { 1 } else { amb };
@@ -1438,6 +1448,9 @@ fn impact(
             })?
             .flatten()
         {
+            if proofs.gone(&path) {
+                continue;
+            }
             let scip = amb < 0;
             let amb = if kind == "call" { proofs.ambiguity(&path, ref_pid, dst, rvia.as_deref(), rtype.as_deref(), amb) } else { amb };
             if amb > WEAK_GUESS && {

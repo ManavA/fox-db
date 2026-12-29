@@ -214,7 +214,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
         guard(&w, parent, d.writer)?;
     }
     let loc = project::locate_checkout(&repo);
-    let p = project::ensure(&w, &loc)?;
+    let p = project::ensure_memory(&w, &loc)?;
     let id = agents::next_id(&w, prefix)?;
     let reviewer = d.reviewer || hook::skip_agent_with(crate::config::get(), d.label.unwrap_or(""), &id, Some(&repo));
     if reviewer && d.writer {
@@ -222,7 +222,7 @@ pub fn dispatch(d: &Dispatch) -> Result<Started> {
     }
     let task_h = handoff::parse_handle(d.task);
     let packet_h = d.packet.map(|h| handoff::parse_handle(h).context("packet needs h:ID")).transpose()?;
-    let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
+    let viewer = project::memory(&w, &project::locate_checkout(&std::env::current_dir()?))?;
     for h in task_h.into_iter().chain(packet_h) {
         handoff::require_access(&w, h, viewer.as_ref())?;
     }
@@ -677,7 +677,7 @@ pub fn wait(targets: &[String], any: bool, timeout: Duration) -> Result<Waited> 
     let ts: Vec<Target> =
         targets.iter().map(|t| handoff::parse_handle(t).map(Target::Handoff).unwrap_or_else(|| Target::Agent(t.clone()))).collect();
     let w = db::open_rw()?;
-    let viewer = project::find(&w, &project::locate_checkout(&std::env::current_dir()?))?;
+    let viewer = project::memory(&w, &project::locate_checkout(&std::env::current_dir()?))?;
     let dir = agents_dir();
     let _ = std::fs::create_dir_all(&dir);
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -798,7 +798,7 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
     let w = db::open_rw()?;
     let agent_id = s.agent.map(String::from).or_else(|| std::env::var("FOXDB_AGENT").ok().filter(|x| !x.is_empty()));
     let loc = project::locate_checkout(s.cwd);
-    let viewer = project::find(&w, &loc)?;
+    let viewer = project::memory(&w, &loc)?;
     let agent = agent_id
         .as_deref()
         .and_then(|id| agents::get(&w, id))
@@ -833,7 +833,7 @@ pub fn switch(s: &Switch) -> Result<SwitchCmd> {
             return Ok(SwitchCmd { env: vec![], argv, text });
         }
     }
-    let p = project::ensure(&w, &loc)?;
+    let p = project::ensure_memory(&w, &loc)?;
     let (h, created) = match s.handoff.and_then(handoff::parse_handle) {
         Some(h) => {
             handoff::require_access(&w, h, Some(&p))?;

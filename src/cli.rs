@@ -40,6 +40,7 @@ pub const USAGE: &str = "usage:
   fox mem edit HANDLE <text>               fox mem delete HANDLE
   fox mem restore HANDLE                    take a note back from the archive
   fox mem attach PROJECT
+  fox mem scrub [--yes]                     saved text with a secret that Fox now recognizes; --yes replaces it
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
   fox mem sessions [on|off|delete] [--all]  digests of sessions, kept when a session stops
@@ -236,7 +237,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             }
             None => anyhow::bail!("no readable memory store"),
         };
-        let p = project::find(&c, &loc)?;
+        let p = project::memory(&c, &loc)?;
         let person = crate::agents::memory_agent(&c).is_none() && !a.harness_set && !a.opt.contains_key("agent");
         if verb == "show" {
             let id = handle()?;
@@ -248,7 +249,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         if verb == "list"
             && !a.all
             && p.is_none()
-            && let Some(hint) = project::attach_hint(&c, &loc, None)?
+            && let Some(hint) = project::attach_hint(&c, &loc.main(), None)?
         {
             eprintln!("fox: {hint}");
         }
@@ -260,7 +261,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         return memory::list(&c, p.as_ref(), cwd, a.all, what);
     }
     anyhow::ensure!(
-        loc.kind != "huge" || verb == "sync" || (a.all && matches!(verb, "capture" | "showing" | "sessions")),
+        loc.kind != "huge" || matches!(verb, "sync" | "scrub") || (a.all && matches!(verb, "capture" | "showing" | "sessions")),
         "not in a project"
     );
     let c = db::open_rw()?;
@@ -273,11 +274,14 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         anyhow::ensure!(person, "memory management requires a person at the CLI");
     }
     if verb == "sync" {
-        return crate::memsync::cli(a, &c, &loc);
+        return crate::memsync::cli(a, &c, &loc.main());
+    }
+    if verb == "scrub" {
+        return crate::scrub::run(&c, a.flags.contains("yes"));
     }
     if verb == "attach" {
         let name = a.opt.get("project").map(String::as_str).map_or_else(argument, Ok)?;
-        let moved = project::attach(&c, &loc, name)?;
+        let moved = project::attach(&c, &loc.main(), name)?;
         let noun = if moved == 1 { "note" } else { "notes" };
         return Ok(format!("reattached project {name}, moved {moved} {noun}\n"));
     }
@@ -290,11 +294,11 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             "off" => false,
             _ => anyhow::bail!("use on or off"),
         };
-        let p = if a.all { None } else { Some(project::ensure(&c, &loc)?) };
+        let p = if a.all { None } else { Some(project::ensure_memory(&c, &loc)?) };
         memory::set_enabled(&c, p.as_ref(), if verb == "capture" { "capture" } else { "show" }, on)?;
         return Ok(format!("memory {verb} {}\n", if on { "on" } else { "off" }));
     }
-    let p = project::ensure(&c, &loc)?;
+    let p = project::ensure_memory(&c, &loc)?;
     match verb {
         "edit" => {
             memory::edit(&c, &p, handle()?, &a.pos[3..].join(" "))?;
@@ -322,6 +326,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             };
             let session = a.opt.get("session").or(a.session.as_ref()).map(String::as_str);
             let saved = memory::save(&c, &p, &loc.root, note, author.as_deref().unwrap_or("person"), session, person)?;
+            project::record_note_checkout(&c, saved.id, &loc)?;
             let label = if memory::is_proposal(&c, saved.id)? { "saved proposal" } else { "saved" };
             Ok(format!("{label} {}\n{}", query::handle("memory", saved.id), saved.notice()))
         }
@@ -331,7 +336,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 /// `fox mem post|read|pickup`: the handoff board for agents that use the CLI (Codex, scripts).
 pub fn board(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let w = db::open_rw()?;
-    let Some(p) = project::find(&w, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = project::memory(&w, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     let rest = a.pos.get(2..).map(|v| v.join(" ")).unwrap_or_default();
     let kind = (a.kind != "any").then_some(a.kind.as_str());
     let json = a.flags.contains("json");
@@ -431,7 +436,7 @@ pub fn agent(a: &Args) -> anyhow::Result<String> {
                 None => crate::agents::next_id(&w, "ag")?,
             };
             let cwd = std::env::current_dir()?;
-            let pid = crate::project::find(&w, &crate::project::locate(&cwd))?.map(|p| p.id);
+            let pid = crate::project::memory(&w, &crate::project::locate(&cwd))?.map(|p| p.id);
             let cwd_s = cwd.to_string_lossy().into_owned();
             let parent = opt(a, "parent").map(String::from).or_else(|| std::env::var("FOXDB_PARENT").ok().filter(|s| !s.is_empty()));
             crate::agents::register(
@@ -476,13 +481,13 @@ pub fn handoff_cmd(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     if matches!(verb, Some("render" | "take"))
         && let Some(id) = target
     {
-        let viewer = project::find(&w, &project::locate_checkout(cwd))?;
+        let viewer = project::memory(&w, &project::locate_checkout(cwd))?;
         crate::handoff::require_access(&w, id, viewer.as_ref())?;
     }
     match verb {
         Some("create") => {
             let loc = project::locate_checkout(cwd);
-            let p = project::ensure(&w, &loc)?;
+            let p = project::ensure_memory(&w, &loc)?;
             let who = opt(a, "agent").map(String::from).or_else(|| Some(whoami(&w)));
             let reg = who
                 .as_deref()
@@ -522,7 +527,7 @@ pub fn handoff_cmd(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         Some("delete") => {
             let id = target.ok_or_else(|| anyhow::anyhow!("delete needs h:ID"))?;
             anyhow::ensure!(crate::agents::memory_agent(&w).is_none(), "handoff deletion requires a person at the CLI");
-            let viewer = project::find(&w, &project::locate_checkout(cwd))?.ok_or_else(|| anyhow::anyhow!("not in a project"))?;
+            let viewer = project::memory(&w, &project::locate_checkout(cwd))?.ok_or_else(|| anyhow::anyhow!("not in a project"))?;
             crate::handoff::delete(&w, id, &viewer)?;
             Ok(format!("deleted {}\n", crate::handoff::handle(id)))
         }
@@ -622,11 +627,11 @@ pub fn switch(a: &Args, cwd: &Path) -> anyhow::Result<crate::orch::SwitchCmd> {
 /// `fox mem check`: memory lines that cite code which no longer exists (read-only).
 pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
-    let Some(p) = project::find(&c, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = project::memory(&c, &project::locate_checkout(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
     if !crate::memory::showing(crate::config::get(), &c, Some(&p)) {
         return Ok(String::new());
     }
-    let mut text = crate::memcheck::render(&crate::memcheck::check(&c, &p)?);
+    let mut text = crate::memcheck::render(&crate::memcheck::check(&c, &crate::fresh::project(&c, cwd)?.unwrap_or_else(|| p.clone()))?);
     text.push_str(&crate::memory::changed(&c, &p, &project::locate_checkout(cwd).root)?);
     Ok(text)
 }
@@ -637,7 +642,7 @@ pub fn mem_stale(cwd: &Path) -> anyhow::Result<String> {
     }
     let loc = project::locate_checkout(cwd);
     Ok(db::read_checkpointed(&db::db_path(), |c| {
-        let Some(p) = project::find(c, &loc)? else { return Ok(String::new()) };
+        let Some(p) = project::memory(c, &loc)? else { return Ok(String::new()) };
         if !crate::memory::showing(crate::config::get(), c, Some(&p)) {
             return Ok(String::new());
         }
@@ -653,8 +658,7 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         Some(c) => c,
         None => anyhow::bail!("no store yet; run `fox index`"),
     };
-    let loc = project::locate(cwd);
-    let Some(p) = project::find(&c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let doc = a.pos.get(1).map(|d| {
         let abs = std::fs::canonicalize(cwd.join(d)).unwrap_or_else(|_| cwd.join(d));
         abs.strip_prefix(&p.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| d.clone())
@@ -670,7 +674,7 @@ pub fn docref(a: &Args, cwd: &Path) -> anyhow::Result<String> {
 /// `fox notes`: project notes, their links, backlinks and code anchors.
 pub fn notes(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
-    let Some(p) = project::find(&c, &project::locate(cwd))? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(&c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let note = a.pos.get(2).map(|d| {
         if d.starts_with("[[") {
             return d.clone();
@@ -737,8 +741,7 @@ set `vectors = true` in {} and run `fox vectors build` in a project",
             let c = db::open_rw()?;
             let p = match a.opt.get("project") {
                 Some(name) => project::by_name(&c, name)?.ok_or_else(|| anyhow::anyhow!("no project named {name}; see fox status"))?,
-                None => project::find(&c, &project::locate(cwd))?
-                    .ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
+                None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
             };
             let s = crate::vectors::refresh(&c, &p, true)?;
             let mut out = if s.current {
@@ -771,7 +774,7 @@ pub fn scip(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let mut c = db::open_rw()?;
     let p = match a.opt.get("project") {
         Some(name) => project::by_name(&c, name)?.ok_or_else(|| anyhow::anyhow!("no project named {name}; see fox status"))?,
-        None => project::find(&c, &project::locate(cwd))?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
+        None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index` first"))?,
     };
     let s = crate::scip::import(&mut c, &p, &cwd.join(file), a.flags.contains("trust-mtime"))?;
     let mut out = format!(
@@ -801,7 +804,7 @@ stored with `fox mem sessions delete`.
 /// `fox mem sessions [on|off|delete] [--all]`.
 fn session_digests(a: &Args, c: &rusqlite::Connection, loc: &project::Located) -> anyhow::Result<String> {
     use crate::memory;
-    let p = if a.all { None } else { Some(project::ensure(c, loc)?) };
+    let p = if a.all { None } else { Some(project::ensure_memory(c, loc)?) };
     let whose = p.as_ref().map_or("all projects".to_string(), |p| p.name.clone());
     match a.pos.get(2).map(String::as_str) {
         Some(what @ ("on" | "off")) => {
@@ -861,7 +864,7 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     if q.trim().is_empty() {
         anyhow::bail!("find needs a query\n{USAGE}");
     }
-    let loc = project::locate(cwd);
+    let loc = project::locate_checkout(cwd);
     let owned;
     let c: &Connection = match &served {
         Some(s) => s.ro,
@@ -876,11 +879,14 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             &owned
         }
     };
-    let cur = project::find(c, &loc)?;
-    let can_index = loc.kind != "huge" && !db::rw_forbidden();
+    let cur = crate::fresh::project(c, cwd)?;
+    // A linked worktree got its index before this, or a note that says why not (see `fresh`).
+    let can_index = loc.kind != "huge" && loc.linked_root.is_none() && !db::rw_forbidden();
     if can_index {
         match &cur {
-            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => spawn_background_index(p, a.no_global),
+            Some(p) if p.indexed_at.is_none() && p.kind != "huge" => {
+                spawn_background_index(p, a.no_global);
+            }
             None => {
                 // Auto-register and index in the background; this query searches everything known.
                 if let Ok(w) = db::open_rw()
@@ -892,8 +898,8 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             _ => {}
         }
     }
-    let viewer = project::find(c, &project::locate_checkout(cwd))?;
-    let cur = if matches!(a.kind.as_str(), "memory" | "recall") { viewer.clone() } else { cur };
+    let viewer = project::memory(c, &loc)?;
+    let cur = if a.kind == "memory" { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
     let mut served = served;
     let out = match served.as_mut() {
@@ -905,7 +911,6 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
 
 pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {
     let sym = a.pos[1..].join(" ");
-    let loc = project::locate(cwd);
     let owned;
     let c: &Connection = match &served {
         Some(s) => s.ro,
@@ -915,7 +920,7 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
             &owned
         }
     };
-    let Some(p) = project::find(c, &loc)? else { anyhow::bail!("project not indexed; run `fox index`") };
+    let Some(p) = crate::fresh::project(c, cwd)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
     if a.flags.contains("json") && !sym.trim().is_empty() && matches!(a.rel.as_str(), "callers" | "impact") {
@@ -968,7 +973,7 @@ pub fn question_packet(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let Some(c) = db::open_ro() else { anyhow::bail!("no store yet; run `fox index`") };
     let p = match opt(a, "project") {
         Some(n) => project::by_name(&c, n)?.ok_or_else(|| anyhow::anyhow!("no indexed project named {n:?}"))?,
-        None => project::find(&c, &project::locate(cwd))?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index`"))?,
+        None => crate::fresh::project(&c, cwd)?.ok_or_else(|| anyhow::anyhow!("project not indexed; run `fox index`"))?,
     };
     crate::qpacket::run(&c, &p, &q, a.budget.unwrap_or(crate::qpacket::DEFAULT_BUDGET))
 }
@@ -983,7 +988,7 @@ pub fn eval(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let set = crate::eval::load(Path::new(set_path))?;
     let repo = a.opt.get("repo").map(std::path::PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
     let c = db::open_ro().ok_or_else(|| anyhow::anyhow!("no store yet: run `fox index` in the repo first"))?;
-    let p = project::find(&c, &project::locate(&repo))?
+    let p = crate::fresh::project(&c, &repo)?
         .ok_or_else(|| anyhow::anyhow!("{} is not indexed: run `fox index` there first", repo.display()))?;
     let k = if a.limit == 20 { 50 } else { a.limit.max(1) };
     let r = crate::eval::run(&c, &p, &set, k)?;

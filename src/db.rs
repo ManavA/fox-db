@@ -233,11 +233,16 @@ pub fn project_generation(c: &Connection, pid: i64) -> i64 {
     c.query_row("SELECT v FROM meta WHERE k = 'gen:' || ?1", [pid], |r| r.get(0)).unwrap_or(0)
 }
 
+/// Set while a linked worktree gets its first index beside the index of the main checkout: the
+/// statistics already describe such rows, and ANALYZE would add a second on a large project.
+pub(crate) static KEEP_STATISTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Keep planner statistics current. Without them SQLite drives per-file deletes from the
 /// partial `node_sym_probe` index and scans every symbol of the project. `full` (a cold index,
 /// or no statistics yet) runs a bounded ANALYZE; otherwise `PRAGMA optimize` re-analyzes only
 /// the tables whose size moved enough to matter. Best effort: a busy store skips it.
 pub fn optimize(c: &Connection, full: bool) {
+    let full = full && !KEEP_STATISTICS.load(std::sync::atomic::Ordering::Relaxed);
     let has: bool =
         c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'sqlite_stat1'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
     let sql =
@@ -892,12 +897,12 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
-    if v < 53 {
+    if v < 54 {
         in_tx(c, || {
             crate::memory::archive_index(c)?;
             // Notes the old limit deleted here may be on another computer: ask for them again.
             c.execute("UPDATE sync_cursor SET have = NULL", [])?;
-            c.pragma_update(None, "user_version", 53)?;
+            c.pragma_update(None, "user_version", 54)?;
             Ok(())
         })?;
     }
@@ -1204,7 +1209,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 53;
+pub const LATEST: i64 = 54;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {
@@ -1438,6 +1443,11 @@ pub fn lockless_changed() -> bool {
 /// optional writes (savings, registration, "already sent") instead.
 pub fn rw_forbidden() -> bool {
     lockless_in_use() || (LOCKLESS_OK.load(std::sync::atomic::Ordering::SeqCst) && db_path().exists() && !dir_writable(&home()))
+}
+
+/// Whether this process can write the store, or make one.
+pub(crate) fn can_write() -> bool {
+    !rw_forbidden() && (!home().exists() || dir_writable(&home()))
 }
 
 /// Forget the lockless snapshot, so the next [`open_ro`] decides afresh.

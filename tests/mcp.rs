@@ -1414,18 +1414,20 @@ fn memory_follows_a_moved_project_and_does_not_follow_a_reused_path() {
     run(&moved, &["index", "--quiet", "--no-global"]);
     git(&moved, &["worktree", "add", "-qb", "side", "../side"]);
     let side = home.join("side");
-    assert!(!recall(&side, marker).contains(marker));
+    assert!(recall(&side, marker).contains(marker));
     std::fs::write(moved.join("proof.txt"), "main").unwrap();
     let main_note = "Cranefly proof";
     run(&moved, &["mem", "note", main_note, "--kind", "preference", "--file", "proof.txt"]);
     std::fs::write(side.join("proof.txt"), "side").unwrap();
-    assert!(!run(&side, &["find", main_note, "--kind", "recall"]).contains(main_note));
-    let out = fox(&side, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::null()).output().unwrap();
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(main_note));
+    assert!(run(&side, &["find", main_note, "--kind", "recall"]).contains(main_note));
+    let mut hook = fox(&side, home, &store).args(["hook", "subagent-start"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(hook.stdin.take().unwrap(), "{}", json!({"agent_id":"side-worker","session_id":"side-session"})).unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains(main_note));
     run(&side, &["mem", "note", "plumternledger"]);
     git(&moved, &["worktree", "move", "../side", "../side-moved"]);
     assert!(recall(&home.join("side-moved"), "plumternledger").contains("plumternledger"));
-    assert!(!recall(&moved, "plumternledger").contains("plumternledger"));
+    assert!(recall(&moved, "plumternledger").contains("plumternledger"));
 
     let folder = home.join("folder");
     let moved_folder = home.join("folder-moved");
@@ -1811,7 +1813,7 @@ fn memory_linked_checkout_survives_parent_rename() {
     let side = moved.join("side");
     run(&main, &["index", "--quiet", "--no-global"]);
     git(&main, &["worktree", "repair", "../side"]);
-    assert!(!run(&main, &["mem", "list"]).contains("Puffin linked note"));
+    assert!(run(&main, &["mem", "list"]).contains("Puffin linked note"));
     assert!(run(&side, &["mem", "list"]).contains("Puffin linked note"));
 }
 
@@ -2133,4 +2135,48 @@ fn a_session_is_kept_at_its_end_only_where_a_person_asked_for_it() {
     assert!(person(&roots[0], &["mem", "sessions", "delete"]).contains("deleted 2 session digests"));
     assert!(recall(&roots[0], "crane planner").contains("no matches"));
     assert!(crane.exists(), "the transcript is not fox's to delete");
+}
+
+#[test]
+fn scrub_replaces_secrets_an_older_build_saved_only_after_a_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, store) = (tmp.path().join("repo"), tmp.path().join("store"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = person_cli(&root, tmp.path(), &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["index", "--no-global"]);
+    run(&["mem", "note", "the payment hook uses SECRETHERE for staging", "--kind", "fact"]);
+    run(&["mem", "note", "invoices round half up", "--kind", "fact"]);
+    run(&["mem", "post", "deploy with SECRETHERE today", "--title", "deploy"]);
+    let secret = concat!("wh", "sec_u8jzPde0IgxLd6GncfBAepfJBd0Kh8oO");
+    let db = || rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    db().execute("UPDATE node SET meta = replace(meta, 'SECRETHERE', ?1), name = replace(name, 'SECRETHERE', ?1)", [secret]).unwrap();
+    db().execute("UPDATE handoff SET body = replace(body, 'SECRETHERE', ?1)", [secret]).unwrap();
+    let stored = || {
+        let count = |sql: &str| db().query_row(sql, [secret], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM node WHERE instr(meta, ?1) OR instr(name, ?1)"),
+            count("SELECT COUNT(*) FROM handoff WHERE instr(body, ?1)"),
+        )
+    };
+    assert_eq!(stored(), (1, 1));
+
+    let listed = run(&["mem", "scrub"]);
+    assert!(listed.starts_with("2 saved rows") && listed.contains("Nothing changed") && !listed.contains(secret), "{listed}");
+    assert_eq!(stored(), (1, 1));
+
+    let done = run(&["mem", "scrub", "--yes"]);
+    assert!(done.contains("Replaced them in 2 rows") && !done.contains(secret), "{done}");
+    assert_eq!(stored(), (0, 0));
+    let notes = run(&["mem", "list"]);
+    assert!(notes.contains("for staging") && notes.contains("[redacted]") && notes.contains("invoices round half up"), "{notes}");
+    assert!(run(&["mem", "scrub", "--yes"]).starts_with("No saved note"));
+    for file in ["fox.db", "fox.db-wal"] {
+        let bytes = std::fs::read(store.join(file)).unwrap_or_default();
+        assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()), "{file}");
+    }
 }

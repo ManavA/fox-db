@@ -109,6 +109,12 @@ The CLI distinguishes agent-managed sessions from ordinary CLI use by session
 identity and harness information. It shares the store with processes running
 under the same operating-system account.
 
+A newer Fox can recognize more kinds of secrets than the one that saved a note.
+`fox mem scrub` lists the notes, handoffs and session digests of the whole store
+that hold text Fox now hides, and changes nothing. `fox mem scrub --yes` replaces
+that text with `[redacted]` in the store and its search index. It keeps the rows.
+Replace the secrets themselves as well.
+
 A harness bridge can send JSON to `fox hook memory-context --harness NAME` with
 `cwd` and a `file` or literal `error`. It receives matching notes or empty output.
 
@@ -161,7 +167,7 @@ What happens to notes:
 - Received notes count toward the 200 active agent notes. Each computer has its own archive, so
   a note can be archived here and active there. Its text still syncs, and deleting it deletes it
   everywhere. An edit by a person makes it active on every computer.
-- fox before schema 53 deletes agent notes above 200 on its own computer only. After the upgrade,
+- fox before schema 54 deletes agent notes above 200 on its own computer only. After the upgrade,
   such notes come back here from another computer that still has them.
 - With saving off, a project receives nothing until you turn saving on. With showing off,
   received notes stay hidden.
@@ -209,10 +215,17 @@ When the session brief finds a likely former record, it gives the command.
 Attach moves notes, session digests and board posts into the named record,
 keeps their handles and reports how many notes moved.
 
-Linked worktrees keep separate memory. Moving the parent directory preserves
-their records. Run `git worktree repair` to update Git's paths after the move.
-When a removed worktree is pruned, its board posts, notes and digests move to
-the main checkout. A linked checkout's Git directory must point back to it.
+All checkouts of a repository share one memory. Notes, proposals, handoffs, board posts,
+session digests, sync and the capture and showing switches belong to the main checkout's
+project, whichever worktree uses them. Removing a worktree removes none of them. Records that an
+older build kept under a worktree move to the main checkout's project on the next use.
+A linked checkout's Git directory must point back to it.
+
+A note about a file is stale when its text matches the file in none of these: the checkout you
+ask from, the main checkout and the worktree the note was saved in. A note about a change that is
+not merged yet is therefore current everywhere. It becomes stale when that worktree is removed
+and the main checkout never got the change.
+
 Dispatched workers can read the dispatching project's handoffs and session
 digests when it is the parent project. A registration's parent name is for display.
 
@@ -233,6 +246,6 @@ changing the schema. Older stores remain available to their original fox
 version if the space check stops the upgrade. To roll back, restore a snapshot taken **before**
 upgrading. Close all fox processes and save the store and any write-ahead log
 together for that snapshot. Older builds do not understand decision
-replacements recorded by newer builds. A build from before schema 53 that still runs on an
+replacements recorded by newer builds. A build from before schema 54 that still runs on an
 upgraded store hides archived notes and leaves them alone, but it goes on deleting active agent
 notes above 200, decisions included. Restart those processes.

@@ -866,11 +866,12 @@ pub struct Tantivy<'a> {
 
 impl Tantivy<'_> {
     fn mine(&self, s: &Scope) -> Scope {
-        Scope { projects: vec![self.h.pid], ..s.clone() }
+        Scope { projects: vec![self.h.pid], memory_of: None, ..s.clone() }
     }
 
     fn rest(&self, s: &Scope) -> Option<Scope> {
-        (!self.rest.projects.is_empty()).then(|| Scope { projects: self.rest.projects.clone(), ..s.clone() })
+        (!self.rest.projects.is_empty() || self.rest.memory_of.is_some())
+            .then(|| Scope { projects: self.rest.projects.clone(), ..s.clone() })
     }
 
     fn memory(&self, s: &Scope) -> Option<Scope> {

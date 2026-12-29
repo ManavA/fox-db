@@ -526,13 +526,14 @@ pub(crate) fn checkout_tree(root: &Path, commit: &str, dir: &Path) -> Result<Pat
 // Use the ordinary resolver on HEAD so a rename or deletion has the same evidence on later runs.
 fn historical_sites(
     p: &Project,
+    settings: &str,
     head: &str,
     cache: &str,
     tree: &Path,
     diff: &BTreeMap<String, FileDiff>,
     removed: &[(String, String, i64)],
 ) -> Result<(Connection, i64, Sites)> {
-    let overrides = std::sync::Arc::new(crate::inventory::overrides_for(&p.name));
+    let overrides = std::sync::Arc::new(crate::inventory::overrides_for(settings));
     let mut files = crate::inventory::walk(tree, &overrides, None).entries;
     let oversized_python = files.iter().any(|entry| {
         entry.rel.ends_with(".py")
@@ -1069,7 +1070,8 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
     if !defs.removed.is_empty() {
         let dir = tempfile::tempdir()?;
         let base_tree = checkout_tree(&p.root, head, dir.path())?;
-        let (baseline, head_project_id, old_sites) = historical_sites(p, head, &cache, &base_tree, &files, &defs.removed)?;
+        let (baseline, head_project_id, old_sites) =
+            historical_sites(p, &crate::project::settings_name(c, p), head, &cache, &base_tree, &files, &defs.removed)?;
         let mut live_calls = c.prepare(
             "SELECT r.name, r.dst, f.hash, d.path, d.line, d.name, json_extract(d.meta,'$.parent'), t.hash, r.amb FROM ts_ref r
              JOIN ts_file f ON f.project_id = r.project_id AND f.path = r.path
@@ -1433,7 +1435,7 @@ fn limit(notes: &mut Vec<String>, complete: &mut bool, note: String) {
 
 /// Changed source files whose working-tree content is not what the index holds.
 pub(crate) fn files_behind_index(c: &Connection, p: &Project, files: &[String]) -> Result<usize> {
-    let overrides = crate::inventory::overrides_for(&p.name);
+    let overrides = crate::inventory::overrides_of(c, p);
     let mut indexed = c.prepare("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2")?;
     let mut behind = 0;
     for path in files.iter().filter(|path| crate::lang::for_path(path).is_some()) {

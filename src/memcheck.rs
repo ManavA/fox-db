@@ -623,9 +623,15 @@ pub(crate) fn segments(ident: &str) -> Vec<String> {
     s.split("::").flat_map(|p| p.split('.')).map(String::from).collect()
 }
 
+/// The project that holds the notes of `p` when that is not `p`.
+fn repository(c: &Connection, p: &crate::project::Project) -> Result<Option<crate::project::Project>> {
+    Ok(crate::project::memory(c, &crate::project::locate_checkout(&p.root))?.filter(|main| main.id != p.id))
+}
+
 /// Check every memory source of `p`.
 pub fn check(c: &Connection, p: &crate::project::Project) -> Result<Report> {
-    Ok(check_with(c, p, None)?.0)
+    let main = repository(c, p)?;
+    Ok(check_with(c, p, main.as_ref())?.0)
 }
 
 /// [`check`], with the memory and notes of `main`, the project of the main checkout, judged
@@ -783,7 +789,11 @@ pub fn record(w: &Connection, p: &crate::project::Project) -> Result<()> {
     if p.kind == "huge" {
         return Ok(());
     }
-    let srcs = sources(w, p)?;
+    let mut srcs = sources(w, p)?;
+    if let Some(main) = repository(w, p)? {
+        srcs.extend(claude_memory(w, &main));
+        srcs.extend(notes(w, &main)?);
+    }
     let (n, newest): (i64, i64) = w.query_row(
         "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM node WHERE project_id = ?1 AND kind IN ('file', 'symbol')",
         [p.id],
