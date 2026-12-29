@@ -87,7 +87,8 @@ harness, and network attackers.
   the text, reason, error marker, file name or author of a version this computer already has.
   A confirmation of that version can replace its list of sources and the fingerprint of its
   file. A packet cannot reach a note of another project. Logical clocks are compared only within one
-  note or one group of linked decisions, so a false clock cannot block later edits.
+  note or one group of linked decisions. An edit of a note with the highest possible clock
+  replaces the versions that have it, so a false clock cannot block later edits.
 - **The store is yours.** `$FOXDB_HOME` is mode 0700. fox opens only its own SQLite files, never
   one shipped in a repo.
 

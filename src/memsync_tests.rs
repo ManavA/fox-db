@@ -1014,6 +1014,189 @@ fn confirmations_on_both_sides_end_the_same() {
     }
 }
 
+/// Three computers share a note with the text X.
+fn shared_note(tmp: &tempfile::TempDir) -> ([Store; 3], [i64; 3]) {
+    let s: [Store; 3] = computers(tmp);
+    s[0].note("X");
+    sync(&s[0], &s[1]);
+    sync(&s[0], &s[2]);
+    let ids = [0, 1, 2].map(|i| s[i].find("X").unwrap());
+    (s, ids)
+}
+
+fn texts(s: &Store, id: i64) -> BTreeSet<String> {
+    others(&s.c, id).unwrap().into_iter().map(|o| o.1).chain([s.get(id).text]).collect()
+}
+
+#[test]
+fn an_edit_back_to_an_earlier_text_is_a_new_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ([a, b, c], id) = shared_note(&tmp);
+    for text in ["Y", "X"] {
+        a.edit(id[0], text);
+        a.write(&b);
+    }
+    for i in 0..5 {
+        b.save(Draft { source_type: Some("commit".into()), source_ref: Some(format!("abcdef{i}")), ..draft("X") }, true);
+        b.write(&a);
+    }
+    sync(&a, &c);
+    c.edit(id[2], "Z");
+    c.write(&a);
+    sync(&a, &b);
+    a.edit(id[0], "Y");
+    sync(&a, &c);
+    for (s, id) in [(&a, id[0]), (&c, id[2])] {
+        assert_eq!(texts(s, id), BTreeSet::from(["Y".into(), "Z".into()]), "{}", s.name);
+    }
+}
+
+#[test]
+fn the_same_text_from_two_computers_is_replaced_only_where_it_was_seen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ([a, b, c], id) = shared_note(&tmp);
+    // Both go to another text and back, apart from each other.
+    for (s, id, between) in [(&a, id[0], "Y"), (&b, id[1], "W")] {
+        for text in [between, "X"] {
+            s.edit(id, text);
+            s.write(&c);
+        }
+    }
+    // Confirmed once more, so A's X ranks above B's.
+    a.edit(id[0], "X");
+    sync(&a, &c);
+    c.edit(id[2], "Z");
+    c.write(&a);
+    // C never saw that B went back to X.
+    sync(&a, &b);
+    assert_eq!(texts(&a, id[0]).len(), 1);
+    assert!(others(&a.c, id[0]).unwrap().is_empty(), "the same text is not another version");
+    for _ in 0..2 {
+        sync(&a, &c);
+        sync(&b, &c);
+    }
+    for (s, id) in [(&a, id[0]), (&b, id[1]), (&c, id[2])] {
+        assert_eq!(texts(s, id), BTreeSet::from(["X".into(), "Z".into()]), "{}", s.name);
+    }
+    // An edit replaces the text it was made from, whoever wrote it.
+    let from = a.get(id[0]).text;
+    a.edit(id[0], "Last");
+    sync(&a, &b);
+    assert!(!texts(&b, id[1]).contains(&from));
+}
+
+#[test]
+fn edits_hold_against_many_versions_at_the_highest_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    a.note("Mine");
+    let first = a.decide("Use one", None, true);
+    sync(&a, &b);
+    let key = spaces(&a.c).unwrap()[0].keys[0].clone();
+    let dev = format!("d{}", "f".repeat(32));
+    let past: Vec<_> = (0..MAX_PAST).map(|i| json!([MAX_CLOCK, format!("ffff{i:012x}")])).collect();
+    let body = |text: String| json!({"durable": true, "text": text, "reason": "it fits", "sources": []});
+    let versions = |name: &str, n: usize| -> Vec<_> {
+        (0..n)
+            .map(|i| {
+                let stamp = json!({"id": hash(&(name, i))[..16], "clock": MAX_CLOCK, "device": dev, "past": past});
+                json!({"stamp": stamp, "person": true, "confirmed": 1, "body": body(format!("False {name} {i}"))})
+            })
+            .collect()
+    };
+    let mine = gid_of(&a.c, a.find("Mine")).unwrap().unwrap();
+    let decision = gid_of(&a.c, Some(first)).unwrap().unwrap();
+    let mut lines = vec![
+        json!({"type": "hello", "format": 1, "device": dev, "projects": [{"keys": [key], "label": "app"}]}),
+        json!({"type": "project", "key": key, "from": null, "mark": format!("m{}", "e".repeat(32))}),
+        json!({"type": "note", "id": mine, "seq": 1, "origin": dev, "born": 5, "kind": "fact", "versions": versions("note", 9)}),
+    ];
+    for i in 0..9 {
+        lines.push(json!({"type": "note", "id": format!("{i:032x}"), "seq": 2 + i, "origin": dev, "born": MAX_CLOCK,
+            "link": decision, "kind": "decision", "versions": versions(&format!("decision {i}"), 1)}));
+    }
+    lines.push(json!({"type": "end", "notes": 10, "more": false}));
+    let packet: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    for s in [&a, &b] {
+        let done: serde_json::Value = serde_json::from_str(&apply(&s.c, "evil", packet.as_bytes()).unwrap()).unwrap();
+        assert_eq!(done["refused"], 0, "{done}");
+    }
+    let node = |s: &Store| by_gid(&s.c, &mine).unwrap().unwrap().node.unwrap();
+    for round in 0..80 {
+        let text = format!("Edit {round}");
+        let (from, to) = if round % 20 < 15 { (&a, &b) } else { (&b, &a) };
+        from.edit(node(from), &text);
+        // The other computer hears the false versions again, until a note's history has room for
+        // no more. After that they count as new.
+        if round < 40 {
+            apply(&to.c, "evil", packet.as_bytes()).unwrap();
+        }
+        if round % 5 == 0 {
+            from.write(to);
+            assert_eq!(from.get(node(from)).text, text);
+            continue;
+        }
+        sync(&a, &b);
+        for s in [&a, &b] {
+            assert_eq!(s.get(node(s)).text, text, "{}", s.name);
+        }
+    }
+    let active = |s: &Store| -> Vec<i64> {
+        let notes = notes_in(&s.c, s.p.id).unwrap();
+        notes.into_iter().filter(|(_, n)| n.kind == "decision" && n.superseded_by.is_none()).map(|(id, _)| id).collect()
+    };
+    for round in 0..3 {
+        let text = format!("Decide {round}");
+        a.decide(&text, Some(active(&a)[0]), true);
+        sync(&a, &b);
+        for s in [&a, &b] {
+            assert_eq!(active(s), [s.find(&text).unwrap()], "{}", s.name);
+        }
+    }
+}
+
+#[test]
+fn an_agents_replacement_of_what_became_a_persons_decision_leaves_no_trace_in_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let old = a.decide("Use one", None, false);
+    sync(&a, &b);
+    a.decide("Use two", Some(old), false);
+    let there = b.find("Use one").unwrap();
+    b.edit(there, "Use one, always");
+    let gone = b.decide("Use three", Some(there), true);
+    b.delete(gone);
+    sync(&a, &b);
+    assert_eq!(a.view(), b.view());
+}
+
+#[test]
+fn a_backup_never_hides_an_edit_of_a_note_with_many_sources() {
+    for _ in 0..12 {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = computers(&tmp);
+        let id = a.note("Old wording");
+        for i in 0..memory::MAX_SOURCES + 3 {
+            a.save(Draft { source_type: Some("commit".into()), source_ref: Some(format!("abcdef{i:03}")), ..draft("Old wording") }, true);
+        }
+        downgrade(&a.c);
+        let backup = copy(&a.c);
+        a.edit(id, "New wording");
+        db::migrate(&a.c).unwrap();
+        a.on();
+        sync(&a, &b);
+        db::migrate(&backup).unwrap();
+        let a = Store { c: backup, ..a };
+        a.on();
+        sync(&a, &b);
+        for s in [&a, &b] {
+            let id = s.find("New wording").or(s.find("Old wording")).unwrap();
+            assert!(texts(s, id).contains("New wording"), "{}", s.name);
+        }
+        assert_eq!(a.view(), b.view());
+    }
+}
+
 fn version(id: u8, clock: i64, person: bool, text: &str, past: &[(i64, u8)]) -> Version {
     let name = |id: u8| format!("{id:016x}");
     Version {
@@ -1101,7 +1284,7 @@ fn three_computers_agree_after_any_history() {
     let tmp = tempfile::tempdir().unwrap();
     let base: [Store; 3] = computers(&tmp);
     let seeds = std::env::var("SYNC_SEEDS").map_or(40, |n| n.parse().unwrap());
-    let mut seen = [0; 4];
+    let mut seen = [0; 6];
     for seed in 1..=seeds as u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut pick = |n: usize| {
@@ -1120,6 +1303,7 @@ fn three_computers_agree_after_any_history() {
         let mut leaves: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut dead = BTreeSet::new();
         let mut old: Vec<(usize, usize, String)> = vec![];
+        let mut used: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for step in 0..60 {
             if replaced && step % 6 == 5 {
                 let i = pick(3);
@@ -1143,7 +1327,7 @@ fn three_computers_agree_after_any_history() {
             let chosen = (!live.is_empty()).then(|| live[pick(live.len())].0);
             let text = format!("Text {seed} {step}");
             let gid = |id: i64| gid_of(&me.c, Some(id)).unwrap().unwrap();
-            match (pick(12), chosen) {
+            match (pick(18), chosen) {
                 (0..=1, _) => {
                     let id = me.decide(&text, None, pick(2) == 0);
                     leaves.entry(gid(id)).or_default().insert(text);
@@ -1152,7 +1336,42 @@ fn three_computers_agree_after_any_history() {
                     let set = leaves.get_mut(&gid(id)).unwrap();
                     set.remove(&me.get(id).text);
                     set.insert(text.clone());
+                    used.entry(gid(id)).or_default().push(me.get(id).text);
                     me.edit(id, &text);
+                }
+                (12..=14, Some(id)) => {
+                    // Back to an earlier text, there and back again, or back after another one.
+                    let now = me.get(id).text;
+                    let earlier = used.entry(gid(id)).or_default();
+                    let back = if earlier.is_empty() { now.clone() } else { earlier[pick(earlier.len())].clone() };
+                    let edits = [vec![back.clone()], vec![text.clone(), now.clone()], vec![back, now.clone()]];
+                    // There and back between two scans is no change.
+                    refresh(&me.c, me.p.id).unwrap();
+                    for to in &edits[pick(3)] {
+                        if me.get(id).text == *to {
+                            continue;
+                        }
+                        let set = leaves.get_mut(&gid(id)).unwrap();
+                        set.remove(&me.get(id).text);
+                        set.insert(to.clone());
+                        me.edit(id, to);
+                        refresh(&me.c, me.p.id).unwrap();
+                    }
+                    seen[4] += 1;
+                }
+                (15, Some(id)) => {
+                    // Confirmed by saving it again, several times.
+                    for i in 0..1 + pick(5) {
+                        let mut note = me.get(id);
+                        let mut source = note.sources[0].clone();
+                        (source.kind, source.reference) = ("commit".into(), Some(format!("abcdef{step}{i}")));
+                        note.sources.truncate(memory::MAX_SOURCES - 1);
+                        note.sources.push(source);
+                        me.c.execute("UPDATE node SET meta = ?1 WHERE id = ?2", params![serde_json::to_string(&note).unwrap(), id])
+                            .unwrap();
+                        refresh(&me.c, me.p.id).unwrap();
+                    }
+                    seen[5] += 1;
                 }
                 (4, Some(id)) => {
                     dead.insert(gid(id));
@@ -1212,5 +1431,5 @@ fn three_computers_agree_after_any_history() {
             }
         }
     }
-    assert!(seen.iter().all(|&n| n > 0), "restores, clones, deletions, proposals: {seen:?}");
+    assert!(seen.iter().all(|&n| n > 0), "restores, clones, deletions, proposals, reverts, confirmations: {seen:?}");
 }

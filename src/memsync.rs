@@ -205,9 +205,8 @@ fn merge(mut all: Vec<Version>) -> Vec<Version> {
     all.sort_by_cached_key(|v| std::cmp::Reverse((v.person, v.stamp.clock, v.stamp.device.clone(), v.stamp.id.clone(), hash(&v.body))));
     let mut kept: Vec<Version> = vec![];
     for v in all {
-        let same = |k: &&mut Version| k.stamp.id == v.stamp.id || (&k.body.text, &k.body.reason) == (&v.body.text, &v.body.reason);
-        match kept.iter_mut().find(same) {
-            Some(k) => add_past(&mut k.stamp, v.stamp.past.into_iter().chain([(v.stamp.clock, v.stamp.id)])),
+        match kept.iter_mut().find(|k| k.stamp.id == v.stamp.id) {
+            Some(k) => add_past(&mut k.stamp, v.stamp.past),
             None => kept.push(v),
         }
     }
@@ -222,6 +221,11 @@ fn merge(mut all: Vec<Version>) -> Vec<Version> {
     if live.is_empty() {
         live.extend(kept.into_iter().next());
     }
+    // Two computers can arrive at one text apart from each other. Each stays a version of its own,
+    // because a third may have replaced only one of them. The repeats are the first to go.
+    let mut texts = BTreeSet::new();
+    let (mut live, repeats): (Vec<_>, Vec<_>) = live.into_iter().partition(|v| texts.insert((v.body.text.clone(), v.body.reason.clone())));
+    live.extend(repeats);
     live.truncate(1 + MAX_OTHERS);
     live
 }
@@ -315,16 +319,44 @@ fn digest(person: bool, b: &Body) -> String {
     format!("{}.{}", hash(&(person, b.durable, &b.text, &b.reason, &b.error, &b.file)), hash(b))
 }
 
-/// The id of a version, from the one before it and its content. The same edit in two copies of a
-/// store is one version.
-fn successor(before: &str, digest: &str) -> String {
-    hash(&(before, digest.split('.').next()))[..16].to_string()
+/// The part of a digest that only a new version can change.
+fn wording(digest: &str) -> &str {
+    digest.split('.').next().unwrap_or_default()
 }
 
-/// The part of a version that only a new version can change.
 fn written(v: &Version) -> String {
-    let digest = digest(v.person, &v.body);
-    digest.split('.').next().unwrap_or_default().to_string()
+    wording(&digest(v.person, &v.body)).to_string()
+}
+
+/// Turn a note's stamp into that of its present content, which `before` was changed to here.
+/// The other versions stay beside it, except those with the text it had or has now.
+fn advance(state: &mut State, before: Option<&str>, digest: &str, device: &str, at: i64) {
+    let State { top, others } = state;
+    let last = others.iter().map(|v| v.stamp.clock).chain([top.clock]).max().unwrap_or(0);
+    let edited = before.map(wording) != Some(wording(digest));
+    let mut replaced: Vec<&Version> = vec![];
+    if last >= MAX_CLOCK {
+        // Only a false clock gets here. This version cannot rank above the others by its clock, so
+        // it replaces them. What was replaced earlier moves down, to be forgotten first.
+        replaced.extend(others.iter().filter(|v| v.stamp.clock >= MAX_CLOCK));
+        top.past.iter_mut().for_each(|(clock, _)| *clock = (*clock - 1).max(1));
+    }
+    if edited {
+        let texts = [before.map(wording), Some(wording(digest))];
+        let same = |v: &&Version| [true, false].iter().any(|&p| texts.contains(&Some(wording(&self::digest(p, &v.body)))));
+        replaced.extend(others.iter().filter(same));
+    }
+    let clock = (last + 1).min(MAX_CLOCK);
+    let mut past: Vec<(i64, String)> = replaced.into_iter().map(|v| (v.stamp.clock, v.stamp.id.clone())).collect();
+    if edited {
+        past.push((top.clock, top.id.clone()));
+        // A computer that replaced an earlier version with the same text must see that this one is
+        // new. Yet copies of a store that hold the same edit give it the same id.
+        top.id = hash(&(&top.id, wording(digest), clock, device, at))[..16].to_string();
+    }
+    top.clock = clock;
+    top.device = device.to_string();
+    add_past(top, past);
 }
 
 // ---- the record of each note ----------------------------------------------------------------
@@ -566,29 +598,21 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
         let state = match row.state {
             Some(state) if row.seen.as_deref() == Some(&digest) => state,
             Some(mut state) => {
-                let edited = row.seen.as_deref().and_then(|s| s.split('.').next()) != digest.split('.').next();
-                let known = state.others.iter().map(|v| v.stamp.clock).chain([state.top.clock]).max().unwrap_or(0);
-                if edited {
-                    let old = (state.top.clock, state.top.id.clone());
-                    state.top.id = successor(&old.1, &digest);
-                    add_past(&mut state.top, [old]);
-                }
-                state.top.clock = (known + 1).min(MAX_CLOCK);
-                state.top.device.clone_from(&device);
+                advance(&mut state, row.seen.as_deref(), &digest, &device, note.confirmed_at);
                 state
             }
             None => {
                 // Each edit adds a source. Of two copies made before the note was first shared,
                 // the edited one is therefore the later. Equal copies get the same version.
                 let clock = body.sources.len().max(1) as i64;
-                let id = successor(&row.gid, &digest);
+                let id = hash(&(&row.gid, wording(&digest)))[..16].to_string();
                 State { top: Stamp { id, clock, device: device.clone(), past: vec![] }, others: vec![] }
             }
         };
         let id_here = state.top.id.clone();
         let present = versions(&state, &note, person, body);
-        // At the clock's limit another version can rank first. The next packet settles that; until
-        // then the record must describe the text that is here.
+        // The record must describe the text that is here, also if an older fox let an agent's text
+        // take the place of a person's. The next packet settles that.
         let merged = Some(merge(present.clone())).filter(|m| m[0].stamp.id == id_here).unwrap_or(present);
         save_state(c, &row.gid, id, &merged)?;
     }
@@ -652,7 +676,16 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
             group[a] = b;
         }
     }
-    let rank = |&i: &usize| (rows[i].person, rows[i].born, &rows[i].origin, &rows[i].gid);
+    // How many decisions each one follows. It decides where false clocks leave the births equal.
+    let mut depth = vec![0; rows.len()];
+    let mut ready: Vec<usize> = (0..rows.len()).filter(|&i| replaces(i).is_none()).collect();
+    while let Some(i) = ready.pop() {
+        for &k in &children[i] {
+            depth[k] = depth[i] + 1;
+            ready.push(k);
+        }
+    }
+    let rank = |&i: &usize| (rows[i].person, rows[i].born, depth[i], &rows[i].origin, &rows[i].gid);
     let mut winner: HashMap<usize, usize> = HashMap::new();
     for i in (0..rows.len()).filter(|&i| rows[i].node.is_some() && children[i].is_empty()) {
         let best = winner.entry(root(&mut group, i)).or_insert(i);
@@ -660,6 +693,7 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
             *best = i;
         }
     }
+    let here: BTreeSet<i64> = rows.iter().filter_map(|r| r.node).collect();
     for i in 0..rows.len() {
         let Some(id) = rows[i].node else { continue };
         let Some((_, note)) = memory::load(c, id)? else { continue };
@@ -669,7 +703,7 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
         let best = winner.get(&root(&mut group, i)).copied();
         let next = children[i].iter().copied().filter(|&k| rows[k].node.is_some()).max_by_key(|k| rank(k)).or(best).filter(|&k| k != i);
         let superseded_by = if !children[i].is_empty() || best != Some(i) {
-            next.and_then(|k| rows[k].node).or(note.superseded_by).or(Some(0))
+            next.and_then(|k| rows[k].node).or(note.superseded_by.filter(|id| !here.contains(id))).or(Some(0))
         } else {
             None
         };
@@ -692,8 +726,11 @@ fn relink(c: &Connection, space: i64) -> Result<()> {
 
 /// The versions of note `id` that lost to its present text: who wrote each, its text and reason.
 pub(crate) fn others(c: &Connection, id: i64) -> Result<Vec<(bool, String, Option<String>)>> {
-    let state = by_node(c, id)?.and_then(|r| r.state);
-    Ok(state.map_or(vec![], |s| s.others.into_iter().map(|v| (v.person, v.body.text, v.body.reason)).collect()))
+    let Some(state) = by_node(c, id)?.and_then(|r| r.state) else { return Ok(vec![]) };
+    let Some((_, note)) = memory::load(c, id)? else { return Ok(vec![]) };
+    let mut texts: BTreeSet<_> = content(&note).into_iter().map(|(_, b)| (b.text, b.reason)).collect();
+    let others = state.others.into_iter().map(|v| (v.person, v.body.text, v.body.reason));
+    Ok(others.filter(|(_, text, reason)| texts.insert((text.clone(), reason.clone()))).collect())
 }
 
 // ---- projects -------------------------------------------------------------------------------

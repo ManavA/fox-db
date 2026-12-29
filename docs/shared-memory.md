@@ -135,8 +135,11 @@ What happens to notes:
 - If two decisions replace the same one, one of them becomes active on every computer and the other
   is superseded. An agent's replacement of a person's decision stays a proposal.
 - A deletion wins over any edit. An id without text stays behind, so a computer that was offline or
-  restored from a backup cannot bring the note back. A decision that was deleted before the
-  upgrade to schema 52 has no such id and can return from an older backup.
+  restored from a backup cannot bring the note back. Two kinds of notes can still return
+  from a backup made before the upgrade to schema 52: a decision deleted before the upgrade, and
+  a note with scope `all` whose first project was no longer indexed at the upgrade.
+- A note with 20 or more sources that was edited before the upgrade can show its older text after
+  such a backup is restored. The edit is then listed as another version.
 - Rarely, two copies of one store that were used separately before the upgrade to schema 52 give
   different notes the same id. Such notes become one, and `fox mem show` lists the other text.
   Deleting it deletes both.
