@@ -811,7 +811,12 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
                 Ok(())
             })?;
             c.execute_batch("VACUUM")?;
-            anyhow::ensure!(truncate_wal(c)?, "memory cleanup needs other store readers to finish");
+            // SQLite skips the busy handler while another connection checkpoints, so wait here.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !truncate_wal(c)? {
+                anyhow::ensure!(std::time::Instant::now() < deadline, "memory cleanup needs other store readers to finish");
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let old_index = home().join("tantivy");
             match std::fs::remove_dir_all(old_index) {
                 Ok(()) => {}

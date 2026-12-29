@@ -4,6 +4,7 @@
 
 - `fox check` and `fox ready` report calls that still use a removed function name, including calls in edited and new files.
 - When several subagents start together, each gets its brief. Before, a start hook that met another process closing the store printed nothing.
+- The store upgrade waits when another fox process is saving. Before, it could stop with "store upgrade failed".
 
 ## 0.4.1 (2026-12-28)
 
