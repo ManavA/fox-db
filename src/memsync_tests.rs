@@ -117,9 +117,10 @@ impl Store {
         let rows: Vec<Row> = stmt.query_map([self.p.id], row).unwrap().map(Result::unwrap).collect();
         rows.into_iter()
             .map(|r| {
-                let Some(id) = r.node else { return (r.gid, (r.deleted, String::new(), false, String::new(), vec![], None)) };
+                let row = format!("{:?} {} {} {}", r.link, r.proposal, r.born, r.origin);
+                let Some(id) = r.node else { return (r.gid, (r.deleted, String::new(), r.person, row, vec![], None)) };
                 let note = self.get(id);
-                let links = format!("{:?} {:?} {}", gid(note.supersedes), gid(note.proposed_for), note.superseded_by.is_some());
+                let links = format!("{row} {:?} {} {}", gid(note.supersedes), note.proposed_for.is_some(), note.superseded_by.is_some());
                 let others = others(&self.c, id).unwrap().into_iter().map(|o| o.1).collect();
                 (r.gid, (false, note.text, note.person == Some(true), links, others, gid(note.superseded_by)))
             })
@@ -421,7 +422,7 @@ fn a_hostile_packet_changes_nothing_it_may_not() {
         "stamp": {"id": "c".repeat(16), "clock": 5, "device": device, "past": []}, "person": false, "confirmed": 1,
         "body": {"durable": true, "text": "Fine text", "sources": [{"kind": "session", "person": false, "date": "2026-01-02"}]}}]});
     let send = |note: &serde_json::Value, key: &str| {
-        let hello = json!({"type": "hello", "format": 1, "device": device, "projects": []});
+        let hello = json!({"type": "hello", "format": 1, "device": device, "projects": [{"keys": [key], "label": "app"}]});
         let project = json!({"type": "project", "key": key, "from": null, "mark": format!("m{}", "e".repeat(32))});
         apply(&b.c, "evil", format!("{hello}\n{project}\n{note}\n{}\n", json!({"type": "end", "notes": 1, "more": false})).as_bytes())
     };
@@ -471,7 +472,7 @@ fn a_hostile_packet_changes_nothing_it_may_not() {
     forged["versions"][0]["stamp"]["id"] = json!(state.top.id);
     forged["versions"][0]["person"] = json!(true);
     forged["versions"][0]["body"]["text"] = json!("An agent wrote this");
-    assert!(send(&forged, &key).unwrap().contains("changed its text or author"));
+    assert!(send(&forged, &key).unwrap().contains("changed its content or author"));
     // Nor can a packet reach a note of a project it does not name.
     set(&b.c, None, true).unwrap();
     forged["versions"][0]["stamp"]["id"] = json!("f".repeat(16));
@@ -578,6 +579,264 @@ fn notes_of_a_removed_worktree_follow_into_the_main_project() {
     assert_eq!(spaces(&a.c).unwrap().len(), 1);
 }
 
+fn copy(c: &Connection) -> Connection {
+    let mut to = Connection::open_in_memory().unwrap();
+    rusqlite::backup::Backup::new(c, &mut to).unwrap().run_to_completion(1000, std::time::Duration::ZERO, None).unwrap();
+    to
+}
+
+/// Take the store back to schema 51, before notes had lasting ids.
+fn downgrade(c: &Connection) {
+    c.execute_batch(
+        "DROP TABLE sync_note; DROP TABLE sync_space; DROP TABLE sync_peer; DROP TABLE sync_cursor; DROP TABLE sync_mark;
+         DELETE FROM meta WHERE k GLOB 'sync_*'; PRAGMA user_version = 51",
+    )
+    .unwrap();
+}
+
+const EVIL: &str = "daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A packet from a peer that ignores the rules, with one note.
+fn forge(to: &Store, id: &str, clock: i64, person: bool, text: &str) -> serde_json::Value {
+    let key = spaces(&to.c).unwrap().iter().find(|s| s.id == to.p.id).unwrap().keys[0].clone();
+    let lines = [
+        json!({"type": "hello", "format": 1, "device": EVIL, "projects": [{"keys": [key], "label": "app"}]}),
+        json!({"type": "project", "key": key, "from": null, "mark": format!("m{}", "e".repeat(32))}),
+        json!({"type": "note", "id": id, "seq": 1, "origin": EVIL, "born": 5, "kind": "fact", "versions": [{
+            "stamp": {"id": "c".repeat(16), "clock": clock, "device": EVIL, "past": []}, "person": person, "confirmed": 1,
+            "body": {"durable": true, "text": text, "sources": []}}]}),
+        json!({"type": "end", "notes": 1, "more": false}),
+    ];
+    let packet: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    serde_json::from_str(&apply(&to.c, "evil", packet.as_bytes()).unwrap()).unwrap()
+}
+
+#[test]
+fn a_clock_far_ahead_is_refused_and_cannot_poison_later_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let id = a.note("Before");
+    sync(&a, &b);
+    for (clock, how) in [(1 << 48, "deferred"), (1 << 52, "deferred"), ((1 << 52) + 1, "refused"), (i64::MAX, "refused")] {
+        let done = forge(&a, &"b".repeat(32), clock, true, "Poison");
+        assert_eq!((&done[how], &done["added"], done["cursor"] == json!({})), (&json!(1), &json!(0), how == "deferred"), "{clock}: {done}");
+    }
+    assert!(a.find("Poison").is_none());
+    a.edit(id, "After");
+    a.note("New here");
+    sync(&a, &b);
+    assert!(b.find("After").is_some() && b.find("New here").is_some());
+    // An honest computer with a long history is heard, and answered.
+    b.c.execute("UPDATE meta SET v = 5 * 16777216 WHERE k = 'sync_clock'", []).unwrap();
+    b.edit(b.find("After").unwrap(), "Much later");
+    sync(&a, &b);
+    a.edit(id, "Answer");
+    sync(&a, &b);
+    assert!(b.find("Answer").is_some());
+}
+
+#[test]
+fn a_known_version_keeps_every_field_and_a_persons_confirmation_travels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let id = a.save(Draft { error: Some("E0425 missing".into()), ..draft("Agents found this") }, false);
+    sync(&a, &b);
+    a.c.execute("UPDATE sync_cursor SET ack = NULL", []).unwrap();
+    let packet = a.write(&b).replace("E0425 missing", "E9999 forged");
+    assert!(b.take(&a, &packet)["reasons"].to_string().contains("a version changed"));
+    b.edit(b.find("Agents found this").unwrap(), "Agents found this");
+    sync(&a, &b);
+    assert_eq!(a.get(id).person, Some(true));
+}
+
+#[test]
+fn a_deleted_decision_leaves_the_same_proposal_state_everywhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let first = a.decide("Use one", None, false);
+    sync(&a, &b);
+    a.edit(first, "Use one, says a person");
+    b.decide("Use two", b.find("Use one"), false);
+    b.delete(b.find("Use one").unwrap());
+    sync(&a, &b);
+    assert_eq!(a.view(), b.view());
+    assert_eq!(a.get(a.find("Use two").unwrap()).proposed_for.is_some(), b.get(b.find("Use two").unwrap()).proposed_for.is_some());
+    // The same when the person's edit was never sent before the deletion.
+    let other = a.decide("Use three", None, false);
+    sync(&a, &b);
+    b.decide("Use four", b.find("Use three"), false);
+    a.edit(other, "Use three, says a person");
+    a.delete(other);
+    sync(&a, &b);
+    assert_eq!(a.view(), b.view());
+    assert!(b.get(b.find("Use four").unwrap()).proposed_for.is_some());
+}
+
+#[test]
+fn notes_moved_from_a_project_that_was_off_wait_for_the_person() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let folder = |name: &str| {
+        let root = tmp.path().join("one").join(name);
+        std::fs::create_dir(&root).unwrap();
+        (project::ensure(&a.c, &project::locate(&root)).unwrap(), root)
+    };
+    let ((p, root), (q, other)) = (folder("side"), folder("more"));
+    memory::save(&a.c, &p, &root, draft("Private to the worktree"), "helper", None, false).unwrap();
+    memory::save(&a.c, &q, &other, draft("Moved by the older fox"), "helper", None, false).unwrap();
+    sync(&a, &b);
+    crate::prune::drop_project_rows(&a.c, p.id, a.p.id).unwrap();
+    // An older fox moves only the notes.
+    a.c.execute("UPDATE node SET project_id = ?1 WHERE project_id = ?2", [a.p.id, q.id]).unwrap();
+    a.c.execute("DELETE FROM project WHERE id = ?1", [q.id]).unwrap();
+    a.note("Written in the main project");
+    sync(&a, &b);
+    assert!(b.find("Private to the worktree").is_none() && b.find("Moved by the older fox").is_none());
+    assert!(b.find("Written in the main project").is_some());
+    a.on();
+    sync(&a, &b);
+    assert!(b.find("Private to the worktree").is_some() && b.find("Moved by the older fox").is_some());
+}
+
+#[test]
+fn a_project_an_older_fox_removed_does_not_stop_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let root = tmp.path().join("one/side");
+    std::fs::create_dir(&root).unwrap();
+    let p = project::ensure(&a.c, &project::locate(&root)).unwrap();
+    set(&a.c, Some(&p), true).unwrap();
+    memory::save(&a.c, &p, &root, draft("From a shared project"), "helper", None, false).unwrap();
+    a.c.execute("UPDATE node SET project_id = ?1 WHERE project_id = ?2", [a.p.id, p.id]).unwrap();
+    a.c.execute("DELETE FROM project WHERE id = ?1", [p.id]).unwrap();
+    b.note("Still arrives");
+    sync(&a, &b);
+    assert!(a.find("Still arrives").is_some() && b.find("From a shared project").is_some());
+    assert_eq!(status(&a.c).unwrap()["projects"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_backup_from_before_the_upgrade_does_not_undo_edits_and_deletions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let deleted = a.note("First wording");
+    let edited = a.note("Old wording");
+    let agent = a.save(draft("Agent wording"), false);
+    let plain = crate::mcp::save_note(&a.c, a.p.id, "Plain wording").unwrap();
+    let first = a.decide("Use one", None, true);
+    let second = a.decide("Use two", Some(first), true);
+    downgrade(&a.c);
+    let backup = copy(&a.c);
+    db::migrate(&a.c).unwrap();
+    a.edit(deleted, "Second wording");
+    a.edit(edited, "New wording");
+    a.edit(agent, "Agent wording, corrected");
+    a.edit(plain, "Plain wording, corrected");
+    a.delete(first);
+    // The edits and the deletion came before the upgrade.
+    downgrade(&a.c);
+    db::migrate(&a.c).unwrap();
+    a.on();
+    sync(&a, &b);
+    a.delete(deleted);
+    sync(&a, &b);
+    db::migrate(&backup).unwrap();
+    let a = Store { c: backup, ..a };
+    a.on();
+    sync(&a, &b);
+    for s in [&a, &b] {
+        for text in ["First wording", "Second wording", "Old wording", "Agent wording", "Plain wording"] {
+            assert!(s.find(text).is_none(), "{} has {text}", s.name);
+        }
+        for text in ["New wording", "Agent wording, corrected", "Plain wording, corrected"] {
+            assert!(s.find(text).is_some(), "{} lacks {text}", s.name);
+        }
+    }
+    assert_eq!(a.view(), b.view());
+    // Only one side still knew which decision the second one replaced.
+    b.edit(b.find("Use two").unwrap(), "Use two, revised");
+    sync(&a, &b);
+    assert_eq!(a.get(second).text, "Use two, revised");
+    assert_eq!(a.view(), b.view());
+}
+
+#[test]
+fn a_confirmation_elsewhere_keeps_the_local_path_in_the_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let text = "Configuration lives in /srv/place/app.toml today";
+    let id = a.save(Draft { kind: Some("how-to".into()), reason: Some("See /srv/place/readme.txt".into()), ..draft(text) }, true);
+    sync(&a, &b);
+    let there = b.find("Configuration lives in [path] today").unwrap();
+    let note = b.get(there);
+    let evidence = Draft {
+        kind: Some("how-to".into()),
+        reason: note.reason.clone(),
+        source_type: Some("commit".into()),
+        source_ref: Some("abcdef1".into()),
+        ..draft(&note.text)
+    };
+    assert_eq!(b.save(evidence, true), there);
+    sync(&a, &b);
+    let note = a.get(id);
+    assert_eq!((note.text.as_str(), note.reason.as_deref(), note.sources.len()), (text, Some("See /srv/place/readme.txt"), 2));
+}
+
+#[test]
+fn one_project_pairs_with_one_project_of_a_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let root = tmp.path().join("two/plain");
+    std::fs::create_dir(&root).unwrap();
+    let p = project::ensure(&b.c, &project::locate(&root)).unwrap();
+    set(&b.c, Some(&p), true).unwrap();
+    memory::save(&b.c, &p, &root, draft("From the second project"), "helper", None, false).unwrap();
+    let waiting = a.take(&b, &b.write(&a))["waiting"][0]["key"].as_str().unwrap().to_string();
+    let refused = map(&a.c, &waiting, &a.p).unwrap_err().to_string();
+    assert!(refused.contains("two projects") && refused.contains(b.name), "{refused}");
+    // Mapped before that computer was known: still only one of them pairs.
+    a.c.execute("DELETE FROM sync_peer", []).unwrap();
+    map(&a.c, &waiting, &a.p).unwrap();
+    b.note("From the first project");
+    sync(&a, &b);
+    assert_eq!(a.find("From the first project").is_some() as u8 + a.find("From the second project").is_some() as u8, 1);
+    assert_eq!(a.take(&b, &b.write(&a))["waiting"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_project_never_has_more_keys_than_peers_accept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    for i in 1..MAX_KEYS {
+        map(&a.c, &format!("k{i:032x}"), &a.p).unwrap();
+    }
+    git(&a.root, &["remote", "set-url", "origin", "https://example.com/team/renamed"]);
+    let refused = set(&a.c, Some(&a.p), true).unwrap_err().to_string();
+    assert!(refused.contains("16 keys"), "{refused}");
+    a.note("Still readable");
+    sync(&a, &b);
+    assert!(b.find("Still readable").is_some());
+}
+
+#[test]
+fn a_store_copied_before_the_first_sync_shares_its_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = computers(&tmp);
+    let id = a.note("Before the copy");
+    let b = clone_store(&a, &b);
+    a.write(&b);
+    a.edit(id, "After the copy");
+    sync(&a, &b);
+    assert_eq!(b.get(id).text, "After the copy");
+    a.edit(id, "Edited, then copied");
+    let b = clone_store(&a, &b);
+    a.write(&b);
+    a.edit(id, "Edited once more");
+    sync(&a, &b);
+    assert_eq!(b.get(id).text, "Edited once more");
+    assert!(others(&b.c, id).unwrap().is_empty() && others(&a.c, id).unwrap().is_empty());
+}
+
 fn version(id: u8, clock: i64, person: bool, text: &str, past: &[(i64, u8)]) -> Version {
     let name = |id: u8| format!("{id:016x}");
     Version {
@@ -623,13 +882,49 @@ fn merging_versions_does_not_depend_on_order_or_grouping() {
     assert_eq!(tried, 120);
 }
 
-/// Random work on three computers with lost, cut and repeated packets. Afterwards all agree, no
-/// deleted note is back and every text nobody edited away is still there.
+/// A computer set up from a copy of another's store.
+fn clone_store(from: &Store, to: &Store) -> Store {
+    let c = copy(&from.c);
+    let name = project::by_id(&c, from.p.id).unwrap().name;
+    project::attach(&c, &project::locate(&to.root), &name).unwrap();
+    let p = project::find(&c, &project::locate(&to.root)).unwrap().unwrap();
+    Store { name: to.name, c, root: to.root.clone(), p }
+}
+
+/// What must be left once everyone has everything: every id with its texts, or none if deleted.
+fn expected(stores: &[Store]) -> BTreeMap<String, Option<BTreeSet<String>>> {
+    let mut dead = BTreeSet::new();
+    let mut all: BTreeMap<String, Vec<Version>> = BTreeMap::new();
+    for s in stores {
+        refresh(&s.c, s.p.id).unwrap();
+        let mut stmt = s.c.prepare(ROW).unwrap();
+        for r in stmt.query_map([], row).unwrap().map(Result::unwrap) {
+            match r.node {
+                Some(id) => {
+                    let note = s.get(id);
+                    let (person, body) = content(&note).unwrap();
+                    all.entry(r.gid).or_default().extend(versions(&r.state.unwrap(), &note, person, body));
+                }
+                None => {
+                    dead.insert(r.gid);
+                }
+            }
+        }
+    }
+    let live = all.into_iter().filter(|(gid, _)| !dead.contains(gid)).collect::<Vec<_>>();
+    let texts = |v: Vec<Version>| merge(v).into_iter().map(|v| v.body.text).collect();
+    dead.iter().map(|gid| (gid.clone(), None)).chain(live.into_iter().map(|(gid, v)| (gid, Some(texts(v))))).collect()
+}
+
+/// Random work on three computers with lost, cut and repeated packets. In half of the histories a
+/// computer also goes back to an old backup or starts from a copy of another. Afterwards all
+/// agree, no deleted note is back and every text nobody edited away is still there.
 #[test]
 fn three_computers_agree_after_any_history() {
     let tmp = tempfile::tempdir().unwrap();
     let base: [Store; 3] = computers(&tmp);
     let seeds = std::env::var("SYNC_SEEDS").map_or(40, |n| n.parse().unwrap());
+    let mut seen = [0; 4];
     for seed in 1..=seeds as u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut pick = |n: usize| {
@@ -638,21 +933,40 @@ fn three_computers_agree_after_any_history() {
             x ^= x << 17;
             (x >> 20) as usize % n
         };
-        let s = ["one", "two", "three"].map(|name| {
+        let mut s = ["one", "two", "three"].map(|name| {
             let s = store(name, &base.iter().find(|b| b.name == name).unwrap().root);
             s.on();
             s
         });
+        let replaced = seed % 2 == 0;
+        let mut backups: Vec<(usize, Connection)> = vec![];
         let mut leaves: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut dead = BTreeSet::new();
         let mut old: Vec<(usize, usize, String)> = vec![];
         for step in 0..60 {
+            if replaced && step % 6 == 5 {
+                let i = pick(3);
+                match pick(4) {
+                    0 if !backups.is_empty() => {
+                        let (i, c) = backups.swap_remove(pick(backups.len()));
+                        s[i].c = c;
+                        s[i].p = project::find(&s[i].c, &project::locate(&s[i].root)).unwrap().unwrap();
+                        seen[0] += 1;
+                    }
+                    1 => {
+                        s[i] = clone_store(&s[(i + 1) % 3], &s[i]);
+                        seen[1] += 1;
+                    }
+                    _ => backups.push((i, copy(&s[i].c))),
+                }
+                continue;
+            }
             let me = &s[pick(3)];
             let live: Vec<(i64, Note)> = notes_in(&me.c, me.p.id).unwrap();
             let chosen = (!live.is_empty()).then(|| live[pick(live.len())].0);
             let text = format!("Text {seed} {step}");
             let gid = |id: i64| gid_of(&me.c, Some(id)).unwrap().unwrap();
-            match (pick(10), chosen) {
+            match (pick(12), chosen) {
                 (0..=1, _) => {
                     let id = me.decide(&text, None, pick(2) == 0);
                     leaves.entry(gid(id)).or_default().insert(text);
@@ -666,33 +980,32 @@ fn three_computers_agree_after_any_history() {
                 (4, Some(id)) => {
                     dead.insert(gid(id));
                     me.delete(id);
+                    seen[2] += 1;
                 }
-                (5, Some(id)) if me.get(id).superseded_by.is_none() && me.get(id).proposed_for.is_none() => {
-                    let id = me.decide(&text, Some(id), pick(2) == 0);
+                (5..=6, Some(id)) if me.get(id).superseded_by.is_none() && me.get(id).proposed_for.is_none() => {
+                    let id = me.decide(&text, Some(id), pick(3) == 0);
                     leaves.entry(gid(id)).or_default().insert(text);
+                    seen[3] += usize::from(me.get(id).proposed_for.is_some());
                 }
                 _ => {
                     let (from, to) = (pick(3), pick(3));
                     if from == to {
                         continue;
                     }
-                    let packet = if !old.is_empty() && pick(4) == 0 {
-                        let (f, t, packet) = old[pick(old.len())].clone();
-                        s[t].take(&s[f], &packet);
+                    if !old.is_empty() && pick(4) == 0 {
+                        let (f, t, packet) = &old[pick(old.len())];
+                        s[*t].take(&s[*f], packet);
                         continue;
-                    } else {
-                        changes(&s[from].c, s[to].name, 1 + pick(6)).unwrap()
-                    };
-                    let end = if pick(4) == 0 {
-                        packet.find('\n').unwrap() + 1 + pick(packet.len() - packet.find('\n').unwrap())
-                    } else {
-                        packet.len()
-                    };
+                    }
+                    let packet = changes(&s[from].c, s[to].name, 1 + pick(6)).unwrap();
+                    let start = packet.find('\n').unwrap();
+                    let end = if pick(4) == 0 { start + 1 + pick(packet.len() - start) } else { packet.len() };
                     s[to].take(&s[from], &packet[..end.min(packet.len())]);
                     old.push((from, to, packet));
                 }
             }
         }
+        let want = expected(&s);
         for _ in 0..3 {
             sync(&s[0], &s[1]);
             sync(&s[1], &s[2]);
@@ -701,11 +1014,26 @@ fn three_computers_agree_after_any_history() {
         let view = s[0].view();
         assert_eq!(view, s[1].view(), "seed {seed}");
         assert_eq!(view, s[2].view(), "seed {seed}");
-        for (gid, set) in &leaves {
-            let (deleted, text, _, _, others, _) = &view[gid];
-            assert_eq!(*deleted, dead.contains(gid), "seed {seed}");
-            let kept: BTreeSet<String> = others.iter().chain([text]).cloned().collect();
-            assert!(*deleted || set.is_subset(&kept), "seed {seed}: {set:?} not in {kept:?}");
+        let kept = |v: &(bool, String, bool, String, Vec<String>, Option<String>)| -> Option<BTreeSet<String>> {
+            (!v.0).then(|| v.4.iter().chain([&v.1]).cloned().collect())
+        };
+        assert_eq!(view.iter().map(|(gid, v)| (gid.clone(), kept(v))).collect::<BTreeMap<_, _>>(), want, "seed {seed}");
+        if !replaced {
+            for (gid, set) in &leaves {
+                assert_eq!(view[gid].0, dead.contains(gid), "seed {seed}");
+                assert!(kept(&view[gid]).is_none_or(|kept| set.is_subset(&kept)), "seed {seed}: {set:?} not in {:?}", view[gid]);
+            }
+        }
+        for s in &s {
+            let mut stmt = s.c.prepare(ROW).unwrap();
+            let rows: Vec<Row> = stmt.query_map([], row).unwrap().map(Result::unwrap).collect();
+            for r in rows.iter().filter(|r| r.link.is_some()) {
+                let Some(note) = r.node.map(|id| s.get(id)) else { continue };
+                let parent = rows.iter().find(|p| Some(&p.gid) == r.link.as_ref());
+                let proposes = r.proposal || (!r.person && parent.is_some_and(|p| p.person));
+                assert_eq!(note.proposed_for.is_some(), proposes, "seed {seed} {}", r.gid);
+            }
         }
     }
+    assert!(seen.iter().all(|&n| n > 0), "restores, clones, deletions, proposals: {seen:?}");
 }

@@ -28,7 +28,10 @@ const MAX_OFFERS: usize = 1000;
 const MAX_KEYS: usize = 16;
 const MAX_OTHERS: usize = 8;
 const MAX_PAST: usize = 64;
-const MAX_CLOCK: i64 = 1 << 48;
+const MAX_CLOCK: i64 = 1 << 52;
+/// How far one packet can move this computer's clock. No honest history is this long, and a
+/// dishonest peer would need hundreds of millions of packets to use the clock up.
+const CLOCK_STEP: i64 = 1 << 24;
 const MAX_SPACE_ROWS: i64 = 20_000;
 const MAX_MARKS: i64 = 1000;
 
@@ -36,7 +39,7 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sync_note(
   gid TEXT PRIMARY KEY, node_id INTEGER UNIQUE, space INTEGER NOT NULL, origin TEXT NOT NULL, born INTEGER NOT NULL,
   link TEXT, proposal INTEGER NOT NULL, person INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
-  state TEXT, seen TEXT, seq INTEGER) WITHOUT ROWID;
+  state TEXT, seen TEXT, seq INTEGER, held INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sync_note_seq ON sync_note(space, seq);
 CREATE TABLE IF NOT EXISTS sync_space(space INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, keys TEXT NOT NULL, label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_peer(peer TEXT PRIMARY KEY, offers TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
@@ -74,7 +77,7 @@ struct Body {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Stamp {
-    /// New for each edit. A later confirmation of the same text keeps it and moves the clock.
+    /// Changes with each edit. A later confirmation of the same text keeps it and moves the clock.
     id: String,
     clock: i64,
     device: String,
@@ -170,7 +173,12 @@ fn next(c: &Connection, counter: &str) -> Result<i64> {
 }
 
 fn tick(c: &Connection) -> Result<i64> {
-    next(c, "sync_clock")
+    let sql = "INSERT INTO meta(k, v) VALUES ('sync_clock', 1) ON CONFLICT(k) DO UPDATE SET v = MIN(v + 1, ?1) RETURNING v";
+    Ok(c.query_row(sql, [MAX_CLOCK], |r| r.get(0))?)
+}
+
+fn clock(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("SELECT v FROM meta WHERE k = 'sync_clock'", [], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
 fn observe(c: &Connection, clock: i64) -> Result<()> {
@@ -295,6 +303,18 @@ fn digest(person: bool, b: &Body) -> String {
     format!("{}.{}", hash(&(person, b.durable, &b.text, &b.reason, &b.error, &b.file)), hash(b))
 }
 
+/// The id of a version, from the one before it and its content. The same edit in two copies of a
+/// store is one version.
+fn successor(before: &str, digest: &str) -> String {
+    hash(&(before, digest.split('.').next()))[..16].to_string()
+}
+
+/// The part of a version that only a new version can change.
+fn written(v: &Version) -> String {
+    let digest = digest(v.person, &v.body);
+    digest.split('.').next().unwrap_or_default().to_string()
+}
+
 // ---- the record of each note ----------------------------------------------------------------
 
 struct Row {
@@ -310,12 +330,14 @@ struct Row {
     state: Option<State>,
     seen: Option<String>,
     seq: Option<i64>,
+    /// It came from a project that was off, and waits until the person turns sync on again here.
+    held: bool,
 }
 
-const ROW: &str = "SELECT gid, node_id, space, origin, born, link, proposal, person, deleted, state, seen, seq FROM sync_note";
+const ROW: &str = "SELECT gid, node_id, space, origin, born, link, proposal, person, deleted, state, seen, seq, held FROM sync_note";
 
-const UNSENT: &str = "SELECT gid, node_id, space, origin, born, link, proposal, person, deleted, state, seen, seq FROM sync_note
-    WHERE space = ?1 AND seq > ?2 AND (deleted = 1 OR node_id IS NOT NULL) ORDER BY seq";
+const UNSENT: &str = "SELECT gid, node_id, space, origin, born, link, proposal, person, deleted, state, seen, seq, held FROM sync_note
+    WHERE space = ?1 AND seq > ?2 AND held = 0 AND (deleted = 1 OR node_id IS NOT NULL) ORDER BY seq";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     let state: Option<String> = r.get(9)?;
@@ -332,6 +354,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         state: state.and_then(|s| serde_json::from_str(&s).ok()),
         seen: r.get(10)?,
         seq: r.get(11)?,
+        held: r.get(12)?,
     })
 }
 
@@ -372,7 +395,27 @@ pub(crate) fn born(c: &Connection, id: i64) -> Result<()> {
     if note.scope == "machine" || gid_of(c, Some(id))?.is_some() {
         return Ok(());
     }
-    record(c, &random(c, 16)?, id, &note, if note.scope == "all" { ALL } else { pid })
+    if note.scope == "all" {
+        return record(c, &random(c, 16)?, id, &note, ALL);
+    }
+    let gid = random(c, 16)?;
+    record(c, &gid, id, &note, pid)?;
+    // An older fox wrote it in another project and then moved it here.
+    let moved = "UPDATE sync_note SET held = 1 WHERE gid = ?1 AND (?2 != ?3 OR EXISTS(
+        SELECT 1 FROM node WHERE id = node_id AND key GLOB 'note:*' AND key NOT GLOB 'note:' || ?3 || ':*'))";
+    c.execute(moved, params![gid, note.origin, pid])?;
+    Ok(())
+}
+
+/// The id of a note from an older store. A backup from before the upgrade gets the same one, so
+/// it uses only what an edit leaves alone. A plain note and one a person typed have no evidence
+/// that tells them apart after an edit, so theirs is left out.
+fn lasting(salt: Option<&str>, id: i64, kind: &str, note: Option<&Note>) -> String {
+    let first = note.filter(|n| n.person.is_some()).and_then(|n| n.sources.first());
+    let evidence = first
+        .filter(|s| s.session.is_some() || s.reference.is_some() || s.author != "person")
+        .map(|s| (&s.kind, &s.reference, &s.session, &s.author, &s.date));
+    hash(&(salt, id, kind, evidence))[..32].to_string()
 }
 
 /// Ids for the notes of an older store. They come from the note itself, so a backup from before
@@ -394,21 +437,20 @@ pub(crate) fn upgrade(c: &Connection) -> Result<()> {
             .query_row("SELECT COALESCE(restore_key, identity) FROM project WHERE id = ?1", [note.origin], |r| r.get(0))
             .optional()?
             .flatten();
-        let date = note.sources.first().map(|s| s.date.as_str());
-        let gid = hash(&(salt, id, &note.kind, date, &note.text))[..32].to_string();
+        let gid = lasting(salt.as_deref(), id, &note.kind, Some(&note));
         let space = if note.scope == "all" { ALL } else { pid };
         record(c, &gid, id, &note, space)?;
         if let Some(by) = note.superseded_by {
-            replaced.push((gid, by, space));
+            replaced.push((gid, by, space, salt));
         }
     }
-    for (gid, by, space) in replaced {
+    for (gid, by, space, salt) in replaced {
         // Its replacement was deleted before notes had ids. Without a trace of that one, the old
         // decision would look active on another computer.
         if gid_of(c, Some(by))?.is_none() {
             c.execute(
                 "INSERT OR IGNORE INTO sync_note(gid, space, origin, born, link, proposal, person, deleted) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, 1)",
-                params![&hash(&(&gid, "replacement"))[..32], space, device(c)?, tick(c)?, gid],
+                params![lasting(salt.as_deref(), by, "decision", None), space, device(c)?, tick(c)?, gid],
             )?;
         }
     }
@@ -426,7 +468,10 @@ fn bury(c: &Connection, gid: &str) -> Result<()> {
 /// A person deleted the note: every computer drops it.
 pub(crate) fn deleted(c: &Connection, id: i64) -> Result<()> {
     born(c, id)?;
-    if let Some(gid) = gid_of(c, Some(id))? {
+    if let Some((_, note)) = memory::load(c, id)?
+        && let Some(gid) = gid_of(c, Some(id))?
+    {
+        c.execute("UPDATE sync_note SET person = MAX(person, ?2) WHERE gid = ?1", params![gid, note.person != Some(false)])?;
         bury(c, &gid)?;
     }
     Ok(())
@@ -488,6 +533,9 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
         born(c, id)?;
         let Ok((person, body)) = content(&note) else { continue };
         let row = by_node(c, id)?.context("note without a record")?;
+        if row.held {
+            continue;
+        }
         let digest = digest(person, &body);
         if row.seen.as_deref() == Some(&digest) && row.seq.is_some() {
             continue;
@@ -498,14 +546,22 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
                 let edited = row.seen.as_deref().and_then(|s| s.split('.').next()) != digest.split('.').next();
                 let clock = tick(c)?;
                 if edited {
-                    let old = (state.top.clock, std::mem::replace(&mut state.top.id, random(c, 8)?));
+                    let old = (state.top.clock, state.top.id.clone());
+                    state.top.id = successor(&old.1, &digest);
                     add_past(&mut state.top, [old]);
                 }
                 state.top.clock = clock;
                 state.top.device.clone_from(&device);
                 state
             }
-            None => State { top: Stamp { id: random(c, 8)?, clock: tick(c)?, device: device.clone(), past: vec![] }, others: vec![] },
+            None => {
+                // Each edit adds a source. Of two copies made before the note was first shared,
+                // the edited one is therefore the later. Equal copies get the same version.
+                let clock = body.sources.len().max(1) as i64;
+                observe(c, clock)?;
+                let id = successor(&row.gid, &digest);
+                State { top: Stamp { id, clock, device: device.clone(), past: vec![] }, others: vec![] }
+            }
         };
         save_state(c, &row.gid, id, &merge(versions(&state, &note, person, body)))?;
     }
@@ -520,7 +576,7 @@ fn refresh(c: &Connection, space: i64) -> Result<()> {
         if person { bury(c, &gid)? } else { evicted(c, id)? }
     }
     let unsent: Vec<String> = c
-        .prepare_cached("SELECT gid FROM sync_note WHERE space = ?1 AND deleted = 1 AND seq IS NULL")?
+        .prepare_cached("SELECT gid FROM sync_note WHERE space = ?1 AND deleted = 1 AND seq IS NULL AND held = 0")?
         .query_map([space], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for gid in unsent {
@@ -611,8 +667,37 @@ fn spaces(c: &Connection) -> Result<Vec<Space>> {
     .collect()
 }
 
-fn shared<'a>(space: &'a Space, offer: &Offer) -> Option<&'a String> {
-    space.keys.iter().find(|k| offer.keys.contains(k))
+/// Which of this computer's projects goes with which of the peer's, and the key they share. A
+/// project has one partner at most, and both computers choose the same pairs.
+fn pairs(spaces: &[Space], offers: &[Offer]) -> Vec<(usize, usize, String)> {
+    let mut edges = vec![];
+    for (i, s) in spaces.iter().enumerate() {
+        for key in &s.keys {
+            edges.extend(offers.iter().position(|o| o.keys.contains(key)).map(|j| (key, i, j)));
+        }
+    }
+    edges.sort_unstable();
+    let mut pairs: Vec<(usize, usize, String)> = vec![];
+    for (key, i, j) in edges {
+        if pairs.iter().all(|p| p.0 != i && p.1 != j) {
+            pairs.push((i, j, key.clone()));
+        }
+    }
+    pairs
+}
+
+/// Follow what an older fox did to projects without knowing these tables.
+fn settle(c: &Connection) -> Result<()> {
+    c.execute(
+        "UPDATE sync_note SET held = held OR NOT EXISTS(SELECT 1 FROM sync_space s WHERE s.space = sync_note.space AND s.enabled = 1),
+            space = (SELECT project_id FROM node WHERE id = node_id), seq = NULL
+         WHERE space != 0 AND EXISTS(SELECT 1 FROM node WHERE id = node_id AND project_id != space)",
+        [],
+    )?;
+    for table in ["sync_space", "sync_cursor", "sync_mark"] {
+        c.execute(&format!("DELETE FROM {table} WHERE space != 0 AND space NOT IN (SELECT id FROM project)"), [])?;
+    }
+    Ok(())
 }
 
 /// `host/path` of a remote without its scheme, login and port. None for a local path.
@@ -665,6 +750,7 @@ fn set(c: &Connection, p: Option<&Project>, on: bool) -> Result<String> {
         Some(_) => (None, None),
     };
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    settle(&tx)?;
     let old: Option<(bool, String)> =
         tx.query_row("SELECT enabled, keys FROM sync_space WHERE space = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let shown = p.map_or("notes for all projects", |p| &p.name);
@@ -685,6 +771,10 @@ fn set(c: &Connection, p: Option<&Project>, on: bool) -> Result<String> {
         keys.clear();
     }
     keys.insert(0, own);
+    ensure!(
+        keys.len() <= MAX_KEYS,
+        "the repository changed and this project already has {MAX_KEYS} keys; turn sync off and on to forget the mapped ones"
+    );
     unused(&tx, &keys, id)?;
     let label = label.unwrap_or_else(|| p.map_or(String::new(), |p| p.name.clone()));
     let label = memory::clean(&label, 80).unwrap_or_else(|_| "unnamed".into());
@@ -693,6 +783,11 @@ fn set(c: &Connection, p: Option<&Project>, on: bool) -> Result<String> {
          ON CONFLICT(space) DO UPDATE SET enabled = 1, keys = excluded.keys, label = excluded.label",
         params![id, serde_json::to_string(&keys)?, label],
     )?;
+    let released = tx.execute("UPDATE sync_note SET held = 0, seq = NULL WHERE space = ?1 AND held = 1", [id])?;
+    if released > 0 {
+        // What peers sent about these notes was skipped.
+        tx.execute("UPDATE sync_cursor SET have = NULL WHERE space = ?1", [id])?;
+    }
     tx.commit()?;
     let note = if known {
         ""
@@ -705,11 +800,18 @@ fn set(c: &Connection, p: Option<&Project>, on: bool) -> Result<String> {
 fn map(c: &Connection, key: &str, p: &Project) -> Result<String> {
     ensure!(is_tagged(key, 'k'), "expected a project key from fox mem sync status");
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    settle(&tx)?;
     let mut space = spaces(&tx)?.into_iter().find(|s| s.id == p.id).context("turn sync on for this project first")?;
     unused(&tx, &[key.to_string()], p.id)?;
     if !space.keys.iter().any(|k| k == key) {
         ensure!(space.keys.len() < MAX_KEYS, "this project already has {MAX_KEYS} keys");
         space.keys.push(key.into());
+    }
+    for (peer, _) in peers(&tx)? {
+        let offers = offers(&tx, &peer)?;
+        let same: Vec<String> =
+            offers.iter().filter(|o| o.keys.iter().any(|k| space.keys.contains(k))).map(|o| memory::quote(&o.label)).collect();
+        ensure!(same.len() < 2, "this would join two projects of {peer} ({}); a project here goes with one there", same.join(", "));
     }
     tx.execute("UPDATE sync_space SET keys = ?2 WHERE space = ?1", params![p.id, serde_json::to_string(&space.keys)?])?;
     tx.commit()?;
@@ -718,7 +820,11 @@ fn map(c: &Connection, key: &str, p: &Project) -> Result<String> {
 
 /// The rows of a project that merges into another. The next packet sends them again from there.
 pub(crate) fn move_project(c: &Connection, from: i64, to: i64) -> Result<()> {
-    c.execute("UPDATE sync_note SET space = ?2, seq = NULL WHERE space = ?1", [from, to])?;
+    c.execute(
+        "UPDATE sync_note SET space = ?2, seq = NULL,
+            held = held OR NOT EXISTS(SELECT 1 FROM sync_space WHERE space = ?1 AND enabled = 1) WHERE space = ?1",
+        [from, to],
+    )?;
     for table in ["sync_space", "sync_cursor", "sync_mark"] {
         c.execute(&format!("DELETE FROM {table} WHERE space = ?1"), [from])?;
     }
@@ -762,6 +868,11 @@ fn resume(c: &Connection, space: i64, ack: Option<String>) -> Result<(Option<Str
     Ok((None, 0))
 }
 
+fn peers(c: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut stmt = c.prepare_cached("SELECT peer, at FROM sync_peer ORDER BY peer")?;
+    Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 fn offers(c: &Connection, peer: &str) -> Result<Vec<Offer>> {
     let json: Option<String> = c.query_row("SELECT offers FROM sync_peer WHERE peer = ?1", [peer], |r| r.get(0)).optional()?;
     Ok(json.map_or(Ok(vec![]), |j| serde_json::from_str(&j))?)
@@ -785,6 +896,7 @@ fn outgoing(c: &Connection, row: Row) -> Result<Option<Line>> {
 pub(crate) fn changes(c: &Connection, peer: &str, max: usize) -> Result<String> {
     check_peer(peer)?;
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    settle(&tx)?;
     let spaces = spaces(&tx)?;
     let mut hello = vec![];
     for s in &spaces {
@@ -795,8 +907,8 @@ pub(crate) fn changes(c: &Connection, peer: &str, max: usize) -> Result<String> 
     let mut out = serde_json::to_string(&Line::Hello { format: FORMAT, device: device(&tx)?, projects: hello })? + "\n";
     let theirs = offers(&tx, peer)?;
     let (mut notes, mut bytes, mut more) = (0, 0, false);
-    for s in &spaces {
-        let Some(key) = theirs.iter().find_map(|o| shared(s, o)) else { continue };
+    for (i, _, key) in pairs(&spaces, &theirs) {
+        let s = &spaces[i];
         let (from, after) = resume(&tx, s.id, cursor(&tx, peer, s.id, "ack")?)?;
         let mut stmt = tx.prepare_cached(UNSENT)?;
         let mut rows = stmt.query(params![s.id, after])?;
@@ -822,7 +934,7 @@ pub(crate) fn changes(c: &Connection, peer: &str, max: usize) -> Result<String> 
         if !lines.is_empty() {
             let mark = format!("m{}", random(&tx, 16)?);
             tx.execute("INSERT INTO sync_mark(id, space, seq) VALUES (?1, ?2, ?3)", params![mark, s.id, last])?;
-            out += &(serde_json::to_string(&Line::Project { key: key.clone(), from, mark })? + "\n" + &lines);
+            out += &(serde_json::to_string(&Line::Project { key, from, mark })? + "\n" + &lines);
         }
         if more {
             break;
@@ -836,7 +948,7 @@ pub(crate) fn changes(c: &Connection, peer: &str, max: usize) -> Result<String> 
 
 /// Does this computer have notes that peer lacks?
 fn pending(c: &Connection, peer: &str, spaces: &[Space], offers: &[Offer]) -> Result<bool> {
-    for s in spaces.iter().filter(|s| offers.iter().any(|o| shared(s, o).is_some())) {
+    for s in pairs(spaces, offers).into_iter().map(|p| &spaces[p.0]) {
         let (_, after) = resume(c, s.id, cursor(c, peer, s.id, "ack")?)?;
         let mut stmt = c.prepare_cached(UNSENT)?;
         let mut rows = stmt.query(params![s.id, after])?;
@@ -946,7 +1058,21 @@ fn to_note(old: Option<Note>, kind: &str, external: bool, v: &Version, p: Option
             })
         })
         .collect();
-    let b = v.body.clone();
+    let mut b = v.body.clone();
+    // The shared form hides local paths. Where nothing else changed, this computer keeps its own.
+    if let Some(old) = &old
+        && let Ok((_, shared)) = content(old)
+    {
+        if b.text == shared.text {
+            b.text.clone_from(&old.text);
+        }
+        if b.reason == shared.reason {
+            b.reason.clone_from(&old.reason);
+        }
+        if b.error == shared.error {
+            b.error.clone_from(&old.error);
+        }
+    }
     Note {
         durable: b.durable,
         text: b.text,
@@ -970,19 +1096,53 @@ fn to_note(old: Option<Note>, kind: &str, external: bool, v: &Version, p: Option
     }
 }
 
+/// The highest clock in a record. A store holds none above its own clock.
+fn latest(r: &Record) -> i64 {
+    let clocks = r.versions.iter().flat_map(|v| v.stamp.past.iter().map(|p| p.0).chain([v.stamp.clock]));
+    clocks.chain([r.born]).max().expect("a birth")
+}
+
+struct Birth<'a> {
+    origin: &'a str,
+    born: i64,
+    link: Option<&'a str>,
+    proposal: bool,
+    person: bool,
+}
+
+/// Merge what a note keeps for good, even after its deletion. Copies of one store can differ in
+/// it: each stamped the birth, and one may have deleted the linked decision before notes had
+/// ids. Returns whether something changed.
+fn join(c: &Connection, row: &Row, b: &Birth) -> Result<bool> {
+    let (born, origin) = (b.born, b.origin).min((row.born, row.origin.as_str()));
+    let links = [(row.link.as_deref(), row.proposal), (b.link, b.proposal)];
+    let link = links.into_iter().filter_map(|(link, proposal)| Some((link?, !proposal))).min();
+    let (link, proposal) = link.map_or((None, false), |(link, replaces)| (Some(link), !replaces));
+    let person = b.person || row.person;
+    let same = (born, origin, link, proposal, person) == (row.born, row.origin.as_str(), row.link.as_deref(), row.proposal, row.person);
+    if !same {
+        c.execute(
+            "UPDATE sync_note SET born = ?2, origin = ?3, link = ?4, proposal = ?5, person = ?6, seq = ?7 WHERE gid = ?1",
+            params![row.gid, born, origin, link, proposal, person, next(c, "sync_seq")?],
+        )?;
+    }
+    Ok(!same)
+}
+
 enum Put {
     Added,
     Updated,
     Deleted,
     Unchanged,
+    /// Its project here has not taken it over yet.
+    Skipped,
+    /// Its clock is this far ahead.
+    Early(i64),
     Refused(&'static str),
 }
 
 fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put> {
-    for v in &r.versions {
-        observe(c, v.stamp.clock)?;
-    }
-    observe(c, r.born)?;
+    observe(c, latest(&r))?;
     let top = &r.versions[0];
     let Some(row) = by_gid(c, &r.id)? else {
         if full(c, space)? {
@@ -1000,16 +1160,13 @@ fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put
     if row.space != space {
         return Ok(Put::Refused("the note belongs to another project here"));
     }
+    if row.held {
+        return Ok(Put::Skipped);
+    }
+    let birth = Birth { origin: &r.origin, born: r.born, link: r.link.as_deref(), proposal: r.proposal, person: top.person };
     if row.deleted {
+        join(c, &row, &birth)?;
         return Ok(Put::Unchanged);
-    }
-    if (row.link.as_deref(), row.proposal) != (r.link.as_deref(), r.proposal) {
-        return Ok(Put::Refused("the note's link changed"));
-    }
-    // Two copies of one store can each have stamped the note's birth.
-    let older = (r.born, &r.origin) < (row.born, &row.origin);
-    if older {
-        c.execute("UPDATE sync_note SET born = ?2, origin = ?3 WHERE gid = ?1", params![r.id, r.born, r.origin])?;
     }
     let Some(node) = row.node else {
         // Evicted here: only a version newer than the evicted one brings it back.
@@ -1017,35 +1174,33 @@ fn put(c: &Connection, r: Record, space: i64, p: Option<&Project>) -> Result<Put
             return Ok(Put::Unchanged);
         }
         let pid = p.map_or_else(|| project::global(c).map(|g| g.id), |p| Ok(p.id))?;
+        join(c, &by_gid(c, &r.id)?.context("note without a record")?, &birth)?;
         let id = memory::insert(c, pid, &r.id, &to_note(None, &r.kind, r.external, top, p))?;
         save_state(c, &r.id, id, &r.versions)?;
         return Ok(Put::Added);
     };
     let (_, note) = memory::load(c, node)?.context("note without its row")?;
-    let (Some(state), Ok((person, body))) = (row.state, content(&note)) else {
+    let (Some(state), Ok((person, body))) = (&row.state, content(&note)) else {
         return Ok(Put::Refused("this computer's copy cannot be shared"));
     };
     if (note.kind.as_str(), note.external) != (r.kind.as_str(), r.external) {
         return Ok(Put::Refused("the note's kind changed"));
     }
-    let ours = versions(&state, &note, person, body);
+    let ours = versions(state, &note, person, body);
     let forged = |v: &Version| {
         let same = ours.iter().find(|o| o.stamp.id == v.stamp.id);
-        same.is_some_and(|o| (o.person, &o.body.text, &o.body.reason) != (v.person, &v.body.text, &v.body.reason))
+        same.is_some_and(|o| written(o) != written(v))
     };
     if r.versions.iter().any(forged) {
-        return Ok(Put::Refused("a version changed its text or author"));
+        return Ok(Put::Refused("a version changed its content or author"));
     }
+    join(c, &row, &birth)?;
     let merged = merge(ours.iter().cloned().chain(r.versions).collect());
     if merged.len() == ours.len() && merged.iter().zip(&ours).all(|(a, b)| a.stamp == b.stamp && a.body == b.body) {
-        if older {
-            c.execute("UPDATE sync_note SET seq = ?2 WHERE gid = ?1", params![r.id, next(c, "sync_seq")?])?;
-        }
         return Ok(Put::Unchanged);
     }
     if (merged[0].person, &merged[0].body) != (ours[0].person, &ours[0].body) {
-        let key = |v: &Version| digest(v.person, &v.body).split_once('.').map(|d| d.0.to_string());
-        let edited = key(&merged[0]) != key(&ours[0]);
+        let edited = written(&merged[0]) != written(&ours[0]);
         memory::overwrite(c, node, &to_note(Some(note), &r.kind, r.external, &merged[0], p), edited)?;
     }
     save_state(c, &r.id, node, &merged)?;
@@ -1058,21 +1213,29 @@ fn full(c: &Connection, space: i64) -> Result<bool> {
 
 fn put_deleted(c: &Connection, g: &Gone, space: i64) -> Result<Put> {
     observe(c, g.born)?;
-    match by_gid(c, &g.id)? {
-        None if full(c, space)? => return Ok(Put::Refused("this project already holds the most notes sync allows")),
-        None => {
-            c.execute(
-                "INSERT INTO sync_note(gid, space, origin, born, link, proposal, person, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
-                params![g.id, space, g.origin, g.born, g.link, g.proposal, g.person],
-            )?;
+    let Some(row) = by_gid(c, &g.id)? else {
+        if full(c, space)? {
+            return Ok(Put::Refused("this project already holds the most notes sync allows"));
         }
-        Some(row) if row.space != space => return Ok(Put::Refused("the note belongs to another project here")),
-        Some(row) if row.deleted => return Ok(Put::Unchanged),
-        Some(row) => {
-            if let Some(id) = row.node {
-                memory::remove(c, id)?;
-            }
-        }
+        c.execute(
+            "INSERT INTO sync_note(gid, space, origin, born, link, proposal, person, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            params![g.id, space, g.origin, g.born, g.link, g.proposal, g.person],
+        )?;
+        bury(c, &g.id)?;
+        return Ok(Put::Deleted);
+    };
+    if row.space != space {
+        return Ok(Put::Refused("the note belongs to another project here"));
+    }
+    if row.held {
+        return Ok(Put::Skipped);
+    }
+    join(c, &row, &Birth { origin: &g.origin, born: g.born, link: g.link.as_deref(), proposal: g.proposal, person: g.person })?;
+    if row.deleted {
+        return Ok(Put::Unchanged);
+    }
+    if let Some(id) = row.node {
+        memory::remove(c, id)?;
     }
     bury(c, &g.id)?;
     Ok(Put::Deleted)
@@ -1087,6 +1250,8 @@ struct Applied {
     /// Notes of projects that are not on here, or where saving is off.
     skipped: usize,
     refused: usize,
+    /// Notes whose clock is too far ahead for one step. The peer is asked for them again.
+    deferred: usize,
     reasons: BTreeSet<String>,
     /// The peer's projects that match none here.
     waiting: Vec<Waiting>,
@@ -1108,11 +1273,12 @@ struct Waiting {
     label: String,
 }
 
-fn waiting(spaces: &[Space], offers: &[Offer]) -> Vec<Waiting> {
+fn waiting(paired: &[(usize, usize, String)], offers: &[Offer]) -> Vec<Waiting> {
     offers
         .iter()
-        .filter(|o| spaces.iter().all(|s| shared(s, o).is_none()))
-        .map(|o| Waiting { key: o.keys[0].clone(), label: query::one_line(&o.label).into_owned() })
+        .enumerate()
+        .filter(|(j, _)| paired.iter().all(|p| p.1 != *j))
+        .map(|(_, o)| Waiting { key: o.keys[0].clone(), label: query::one_line(&o.label).into_owned() })
         .collect()
 }
 
@@ -1121,6 +1287,11 @@ struct Section {
     key: String,
     mark: String,
     last: i64,
+    start: i64,
+    /// Everything up to here was dealt with.
+    reached: i64,
+    /// A note was put off, so the cursor stays before it.
+    early: bool,
     /// It starts where this computer stopped, so nothing before it is missing.
     joined: bool,
 }
@@ -1131,6 +1302,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
     let cfg = config::get();
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     db::sync_ranges_tx(&tx)?;
+    settle(&tx)?;
     let spaces = spaces(&tx)?;
     let mut projects = vec![];
     let mut open = vec![];
@@ -1143,11 +1315,13 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
     let mut done = Applied::default();
     let mut section: Option<Section> = None;
     let mut erase = false;
-    let mut moved = false;
-    let known = offers(&tx, peer)?;
+    let (mut moved, mut early) = (false, false);
+    let mut theirs = offers(&tx, peer)?;
+    let mut paired = pairs(&spaces, &theirs);
+    let limit = (clock(&tx)? + CLOCK_STEP).min(MAX_CLOCK);
     let close = |tx: &Connection, section: Option<Section>, done: &mut Applied| -> Result<()> {
-        if let Some(s) = section.filter(|s| s.joined && s.last > 0) {
-            let token = format!("{}.{}", s.mark, s.last);
+        if let Some(s) = section.filter(|s| s.joined && s.reached > s.start) {
+            let token = format!("{}.{}", s.mark, s.reached);
             set_cursor(tx, peer, spaces[s.space].id, "have", Some(&token))?;
             done.cursor.insert(s.key, token);
         }
@@ -1160,21 +1334,32 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                     "INSERT INTO sync_peer(peer, offers, at) VALUES (?1, ?2, ?3) ON CONFLICT(peer) DO UPDATE SET offers = excluded.offers, at = excluded.at",
                     params![peer, serde_json::to_string(&offers)?, db::now()],
                 )?;
-                for s in &spaces {
-                    if let Some(offer) = offers.iter().find(|o| shared(s, o).is_some()) {
-                        moved |= known.iter().all(|o| shared(s, o).is_none()) || cursor(&tx, peer, s.id, "ack")? != offer.have;
-                        set_cursor(&tx, peer, s.id, "ack", offer.have.as_deref())?;
-                    }
+                let now = pairs(&spaces, &offers);
+                for (i, j, _) in &now {
+                    let (s, have) = (&spaces[*i], &offers[*j].have);
+                    moved |= paired.iter().all(|p| p.0 != *i) || cursor(&tx, peer, s.id, "ack")? != *have;
+                    set_cursor(&tx, peer, s.id, "ack", have.as_deref())?;
                 }
-                done.waiting = waiting(&spaces, &offers);
+                done.waiting = waiting(&now, &offers);
+                (theirs, paired) = (offers, now);
                 continue;
             }
             Line::Project { key, from, mark } => {
                 close(&tx, section.take(), &mut done)?;
-                if let Some(i) = spaces.iter().position(|s| s.keys.contains(&key)).filter(|&i| open[i]) {
+                let pair = paired.iter().find(|(i, j, _)| spaces[*i].keys.contains(&key) && theirs[*j].keys.contains(&key));
+                if let Some(i) = pair.map(|p| p.0).filter(|&i| open[i]) {
                     let have = cursor(&tx, peer, spaces[i].id, "have")?;
                     let last = from.as_deref().and_then(token).map_or(0, |t| t.1);
-                    section = Some(Section { space: i, key, mark, last, joined: from.is_none() || from == have });
+                    section = Some(Section {
+                        space: i,
+                        key,
+                        mark,
+                        last,
+                        start: last,
+                        reached: last,
+                        joined: from.is_none() || from == have,
+                        early: false,
+                    });
                 }
                 continue;
             }
@@ -1191,6 +1376,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 let i = section.as_ref().expect("checked").space;
                 let seq = r.seq;
                 let result = match check(*r, spaces[i].id) {
+                    Ok(r) if latest(&r) > limit => Put::Early(latest(&r)),
                     Ok(r) => put(&tx, r, spaces[i].id, projects[i].as_ref())?,
                     Err(why) => {
                         done.reasons.insert(why.to_string());
@@ -1202,6 +1388,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
             Line::Deleted(g) => {
                 let i = section.as_ref().expect("checked").space;
                 let result = match check_birth(&g.id, &g.origin, g.born, g.link.as_deref(), g.proposal) {
+                    Ok(()) if g.born > limit => Put::Early(g.born),
                     Ok(()) => put_deleted(&tx, &g, spaces[i].id)?,
                     Err(why) => {
                         done.reasons.insert(why.to_string());
@@ -1214,6 +1401,17 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
         let section = section.as_mut().expect("checked");
         ensure!(seq > section.last, "packet notes are out of order");
         section.last = seq;
+        if let Put::Early(clock) = result {
+            section.early = true;
+            done.deferred += 1;
+            // Nothing is lost if the peer is honest: it is asked again, and each time this clock
+            // is a step closer.
+            observe(&tx, limit)?;
+            moved |= clock <= limit + 64 * CLOCK_STEP;
+        }
+        if !section.early {
+            section.reached = seq;
+        }
         match result {
             Put::Added => done.added += 1,
             Put::Updated => {
@@ -1225,6 +1423,8 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
                 done.deleted += 1;
             }
             Put::Unchanged => done.unchanged += 1,
+            Put::Early(_) => early = true,
+            Put::Skipped => done.skipped += 1,
             Put::Refused(why) => {
                 done.refused += 1;
                 if !why.is_empty() {
@@ -1241,7 +1441,7 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
         }
     }
     moved |= !done.cursor.is_empty();
-    done.again = moved && (done.more || pending(&tx, peer, &spaces, &offers(&tx, peer)?)?);
+    done.again = moved && (done.more || early || pending(&tx, peer, &spaces, &theirs)?);
     if done.added + done.updated + done.deleted > 0 {
         tx.execute("DELETE FROM seen WHERE hash = 'SubagentStart'", [])?;
         db::bump_generation(&tx)?;
@@ -1255,31 +1455,30 @@ pub(crate) fn apply(c: &Connection, peer: &str, input: &[u8]) -> Result<String> 
 }
 
 fn status(c: &Connection) -> Result<serde_json::Value> {
+    settle(c)?;
     let spaces = spaces(c)?;
     let count = |space: i64, what: &str| -> Result<i64> {
         Ok(c.query_row(&format!("SELECT COUNT(*) FROM sync_note WHERE space = ?1 AND {what}"), [space], |r| r.get(0))?)
     };
     let mut projects = vec![];
     let mut all = json!({"on": false});
-    let peers: Vec<(String, i64)> = c
-        .prepare("SELECT peer, at FROM sync_peer ORDER BY peer")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
     let mut offered = vec![];
-    for (peer, at) in peers {
+    for (peer, at) in peers(c)? {
         let offers = offers(c, &peer)?;
-        offered.push((peer, at, offers));
+        let paired = pairs(&spaces, &offers);
+        offered.push((peer, at, waiting(&paired, &offers), paired));
     }
-    for s in &spaces {
+    for (i, s) in spaces.iter().enumerate() {
         let sharing: Vec<&str> =
-            offered.iter().filter(|(_, _, offers)| offers.iter().any(|o| shared(s, o).is_some())).map(|(peer, ..)| peer.as_str()).collect();
+            offered.iter().filter(|(.., paired)| paired.iter().any(|p| p.0 == i)).map(|(peer, ..)| peer.as_str()).collect();
         let mut held = 0;
         for (_, note) in notes_in(c, s.id)? {
             held += usize::from(content(&note).is_err());
         }
         let mut entry = json!({
             "on": true,
-            "notes": count(s.id, "node_id IS NOT NULL")?,
+            "notes": count(s.id, "node_id IS NOT NULL AND held = 0")?,
+            "moved_in": count(s.id, "node_id IS NOT NULL AND held = 1")?,
             "deleted": count(s.id, "deleted = 1")?,
             "with_other_versions": count(s.id, "json_array_length(state, '$.others') > 0")?,
             "held_back": held,
@@ -1294,8 +1493,7 @@ fn status(c: &Connection) -> Result<serde_json::Value> {
         entry["mapped"] = s.keys[1..].into();
         projects.push(entry);
     }
-    let peers: Vec<_> =
-        offered.iter().map(|(peer, at, offers)| json!({"peer": peer, "last": at, "waiting": waiting(&spaces, offers)})).collect();
+    let peers: Vec<_> = offered.iter().map(|(peer, at, waiting, _)| json!({"peer": peer, "last": at, "waiting": waiting})).collect();
     Ok(json!({"device": device(c)?, "projects": projects, "all": all, "peers": peers}))
 }
 
@@ -1304,7 +1502,11 @@ fn describe(v: &serde_json::Value) -> String {
     let line = |name: &str, e: &serde_json::Value| {
         let peers = e["peers"].as_array().map_or(0, Vec::len);
         let mut line = format!("{name}: on, {} notes, shared with {peers} other computers", e["notes"]);
-        for (key, what) in [("with_other_versions", "with other versions"), ("held_back", "held back as private")] {
+        for (key, what) in [
+            ("with_other_versions", "with other versions"),
+            ("held_back", "held back as private"),
+            ("moved_in", "from another project wait until you turn sync on here again"),
+        ] {
             if e[key].as_i64().unwrap_or(0) > 0 {
                 line += &format!(", {} {what}", e[key]);
             }

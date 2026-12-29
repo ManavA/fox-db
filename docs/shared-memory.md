@@ -119,7 +119,12 @@ program carries them over its own secure connection.
 A project is recognized by its first commit and its `origin` remote, without login or protocol.
 Its folder does not matter. A plain folder, a shallow clone or a fork with another remote waits.
 Take its key from `fox mem sync status` and run `fox mem sync map KEY` in the matching checkout,
-on either computer. Turning sync off and on again forgets such a mapping.
+on either computer. A project goes with one project of each other computer. Turning sync off
+and on again forgets such a mapping.
+
+Notes can move into a project from another one, for example when a linked worktree is removed.
+If sync was off there, they wait. `fox mem sync status` counts them. Run `fox mem sync on`
+again to share them.
 
 What happens to notes:
 
@@ -130,7 +135,8 @@ What happens to notes:
 - If two decisions replace the same one, one of them becomes active on every computer and the other
   is superseded. An agent's replacement of a person's decision stays a proposal.
 - A deletion wins over any edit. An id without text stays behind, so a computer that was offline or
-  restored from a backup cannot bring the note back.
+  restored from a backup cannot bring the note back. A decision that was deleted before the
+  upgrade to schema 52 has no such id and can return from an older backup.
 - Received notes count toward the limit of 200 agent notes. A note that this limit removes
   here stays on the other computers.
 - With saving off, a project receives nothing until you turn saving on. With showing off,
@@ -149,7 +155,8 @@ To sync, run `changes` on one computer and `apply` on the other, then the same i
 direction. Repeat while either `apply` answers `"again": true`. The first packets only
 introduce the projects. The cursors travel in the packets, so there is nothing to store. If a packet
 is cut, `apply` uses its complete lines, answers `"complete": false`, and the next one continues
-there. Applying a packet twice changes nothing.
+there. Applying a packet twice changes nothing. `deferred` counts notes whose logical clock is
+far ahead of this computer's. They are asked for again, a step closer each time.
 
 ## Project identity and removal
 
