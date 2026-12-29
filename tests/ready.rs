@@ -64,7 +64,10 @@ fn an_agent_gets_the_same_verdict_over_mcp() {
     assert_eq!(shown.status.code(), Some(3));
     let answer = over_mcp(&lab, &lab.main());
     assert!(answer.starts_with("fox ready: blocked"), "{answer}");
-    assert_eq!(answer.trim_end(), String::from_utf8(shown.stdout).unwrap().trim_end());
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let rest = answer.strip_prefix(shown.trim_end()).unwrap_or_else(|| panic!("{answer}")).trim();
+    assert!(rest.starts_with("After a fix or a test run, call fox_graph rel=ready again"), "{rest}");
+    assert!(rest.contains("sandbox stops a command"), "{rest}");
 }
 
 impl Lab {

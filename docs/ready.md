@@ -62,7 +62,7 @@ When the directory of a linked worktree is gone, the next index run of the repos
 
 ## From an agent
 
-`fox_graph rel=ready` gives the same text through MCP. An agent whose sandbox stops the `fox` command can use it without asking for approval.
+`fox_graph rel=ready` gives the same text through MCP, then says how to ask again. An agent whose sandbox stops the `fox` command can use it without asking for approval.
 
 ## JSON
 

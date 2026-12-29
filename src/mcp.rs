@@ -8,6 +8,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+/// Closes the verdict given to an agent, whose sandbox can stop every `fox` command.
+const READY_AGAIN: &str = "After a fix or a test run, call fox_graph rel=ready again. If your sandbox stops a command above, run the project's own tests and report them with this verdict.\n";
+
 const DEFAULT_BUDGET: usize = 500;
 /// Rows per find page; the budget then picks full, skeleton or id rows (see `spare`).
 const FIND_ROWS: usize = 20;
@@ -93,7 +96,7 @@ pub fn tools() -> Value {
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question. Ready runs `fox ready`.",
+         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question. Ready: can this land?",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
@@ -496,7 +499,8 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
                 return Ok(while_indexing(Some(&p), crate::qpacket::run(&c, &p, target, b)?));
             }
             if rel == "ready" {
-                return Ok(crate::ready::render(&crate::ready::run(&std::env::current_dir()?, None)?));
+                let verdict = crate::ready::render(&crate::ready::run(&std::env::current_dir()?, None)?);
+                return Ok(verdict + READY_AGAIN);
             }
             let target = normalize_code_handle(target);
             let (c, p) = target_project(ro, target)?;
