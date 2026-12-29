@@ -37,19 +37,19 @@ compared:
 |---|---|---|
 | `stale_call` | conflict | One side changed, renamed or removed a definition. The other added or edited a call to the old one. |
 | `duplicate_definition` | conflict in one file and container, else risk | Both sides added a definition with the same name. |
-| `same_definition` | conflict | Both sides changed the same definition to different text, or one removed what the other edited. |
+| `same_definition` | conflict | Both sides changed the same definition to different text, or one removed what the other edited. Where Git reports a conflict that no definition explains, in any kind of file, the row names the file as its `definition`. |
 | `changed_callee` | risk | One side changed the body of a function. The other changed a function that calls it. |
 
 The most important rows come first: certain before guessed, and what Git does not report before what it does.
 
-Changes in formatting and comments alone do not count. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature. A renamed parameter counts as a change of the body where a call cannot name it: in Rust, Go, C, C++, Java, JavaScript and TypeScript, and for a positional-only parameter elsewhere. Where a call can name it, such as in Python, Swift or Kotlin, only a new call that passes the old name is a `stale_call`. A call that hides the names, such as `f(**options)`, is a guess. Two parameters that swap names are a changed signature.
+Changes in formatting and comments alone do not count, unless Git reports a conflict there. A definition nested in another is compared on its own. A Rust function that only becomes more visible has not changed its signature. A renamed parameter counts as a change of the body where a call cannot name it: in Rust, Go, C, C++, Java, JavaScript and TypeScript, and for a positional-only parameter elsewhere. Where a call can name it, such as in Python, Swift or Kotlin, only a new call that passes the old name is a `stale_call`. A call that hides the names, such as `f(**options)`, is a guess. Two parameters that swap names are a changed signature.
 
 ## What certain means
 
 A row is `certain` only with proof. Every other row carries the word `guess`.
 
 - `stale_call`: Fox indexes the calling side in memory, and the index resolves that call to that definition with no guess and nothing stale. The definition's name is unique in its file. For a removed definition, nothing else may answer to the name: no other definition in the project on either side, no glob import or macro in the two files, no built-in function, and no base class. A removed Rust or Go method is always a guess, because a trait or an embedded type can offer it, and so is a removal in a language other than Rust, Go, Python, JavaScript and TypeScript.
-- `same_definition`: it is a function or method whose name is unique in the file, before and after, on both sides. Edits to the same type or constant are guesses, because two added members can both be right. A removal is certain when Git reports a conflict in that file.
+- `same_definition`: it is a function or method whose name is unique in the file, before and after, on both sides. Edits to the same type or constant are guesses, because two added members can both be right. A removal is certain when Git reports a conflict in that file. A row that names a file is always certain.
 - `duplicate_definition`: both are in the same file and container, of the same kind, in a language where one name has one definition there. Legal pairs are guesses: a getter and a setter, a static and an instance method, two TypeScript interfaces, a macro and a function, and definitions under a `cfg`, an `#ifdef` or an `if`. If both sides added the same text, Fox lists it only when Git's merge keeps both copies.
 - `changed_callee`: the index resolves the call as above. The row is still a risk: both changes may be right together.
 
@@ -62,7 +62,7 @@ Certain does not mean that the compiler will reject the merge. A new optional pa
 - A new call that shares only a name with the changed definition is not listed when nothing connects the two, for example `s.trim()` or a function imported from another module. A note counts such calls.
 - A name defined more than once in a file (overloads, conditional code) gives guesses only.
 - A side's own forgotten callers are the job of [`fox check`](usage.md).
-- It runs at low CPU priority and indexes with at most 4 threads. It compares at most 12 checkouts, and 200 changed code files in each, newest first. It does not read vendored or generated files, or files with secret-like names. A project with more than 20,000 code files is not indexed, so its calls are guesses.
+- It runs at low CPU priority and indexes with at most 4 threads. It compares at most 12 checkouts, and 200 changed code files in each, newest first. It does not parse vendored or generated files, and it does not read uncommitted files with secret-like names. An untracked file that is vendored, generated or over 1 MiB is not compared as text. A project with more than 20,000 code files is not indexed, so its calls are guesses.
 - The text form shows the first 30 certain conflicts, 10 guessed conflicts and 10 risks. `--json` lists up to 200 rows.
 - Proof needs an index of each checkout whose calls are in question. Building those is the slow part of a run, and nothing is kept for the next one.
 - When Fox leaves something out or lists a guess, a note says so and `coverage.complete` is false.
