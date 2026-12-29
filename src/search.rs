@@ -331,6 +331,12 @@ fn terms_capped(q: &str, cap: usize) -> Vec<String> {
     out.into_iter().map(|x| x.1).collect()
 }
 
+/// The lowercase words of `text` that carry meaning.
+pub(crate) fn content_words(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).map(str::to_lowercase);
+    words.filter(|w| !w.is_empty() && !STOPWORDS.contains(&w.as_str())).collect()
+}
+
 /// More words than this make a query prose, whose identifiers are picked out first.
 const PROSE_WORDS: usize = 12;
 
@@ -1642,6 +1648,10 @@ fn ranked(
     }
     if spread {
         hits = spread_crowded_files(hits, exact, full_prefix_window);
+    }
+    if hits.iter().any(|h| h.kind == "memory") {
+        let fetch = |id| load_hits(c, &[id], &f).ok()?.remove(&id).filter(|h| crate::memory::visible(c, h, refs.viewer));
+        hits = crate::memory::newest_first(c, hits, q, fetch)?;
     }
     if matches!(o.kind, "memory" | "recall") && memory_showing {
         let old = archive(c, &sc, &f, &t)?.into_iter().filter(|h| crate::memory::visible(c, h, refs.viewer));

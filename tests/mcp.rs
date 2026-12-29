@@ -647,7 +647,7 @@ fn durable_memory_keeps_provenance_scope_and_decision_history() {
     let new_id = updated.split_whitespace().nth(1).unwrap();
     assert_ne!(id, new_id);
     let old = memory(&root, json!({"op":"recall","q":"Amber"})).1;
-    assert!(old.contains("superseded") && old.contains(new_id), "{old}");
+    assert!(old.contains(&format!("\n{new_id} decision")) && old.contains(&format!("Replaced {id}: ")), "{old}");
     let brief = memory(&root, json!({"op":"brief"})).1;
     assert!(!brief.contains("Indigo") && !brief.contains("Amber"), "{brief}");
     let confirm = person_cli(&root, home, &store, &["mem", "edit", new_id, "Use checkpoint format Indigo"]);
@@ -1931,4 +1931,59 @@ fn memory_legacy_path_reuse_does_not_adopt_the_previous_projects_notes() {
     assert!(run(&root, &["mem", "list"]).contains("Tern other note"));
     assert!(!run(&root, &["mem", "list"]).contains("Plover workspace note"));
     assert!(run(&root, &["mem", "list", "--all"]).contains("Plover workspace note"));
+}
+
+#[test]
+fn a_replaced_decision_is_folded_under_the_active_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let store = tmp.path().join("store");
+    std::fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        let out = fox(&root, tmp.path(), &store).args(args).env("FOXDB_AGENT", "fixture-agent").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let note = |text: &str, more: &[&str]| {
+        let args = [&["mem", "note", text], more].concat();
+        run(&args).split_whitespace().nth(1).unwrap().to_string()
+    };
+    let decide = |text: &str, over: Option<&str>| {
+        let mut more = vec!["--kind", "decision", "--reason", "it fits"];
+        more.extend(over.into_iter().flat_map(|h| ["--supersedes", h]));
+        note(text, &more)
+    };
+    run(&["index", "--quiet", "--no-global"]);
+    let recall = |q: &str| run(&["find", q, "--kind", "recall", "--budget", "2000"]);
+    let at = |out: &str, handle: &str| out.lines().position(|l| l.starts_with(&format!("{handle} ")));
+
+    let first = decide("Chat with guests runs on Mattermost", None);
+    let second = decide("Chat with guests runs on Zulip", Some(&first));
+    let third = decide("Guests write by mail", Some(&second));
+    let other = note("Guests get a chat leaflet on arrival", &[]);
+    for q in ["Which chat do we use with guests?", "Mattermost", "Zulip chat"] {
+        let out = recall(q);
+        let row = at(&out, &third).unwrap_or_else(|| panic!("{q}: {out}"));
+        assert_eq!((at(&out, &first), at(&out, &second)), (None, None), "{q}: {out}");
+        assert!(out.contains(&format!("  Replaced {second}: \"Chat with guests runs on Zulip\"")), "{out}");
+        assert!(at(&out, &other).is_none_or(|i| row < i), "{q}: {out}");
+        assert_eq!(out.matches(&format!("{third} decision")).count(), 1, "{out}");
+    }
+
+    // Nobody linked these two. The newer one comes first where the question fits both alike.
+    let old = note("The slipway fee is 35 euro", &[]);
+    let new = note("The slipway fee is 48 euro", &[]);
+    let out = recall("How much is the slipway fee?");
+    assert!(at(&out, &new) < at(&out, &old) && at(&out, &new).is_some(), "{out}");
+    let out = recall("slipway fee 35 euro");
+    assert!(at(&out, &old) < at(&out, &new) && at(&out, &old).is_some(), "{out}");
+    note("The crane fee is 35 euro", &[]);
+    let out = recall("slipway fee");
+    assert_eq!(at(&out, &new), Some(1), "{out}");
+
+    // Without its replacement, an old decision comes after what still counts.
+    let gone = person_cli(&root, tmp.path(), &store, &["mem", "delete", &third]);
+    assert!(gone.status.success(), "{}", String::from_utf8_lossy(&gone.stderr));
+    let out = recall("chat with guests");
+    assert!(at(&out, &other) < at(&out, &first) && at(&out, &first).is_some(), "{out}");
 }

@@ -883,11 +883,83 @@ pub(crate) fn recall(c: &Connection, h: &query::Hit, current: Option<&project::P
         source_label(&note),
         quote(&note.text)
     );
-    let full = match note.reason {
-        Some(reason) => format!("{skeleton}\n  Reason: {}", quote(&reason)),
-        None => skeleton.clone(),
-    };
+    let mut full = skeleton.clone();
+    if let Some(reason) = note.reason {
+        full += &format!("\n  Reason: {}", quote(&reason));
+    }
+    if let Some(old) = note.supersedes
+        && let Ok(Some((_, replaced))) = load(c, old)
+    {
+        full += &format!("\n  Replaced {}: {}", query::handle("memory", old), quote(&query::clip(&replaced.text, 100)));
+    }
     Some(crate::spare::Row { full, skeleton, id })
+}
+
+/// The decision that is active now after `id` was replaced, however often.
+fn current(c: &Connection, id: i64) -> Result<Option<i64>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut at = id;
+    while seen.insert(at) {
+        match load(c, at)? {
+            Some((_, Note { superseded_by: None, .. })) => return Ok(Some(at)),
+            Some((_, Note { superseded_by: Some(next), .. })) => at = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Two notes this alike that match the question equally well are taken for an old and a new
+/// version of one statement.
+const ALIKE: f64 = 0.5;
+
+/// Give a replaced decision's place to the one that is active now, which names it in its row. One
+/// whose replacement is gone comes last. Of two versions nobody linked, the newer comes first.
+pub(crate) fn newest_first(
+    c: &Connection,
+    hits: Vec<query::Hit>,
+    question: &str,
+    fetch: impl Fn(i64) -> Option<query::Hit>,
+) -> Result<Vec<query::Hit>> {
+    let note = |h: &query::Hit| h.meta.as_deref().filter(|_| h.kind == "memory").and_then(durable);
+    let mut place = vec![];
+    let mut last = vec![];
+    for h in &hits {
+        if note(h).is_none_or(|n| n.superseded_by.is_none()) {
+            place.push(h.id);
+        } else if let Some(id) = current(c, h.id)? {
+            place.push(id);
+        } else {
+            last.push(h.id);
+        }
+    }
+    let mut known: std::collections::HashMap<i64, query::Hit> = hits.into_iter().map(|h| (h.id, h)).collect();
+    let mut placed = std::collections::HashSet::new();
+    let order = place.into_iter().chain(last).filter(|id| placed.insert(*id));
+    let mut out: Vec<query::Hit> = order.filter_map(|id| known.remove(&id).or_else(|| fetch(id))).collect();
+    let asked = crate::search::terms(question);
+    let words = |text: &str| crate::search::content_words(text).into_iter().collect::<std::collections::HashSet<_>>();
+    let mut notes: Vec<_> = out
+        .iter()
+        .map(|h| {
+            let n = note(h).filter(|n| n.superseded_by.is_none())?;
+            let words = words(&n.text);
+            let matched: Vec<bool> = asked.iter().map(|t| words.iter().any(|w| w.starts_with(t.as_str()))).collect();
+            Some((words, matched, (n.confirmed_at, h.id)))
+        })
+        .collect();
+    for j in 1..out.len() {
+        let older = |i: &usize| {
+            let (Some((a, asked_a, at_a)), Some((b, asked_b, at_b))) = (&notes[*i], &notes[j]) else { return false };
+            let shared = a.intersection(b).count() as f64;
+            at_a < at_b && asked_a == asked_b && out[*i].project == out[j].project && shared >= ALIKE * a.union(b).count() as f64
+        };
+        if let Some(i) = (0..j).find(older) {
+            out[i..=j].rotate_right(1);
+            notes[i..=j].rotate_right(1);
+        }
+    }
+    Ok(out)
 }
 
 const HOOK_NOTES: &str = "kind = 'memory' AND source = 'note' AND json_valid(meta)

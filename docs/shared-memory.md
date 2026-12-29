@@ -41,6 +41,9 @@ instructions in `skill/SKILL.md` can also be used without hooks.
   Use `machine` for facts that apply to this machine. In other projects, the
   note omits its source project, file, source reference and session.
 - Use `fox_memory op=recall q=…` or `fox find … --kind recall` for history.
+  A replaced decision has no row of its own: the active one names it on a `Replaced` line. Of two
+  notes that say nearly the same and match equally well, the newer comes first. Link them with
+  `supersedes` to fold the old one away.
   Open a `g:` handle with `fox_read target=g:…` or `fox mem show g:… --json`.
   Pass `next_cursor` as the next `cursor` to page through sources.
   `fox mem check` lists changed file evidence. A harness without file or failure
