@@ -11,6 +11,7 @@
 - Python imports from a source directory (`src/`, or the one that `pyproject.toml`, `setup.cfg` or `setup.py` states) can be `certain`. A `setattr`, `patch` or `monkeypatch` in any file still turns Python certainty off for the whole project.
 - Go callers: a package name counts until a local variable of the same name is declared. Before, `markup.Resolve(x)` followed by `var markup string` went to the wrong method.
 - TypeScript callers: `env.graph.prune()` is listed as a guess when the class of `env` declares `graph` with a class that has one `prune`. Before, it was only an unresolved mention.
+- A question in words finds code more often: documents and example code rank below the source that does the thing, unless the question asks for documentation.
 - The store moves to schema 53. Schema 52 gives each note a lasting id. After the upgrade, JavaScript, TypeScript, Python and Go files are parsed again once.
 
 ## 0.4.2 (2026-12-28)

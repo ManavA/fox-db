@@ -423,3 +423,33 @@ fn expansion_keeps_the_definition_above_its_callees_after_damping() {
     let def_off = without.lines().position(|l| l.contains(" check ")).unwrap();
     assert_eq!(def, def_off, "expansion moved the definition:\n{with}\n---\n{without}");
 }
+
+/// A question in words is answered by the code that does the thing, before the documentation,
+/// examples and tests that talk about it. A question about the documentation is not.
+#[test]
+fn a_question_in_words_puts_source_above_docs_and_examples() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|r| {
+        write(
+            r,
+            "docs/uploads.md",
+            "# Uploads\n\n## Save an uploaded file\n\nHow an uploaded file is saved to disk: an uploaded file goes to disk.\n",
+        );
+        write(r, "examples/upload.py", "def save_uploaded(file):\n    \"\"\"Save an uploaded file to disk.\"\"\"\n    return file\n");
+        write(
+            r,
+            "store/uploads.py",
+            "def open_store(path):\n    return path\n\n\ndef save_upload(file, target):\n    \"\"\"Write the uploaded file.\"\"\"\n    return target.write(file)\n",
+        );
+        for i in 0..12 {
+            write(r, &format!("other/part{i}.py"), &format!("def part_{i}(x):\n    return x\n"));
+        }
+    });
+    let rows = |q: &str| find(&e, q, "any").lines().map(str::to_string).collect::<Vec<_>>();
+    let out = rows("where is an uploaded file saved to disk");
+    assert!(out[0].contains("store/uploads.py"), "{out:#?}");
+    for docs in ["documentation of saving an uploaded file to disk", "save an uploaded file"] {
+        let out = rows(docs);
+        assert!(out[0].contains("docs/uploads.md"), "{docs}: {out:#?}");
+    }
+}

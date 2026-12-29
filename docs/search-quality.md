@@ -162,6 +162,24 @@ TypeScript issues (caddy, prometheus, hugo, vue, docusaurus, babel). The expansi
 picked on these same tasks, so the gain is an optimistic estimate. Median query time was
 unchanged (about 0.07 s), and every query of the checked-in fixture eval still finds its target first.
 
+### Questions about code
+
+For a question of five words or more, documents count 0.7 times and files in example directories
+0.5 times as much, unless the question asks for documentation. A definition whose name and file
+name hold three or more words of the question gains 10% for each word past the second. 30
+questions about ten public repositories (requests, click, jinja, flask, express, axios, hono, gin,
+cobra, ripgrep) were written before the change, 15 about pytest, vite and hugo existed already.
+Right file first / in the top three:
+
+| Set | Before | After |
+|---|---|---|
+| 30 new questions | 13 / 21 | 19 / 24 |
+| 15 older questions | 4 / 8 | 5 / 11 |
+
+On the kubernetes sets no query type lost recall@5 or MRR (vague 0.29 / 0.23 to 0.36 / 0.29), and
+every query of the fixture set still finds its target first. Matching other forms of a word
+(`decoded` for `decode`) helped the 30 questions and hurt kubernetes, so it is not used.
+
 ## Later
 
 - **Tantivy (done in milestone 7, opt-in):** with `backend = "auto"` a project of about 1M rows
