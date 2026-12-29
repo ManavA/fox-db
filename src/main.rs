@@ -457,6 +457,7 @@ fn main() -> ExitCode {
                             | "restore"
                             | "capture"
                             | "showing"
+                            | "sessions"
                             | "attach"
                             | "sync"
                     )

@@ -2020,3 +2020,117 @@ fn recall_reads_word_forms_and_drops_rows_that_share_one_common_word() {
     let all = rows(&recall("When does the harbour open?"));
     assert_eq!(all.len(), 6, "{all:?}");
 }
+
+#[test]
+fn a_session_is_kept_at_its_end_only_where_a_person_asked_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let store = tmp.path().join("store");
+    let roots = ["harbour", "marina"].map(|name| tmp.path().join(name));
+    let logs = tmp.path().join("logs");
+    for dir in roots.iter().chain([&home, &logs]) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let ok = |out: Output| {
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for root in &roots {
+        ok(fox(root, &home, &store).args(["index", "--quiet", "--no-global"]).output().unwrap());
+    }
+    let person = |root: &Path, args: &[&str]| ok(person_cli(root, &home, &store, args));
+    let secret = concat!("password=", "hunter2hunter2");
+    let token = concat!("ghp_", "Zq7Lm2Xv9Kd4Tn8Rb1Wc6Yh3Pf5Js0Ga2Ue4");
+    let claude = |root: &Path, sid: &str, topic: &str| {
+        let row = |role: &str, content: Value| {
+            json!({"type":role,"message":{"role":role,"content":content},"sessionId":sid,"cwd":root,"timestamp":"2026-11-01T10:00:00Z"})
+                .to_string()
+        };
+        let run = |id: &str| row("assistant", json!([{"type":"tool_use","id":id,"name":"Bash","input":{"command":"just test-crane"}}]));
+        let long = format!("just deploy {} {token}", "y".repeat(50));
+        let result = |id: &str, failed: bool, text: &str| {
+            row("user", json!([{"type":"tool_result","tool_use_id":id,"is_error":failed,"content":text}]))
+        };
+        let lines = [
+            row("user", json!(format!("Repair the {topic} {secret}"))),
+            run("t1"),
+            result("t1", true, "Exit code 1\nrunning 40 tests\nerror: SlotTakenError at slot 9\nverbose trailer zebrafish"),
+            row("assistant", json!([{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":root.join("src/slots.rs")}}])),
+            result("t2", false, "ok"),
+            run("t3"),
+            result("t3", false, "all 40 tests passed"),
+            // The digest cuts a command after 80 characters, here inside the credential.
+            row("assistant", json!([{"type":"tool_use","id":"t4","name":"Bash","input":{"command":long}}])),
+            result("t4", true, &format!("Exit code 1\n{} error {token}", "x".repeat(96))),
+            row("assistant", json!([{"type":"text","text":format!("The {topic} works again.")}])),
+        ];
+        let path = logs.join(format!("{sid}.jsonl"));
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        path
+    };
+    let stop = |root: &Path, path: &Path, harness: &str| {
+        let mut child = fox(root, &home, &store);
+        child.args(["hook", "stop", "--harness", harness]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        let input = json!({"hook_event_name":"Stop","session_id":"s","cwd":root,"transcript_path":path});
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        assert_eq!(ok(child.wait_with_output().unwrap()), "", "the hook says nothing");
+    };
+    let recall =
+        |root: &Path, q: &str| ok(fox(root, &home, &store).args(["find", q, "--kind", "recall", "--budget", "2000"]).output().unwrap());
+
+    let crane = claude(&roots[0], "one", "crane planner");
+    stop(&roots[0], &crane, "claude");
+    assert!(recall(&roots[0], "crane planner").contains("no matches"), "off until a person turns it on");
+    let agent = fox(&roots[0], &home, &store).args(["mem", "sessions", "on"]).env("FOXDB_AGENT", "helper").output().unwrap();
+    assert!(!agent.status.success(), "an agent cannot turn it on");
+
+    let said = person(&roots[0], &["mem", "sessions", "on"]);
+    assert!(said.contains("on for harbour") && said.contains("tool output and thinking are not stored"), "{said}");
+    stop(&roots[0], &crane, "claude");
+    let out = recall(&roots[0], "SlotTakenError in just test-crane");
+    assert!(out.contains("SlotTakenError at slot 9") && out.contains("passed after changes to src/slots.rs"), "{out}");
+    let store_text =
+        std::fs::read(store.join("fox.db")).unwrap().into_iter().chain(std::fs::read(store.join("fox.db-wal")).unwrap_or_default());
+    let store_text = String::from_utf8_lossy(&store_text.collect::<Vec<_>>()).into_owned();
+    assert!(store_text.contains("still failed at the end"));
+    assert!(
+        !store_text.contains("hunt") && !store_text.contains("Zq7L") && !store_text.contains("zebrafish"),
+        "no credential and no tool output"
+    );
+
+    // Codex writes other lines for the same story.
+    let codex = logs.join("rollout-two.jsonl");
+    let call = |id: &str| json!({"type":"response_item","payload":{"type":"function_call","call_id":id,"arguments":json!({"cmd":"just berths"}).to_string()}});
+    let back = |id: &str, text: &str| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":text}});
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"two","cwd":roots[0]}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Repair the berth list"}}),
+        call("c1"),
+        back("c1", "Process exited with code 2\nOutput:\nerror: BerthGone in row 3"),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c2","input":"*** Update File: src/berths.rs"}}),
+        call("c3"),
+        back("c3", "Process exited with code 0\nOutput:\nfine"),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"The berth list works again."}}),
+    ];
+    std::fs::write(&codex, lines.map(|l| l.to_string()).join("\n")).unwrap();
+    stop(&roots[0], &codex, "codex");
+    let out = recall(&roots[0], "BerthGone in just berths");
+    assert!(out.contains("BerthGone in row 3") && out.contains("passed after changes to src/berths.rs"), "{out}");
+
+    // On for all projects, one excluded: neither the hook nor the manual run reads it.
+    person(&roots[0], &["mem", "sessions", "on", "--all"]);
+    person(&roots[1], &["mem", "sessions", "off"]);
+    let pier = claude(&roots[1], "three", "pier lights");
+    stop(&roots[1], &pier, "claude");
+    let folder = logs.join("projects/p");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(&pier, folder.join("three.jsonl")).unwrap();
+    ok(fox(&roots[1], &home, &store).args(["ingest", "sessions", "--claude"]).arg(logs.join("projects")).output().unwrap());
+    assert!(recall(&roots[1], "pier lights").contains("no matches"));
+
+    assert!(person(&roots[0], &["mem", "sessions"]).contains("on for harbour; 2 stored"));
+    assert!(person(&roots[0], &["mem", "sessions", "delete"]).contains("deleted 2 session digests"));
+    assert!(recall(&roots[0], "crane planner").contains("no matches"));
+    assert!(crane.exists(), "the transcript is not fox's to delete");
+}

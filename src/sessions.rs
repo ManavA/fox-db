@@ -23,7 +23,10 @@ const DECISIONS_MAX: usize = 10;
 const DECISION_MAX: usize = 220;
 const CITES_MAX: usize = 4;
 /// Digest format; a stored digest of an older one is digested again even when its file is unchanged.
-const DIGEST_VERSION: i64 = 7;
+const DIGEST_VERSION: i64 = 8;
+/// A bigger transcript is left to `fox ingest sessions`: a stop must not wait for it.
+const STOP_MAX: u64 = 64 << 20;
+const FIXES_MAX: usize = 4;
 /// Lines longer than this are tool output or blobs; skipped unparsed.
 const LINE_MAX: usize = 1 << 20;
 
@@ -385,8 +388,86 @@ impl Decisions {
     }
 }
 
+/// Failed commands and what was edited before the same command passed. The output itself is not
+/// kept, only the line that names the error.
+#[derive(Default)]
+struct Runs {
+    calls: HashMap<String, String>,
+    /// Command, error line, files edited since.
+    open: Vec<(String, String, Vec<String>)>,
+    fixed: Vec<Decision>,
+}
+
+impl Runs {
+    fn call(&mut self, id: &str, command: &str) {
+        // Redacted whole: a credential cut in half is no longer recognized.
+        let command = redact::redact(command).split_whitespace().collect::<Vec<_>>().join(" ");
+        if !command.is_empty() {
+            self.calls.insert(id.into(), command);
+        }
+    }
+
+    fn edited(&mut self, file: &str) {
+        for (_, _, files) in &mut self.open {
+            if !files.iter().any(|f| f == file) {
+                files.push(file.into());
+            }
+        }
+    }
+
+    fn result(&mut self, id: &str, failed: bool, output: &str) {
+        let Some(command) = self.calls.remove(id) else { return };
+        let before = self.open.iter().position(|o| o.0 == command);
+        if failed {
+            let named = |l: &&str| ["error", "failed", "panicked", "exception", "not found"].iter().any(|w| l.to_lowercase().contains(w));
+            let line = output.lines().map(str::trim).find(named).or_else(|| crate::memory::error_line(output)).unwrap_or("no message");
+            let line = redact::redact(line).to_string();
+            match before {
+                Some(i) => self.open[i].1 = line,
+                None => self.open.push((command, line, vec![])),
+            }
+        } else if let Some(i) = before {
+            let (command, line, files) = self.open.remove(i);
+            // Passing without a change says nothing about the cause.
+            if !files.is_empty() {
+                let shown = files.iter().take(CITES_MAX).cloned().collect::<Vec<_>>();
+                let text = format!(
+                    "`{}` failed with \"{}\" and passed after changes to {}",
+                    query::clip(&command, 80),
+                    query::clip(&line, 120),
+                    shown.join(", ")
+                );
+                self.fixed.push(Decision { kind: "fixed".into(), text, cites: shown });
+            }
+        }
+    }
+
+    /// The last fixes, then what still failed at the end.
+    fn finish(self, dec: &Decisions) -> Vec<Decision> {
+        let still = self.open.into_iter().rev().take(1).map(|(command, line, _)| Decision {
+            kind: "failure".into(),
+            text: format!("`{}` still failed at the end with \"{}\"", query::clip(&command, 80), query::clip(&line, 120)),
+            cites: vec![],
+        });
+        let skip = self.fixed.len().saturating_sub(FIXES_MAX - 1);
+        let rows = self.fixed.into_iter().skip(skip).chain(still);
+        let clean = |s: &str| clip_redacted(&dec.shown(&redact::redact(s)), 2 * DECISION_MAX);
+        rows.map(|d| Decision { text: clean(&d.text), cites: d.cites.iter().filter_map(|c| dec.rooted(c)).collect(), ..d }).collect()
+    }
+}
+
+/// The text of a tool result: a string, or blocks with a `text`.
+fn result_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => v["output"].as_str().unwrap_or("").into(),
+    }
+}
+
 pub fn digest_claude(path: &Path) -> Option<Digest> {
     let mut d = Digest { harness: "claude", ..Default::default() };
+    let mut runs = Runs::default();
     let mut anchors = Anchors { cwd: None, v: vec![] };
     let (mut dec, mut last_msg) = (Decisions::default(), 0);
     for v in json_lines(open(path)?) {
@@ -416,6 +497,10 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
         if ty == "user" {
             if v["isMeta"] == true {
                 continue;
+            }
+            for r in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+                let failed = r["is_error"] == true || crate::hook::command_failure(&r["content"]).is_some();
+                runs.result(r["tool_use_id"].as_str().unwrap_or(""), failed, &result_text(&r["content"]));
             }
             if let Some(t) = content.as_str()
                 && !is_noise_prompt(t)
@@ -448,6 +533,14 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
                     }
                 }
                 Some("tool_use") => {
+                    if let (Some(id), Some(command)) = (block["id"].as_str(), block["input"]["command"].as_str()) {
+                        runs.call(id, command);
+                    }
+                    if let (Some("Edit" | "Write" | "MultiEdit"), Some(file)) =
+                        (block["name"].as_str(), block["input"]["file_path"].as_str())
+                    {
+                        runs.edited(file);
+                    }
                     for k in ["file_path", "path", "notebook_path"] {
                         if let Some(p) = block["input"][k].as_str() {
                             anchors.add(p);
@@ -463,7 +556,9 @@ pub fn digest_claude(path: &Path) -> Option<Digest> {
     }
     d.last = clip_redacted(&d.last, LAST_MAX);
     d.anchors = anchors.v.iter().map(|a| redact::redact(a)).collect();
+    let fixes = runs.finish(&dec);
     d.decisions = dec.finish(last_msg);
+    d.decisions.extend(fixes);
     (d.turns > 0 || !d.last.is_empty()).then_some(d)
 }
 
@@ -478,6 +573,7 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
     let mut anchors = Anchors { cwd: None, v: vec![] };
     let (mut dec, mut last_msg) = (Decisions::default(), 0);
     let mut prev: [(String, bool); 2] = Default::default();
+    let mut runs = Runs::default();
     for v in json_lines(open(path)?) {
         if let Some(t) = v["timestamp"].as_str() {
             if d.started.is_none() {
@@ -545,13 +641,35 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
             }
             ("response_item", "custom_tool_call") | ("response_item", "function_call") => {
                 let input = p["input"].as_str().or_else(|| p["arguments"].as_str()).unwrap_or("");
+                let args: Value = serde_json::from_str(input).unwrap_or_default();
+                let command = args["cmd"].as_str().map(String::from).or_else(|| match &args["command"] {
+                    Value::Array(words) => words.last().and_then(Value::as_str).map(String::from),
+                    other => other.as_str().map(String::from),
+                });
+                if let (Some(id), Some(command)) = (p["call_id"].as_str(), command) {
+                    runs.call(id, &command);
+                }
                 for l in input.lines() {
                     for pre in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
                         if let Some(f) = l.strip_prefix(pre) {
+                            runs.edited(f);
                             anchors.add(f);
                         }
                     }
                 }
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                let text = result_text(&p["output"]);
+                let nested = serde_json::from_str::<Value>(&text).ok().filter(Value::is_object);
+                let failed = match &nested {
+                    Some(v) => v["metadata"]["exit_code"].as_i64().is_some_and(|code| code != 0),
+                    None => crate::hook::command_failure(&Value::String(text.clone())).is_some(),
+                };
+                runs.result(
+                    p["call_id"].as_str().unwrap_or(""),
+                    failed,
+                    nested.as_ref().and_then(|v| v["output"].as_str()).unwrap_or(&text),
+                );
             }
             _ => {}
         }
@@ -561,7 +679,9 @@ pub fn digest_codex(path: &Path) -> Option<Digest> {
     }
     d.last = clip_redacted(&d.last, LAST_MAX);
     d.anchors = anchors.v.iter().map(|a| redact::redact(a)).collect();
+    let fixes = runs.finish(&dec);
     d.decisions = dec.finish(last_msg);
+    d.decisions.extend(fixes);
     (d.turns > 0 || !d.last.is_empty()).then_some(d)
 }
 
@@ -634,10 +754,38 @@ pub fn ingest(c: &mut Connection, claude: Option<&Path>, codex: Option<&Path>) -
     ingest_since(c, claude, codex, None)
 }
 
+/// Digest the one transcript of a session that stops. Another writer may hold the store: the next
+/// stop tries again.
+pub(crate) fn ingest_one(harness: &'static str, path: &Path) -> Result<()> {
+    let md = std::fs::metadata(path)?;
+    let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".jsonl"));
+    if named && md.is_file() && md.len() <= STOP_MAX {
+        ingest_files(&mut db::open_rw_hook_wait(std::time::Duration::from_secs(1))?, vec![(harness, path.to_path_buf())], None)?;
+    }
+    Ok(())
+}
+
+/// Remove the digests of one project, or all of them. The transcripts stay where they are.
+pub(crate) fn delete(c: &Connection, pid: Option<i64>) -> Result<usize> {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    db::sync_ranges_tx(&tx)?;
+    let sink = crate::outbox::Sink::open(&tx);
+    let rows = {
+        let mut s = tx.prepare("SELECT id, project_id FROM node WHERE kind = 'session' AND (?1 IS NULL OR project_id = ?1)")?;
+        s.query_map([pid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, owner) in &rows {
+        sink.del(&tx, *owner, crate::outbox::TBL_NODE, *id)?;
+        sink.del(&tx, *owner, crate::outbox::TBL_TRI, *id)?;
+        crate::memory::remove(&tx, *id)?;
+    }
+    db::bump_generation(&tx)?;
+    crate::memory::commit_erasure(tx, c)?;
+    Ok(rows.len())
+}
+
 /// `ingest`, limited to transcripts modified at or after `since_ms` (unix ms) when given.
 pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Path>, since_ms: Option<i64>) -> Result<Stats> {
-    let mut st = Stats::default();
-    let global = project::global(c)?.id;
     let mut files: Vec<(&'static str, PathBuf)> = vec![];
     if let Some(r) = claude {
         files.extend(claude_files(r).into_iter().map(|p| ("claude", p)));
@@ -645,6 +793,12 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
     if let Some(r) = codex {
         files.extend(codex_files(r).into_iter().map(|p| ("codex", p)));
     }
+    ingest_files(c, files, since_ms)
+}
+
+fn ingest_files(c: &mut Connection, files: Vec<(&'static str, PathBuf)>, since_ms: Option<i64>) -> Result<Stats> {
+    let mut st = Stats::default();
+    let global = project::global(c)?.id;
     let mut project_of: HashMap<String, i64> = HashMap::new();
     let tx = c.transaction()?;
     let sink = crate::outbox::Sink::open(&tx);
@@ -686,6 +840,11 @@ pub fn ingest_since(c: &mut Connection, claude: Option<&Path>, codex: Option<&Pa
         let d = if harness == "claude" { digest_claude(&path) } else { digest_codex(&path) };
         let pid =
             d.as_ref().map(|d| prev.as_ref().map(|p| p.4).filter(|&pid| pid != global).unwrap_or_else(|| project_id(d.cwd.as_deref())));
+        let excluded = |pid| project::by_id(&tx, pid).is_some_and(|p| crate::memory::excludes_sessions(crate::config::get(), &tx, &p));
+        if pid.is_some_and(excluded) {
+            st.skipped += 1;
+            continue;
+        }
         // A re-digested session keeps its node id, so its `x:` handle stays valid, unless it moves
         // to another project: ids stay inside their project's id ranges (see `db::ranges`).
         let keep = prev.as_ref().and_then(|p| (Some(p.4) == pid).then_some(p.0));

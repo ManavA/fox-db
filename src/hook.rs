@@ -777,7 +777,7 @@ fn memory_context(cfg: &crate::config::Config, input: &Value) -> Result<String> 
     crate::memory::relevant_many(&read, &p, &p.root, file.as_deref(), failure)
 }
 
-fn command_failure(output: &Value) -> Option<&str> {
+pub(crate) fn command_failure(output: &Value) -> Option<&str> {
     let mut status = ToolFailure::default();
     status.inspect(output, 0);
     status.failed.then_some(status.line).flatten()
@@ -850,6 +850,7 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
     if matches!(event, "session-start" | "subagent-start") {
         register(event, &input, h);
     }
+    let started = Instant::now();
     let r = match event {
         "subagent-start" if cfg.hooks.task_context && !cfg.hooks.swarm_board => Ok(String::new()),
         "session-start" => session_start(cfg, &input, h, cfg.hooks.task_context && input["source"] != "compact"),
@@ -875,7 +876,28 @@ pub fn run_with(cfg: &crate::config::Config, event: &str, stdin: &str, h: Harnes
         }
         _ => Ok(String::new()),
     };
+    // After a slow stop check the digest waits for the next stop, or the deadline would cost its answer.
+    if event == "stop" && started.elapsed() < deadline("stop") / 2 {
+        let _ = keep_session(cfg, &input, h);
+    }
     r.unwrap_or_default()
+}
+
+/// Digest the session that stops, if a person turned that on for its project.
+fn keep_session(cfg: &crate::config::Config, input: &Value, h: Harness) -> Result<()> {
+    let harness = match h {
+        Harness::Claude => "claude",
+        Harness::Codex => "codex",
+        _ => return Ok(()),
+    };
+    let Some(path) = input["transcript_path"].as_str().map(PathBuf::from) else { return Ok(()) };
+    let Some(read) = db::open_ro_ready() else { return Ok(()) };
+    let Some(p) = db_project_at(&read, &project::locate_checkout(&cwd_of(input)))? else { return Ok(()) };
+    if !crate::memory::keeps_sessions(cfg, &read, &p) {
+        return Ok(());
+    }
+    drop(read);
+    crate::sessions::ingest_one(harness, &path)
 }
 
 fn prompt(cfg: &crate::config::Config, input: &Value) -> Result<String> {

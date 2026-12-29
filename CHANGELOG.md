@@ -11,6 +11,8 @@
 - Recall puts the active decision first and names the one it replaced in the same row. Before, the old one was a row of its own and often came first. Of two notes that say nearly the same and match equally well, the newer comes first.
 - Recall also matches other forms of a word, so "store a translation" finds "translations are stored". After the best three rows it leaves out rows that hold only a small part of the question.
 - In builds with the `vectors` feature and with the arm on, recall and `fox mem read QUERY` also find notes, sessions and board entries that say it in other words. The model runs on this computer.
+- `fox mem sessions on` keeps a digest of each Claude Code and Codex session when it stops. It is off until a person turns it on, for one project or with `--all`. `off` excludes a project and `delete` removes the stored digests.
+- A session digest also names failed commands with their error line and the files changed before they passed. The next `fox ingest sessions` reads the transcripts again once.
 - The store moves to schema 53. Each note gets a lasting id. Nothing is parsed again.
 
 ## 0.4.2 (2026-12-28)

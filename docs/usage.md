@@ -877,13 +877,23 @@ is new, and deleting a note deletes its vector.
 
 ## Session transcripts
 
+`fox mem sessions on` keeps a digest of each session when it stops. It is off until a person turns
+it on. Add `--all` for every project; `fox mem sessions off` then excludes one, for `fox ingest
+sessions` too. `fox mem sessions` shows the state and how many digests are stored. `fox mem
+sessions delete` removes them and leaves the transcripts alone. The `Stop` hook of the Claude Code
+or Codex plugin does the work. Without the plugin, add a `Stop` hook that runs `fox hook stop`. It
+reads only the transcript of that session, up to 64 MB, and stores the digest after credentials
+are removed. Transcripts of subagents and bigger ones wait for the manual command:
+
 `fox ingest sessions [--since-days N]` reads Claude Code transcripts
 (`~/.claude/projects/*/*.jsonl`, including `subagents/`) and Codex rollouts
 (`~/.codex/sessions/**/rollout-*.jsonl` and `.jsonl.zst`) read-only. Each transcript becomes one
 redacted digest (first real prompt, last answer, up to 15 file anchors, turn count, dates, parent
 session for subagents, and up to 10 decision rows), searchable with `fox find --kind memory` or
 `fox_memory recall`, and readable with `fox_read x:<id>`. Raw transcripts are never copied.
-Unchanged files are skipped by size and mtime; a first run over a large history is best bounded
+Failed commands are kept with their error line and the files changed before the same command
+passed. Other tool output is not. Unchanged files are skipped by size and mtime; a first run over
+a large history is best bounded
 with `--since-days`. Roots: `FOXDB_CLAUDE_PROJECTS`, `FOXDB_CODEX_SESSIONS`.
 
 Decision rows are sentences from the answers that read as a decision ("decided", "instead of",

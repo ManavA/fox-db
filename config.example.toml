@@ -55,7 +55,9 @@ tantivy_min_docs = 1000000
 # share_imports = false # Show imported Claude memory across project checkouts.
 # capture = true
 # show = true
+# sessions = false     # Keep a digest of each session when it stops (fox mem sessions on).
 #
 # [memory.projects."my-project"]
 # capture = false
 # show = false
+# sessions = false

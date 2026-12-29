@@ -42,6 +42,7 @@ pub const USAGE: &str = "usage:
   fox mem attach PROJECT
   fox mem export [--all]                    export notes as JSON Lines
   fox mem capture|showing on|off [--all]    set a project or store-wide switch
+  fox mem sessions [on|off|delete] [--all]  digests of sessions, kept when a session stops
   fox mem sync on|off [PROJECT] [--scope all]   share notes with your other computers (off by default)
   fox mem sync status [--json]             fox mem sync map KEY [PROJECT]
   fox mem sync changes --peer ID [--max N]  write what that computer lacks     fox mem sync apply --peer ID [--name NAME]   read it from stdin
@@ -258,7 +259,10 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         };
         return memory::list(&c, p.as_ref(), cwd, a.all, what);
     }
-    anyhow::ensure!(loc.kind != "huge" || verb == "sync" || (a.all && matches!(verb, "capture" | "showing")), "not in a project");
+    anyhow::ensure!(
+        loc.kind != "huge" || verb == "sync" || (a.all && matches!(verb, "capture" | "showing" | "sessions")),
+        "not in a project"
+    );
     let c = db::open_rw()?;
     let opt = |name: &str| a.opt.get(name).cloned();
     let author = crate::agents::memory_agent(&c)
@@ -276,6 +280,9 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         let moved = project::attach(&c, &loc, name)?;
         let noun = if moved == 1 { "note" } else { "notes" };
         return Ok(format!("reattached project {name}, moved {moved} {noun}\n"));
+    }
+    if verb == "sessions" {
+        return session_digests(a, &c, &loc);
     }
     if matches!(verb, "capture" | "showing") {
         let on = match argument()? {
@@ -781,6 +788,55 @@ pub fn scip(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         ));
     }
     Ok(out)
+}
+
+const SESSIONS_ON: &str = "When a session of Claude Code or Codex stops, fox stores a digest of it in its own store on this computer:
+the first prompt, the last answer, up to 15 file names, up to 10 sentences that state a decision, a failure or a
+finding, and failed commands with their error line and the files changed before they passed.
+Detected credentials are removed first. The conversation, tool output and thinking are not stored.
+Private matters in ordinary words are not recognized. Turn it off with `fox mem sessions off`, remove what is
+stored with `fox mem sessions delete`.
+";
+
+/// `fox mem sessions [on|off|delete] [--all]`.
+fn session_digests(a: &Args, c: &rusqlite::Connection, loc: &project::Located) -> anyhow::Result<String> {
+    use crate::memory;
+    let p = if a.all { None } else { Some(project::ensure(c, loc)?) };
+    let whose = p.as_ref().map_or("all projects".to_string(), |p| p.name.clone());
+    match a.pos.get(2).map(String::as_str) {
+        Some(what @ ("on" | "off")) => {
+            memory::set_enabled(c, p.as_ref(), "sessions", what == "on")?;
+            let on = what == "on" && p.as_ref().is_none_or(|p| memory::keeps_sessions(crate::config::get(), c, p));
+            Ok(match (what, on) {
+                ("on", true) => format!("session digests on for {whose}\n{SESSIONS_ON}"),
+                ("on", false) => {
+                    format!("set for {whose}, but a store-wide off, memory saving being off or config.toml still turns it off\n")
+                }
+                _ => format!("session digests off for {whose}; fox mem sessions delete removes the stored ones\n"),
+            })
+        }
+        Some("delete") => {
+            let n = crate::sessions::delete(c, p.as_ref().map(|p| p.id))?;
+            let next = if p.as_ref().is_some_and(|p| memory::excludes_sessions(crate::config::get(), c, p)) {
+                ""
+            } else {
+                "To keep them from coming back with the next session or fox ingest sessions, run fox mem sessions off in the project.\n"
+            };
+            Ok(format!("deleted {n} session digests of {whose}\n{next}"))
+        }
+        None => {
+            let on = p.as_ref().is_some_and(|p| memory::keeps_sessions(crate::config::get(), c, p));
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM node WHERE kind = 'session' AND (?1 IS NULL OR project_id = ?1)",
+                [p.as_ref().map(|p| p.id)],
+                |r| r.get(0),
+            )?;
+            let state =
+                if p.is_none() { String::new() } else { format!("session digests are {} for {whose}; ", if on { "on" } else { "off" }) };
+            Ok(format!("{state}{n} stored for {whose}\n"))
+        }
+        _ => anyhow::bail!("usage: fox mem sessions [on|off|delete] [--all]"),
+    }
 }
 
 /// `fox ingest sessions`.

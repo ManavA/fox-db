@@ -35,6 +35,8 @@ pub struct Memory {
     pub share_imports: bool,
     pub capture: Option<bool>,
     pub show: Option<bool>,
+    /// Keep a digest of each session when it stops (`fox mem sessions`). Off unless set.
+    pub sessions: Option<bool>,
     #[serde(default)]
     pub projects: HashMap<String, MemoryProject>,
 }
@@ -43,6 +45,7 @@ pub struct Memory {
 pub struct MemoryProject {
     pub capture: Option<bool>,
     pub show: Option<bool>,
+    pub sessions: Option<bool>,
 }
 /// `[notes]` in config.toml: the folders, relative to each project root, whose Markdown files
 /// are project notes (`fox notes`). `"."` makes every Markdown file in the project a note.

@@ -179,6 +179,23 @@ pub(crate) fn capturing(cfg: &config::Config, c: &Connection, p: Option<&project
     !empty_session() && enabled(cfg, c, p, "capture")
 }
 
+/// The settings for session digests that apply to `p`, its own first.
+fn session_settings(cfg: &config::Config, c: &Connection, p: &project::Project) -> [Option<bool>; 4] {
+    let stored = |project| c.query_row("SELECT v FROM meta WHERE k = ?1", [setting_key("sessions", project)], |r| r.get(0)).ok();
+    [cfg.memory.projects.get(&p.name).and_then(|entry| entry.sessions), stored(Some(p)), cfg.memory.sessions, stored(None)]
+}
+
+/// Is a session of `p` digested when it stops? Only if a person asked for it, and an off wins.
+pub(crate) fn keeps_sessions(cfg: &config::Config, c: &Connection, p: &project::Project) -> bool {
+    let set = session_settings(cfg, c, p);
+    capturing(cfg, c, Some(p)) && set.contains(&Some(true)) && !set.contains(&Some(false))
+}
+
+/// Did a person exclude `p` itself from session digests?
+pub(crate) fn excludes_sessions(cfg: &config::Config, c: &Connection, p: &project::Project) -> bool {
+    session_settings(cfg, c, p)[..2].contains(&Some(false))
+}
+
 pub(crate) fn check_capture(c: &Connection, p: &project::Project) -> Result<()> {
     ensure!(capturing(config::get(), c, Some(p)), "memory saving is off");
     Ok(())

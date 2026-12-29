@@ -96,6 +96,8 @@ context after a person confirms it with `fox mem edit`.
   inspect, export and delete notes with showing off. You can also set `capture`
   and `show` in `[memory]` or `[memory.projects."<project>"]` in `config.toml`.
   A store-wide off setting applies to every project.
+- `fox mem sessions on` keeps a digest of each session when it stops. It is off by default. See
+  [Session transcripts](usage.md#session-transcripts) for what is stored and how to delete it.
 - Set `FOXDB_MEMORY_EMPTY=1` for a reviewer session that should start without a
   brief or shared memory. `fox dispatch --reviewer` sets it for the worker.
   Hooks also honor `[hooks] skip_agents` on payloads that identify the agent.
