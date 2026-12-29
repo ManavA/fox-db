@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 struct Lab {
     dir: tempfile::TempDir,
@@ -16,6 +17,21 @@ fn write(dir: &Path, path: &str, text: &str) {
     let path = dir.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+}
+
+/// What the command answers, or None when it still runs after `limit`. It is ended then.
+fn within(limit: Duration, c: &mut Command) -> Option<Output> {
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some(child.wait_with_output().unwrap())
 }
 
 impl Lab {
@@ -932,12 +948,15 @@ fn an_ignore_file_that_is_a_device_or_a_pipe_stops_nothing() {
             let _ = fs::remove_file(&at);
             std::os::unix::fs::symlink("/dev/zero", &at).unwrap();
             write(&main, "src/new.py", "def fresh_one():\n    pass\n");
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let limited = |args: &[&str]| {
-                let mut c = Command::new("sh");
                 let fox = lab.command(&main);
-                c.args(["-c", "ulimit -v 4000000; exec timeout 20 \"$@\"", "sh"]).arg(fox.get_program()).args(args);
-                c.env_clear().envs(fox.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).current_dir(&main).output().unwrap()
+                let mut c = Command::new("sh");
+                // macOS has no limit for the address space.
+                let limit = if cfg!(target_os = "linux") { "ulimit -v 4000000; " } else { "" };
+                c.args(["-c", &format!("{limit}exec \"$@\""), "sh"]).arg(fox.get_program()).args(args);
+                c.env_clear().envs(fox.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).current_dir(&main);
+                within(Duration::from_secs(20), &mut c).unwrap_or_else(|| panic!("{at:?} hangs {args:?}"))
             };
             let out = limited(&["find", "fresh_one"]);
             assert!(String::from_utf8_lossy(&out.stdout).contains("src/new.py"), "{at:?}: {out:?}");
@@ -963,14 +982,18 @@ fn hooks_at_the_same_time_start_one_index_run() {
     hold.lock().unwrap();
     let c = sql(&lab);
     write(&main, "src/till.py", "from price import price\n\n\ndef total():\n    return price(3)\n");
+    // A copy of the program in this folder tells its runs from those of other tests.
+    let fox = lab.dir.path().join("fox");
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_fox")).arg(&fox).status().unwrap().success());
     let runs = || {
-        let mine = |dir: &fs::DirEntry| {
-            let env = fs::read(dir.path().join("environ")).unwrap_or_default();
-            let args = fs::read(dir.path().join("cmdline")).unwrap_or_default();
-            let has = |bytes: &[u8], word: &str| bytes.windows(word.len()).any(|part| part == word.as_bytes());
-            has(&env, lab.store().to_str().unwrap()) && (has(&args, "\0index\0") || has(&args, "_mcp-index"))
-        };
-        fs::read_dir("/proc").unwrap().flatten().filter(mine).count()
+        let out = Command::new("ps").args(["-axww", "-o", "pid=,args="]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let name = format!("{}/fox ", lab.dir.path().file_name().unwrap().to_str().unwrap());
+        let list = String::from_utf8_lossy(&out.stdout).into_owned();
+        list.lines()
+            .filter_map(|line| line.split_once(&name))
+            .filter(|(_, args)| args.starts_with("index ") || args.starts_with("_mcp-index"))
+            .count()
     };
     for dir in [&main, &side] {
         if dir == &side {
@@ -980,8 +1003,11 @@ fn hooks_at_the_same_time_start_one_index_run() {
         let ask = json!({"cwd": dir, "session_id": "s", "prompt": "what does `price` do in src/price.py"}).to_string();
         let hooks: Vec<_> = (0..15)
             .map(|_| {
-                let mut child = lab
-                    .command(dir)
+                let like = lab.command(dir);
+                let mut child = Command::new(&fox)
+                    .env_clear()
+                    .envs(like.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+                    .current_dir(dir)
                     .args(["hook", "user-prompt-submit"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -995,7 +1021,7 @@ fn hooks_at_the_same_time_start_one_index_run() {
         for mut hook in hooks {
             hook.wait().unwrap();
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(300));
         assert_eq!(runs() - before, 1, "in {}", dir.display());
     }
     c.execute_batch("ROLLBACK").unwrap();
@@ -1003,13 +1029,12 @@ fn hooks_at_the_same_time_start_one_index_run() {
 
 #[test]
 fn a_new_file_is_seen_whatever_the_folder_times_say() {
-    let touch = |path: &Path, when: &str| assert!(Command::new("touch").args(["-d", when]).arg(path).status().unwrap().success());
     for case in ["empty folder", "restored time", "future index"] {
         let lab = Lab::bare();
         let main = lab.main();
         fs::create_dir_all(main.join("lib/deep")).unwrap();
         lab.index(&main);
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(60));
         lab.ask(&main, CALLERS);
         if case == "future index" {
             sql(&lab).execute("UPDATE meta SET v = v + 86400000 WHERE k GLOB 'walked:*'", []).unwrap();
@@ -1017,7 +1042,8 @@ fn a_new_file_is_seen_whatever_the_folder_times_say() {
         let file = if case == "empty folder" { "lib/deep/more.py" } else { "src/more.py" };
         write(&main, file, "from price import price\n\n\ndef more_calls():\n    return price(7)\n");
         if case == "restored time" {
-            touch(&main.join("src"), "2020-01-01");
+            let then = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+            fs::File::open(main.join("src")).unwrap().set_modified(then).unwrap();
         }
         let answer = lab.ask(&main, CALLERS);
         assert!(answer.contains("more_calls"), "{case}: {answer}");
@@ -1028,7 +1054,7 @@ fn a_new_file_is_seen_whatever_the_folder_times_say() {
 fn an_edit_that_keeps_size_and_time_is_read_again() {
     let lab = Lab::new();
     let main = lab.main();
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(60));
     for (path, old, new) in [("src/till.py", "total", "tutti"), ("docs/guide.md", "adds", "eats")] {
         let file = main.join(path);
         let time = fs::metadata(&file).unwrap().modified().unwrap();
@@ -1048,7 +1074,7 @@ fn a_worktree_follows_the_tier_rules_of_the_main_checkout_at_once() {
     fs::create_dir_all(rules.parent().unwrap()).unwrap();
     fs::write(&rules, "skip = [\"src/cart.py\"]\n").unwrap();
     assert!(!lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(60));
     fs::write(&rules, "").unwrap();
     assert!(lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
     fs::write(&rules, "skip = [\"src/cart.py\"]\n").unwrap();
@@ -1068,7 +1094,7 @@ fn a_change_of_the_git_setting_that_names_the_global_ignore_file_is_seen() {
     let config = lab.dir.path().join(".gitconfig");
     fs::write(&config, format!("[core]\n\texcludesFile = {}\n", ignore.display())).unwrap();
     assert!(!lab.ask(&main, CALLERS).contains("made_sum"));
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(60));
     lab.ask(&main, CALLERS);
     fs::remove_file(&config).unwrap();
     let answer = lab.ask(&main, CALLERS);
@@ -1138,7 +1164,7 @@ fn only_record(lab: &Lab, folder: &str) -> PathBuf {
 fn a_record_that_is_a_pipe_or_lost_a_line_misleads_no_answer() {
     let lab = Lab::new();
     let main = lab.main();
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(60));
     lab.ask(&main, CALLERS);
     let tree = only_record(&lab, "tree");
 
@@ -1163,11 +1189,8 @@ fn a_record_that_is_a_pipe_or_lost_a_line_misleads_no_answer() {
             "src/till.py",
             &format!("from price import price\n\n\ndef total():\n    return price({})\n", record.as_os_str().len()),
         );
-        let fox = lab.command(&main);
-        let mut c = Command::new("timeout");
-        c.arg("10").arg(fox.get_program()).args(["code", &old, "--rel", "src"]);
-        let out = c.env_clear().envs(fox.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).current_dir(&main).output().unwrap();
-        assert_ne!(out.status.code(), Some(124), "{record:?} hangs a query");
+        let answer = within(Duration::from_secs(10), lab.command(&main).args(["code", &old, "--rel", "src"]));
+        assert!(answer.is_some(), "{record:?} hangs a query");
         let _ = fs::remove_file(&record);
     }
 }
@@ -1177,6 +1200,10 @@ fn a_file_whose_name_the_index_cannot_hold_is_mentioned() {
     use std::os::unix::ffi::OsStrExt;
     const TAX: &[&str] = &["code", "tax", "--rel", "callers"];
     for name in [&b"caf\xe9.rs"[..], b"back\\slash.rs", b"d\xe9/inner.rs"] {
+        // APFS takes only names in UTF-8.
+        if cfg!(target_os = "macos") && std::str::from_utf8(name).is_err() {
+            continue;
+        }
         let lab = Lab::bare();
         let main = lab.main();
         write(&main, "src/tax.rs", "pub fn tax() -> u8 {\n    1\n}\n\nfn owed() -> u8 {\n    tax()\n}\n");
