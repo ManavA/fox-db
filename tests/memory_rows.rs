@@ -325,3 +325,38 @@ fn a_read_only_store_without_the_archive_indexes_is_searched() {
         assert!(!out.contains("no such index"), "{out}");
     }
 }
+
+#[test]
+fn an_archived_note_that_answers_comes_before_weaker_active_ones() {
+    let lab = Lab::new(&["repo"]);
+    let machines = ["menu editor", "price alert", "radio log", "gate camera", "sound system", "crane roster", "berth planner"];
+    let traits = ["export hour", "sync hour", "batch size", "colour depth", "alert threshold", "start order", "page limit"];
+    let mut notes = vec![];
+    for (m, machine) in machines.iter().enumerate() {
+        for (t, name) in traits.iter().enumerate() {
+            let value = 100 + m * 10 + t;
+            notes.push((
+                m == t,
+                lab.note("repo", &format!("The {machine} has a {name} of {value}"), &[]),
+                format!("{name} of the {machine}"),
+            ));
+        }
+    }
+    let archive = |handle: &str| {
+        let sql = "UPDATE node SET meta = json_set(meta, '$.archived', 5, '$.person', NULL) WHERE id = ?1";
+        lab.db().execute(sql, [id(handle)]).unwrap();
+    };
+    notes.iter().filter(|n| n.0).for_each(|n| archive(&n.1));
+    let place = |out: &str, handle: &str| out.lines().filter(|l| l.starts_with("g:")).position(|l| l.starts_with(&format!("{handle} ")));
+    for (old, handle, question) in &notes {
+        let out = lab.recall("repo", question);
+        assert_eq!(place(&out, handle), Some(0), "{question}\n{out}");
+        assert_eq!(row(&out, handle).unwrap().contains("archived"), *old, "{out}");
+    }
+
+    let old = &notes[0].1;
+    let new = lab.note("repo", "The menu editor has a export hour of 512", &[]);
+    let out = lab.recall("repo", "export hour of the menu editor");
+    assert_eq!(place(&out, &new), Some(0), "what holds as much and is active comes first\n{out}");
+    assert_eq!(place(&out, old), Some(1), "{out}");
+}

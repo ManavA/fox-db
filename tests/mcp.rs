@@ -1207,7 +1207,8 @@ fn old_agent_notes_move_to_an_archive_and_nothing_is_lost() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    // It leaves the list, the brief and the hooks. Recall shows it after everything else.
+    // It leaves the list, the brief and the hooks. Recall shows it first here: no active
+    // note holds "repeated".
     assert!(!person(&["mem", "list"]).contains("Repeated file fact"));
     let archived = person(&["mem", "list", "--archived"]);
     assert_eq!(archived.lines().count(), 2, "{archived}");
@@ -1218,7 +1219,7 @@ fn old_agent_notes_move_to_an_archive_and_nothing_is_lost() {
     assert!(hook.wait_with_output().unwrap().stdout.is_empty());
     let recall = agent(&["find", "repeated fact agent", "--kind", "recall", "--limit", "100", "--budget", "4000"]);
     let (rows, footer): (Vec<_>, Vec<_>) = recall.lines().partition(|l| !l.contains("weaker matches left out"));
-    assert!(rows.last().unwrap().contains("archived") && footer.len() == 1, "{recall}");
+    assert!(rows[1].contains("archived") && footer.len() == 1, "{recall}");
     assert!(agent(&["mem", "show", &reused]).contains("Repeated file fact"));
 
     // Saying it again, or a person, brings it back. Another one takes its place.

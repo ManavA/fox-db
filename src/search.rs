@@ -1304,6 +1304,23 @@ fn near_ids(c: &Connection, near: Option<&Near>, f: &Filter) -> Result<Vec<i64>>
     Ok(ids.into_iter().filter(|id| known.contains_key(id)).take(30).collect())
 }
 
+/// How well each hit answers `q`: the share of the question it holds, and with a model its nearness.
+fn worth(c: &Connection, (q, words): (&str, &crate::coverage::Question), hits: &[Hit], near: Option<&Near>) -> Result<Vec<f64>> {
+    let held = words.held(c, hits)?;
+    let share = |h: &Hit| held.get(&h.id).map_or(0.0, |held| held.share);
+    Ok(hits
+        .iter()
+        .map(|h| match near {
+            Some(near) => f64::from(near_of(near, q, h)) + crate::coverage::WEIGHT * share(h),
+            None => share(h),
+        })
+        .collect())
+}
+
+fn near_of(near: &Near, q: &str, h: &Hit) -> f32 {
+    near.get(&h.id).copied().unwrap_or_else(|| heading_near(q, h))
+}
+
 /// The recall rows that answer `q`, and the weaker ones: an answer holds enough of its words, or a
 /// part of the question that no better row holds, or with a model is near it.
 fn answers(
@@ -1319,7 +1336,7 @@ fn answers(
         return Ok(hits.into_iter().partition(|h| so_far.keep(held(h), None)));
     };
     let score = |h: Hit| {
-        let near = near.get(&h.id).copied().unwrap_or_else(|| heading_near(q, &h));
+        let near = near_of(near, q, &h);
         (f64::from(near) + crate::coverage::WEIGHT * held(&h).share, near, h)
     };
     let mut scored: Vec<_> = hits.into_iter().map(score).collect();
@@ -1864,9 +1881,21 @@ fn ranked(
             Some(words) => answers(c, (q, words), rows, near.as_ref(), &mut so_far)?,
             None => (rows, vec![]),
         };
-        weak.extend(kept.split_off(kept.len().min(ARCHIVE_ROWS)));
+        let worth = |hits: &[Hit]| words.get().map(|words| worth(c, (q, words), hits, near.as_ref())).transpose();
+        if let (Some(active), Some(archived)) = (worth(&hits)?, worth(&kept)?) {
+            let mut ranked: Vec<_> = archived.into_iter().zip(kept).collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            weak.extend(ranked.split_off(ranked.len().min(ARCHIVE_ROWS)).into_iter().map(|x| x.1));
+            // After the last active row that holds about as much, so before all that hold clearly less.
+            for (above, (worth, h)) in ranked.into_iter().enumerate() {
+                let place = active.iter().rposition(|a| *a + crate::coverage::CLEARLY > worth).map_or(0, |i| i + 1);
+                hits.insert(place + above, h);
+            }
+        } else {
+            weak.extend(kept.split_off(kept.len().min(ARCHIVE_ROWS)));
+            hits.extend(kept);
+        }
         weak.extend(more);
-        hits.extend(kept);
     }
     let strong = hits.len();
     hits.extend(weak);

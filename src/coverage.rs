@@ -17,6 +17,8 @@ pub(crate) const NEAR: f32 = 0.2;
 pub(crate) const MAX_NEAR: usize = 4;
 /// Such a row also needs this share of the best row's score.
 pub(crate) const BESIDE_BEST: f64 = 0.6;
+/// An archived note comes before active rows that are this much worse.
+pub(crate) const CLEARLY: f64 = 0.1;
 /// Without a model the best rows stay whatever they hold.
 const KEPT: usize = 3;
 /// Matches counted for one word; one with more tells rows apart no better.

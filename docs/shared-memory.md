@@ -71,8 +71,9 @@ A project keeps 200 agent notes active, decisions aside. When a save goes over t
 that was saved, confirmed or shown longest ago moves to the archive, and the reply says so.
 Nothing is deleted. Decisions and notes by a person always stay active.
 An archived note leaves the brief, the hooks and `fox mem list`. Recall shows the best five
-matches from the archive after the active rows, marked `archived`, and counts the rest as weaker
-matches. Saving the same note again or
+matches from the archive, marked `archived`: before active rows that hold clearly less of the
+question, after those that hold as much. It counts the rest as weaker matches. An archived note can
+be out of date, so compare it with the active rows. Saving the same note again or
 `fox mem restore g:…` makes it active again. `fox mem delete g:…` removes it for good.
 
 Text-only MCP notes stay in recall. Include `kind` to allow automatic context.
