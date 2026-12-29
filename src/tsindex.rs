@@ -2799,7 +2799,7 @@ fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
 }
 
 // Bump the affected languages when extraction changes for unchanged source.
-const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 2), ("tsx", 2), ("javascript", 1), ("python", 1), ("go", 1)];
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 2), ("tsx", 2), ("javascript", 1), ("python", 2), ("go", 1)];
 
 fn parser_revision(lang: &str) -> i64 {
     PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)
@@ -3188,7 +3188,7 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                             hash,
                             size,
                             mtime,
-                            py_writes(&parsed),
+                            py_writes(&parsed, &path),
                             parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?,
                             parser_revision(lang),
                             parsed.js_exports.as_ref().map(serde_json::to_string).transpose()?
@@ -4311,20 +4311,56 @@ fn stem_of(p: &str) -> &str {
     f.split('.').next().unwrap_or(f)
 }
 
-fn py_writes(parsed: &Parsed) -> Option<String> {
-    if parsed.py_writes.is_empty() {
-        return None;
-    }
-    let mut writes: Vec<&str> = parsed.py_writes.iter().map(String::as_str).collect();
+fn py_writes(parsed: &Parsed, path: &str) -> Option<String> {
+    let package = path == "__init__.py" || path.ends_with("/__init__.py");
+    let mut writes: Vec<&str> =
+        parsed.py_writes.iter().map(String::as_str).filter(|write| package || !write.starts_with(python_calls::BINDS)).collect();
     writes.sort_unstable();
-    Some(writes.join("\n"))
+    (!writes.is_empty()).then(|| writes.join("\n"))
+}
+
+/// What the object of a replacement is.
+#[derive(PartialEq)]
+enum Place {
+    Module(String),
+    /// A class of the project: a bare call never reads its attributes.
+    Class,
+    /// A module or object from outside the project.
+    Library,
+    Unknown,
+}
+
+/// A replacement whose object the file names: the attribute, or [`python_calls::ANY`].
+struct PyWrite {
+    file: String,
+    name: String,
+    object: String,
+    /// The name in `file` that leads to the object.
+    root: String,
+    call: bool,
 }
 
 #[derive(Default)]
 struct PythonCalls {
     paths: HashSet<String>,
     dirs: HashSet<String>,
-    writes: HashSet<String>,
+    /// Some write has no bound, so no call has a proof.
+    unknown: bool,
+    seeded: bool,
+    /// See [`python_calls::LOOKUP`].
+    lookup: bool,
+    /// Names written on an object that could be any module.
+    names: HashSet<String>,
+    /// Names written in one module.
+    module_names: HashSet<(String, String)>,
+    /// Modules where a computed name is written.
+    modules: HashSet<String>,
+    /// Every name a replacement spells.
+    spelled: HashSet<String>,
+    classes: HashSet<(String, String)>,
+    package_names: HashSet<(String, String)>,
+    /// The last name of every module and directory.
+    modules_named: HashSet<String>,
     /// By top-level module name: how many directories outside any package hold one.
     tops: HashMap<String, usize>,
     /// By call site's directory and top-level module: the source root that holds the module.
@@ -4337,6 +4373,7 @@ impl PythonCalls {
         if !refs.iter().any(|r| r.kind == "call" && r.via.as_deref().is_some_and(python_calls::is_proof)) {
             return Ok(out);
         }
+        let mut stored = vec![];
         let mut q = tx.prepare_cached("SELECT path, py_writes FROM ts_file WHERE project_id = ?1 AND lang = 'python'")?;
         for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
             let (path, writes) = row?;
@@ -4345,92 +4382,248 @@ impl PythonCalls {
                 while !dir.is_empty() && out.dirs.insert(dir.to_string()) {
                     dir = dir_of(dir);
                 }
-                out.paths.insert(path);
-                if let Some(names) = writes {
-                    out.writes.extend(names.lines().map(str::to_string));
+                out.paths.insert(path.clone());
+                if let Some(writes) = writes {
+                    out.unknown |= writes.lines().any(|write| write == python_calls::UNKNOWN_WRITE);
+                    stored.push((path, writes));
                 }
             }
         }
-        if out.writes.contains(python_calls::UNKNOWN_WRITE) {
+        if out.unknown {
             return Ok(out);
         }
         for path in &out.paths {
             let module = path.strip_suffix("/__init__.py").unwrap_or(path.strip_suffix(".py").unwrap_or(path));
             let (dir, name) = module.rsplit_once('/').unwrap_or(("", module));
+            out.modules_named.insert(name.to_string());
             if !out.paths.contains(&python_calls::under(dir, "__init__.py")) {
                 *out.tops.entry(name.to_string()).or_default() += 1;
             }
         }
+        out.modules_named.extend(out.dirs.iter().map(|dir| dir.rsplit('/').next().unwrap_or(dir).to_string()));
         let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
         let mut layouts = python_calls::Layouts::default();
         for r in refs.iter().filter(|r| r.kind == "call") {
-            let Some(first) = r.via.as_deref().and_then(|via| via.strip_prefix(python_calls::IMPORT)?.split('.').next()) else { continue };
-            let key = (dir_of(&r.path).to_string(), first.to_string());
-            if let std::collections::hash_map::Entry::Vacant(entry) = out.roots.entry(key) {
-                let holds = |dir: &str| {
-                    let module = python_calls::under(dir, first);
-                    out.paths.contains(&format!("{module}.py")) || out.dirs.contains(&module)
-                };
-                entry.insert(layouts.root_of(std::path::Path::new(&root), &r.path, holds));
-            }
+            let Some(module) = r.via.as_deref().and_then(|via| via.strip_prefix(python_calls::IMPORT)) else { continue };
+            out.find_root(&root, &mut layouts, &r.path, module);
         }
+        out.replacements(&root, &mut layouts, &stored)?;
         Ok(out)
     }
 
-    fn target(&self, r: &RefRow, cands: &[Cand]) -> Option<i64> {
-        if r.kind != "call"
-            || r.recv
-            || !self.paths.contains(&r.path)
-            || self.writes.contains(python_calls::UNKNOWN_WRITE)
-            || self.writes.contains(&r.name)
-        {
-            return None;
+    fn find_root(&mut self, root: &str, layouts: &mut python_calls::Layouts, caller: &str, module: &str) {
+        let first = module.split('.').next().unwrap_or_default();
+        let key = (dir_of(caller).to_string(), first.to_string());
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.roots.entry(key) {
+            let holds = |dir: &str| {
+                let module = python_calls::under(dir, first);
+                self.paths.contains(&format!("{module}.py")) || self.dirs.contains(&module)
+            };
+            entry.insert(layouts.root_of(std::path::Path::new(root), caller, holds));
         }
-        let module_path;
-        let package_path;
-        let path = match r.via.as_deref()? {
-            python_calls::LOCAL => r.path.as_str(),
-            python_calls::LOCAL_LATER if !self.writes.contains(python_calls::SEEDED_GLOBALS) => r.path.as_str(),
-            via => {
-                let module = via.strip_prefix(python_calls::IMPORT)?;
-                let first = module.split('.').next()?;
-                if python_calls::runtime_module(first) {
-                    return None;
-                }
-                let mut caller_dir = dir_of(&r.path);
-                let source = self.roots.get(&(caller_dir.to_string(), first.to_string()))?.as_deref()?;
-                // Another checkout of the package may be the one that is installed.
-                if !source.is_empty() && self.tops.get(first).copied().unwrap_or(0) > 1 {
-                    return None;
-                }
-                while !caller_dir.is_empty() {
-                    if caller_dir == source {
-                        caller_dir = dir_of(caller_dir);
-                        continue;
+    }
+
+    /// Bound each recorded write to the module it reaches.
+    fn replacements(&mut self, root: &str, layouts: &mut python_calls::Layouts, stored: &[(String, String)]) -> Result<()> {
+        let mut writes = vec![];
+        type Own<'a> = (&'a str, usize, usize);
+        let mut own: HashMap<&str, HashSet<Own>> = HashMap::new();
+        let mut unbound: HashSet<(&str, &str, &str)> = HashSet::new();
+        let count = |text: &str| text.parse::<usize>().unwrap_or(usize::MAX);
+        for (path, lines) in stored {
+            for line in lines.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                match parts[..] {
+                    [python_calls::SEEDED_GLOBALS] => self.seeded = true,
+                    [python_calls::LOOKUP] => self.lookup = true,
+                    [name] => {
+                        self.names.insert(name.to_string());
                     }
-                    if self.paths.contains(&format!("{caller_dir}/{first}.py"))
-                        || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
-                    {
-                        return None;
+                    [python_calls::CLASS, name] => {
+                        self.classes.insert((path.clone(), name.to_string()));
                     }
-                    caller_dir = dir_of(caller_dir);
-                }
-                let name = module.replace('.', "/");
-                for (end, _) in name.match_indices('/') {
-                    let parent = python_calls::under(source, &name[..end]);
-                    if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
-                        return None;
+                    [python_calls::BINDS, name] => {
+                        self.package_names.insert((path.clone(), name.to_string()));
                     }
-                }
-                module_path = python_calls::under(source, &format!("{name}.py"));
-                package_path = python_calls::under(source, &format!("{name}/__init__.py"));
-                match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
-                    (true, false) => &module_path,
-                    (false, true) => &package_path,
-                    _ => return None,
+                    [python_calls::OWN, method, name, least, most] => {
+                        own.entry(method).or_default().insert((name, count(least), count(most)));
+                    }
+                    [python_calls::UNBOUND, method, positional, keywords] => {
+                        unbound.insert((method, positional, keywords));
+                    }
+                    [name, object, root, call] => {
+                        self.spelled.insert(name.to_string());
+                        writes.push(PyWrite {
+                            file: path.clone(),
+                            name: name.to_string(),
+                            object: object.to_string(),
+                            root: root.to_string(),
+                            call: call == "!",
+                        });
+                    }
+                    _ => anyhow::bail!("unreadable Python write in {path}"),
                 }
             }
+        }
+        // A bound call leaves `self` out of its arguments, so it has one too few to give another.
+        for (method, positional, keywords) in unbound {
+            let (positional, keywords) = (count(positional), count(keywords));
+            for (name, least, most) in own.get(method).into_iter().flatten() {
+                if positional == usize::MAX || (positional <= *most && positional + keywords >= *least) {
+                    self.unknown |= *name == python_calls::ANY || python_calls::import_name(name);
+                    self.names.insert(name.to_string());
+                }
+            }
+        }
+        self.spelled.extend(self.names.iter().cloned());
+        for write in &writes {
+            self.find_root(root, layouts, &write.file, &write.object);
+        }
+        // A computed name can rebind what leads to another object, so each is placed again once all are known.
+        let any = |write: &&PyWrite| write.name == python_calls::ANY;
+        for write in writes.iter().filter(any) {
+            if let Place::Module(path) = self.object(write) {
+                self.modules.insert(path);
+            }
+        }
+        for write in writes.iter().filter(any) {
+            self.unknown |= !matches!(self.object(write), Place::Module(_) | Place::Class);
+        }
+        for write in writes.iter().filter(|write| !any(write)) {
+            match self.object(write) {
+                Place::Module(path) => {
+                    self.module_names.insert((path, write.name.clone()));
+                }
+                Place::Class => {}
+                place => {
+                    let imports =
+                        python_calls::import_name(&write.name) && (place == Place::Unknown || python_calls::import_path(&write.object));
+                    self.unknown |= write.call && imports;
+                    self.names.insert(write.name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The object of `write`, unless another write can rebind the name that leads to it.
+    fn object(&self, write: &PyWrite) -> Place {
+        if !write.root.is_empty() && (self.spelled.contains(&write.root) || self.modules.contains(&write.file)) {
+            return Place::Unknown;
+        }
+        self.place(&write.file, &write.object)
+    }
+
+    /// Follow `dotted`, as `file` spells it, through packages to a module or a class.
+    fn place(&self, file: &str, dotted: &str) -> Place {
+        if dotted == python_calls::HERE {
+            return Place::Class;
+        }
+        if self.lookup {
+            return Place::Unknown;
+        }
+        let relative = dotted.starts_with('.');
+        let mut at = None;
+        if relative {
+            let mut dir = dir_of(file);
+            let names = dotted.trim_start_matches('.');
+            for _ in 1..dotted.len() - names.len() {
+                dir = dir_of(dir);
+            }
+            at = Some(python_calls::under(dir, "__init__.py"));
+        } else if let Some(first) = dotted.split('.').next()
+            && !self.modules_named.contains(first)
+        {
+            return Place::Library;
+        } else if dotted.split('.').next().and_then(|first| self.tops.get(first)).is_some_and(|&n| n > 1) {
+            return Place::Unknown;
+        }
+        let names: Vec<&str> = dotted.trim_start_matches('.').split('.').collect();
+        for (i, name) in names.iter().enumerate() {
+            let Some(parent) = at.take() else {
+                match self.module(file, name) {
+                    Some(path) => at = Some(path),
+                    None => return Place::Unknown,
+                }
+                continue;
+            };
+            let rebound = self.spelled.contains(*name) || self.modules.contains(&parent);
+            let module = parent.strip_suffix("__init__.py").and_then(|dir| {
+                let bound = [*name, python_calls::ANY].iter().any(|name| self.package_names.contains(&(parent.clone(), name.to_string())));
+                let (module, package) = (format!("{dir}{name}.py"), format!("{dir}{name}/__init__.py"));
+                match (self.paths.contains(&module), self.paths.contains(&package)) {
+                    (true, false) if !self.dirs.contains(&format!("{dir}{name}")) => (!bound).then_some(module),
+                    (false, true) => (!bound).then_some(package),
+                    _ => None,
+                }
+            });
+            match module {
+                _ if rebound => return Place::Unknown,
+                Some(path) => at = Some(path),
+                None if i + 1 == names.len() && self.classes.contains(&(parent, name.to_string())) => return Place::Class,
+                None => return Place::Unknown,
+            }
+        }
+        at.map_or(Place::Unknown, Place::Module)
+    }
+
+    /// The file of an absolute module that `caller` imports, when only one can answer.
+    fn module(&self, caller: &str, module: &str) -> Option<String> {
+        let first = module.split('.').next()?;
+        if python_calls::runtime_module(first) {
+            return None;
+        }
+        let mut caller_dir = dir_of(caller);
+        let source = self.roots.get(&(caller_dir.to_string(), first.to_string()))?.as_deref()?;
+        // Another checkout of the package may be the one that is installed.
+        if !source.is_empty() && self.tops.get(first).copied().unwrap_or(0) > 1 {
+            return None;
+        }
+        while !caller_dir.is_empty() {
+            if caller_dir == source {
+                caller_dir = dir_of(caller_dir);
+                continue;
+            }
+            if self.paths.contains(&format!("{caller_dir}/{first}.py")) || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
+            {
+                return None;
+            }
+            caller_dir = dir_of(caller_dir);
+        }
+        let name = module.replace('.', "/");
+        for (end, _) in name.match_indices('/') {
+            let parent = python_calls::under(source, &name[..end]);
+            if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
+                return None;
+            }
+        }
+        let module_path = python_calls::under(source, &format!("{name}.py"));
+        let package_path = python_calls::under(source, &format!("{name}/__init__.py"));
+        match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
+            (true, false) => Some(module_path),
+            (false, true) => Some(package_path),
+            _ => None,
+        }
+    }
+
+    fn target(&self, r: &RefRow, cands: &[Cand]) -> Option<i64> {
+        if r.kind != "call" || r.recv || !self.paths.contains(&r.path) || self.unknown || self.names.contains(&r.name) {
+            return None;
+        }
+        let found;
+        let path = match r.via.as_deref()? {
+            python_calls::LOCAL => r.path.as_str(),
+            python_calls::LOCAL_LATER if !self.seeded => r.path.as_str(),
+            _ if self.lookup => return None,
+            via => {
+                found = self.module(&r.path, via.strip_prefix(python_calls::IMPORT)?)?;
+                found.as_str()
+            }
         };
+        let written = |module: &str| self.modules.contains(module) || self.module_names.contains(&(module.to_string(), r.name.clone()));
+        if written(&r.path) || written(path) {
+            return None;
+        }
         // Importing a child module installs it as an attribute of its parent package,
         // which can replace the package's function of the same name.
         if (path == "__init__.py" || path.ends_with("/__init__.py"))

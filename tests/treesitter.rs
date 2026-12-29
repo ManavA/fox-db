@@ -4131,6 +4131,11 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
         "import lib\n\n\ndef test():\n    assert getattr(lib, \"target\") and getattr(lib, \"x\", None) is None\n",
         "import sys\n\n\ndef test():\n    assert hasattr(sys, \"argv\")\n",
         "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
+        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
+        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
+        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
+        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
         "from unittest.mock import patch\n\n\ndef test(patch=None, *setattr, **getattr):\n    exec = 1\n    del exec\n",
     ];
     for test in cases {
@@ -4141,7 +4146,7 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
 }
 
 #[test]
-fn python_literal_patches_disable_every_proof() {
+fn python_literal_patches_take_only_the_calls_of_the_patched_name() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(lib, \"other\", lambda: None)\n",
@@ -4153,10 +4158,16 @@ fn python_literal_patches_disable_every_proof() {
         "from unittest.mock import patch\nimport lib\n\n\ndef test():\n    with patch.object(lib, \"other\", None):\n        pass\n",
         "from unittest import mock\nimport lib\n\n\n@mock.patch.multiple(lib, other=None)\ndef test():\n    pass\n",
         "import sys\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(\"sys.argv\", [])\n    monkeypatch.setattr(\"lib.other\", None)\n",
+        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
+        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
+        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
+        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
     ];
     for test in cases {
         let (target, other) = python_with_test(test);
-        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+        sure(&target, "run");
         assert_eq!(certain_calls(&other), 0, "{test}\n{other}");
     }
 }
@@ -4173,7 +4184,6 @@ fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
         "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(importlib.machinery.SourceFileLoader, \"get_data\", fake):\n        pass\n",
         "import importlib._bootstrap_external as ext\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(ext.SourceFileLoader, \"get_data\", fake):\n        pass\n",
         "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.chdir(d)\n",
-        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
         "def test(monkeypatch):\n    getattr(monkeypatch, \"setattr\")(\"lib.other\", None)\n",
         "import lib\n\n\ndef test(o):\n    getattr(o, \"exec\")(\"target = None\")\n",
         "def test(monkeypatch):\n    monkeypatch.setattr(\"elsewhere.target\", None)\n",
@@ -4195,29 +4205,19 @@ fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
         "import lib\n\nkeys = lib.__dict__.keys()\n",
         // Splats, computed names and keyword forms.
         "import lib\n\n\ndef test(args):\n    setattr(*args)\n",
-        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
-        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
-        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
         "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.multiple(lib, **kw)\n",
-        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
         "import lib\n\n\ndef test(x):\n    setattr(lib, f\"other{x}\", None)\n",
         "import lib\n\nsetattr(lib, \"oth\" \"er\", None)\n",
         "import lib\n\nsetattr(lib, b\"other\", None)\n",
         "import lib\n\nsetattr(lib, \"\\x74arget\", None)\n",
         "import lib\n\nsetattr(lib, name=\"other\")\n",
-        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
         // Loads that are not calls of a recognised shape.
         "from unittest.mock import patch\n\np = patch\n",
         "def test(f):\n    f(setattr)\n",
         "def test():\n    return getattr\n",
-        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
-        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
-        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
         "import lib\n\nf = getattr(lib, \"setattr\")\n",
         "import lib\n\n\ndef test(p, q):\n    setattr(lib, \"other\", getattr(p, q))\n",
         "from unittest.mock import patch\n\n\n@patch(\"builtins.setattr\")\ndef test(m):\n    pass\n",
-        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
-        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
         "def test(monkeypatch):\n    monkeypatch.setattr(\"sys.path\", [])\n",
         "from unittest.mock import patch\n\npatch += 1\n",
         "__builtins__ = {}\n",
@@ -4291,8 +4291,10 @@ fn python_literal_patch_edits_match_a_full_rebuild() {
     };
     std::fs::create_dir(repo.path().join("tests")).unwrap();
     let test = repo.path().join("tests/test_x.py");
-    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.target\", None)\n").unwrap();
     check(false);
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    check(true);
     std::fs::remove_file(&test).unwrap();
     check(true);
     std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n").unwrap();

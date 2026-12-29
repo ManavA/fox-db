@@ -8,7 +8,9 @@
 - The brief shows a note once when two computers each saved the same text.
 - Agents can ask for the verdict of `fox ready` through MCP, with `fox_graph rel=ready`. A sandboxed agent needs no approval for it.
 - More TypeScript and JavaScript calls are `certain`, so `fox check` can block on them. fox now reads a `tsconfig.json` with comments, `extends`, `paths` or `baseUrl`, files with backslashes, functions that are also passed as values, module functions without `export`, and declared functions in import cycles.
-- Python imports from a source directory (`src/`, or the one that `pyproject.toml`, `setup.cfg` or `setup.py` states) can be `certain`. A `setattr`, `patch` or `monkeypatch` in any file still turns Python certainty off for the whole project.
+- Python imports from a source directory (`src/`, or the one that `pyproject.toml`, `setup.cfg` or `setup.py` states) can be `certain`.
+- A `setattr`, `patch`, `monkeypatch.setattr` or `module.name = ...` takes Python certainty only from the calls it can reach: the name in the module it names, every definition of the name when the module is unclear, and the whole project when the name is computed too. Before, one such call in any file turned it off everywhere. A change to `sys.path` or `sys.modules` leaves calls within one file certain. `exec`, `eval`, `reload`, import hooks and a `getattr` with a computed name still turn it off for the whole project.
+- `impact` marks a Python function that is only passed as a value as a guess.
 - Go callers: a package name counts until a local variable of the same name is declared. Before, `markup.Resolve(x)` followed by `var markup string` went to the wrong method.
 - TypeScript callers: `env.graph.prune()` is listed as a guess when the class of `env` declares `graph` with a class that has one `prune`. Before, it was only an unresolved mention.
 - A question in words finds code more often: documents and example code rank below the source that does the thing, unless the question asks for documentation.

@@ -1421,6 +1421,7 @@ fn impact(
     let mut parents: HashMap<i64, (String, Option<String>)> = HashMap::new();
     let mut imports = FileImportNames::default();
     let mut python_proof_current = None;
+    let mut functions: HashMap<i64, bool> = HashMap::new();
     let mut first = Level::default();
     for (methods, up) in [(&dsp.up, true), (&dsp.down, false)] {
         for m in methods {
@@ -1503,6 +1504,13 @@ fn impact(
                 let proven = rvia.as_deref().is_some_and(crate::tsindex::python_calls::is_proof)
                     && *python_proof_current.get_or_insert_with(|| account::python_proof_current(c, p));
                 i64::from(!proven)
+            } else if kind == "ref" && amb == 0 && path.ends_with(".py") {
+                // A function passed as a value: nothing shows that it is called.
+                let function = match functions.entry(dst) {
+                    std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+                    std::collections::hash_map::Entry::Vacant(new) => *new.insert(by_id(c, dst).is_some_and(|t| is_callable_kind(&t.kind))),
+                };
+                i64::from(function)
             } else {
                 amb
             };

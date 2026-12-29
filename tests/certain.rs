@@ -7,52 +7,70 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The lines of `file` whose call of `symbol` is certain. `!` in a source line marks a call that
 /// must be certain, `?` one that must not be. `path:name` names one of several definitions.
 fn check(symbol: &str, files: &[(&str, &str)]) {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    // SAFETY: every test of this binary goes through SERIAL.
-    unsafe { std::env::set_var("FOXDB_HOME", home.path()) };
-    let repo = tempfile::tempdir().unwrap();
     let mut want = vec![];
     for (path, text) in files {
-        let f = repo.path().join(path);
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(f, text.replace("/*!*/", "").replace("/*?*/", "")).unwrap();
         for (i, l) in text.lines().enumerate() {
             if l.contains("/*!*/") {
                 want.push(format!("{}:{}", path.rsplit('/').next().unwrap(), i + 1));
             }
         }
     }
+    want.sort();
+    let (got, out) = certain_lines(&[symbol], files);
+    assert_eq!(got, want, "certain callers of {symbol}\n{out}");
+}
+
+/// The `file:line` of every certain call of `symbols`, and what fox printed.
+fn certain_lines(symbols: &[&str], files: &[(&str, &str)]) -> (Vec<String>, String) {
+    certain_rows("callers", symbols, files)
+}
+
+fn certain_rows(rel: &str, symbols: &[&str], files: &[(&str, &str)]) -> (Vec<String>, String) {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    // SAFETY: every test of this binary goes through SERIAL.
+    unsafe { std::env::set_var("FOXDB_HOME", home.path()) };
+    let repo = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        let f = repo.path().join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text.replace("/*!*/", "").replace("/*?*/", "")).unwrap();
+    }
     let mut c = db::open_rw().unwrap();
     let p = project::ensure(&c, &project::locate(repo.path())).unwrap();
     inventory::index_project(&mut c, &p).unwrap();
     tsindex::index_project(&mut c, &p).unwrap();
-    let handle = symbol.rsplit_once(':').map(|(path, name)| {
-        let id: i64 =
-            c.query_row("SELECT id FROM node WHERE kind = 'symbol' AND path = ?1 AND name = ?2", [path, name], |r| r.get(0)).unwrap();
-        format!("c:{id:x}")
-    });
-    let out = code::run(
-        &c,
-        &p,
-        handle.as_deref().unwrap_or(symbol),
-        &code::CodeOpts { rel: "callers", depth: 1, budget: 20000, cursor: 0, fallback: false },
-    )
-    .unwrap();
-    assert!(out.contains("callers of "), "{out}");
-    let (mut file, mut got) = ("", vec![]);
-    for l in out.lines() {
-        if let Some(site) = l.strip_prefix("  :") {
-            if !site.contains("guess") {
-                got.push(format!("{file}:{}", site.split_whitespace().next().unwrap()));
+    let (mut got, mut all) = (vec![], String::new());
+    for symbol in symbols {
+        let handle = symbol.rsplit_once(':').map(|(path, name)| {
+            let id: i64 =
+                c.query_row("SELECT id FROM node WHERE kind = 'symbol' AND path = ?1 AND name = ?2", [path, name], |r| r.get(0)).unwrap();
+            format!("c:{id:x}")
+        });
+        let out = code::run(
+            &c,
+            &p,
+            handle.as_deref().unwrap_or(symbol),
+            &code::CodeOpts { rel, depth: 1, budget: 20000, cursor: 0, fallback: false },
+        )
+        .unwrap();
+        assert!(out.contains(&format!("{rel} of ")), "{out}");
+        let mut file = "";
+        for l in out.lines() {
+            if let Some(site) = l.strip_prefix("  :") {
+                if !site.contains("guess") {
+                    got.push(format!("{file}:{}", site.split_whitespace().next().unwrap()));
+                }
+            } else if let Some((f, _)) = l.split_once(" (") {
+                file = f.trim();
+            } else if rel == "impact" && l.ends_with(".py") {
+                file = l.trim();
             }
-        } else if let Some((f, _)) = l.split_once(" (") {
-            file = f.trim();
         }
+        all += &out;
     }
-    want.sort();
     got.sort();
-    assert_eq!(got, want, "certain callers of {symbol}\n{out}");
+    (got, all)
 }
 
 #[test]
@@ -762,4 +780,291 @@ fn a_go_package_name_counts_until_a_local_variable_hides_it() {
             ),
         ],
     );
+}
+
+/// Which calls stay certain beside `extra`: `core` and `twin` call their own module's `target`,
+/// `app` and `alt` import it from `pkg.core` and `pkg.twin`.
+fn beside(extra: &[(&str, &str)]) -> (String, String) {
+    let near = "def target():\n    pass\n\n\ndef near():\n    target()\n";
+    let core = format!("import os\n{near}\n\ndef other():\n    pass\n\n\nclass Box:\n    pass\n\n\nbox = Box()\n");
+    let mut files = vec![
+        ("pkg/__init__.py", ""),
+        ("pkg/core.py", core.as_str()),
+        ("pkg/twin.py", near),
+        ("app.py", "from pkg.core import target\n\n\ndef run():\n    target()\n"),
+        ("alt.py", "from pkg.twin import target\n\n\ndef run():\n    target()\n"),
+    ];
+    files.retain(|(path, _)| extra.iter().all(|(own, _)| own != path));
+    files.extend_from_slice(extra);
+    let (lines, out) = certain_lines(&["pkg/core.py:target", "pkg/twin.py:target"], &files);
+    let mut names: Vec<_> = lines.iter().map(|line| line.rsplit('/').next().unwrap().split('.').next().unwrap()).collect();
+    names.dedup();
+    (names.join(" "), out)
+}
+
+fn python_writes(cases: &[(&str, &str)]) {
+    let wrong: Vec<_> = cases
+        .iter()
+        .filter_map(|(want, test)| {
+            let (got, _) = beside(&[("tests/test_x.py", test)]);
+            (got != *want).then(|| format!("want [{want}], got [{got}]:\n{test}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const ALL: &str = "alt app core twin";
+const TWIN: &str = "alt twin";
+
+#[test]
+fn a_python_replacement_reaches_the_calls_of_its_module() {
+    python_writes(&[
+        (TWIN, "import pkg.core\npkg.core.target = None\n"),
+        (TWIN, "import pkg.core as c\nc.target = None\n"),
+        (TWIN, "from pkg import core\n\ndef test():\n    core.target = None\n"),
+        (TWIN, "from pkg import core\n\ndef test():\n    del core.target\n"),
+        (TWIN, "from pkg import core\nfor core.target in [1]:\n    pass\n"),
+        (TWIN, "from pkg import core\nsetattr(core, 'target', None)\n"),
+        (TWIN, "from pkg import core\nimport builtins\nbuiltins.setattr(core, 'target', None)\n"),
+        (TWIN, "from pkg import core\nobject.__setattr__(core, 'target', None)\n"),
+        (TWIN, "from pkg import core\ndelattr(core, 'target')\n"),
+        (TWIN, "def test(monkeypatch):\n    monkeypatch.setattr('pkg.core.target', None)\n"),
+        (TWIN, "def test(monkeypatch):\n    monkeypatch.setattr('pkg.core.target', None, raising=False)\n"),
+        (TWIN, "def test(monkeypatch):\n    monkeypatch.delattr('pkg.core.target')\n"),
+        (TWIN, "import pkg.core\n\ndef test(monkeypatch):\n    monkeypatch.setattr(pkg.core, 'target', None)\n"),
+        (TWIN, "import pkg.core\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=pkg.core, name='target', value=None)\n"),
+        (
+            TWIN,
+            "import pkg.core\n\ndef test(monkeypatch):\n    with monkeypatch.context() as m:\n        m.setattr(pkg.core, 'target', None)\n",
+        ),
+        (TWIN, "from unittest.mock import patch\n\n@patch('pkg.core.target')\ndef test(m):\n    pass\n"),
+        (TWIN, "from unittest import mock\n\ndef test():\n    with mock.patch(target='pkg.core.target', new=None):\n        pass\n"),
+        (TWIN, "def test(mocker):\n    mocker.patch('pkg.core.target')\n"),
+        (TWIN, "from unittest.mock import patch\nfrom pkg import core\n\ndef test(kw):\n    patch.object(core, 'target', **kw)\n"),
+        (TWIN, "from unittest.mock import patch\n\ndef test():\n    patch.multiple('pkg.core', target=None)\n"),
+        // Other libraries' ways to say it.
+        (TWIN, "from pkg import core\n\ndef test(mocker):\n    mocker.spy(core, 'target')\n"),
+        (TWIN, "from pkg import core\n\ndef test(mocker, name):\n    mocker.spy(core, name)\n"),
+        ("", "def test(mocker, m):\n    mocker.spy(m, 'target')\n"),
+        ("", "def test(mocker, m, name):\n    mocker.spy(m, name)\n"),
+        (TWIN, "from pkg import core\n\ndef test(stubs):\n    stubs.Set(core, 'target', None)\n"),
+        (TWIN, "import pkg.core\nfrom helpers import swap\n\nwith swap(pkg.core, 'target', None):\n    pass\n"),
+        (ALL, "from pkg import core\nassert hasattr(core, 'target') and getattr(core, 'target')\n"),
+        // The caller's own copy of an imported name.
+        ("alt core twin", "import app\napp.target = None\n"),
+        ("alt core twin", "from unittest.mock import patch\n\ndef test():\n    patch('app.target')\n"),
+        ("alt core twin", "import app\n\ndef test(name):\n    setattr(app, name, None)\n"),
+        // Another name leaves these calls alone.
+        (ALL, "import pkg.core\npkg.core.other = None\n"),
+        (ALL, "from unittest.mock import patch\n\ndef test(a):\n    patch('pkg.core.other', *a)\n"),
+        (ALL, "import pkg\npkg.target = None\n"),
+    ]);
+}
+
+#[test]
+fn a_python_replacement_of_an_unresolved_target_reaches_every_definition_of_the_name() {
+    python_writes(&[
+        ("", "def test(monkeypatch, o):\n    monkeypatch.setattr(o, 'target', None)\n"),
+        ("", "def test(o):\n    o.target = None\n"),
+        ("", "def test(monkeypatch):\n    monkeypatch.setattr('elsewhere.target', None)\n"),
+        ("", "import importlib\nsetattr(importlib.import_module('pkg.core'), 'target', None)\n"),
+        // The name of the module is bound twice, or rebound by another file.
+        ("", "from pkg import core\n\ndef test(core):\n    core.target = None\n"),
+        ("", "from pkg import core\nfrom pkg import twin as core\ncore.target = None\n"),
+        ("", "try:\n    from pkg import core\nexcept ImportError:\n    core = None\ncore.target = None\n"),
+        ("", "from pkg import core\nmatch 1:\n    case core:\n        core.target = None\n"),
+        ("", "from pkg import core\nfrom other import *\ncore.target = None\n"),
+        ("", "from pkg import core\nglobals()['core'] = None\ncore.target = None\n"),
+        // An attribute of a module that is neither a submodule nor a class.
+        ("", "from pkg.core import box\nbox.target = None\n"),
+        ("", "import pkg.core\npkg.core.os.target = None\n"),
+        ("", "from unittest.mock import patch\n\n@patch('pkg.core.box.target')\ndef test(m):\n    pass\n"),
+        ("", "from unittest.mock import patch\n\n@patch('pkg.none.target')\ndef test(m):\n    pass\n"),
+        (ALL, "def test(monkeypatch, o):\n    monkeypatch.setattr(o, 'other', None)\n"),
+        (
+            ALL,
+            "import subprocess\n\ndef test(monkeypatch):\n    monkeypatch.setattr(subprocess, 'run', None)\n    monkeypatch.setattr('sys.argv', [])\n",
+        ),
+        (
+            ALL,
+            "import sys\n\ndef test(monkeypatch):\n    monkeypatch.setattr(sys, 'stdin', None)\n    monkeypatch.setattr('builtins.input', None)\n",
+        ),
+    ]);
+    let writer = "import helper\nhelper.core.target = None\n";
+    let helper = "from pkg import core\n";
+    assert_eq!(beside(&[("helper.py", helper), ("w.py", writer)]).0, "");
+    // `helper.core` may be another module by the time `helper` writes through it.
+    let helper = "from pkg import core\n\n\ndef put():\n    core.target = None\n";
+    assert_eq!(beside(&[("helper.py", helper)]).0, TWIN);
+    assert_eq!(beside(&[("helper.py", helper), ("w.py", "import helper\nfrom pkg import twin\nhelper.core = twin\n")]).0, "");
+    // Two files answer to `app`.
+    let write = "import app\n\n\ndef put():\n    app.target = None\n";
+    let near = "def target():\n    pass\n\n\ndef near():\n    target()\n";
+    assert_eq!(beside(&[("tests/b/app.py", near), ("tests/a/w.py", write)]).0, "");
+    let any = "import helper\nfrom pkg import twin\n\n\ndef put(name):\n    setattr(helper, name, twin)\n";
+    assert_eq!(beside(&[("helper.py", helper), ("w.py", any)]).0, "");
+}
+
+#[test]
+fn a_python_package_that_binds_a_submodule_name_leaves_the_target_open() {
+    let write = ("w.py", "import pkg.core\npkg.core.target = None\n");
+    let relative = ("pkg/w.py", "from . import core\ncore.target = None\n");
+    for (want, init) in [
+        (TWIN, ""),
+        (TWIN, "from . import core\n"),
+        (TWIN, "from .core import other\n"),
+        ("", "from . import twin as core\n"),
+        ("", "from .twin import *\n"),
+        ("", "import pkg.twin\ncore = pkg.twin\n"),
+        ("", "def setup():\n    global core\n    from . import twin as core\n"),
+        ("", "def __getattr__(name):\n    from . import twin\n    return twin\n"),
+    ] {
+        for write in [write, relative] {
+            let (got, out) = beside(&[("pkg/__init__.py", init), write]);
+            assert_eq!(got, want, "{init}{}\n{out}", write.1);
+        }
+    }
+    let swap = ("s.py", "import pkg\nfrom pkg import twin\npkg.core = twin\n");
+    assert_eq!(beside(&[write, swap]).0, "");
+    let any = ("s.py", "import pkg\nfrom pkg import twin\n\n\ndef put(name):\n    setattr(pkg, name, twin)\n");
+    assert_eq!(beside(&[write, any]).0, "");
+}
+
+#[test]
+fn a_python_replacement_on_a_class_or_its_instance_leaves_functions_alone() {
+    let class = |body: &str| format!("class A:\n{body}");
+    python_writes(&[
+        (ALL, "from pkg.core import Box\nBox.target = None\nsetattr(Box, 'target', None)\n"),
+        (ALL, "from unittest.mock import patch\n\n@patch('pkg.core.Box.target')\ndef test(m):\n    pass\n"),
+        (ALL, "from unittest.mock import patch\nfrom pkg.core import Box\n\ndef test():\n    patch.object(Box, 'target')\n"),
+        (ALL, "from pkg.core import Box\n\ndef test(name):\n    setattr(Box, name, None)\n"),
+        (ALL, &class("    target = 1\n\n\nA.target = 2\n")),
+        (ALL, &class("    def __init__(self, target):\n        self.target = target\n")),
+        (ALL, &class("    def put(self, **kw):\n        for k, v in kw.items():\n            setattr(self, k, v)\n")),
+        (ALL, &class("    def put(self, kw):\n        self.__dict__.update(kw)\n        vars(self).update(kw)\n")),
+        (ALL, &class("    def __setattr__(self, k, v):\n        super().__setattr__(k, v)\n        object.__setattr__(self, k, v)\n")),
+        (ALL, &class("    @classmethod\n    def put(cls, k, v):\n        setattr(cls, k, v)\n\n\nA.put('x', 1)\n")),
+        // `self` that is not an instance.
+        ("", "def put(self, k, v):\n    setattr(self, k, v)\n"),
+        ("", "def put(self, v):\n    self.target = v\n"),
+        ("", &class("    @staticmethod\n    def put(self, v):\n        self.target = v\n")),
+        ("", &class("    def put(self, v):\n        self.target = v\n    put = staticmethod(put)\n")),
+        ("", &class("    def put(self, v):\n        import pkg.core as self\n        self.target = v\n")),
+        ("", &class("    def put(self, v):\n        def inner(self):\n            self.target = v\n        inner(v)\n")),
+        ("", &class("    def put(self, v):\n        setattr(self.mod, 'target', v)\n")),
+        // A method called on something that is not an instance.
+        ("", &class("    def put(self, v):\n        self.target = v\n\n\nimport pkg.core\nA.put(pkg.core, None)\n")),
+        ("", &class("    def put(self, k, v):\n        setattr(self, k, v)\n\n\nimport pkg.core\nA.put(pkg.core, 'target', None)\n")),
+        ("", &class("    def put(self, kw):\n        self.__dict__.update(kw)\n\n\nimport pkg.core\nB = A\nB.put(pkg.core, {})\n")),
+        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(m):\n    f = A.put\n    f(m, 'target')\n")),
+        ("", "from pkg import core\n\n\nclass A:\n    def put(self, k):\n        setattr(self, k, 1)\n    put(core, 'target')\n"),
+        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\nimport pkg.core\nB = A\nB.put(self=pkg.core, k='target')\n")),
+        ("", &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(m):\n    B = A\n    B.put(m, 'target')\n")),
+        ("", &class("    def put(self, *k):\n        setattr(self, k[0], 1)\n\n\ndef test(b, m):\n    b.put(m, 'target')\n")),
+        (ALL, &class("    def put(self, k):\n        setattr(self, k, 1)\n\n\ndef test(b, k):\n    b.put(k)\n    b.put('x', 1)\n")),
+        (ALL, &class("    @property\n    def put(self):\n        return self.__dict__\n\n\ndef test(b):\n    return b.put\n")),
+        // The name of a class can be rebound.
+        ("", "class Box:\n    pass\n\n\nfrom pkg import core as Box\nBox.target = None\n"),
+    ]);
+    // The class is looked up where it is defined.
+    let put = "class setter:\n    def put(self, k, v):\n        setattr(self, k, v)\n";
+    let use_it = "from put import setter as s\n\n\ndef test(m):\n    s.put(m, 'target', None)\n";
+    assert_eq!(beside(&[("put.py", put), ("w.py", use_it)]).0, "");
+    assert_eq!(beside(&[("put.py", put)]).0, ALL);
+    let class = "class A:\n    pass\n\n\ndef put():\n    A.target = None\n";
+    assert_eq!(beside(&[("a.py", class)]).0, ALL);
+    assert_eq!(beside(&[("a.py", class), ("s.py", "import a\nfrom pkg import twin\na.A = twin\n")]).0, "");
+    let swap = "import pkg.core\nfrom pkg import twin\npkg.core.Box = twin\n";
+    let write = "from unittest.mock import patch\n\n@patch('pkg.core.Box.target')\ndef test(m):\n    pass\n";
+    assert_eq!(beside(&[("s.py", swap), ("w.py", write)]).0, "");
+}
+
+#[test]
+fn a_python_replacement_with_a_computed_name_takes_every_name_of_its_module() {
+    python_writes(&[
+        (TWIN, "from pkg import core\n\ndef test(name):\n    setattr(core, name, None)\n"),
+        (TWIN, "from pkg import core\nsetattr(core, 'tar' 'get', None)\n"),
+        (TWIN, "from pkg import core\nsetattr(core, '\\x74arget', None)\n"),
+        (TWIN, "from pkg import core\n\ndef test(monkeypatch, name):\n    monkeypatch.setattr(core, f'{name}', None)\n"),
+        (TWIN, "from unittest.mock import patch\n\ndef test(kw):\n    patch.multiple('pkg.core', **kw)\n"),
+        ("", "def test(o, name):\n    setattr(o, name, None)\n"),
+        ("", "def test(args):\n    setattr(*args)\n"),
+        ("", "from unittest.mock import patch\n\ndef test(name):\n    patch(name)\n"),
+        ("", "def test(monkeypatch, name):\n    monkeypatch.setattr(name, None)\n"),
+        ("", "import elsewhere\n\ndef test(name):\n    setattr(elsewhere, name, None)\n"),
+        ("", "f = setattr\n"),
+    ]);
+}
+
+const OWN_FILE: &str = "core twin";
+
+/// What an import finds does not matter to a call of a function in the caller's own file.
+#[test]
+fn a_python_change_to_what_imports_find_reaches_every_imported_call() {
+    python_writes(&[
+        (OWN_FILE, "import sys\nsys.path.insert(0, 'x')\n"),
+        (OWN_FILE, "from sys import path\npath.insert(0, 'x')\n"),
+        (OWN_FILE, "import os\nos.sys.path.insert(0, 'x')\n"),
+        (OWN_FILE, "import sys\n\ndef test(helper):\n    helper(sys)\n"),
+        (OWN_FILE, "import sys\nsys.modules['pkg.core'] = None\n"),
+        (OWN_FILE, "import sys\n\ndef test(monkeypatch):\n    monkeypatch.setitem(sys.modules, 'pkg.core', None)\n"),
+        (OWN_FILE, "def test(monkeypatch):\n    monkeypatch.setattr('sys.path', [])\n"),
+        (OWN_FILE, "def test(monkeypatch, d):\n    monkeypatch.syspath_prepend(d)\n"),
+        (OWN_FILE, "def test(monkeypatch, d):\n    monkeypatch.chdir(d)\n"),
+        (OWN_FILE, "def test(monkeypatch, d):\n    with monkeypatch.context() as m:\n        m.chdir(d)\n"),
+        // The module a name leads to is open then, so a replacement reaches every definition.
+        ("", "import sys\nfrom pkg import twin\nsys.modules['pkg.core'] = twin\nimport pkg.core\npkg.core.target = None\n"),
+        (
+            "",
+            "import sys\nfrom pkg import twin\nsys.modules['pkg.core'] = twin\n\ndef test(monkeypatch):\n    monkeypatch.setattr('pkg.core.target', None)\n",
+        ),
+        ("", "import sys\nsys.path.insert(0, 'x')\nfrom pkg.core import Box\nBox.target = None\n"),
+        ("", "import sys\nsys.modules['pkg.core'].target = None\n"),
+        ("", "import sys\n\ndef test(name):\n    setattr(sys.modules['pkg.core'], name, None)\n"),
+        ("", "import sys\nsys.modules['pkg.core'].__dict__['target'] = None\n"),
+        ("", "import importlib, sys\nimport pkg.core\nsys.path.insert(0, 'x')\nimportlib.reload(pkg.core)\n"),
+    ]);
+}
+
+#[test]
+fn a_python_import_hook_or_a_namespace_reaches_the_whole_project() {
+    python_writes(&[
+        ("", "def test(code):\n    exec(code)\n"),
+        ("", "import sys\nsys.meta_path.insert(0, None)\n"),
+        ("", "import sys\nsetattr(sys, 'meta_path', [])\n"),
+        ("", "import sys as s\nsetattr(s, 'path_hooks', [])\n"),
+        ("", "import pkg.core\npkg.core.__dict__['target'] = None\n"),
+        ("", "import pkg.core\nvars(pkg.core)['target'] = None\n"),
+        ("", "from unittest.mock import patch\npatch.dict('pkg.core.__dict__', {'target': None})\n"),
+        ("", "from unittest.mock import patch\npatch.dict('sys.modules', {})\n"),
+        ("", "from unittest.mock import patch\n\ndef test(name):\n    patch.dict(name, {})\n"),
+        ("", "import builtins\nbuiltins.compile = None\n"),
+        ("", "import builtins\nsetattr(builtins, 'compile', None)\n"),
+        ("", "def test(o, f):\n    setattr(o, 'get_data', f)\n"),
+        ("", "import pkg.core\nsetattr(pkg.core.box, 'exec_module', None)\n"),
+        ("", "from unittest.mock import patch\n\n@patch('importlib.machinery.SourceFileLoader.get_data')\ndef test(m):\n    pass\n"),
+        ("", "import _io\nsetattr(_io, 'open_code', None)\n"),
+        // A dictionary of another kind, the environment and the fixture as a value write no name.
+        (
+            ALL,
+            "import os\nfrom unittest.mock import patch\n\n\ndef test(monkeypatch, d, helper):\n    monkeypatch.setitem(d, 'target', 1)\n    helper(monkeypatch)\n    patch.dict(os.environ, {})\n    patch.dict('os.environ', {})\n",
+        ),
+    ]);
+    // A module's own `globals()` takes the calls of that module.
+    let own = "def target():\n    pass\n\n\ndef near():\n    target()\n\n\ndef put(name):\n    globals()[name] = None\n";
+    assert_eq!(beside(&[("pkg/core.py", own)]).0, TWIN);
+    // A module `__getattr__` answers only for names the module does not have.
+    let own = "def target():\n    pass\n\n\ndef near():\n    target()\n\n\ndef __getattr__(name):\n    return None\n";
+    assert_eq!(beside(&[("pkg/core.py", own)]).0, ALL);
+}
+
+#[test]
+fn a_python_function_passed_as_a_value_is_not_a_certain_call() {
+    let near = "def wrap(f):\n    return f()\n\n\ndef target():\n    pass\n\n\ndef near():\n    return wrap(target) #/*?*/\n\n\ndef call():\n    target() #/*!*/\n";
+    check("target", &[("m.py", near), ("n.py", "from m import wrap, target\n\n\ndef far():\n    return wrap(target) #/*?*/\n")]);
+    // `impact` lists the function that passes it, as a guess: nothing shows that it is called.
+    let near = near.replace("/*?*/", "").replace("/*!*/", "");
+    let (sure, out) = certain_rows("impact", &["target"], &[("m.py", &near)]);
+    assert_eq!(sure, ["m.py:13"], "{out}");
+    assert!(out.contains("guess by name | :10 return wrap(target)"), "{out}");
 }

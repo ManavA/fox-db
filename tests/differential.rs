@@ -425,6 +425,10 @@ fn python_proof_invalidation_matches_a_full_index() {
         &[("origin.py", origin), ("app.py", app)],
         &[
             ("add a monkeypatch", &[("patch.py", Some("import origin\norigin.target = lambda: None\n"))]),
+            ("patch another name", &[("patch.py", Some("import origin\nsetattr(origin, 'other', None)\n"))]),
+            ("patch every name", &[("patch.py", Some("import origin\n\n\ndef put(name):\n    setattr(origin, name, None)\n"))]),
+            ("patch a class", &[("patch.py", Some("from kinds import Box\n\nBox.target = None\n"))]),
+            ("add the class", &[("kinds.py", Some("class Box:\n    pass\n"))]),
             ("remove a monkeypatch", &[("patch.py", None)]),
             ("rebind the exported name", &[("origin.py", Some("def target():\n    pass\n\ntarget = lambda: None\n"))]),
             ("restore the export", &[("origin.py", Some(origin))]),
