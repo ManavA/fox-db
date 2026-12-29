@@ -598,6 +598,18 @@ reuse the index when those inputs match. Python caller evidence from HEAD is che
 the working tree before it can block. With `--no-fresh`, stale
 caller rows are used only when their indexed source can be checked against the working tree or HEAD.
 
+When a Python, TypeScript or JavaScript module still gives the name of a removed function, check
+follows it through imports, re-exports and simple assignments. The callers pass when it leads to a
+function that takes every call the old one took. They block when that function has another
+signature, when the name is no function, or when nothing is there. What fox cannot follow (a
+decorator, a condition, `export *`, a module outside the project, a type spelled another way) makes
+them guesses, and each row says why: `calls load guess: its module binds the name under a condition`.
+In JSON the row has a `reason`. A TypeScript function that loses its `export` counts as removed for
+the files that import it.
+
+A Go function in a file with build limits (`//go:build linux`, `_linux.go`) blocks callers in files
+without any when every variant of it in the package changed. When only some changed, they are guesses.
+
 ### Check JSON
 
 `fox check --json` writes one JSON object and a newline to stdout, with the same exit codes.

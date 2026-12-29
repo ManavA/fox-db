@@ -998,6 +998,128 @@ fn a_moved_definition_that_its_module_still_exports_blocks_nothing() {
     }
 }
 
+/// Applies `edits` to a project of `files` and compares the check with `want`: `block`, `pass`, or
+/// what a guessed row says.
+fn judged(files: &[(&str, &str)], edits: &[(&str, &str)], want: &str) {
+    let (home, repo) = setup(files);
+    for (path, text) in edits {
+        fs::write(repo.path().join(path), text).unwrap();
+    }
+    let (code, out) = fox_check_text(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(if want == "block" { 3 } else { 0 }), "{edits:?}\n{out}");
+    match want {
+        "block" => {}
+        "pass" => assert!(!out.contains("guessed callers"), "{edits:?}\n{out}"),
+        reason => assert!(out.contains("guessed callers") && out.contains(reason), "{edits:?}\n{out}"),
+    }
+}
+
+#[test]
+fn a_python_name_bound_again_is_followed_to_what_it_means_now() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rest = "\n\ndef k():\n    pass\n";
+    let files = [
+        ("pkg/__init__.py", ""),
+        ("pkg/core.py", &*format!("def load(a, b=1):\n    return a\n{rest}")),
+        ("app.py", "from pkg.core import load\n\n\ndef go():\n    return load(1)\n"),
+    ];
+    let same = "def load(a, b=1):\n    return a\n";
+    let import = "from .new import load\n";
+    for (top, new, want) in [
+        (import, same, "pass"),
+        (import, "def load(a, b=1, *, c=None):\n    return a\n", "pass"),
+        (import, "def load(a, b=1) -> int:\n    return a\n", "pass"),
+        ("from .new import *\n", same, "pass"),
+        ("from .new import fetch as load\n", "def fetch(a, b=1):\n    return a\n", "pass"),
+        ("from .new import fetch\nload = fetch\n", "def fetch(a, b=1):\n    return a\n", "pass"),
+        ("try:\n    from .new import load\nexcept ImportError:\n    raise\n", same, "pass"),
+        (import, "from .deep import load\n", "pass"),
+        (import, "def load(a, b):\n    return a\n", "block"),
+        (import, "def load(a, b=1, *, c):\n    return a\n", "block"),
+        (import, "def load(b, a=1):\n    return a\n", "block"),
+        (import, "async def load(a, b=1):\n    return a\n", "block"),
+        (import, "def other(a, b=1):\n    return a\n", "block"),
+        ("from .new import *\n", "def other(a, b=1):\n    return a\n", "block"),
+        ("from .new import fetch as load\n", "def fetch(a, b):\n    return a\n", "block"),
+        ("load = None\n", "", "block"),
+        ("for load in ():\n    pass\n", "", "block"),
+        ("from . import new as load\n", same, "block"),
+        ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .new import load\n", same, "block"),
+        ("from .new import load\ndel load\n", same, "block"),
+        ("from .new import load\nload = 1\n", same, "block"),
+        ("try:\n    from .new import load\nexcept ImportError:\n    load = None\n", same, "condition"),
+        ("from .new import load\n", "def load(a, c=1):\n    return a\n", "another name"),
+        ("from .new import load\n", "import functools\n\n\n@functools.cache\ndef load(a, b=1):\n    return a\n", "decorator"),
+        ("from outside import load\n", "", "outside the project"),
+        ("import functools\nfrom .new import load\nload = functools.partial(load)\n", same, "cannot follow"),
+        ("def __getattr__(name):\n    return print\n", "", "__getattr__"),
+    ] {
+        let deep = ("pkg/deep.py", same);
+        judged(&files, &[("pkg/core.py", &format!("{top}{rest}")), ("pkg/new.py", new), deep], want);
+    }
+}
+
+#[test]
+fn a_typescript_export_that_means_something_else_is_judged_by_its_signature() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = "export const k = 1\n";
+    let files = [
+        ("a.ts", &*format!("export function load(a: number) {{ return a }}\n{k}")),
+        ("b.ts", "import { load } from './a'\nexport const x = load(1)\n"),
+        ("d.ts", "import { load as other } from './a'\nexport const y = other(1)\n"),
+    ];
+    let new = "export function load(a: number, b: string) { return a }\n";
+    let same = "export function load(n: number, b?: string): number { return n }\n";
+    for (text, c, want) in [
+        ("function load2(a: number) { return a }\nexport { load2 as load }\n", "", "pass"),
+        ("const load2 = (a: number) => a\nexport { load2 as load }\n", "", "pass"),
+        ("export { load } from './c'\n", same, "pass"),
+        ("import { load } from './c'\nexport { load }\n", same, "pass"),
+        ("function load2(a: number, b: string) { return a }\nexport { load2 as load }\n", "", "block"),
+        ("export { load } from './c'\n", new, "block"),
+        ("import { load } from './c'\nexport { load }\n", new, "block"),
+        ("export { load } from './c'\n", "export const other = 1\n", "block"),
+        ("function load(a: number) { return a }\n", "", "block"),
+        ("export const load = null\n", "", "block"),
+        ("export type load = number\n", "", "block"),
+        ("export default load\nfunction load(a: number) { return a }\n", "", "block"),
+        ("export * from './c'\n", same, "export *"),
+        ("export { load } from 'lib'\n", "", "outside the project"),
+        ("import { load as l } from './c'\nexport const load = memo(l)\n", same, "cannot follow"),
+        ("export { load } from './c'\n", "export function load(a: Id) { return a }\n", "type"),
+        ("export { load } from './c'\n", "export function load(a: string) { return a }\n", "block"),
+    ] {
+        judged(&files, &[("a.ts", &format!("{text}{k}")), ("c.ts", c)], want);
+    }
+    judged(
+        &[("a.ts", "export function load(a: number) { return a }\nexport const x = load(1)\n")],
+        &[("a.ts", "function load(a: number) { return a }\nexport const x = load(1)\n")],
+        "pass",
+    );
+    judged(&files, &[("a.ts", "function load(a: number) { return a }\n")], "block");
+}
+
+#[test]
+fn a_go_caller_without_build_limits_blocks_when_every_variant_changed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let load = "package a\n\nfunc Load(n int) int { return n }\n";
+    let changed = "package a\n\nfunc Load(n int, s string) int { return n }\n";
+    let user = "package b\n\nimport \"example.com/fx/a\"\n\nfunc Go() int { return a.Load(1) }\n";
+    let near = "package a\n\nfunc Near() int { return Load(1) }\n";
+    let base = [("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("b/b.go", user), ("a/near.go", near)];
+    let tag = "//go:build linux\n\n";
+    let (tagged, tagged_change) = (format!("{tag}{load}"), format!("{tag}{changed}"));
+    let one = [&base[..], &[("a/a.go", &*tagged)]].concat();
+    judged(&one, &[("a/a.go", &tagged_change)], "block");
+    judged(&one, &[("a/a.go", &format!("{tag}package a\n"))], "block");
+    let two = [&base[..], &[("a/a_linux.go", load), ("a/a_windows.go", load)]].concat();
+    judged(&two, &[("a/a_linux.go", changed), ("a/a_windows.go", changed)], "block");
+    judged(&two, &[("a/a_linux.go", changed)], "guess");
+    let other = "//go:build !linux\n\npackage a\n\nvar Load = other\n";
+    let near = format!("//go:build !linux\n\n{near}");
+    judged(&[base[0], ("a/a.go", &tagged), ("a/b.go", other), ("a/use.go", &near)], &[("a/a.go", &tagged_change)], "guess");
+}
+
 #[test]
 fn a_go_builtin_is_no_caller_of_a_method_of_its_name() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

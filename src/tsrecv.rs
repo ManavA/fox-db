@@ -904,6 +904,11 @@ fn go_clause(source: &str) -> Option<(String, String)> {
     }
 }
 
+/// Whether the package that `path` sees can hold `target`: test files are part of their own tests only.
+fn sees_test_file(path: &str, target: &str) -> bool {
+    !target.ends_with("_test.go") || path.ends_with("_test.go") && dir_of(path) == dir_of(target)
+}
+
 impl GoMods {
     fn clause(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str) -> Option<(String, String)> {
         self.clauses
@@ -922,13 +927,54 @@ impl GoMods {
         if path == target {
             return true;
         }
-        if target.ends_with("_test.go") && !(path.ends_with("_test.go") && dir_of(path) == dir_of(target)) {
+        let limits = self.limits(db, root, pid, target);
+        sees_test_file(path, target)
+            && limits.is_some()
+            && (limits == Some((vec![], String::new())) || limits == self.limits(db, root, pid, path))
+    }
+
+    fn limits(&mut self, db: &Connection, root: &std::path::Path, pid: i64, path: &str) -> Option<(Vec<String>, String)> {
+        let names = crate::tscode::go_build::file_name_limits(path).into_iter().map(str::to_string).collect();
+        Some((names, self.clause(db, root, pid, path)?.1))
+    }
+
+    /// Whether the call in `path`, a file of every build, reaches one of the functions that share the
+    /// name of `dst` in its package, when `changed` holds for all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reaches_changed(
+        &mut self,
+        db: &Connection,
+        root: &std::path::Path,
+        pid: i64,
+        path: &str,
+        dst: i64,
+        via: Option<&str>,
+        rtype: Option<&str>,
+        amb: i64,
+        changed: impl Fn(i64) -> bool,
+    ) -> bool {
+        let Some((target, declared)) = self.target(db, dst) else { return false };
+        // Among several candidates only the package decides, and only for its functions.
+        if amb > 0 && !(declared && rtype.is_none_or(|rtype| rtype == GO_PKG))
+            || !sees_test_file(path, &target)
+            || self.limits(db, root, pid, path) != Some((vec![], String::new()))
+            || !self.binds(db, root, pid, path, dst, via, rtype)
+        {
             return false;
         }
-        let limits = (crate::tscode::go_build::file_name_limits(target), self.clause(db, root, pid, target).map(|(_, lines)| lines));
-        limits == (vec![], Some(String::new()))
-            || limits.1.is_some()
-                && limits == (crate::tscode::go_build::file_name_limits(path), self.clause(db, root, pid, path).map(|(_, lines)| lines))
+        let variants = db
+            .prepare_cached(
+                "SELECT o.id, o.path FROM node t JOIN node o ON o.project_id = t.project_id AND o.name = t.name AND o.lang = 'go'
+                 AND COALESCE(json_extract(o.meta,'$.parent'),'') = COALESCE(json_extract(t.meta,'$.parent'),'')
+                 WHERE t.id = ?1 AND o.kind = 'symbol' AND o.source = 'treesitter'",
+            )
+            .and_then(|mut q| {
+                q.query_map([dst], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()
+            });
+        variants.is_ok_and(|all| {
+            all.into_iter()
+                .all(|(id, file)| dir_of(&file) != dir_of(&target) || changed(id) || !self.same_package(db, root, pid, &target, &file))
+        })
     }
 
     fn factory_path(&mut self, db: &Connection, pid: i64, dir: &str, name: &str) -> Option<String> {
@@ -1023,10 +1069,23 @@ impl GoMods {
         via: Option<&str>,
         rtype: Option<&str>,
     ) -> bool {
+        let Some((target, _)) = self.target(db, dst) else { return false };
+        self.built_together(db, root, pid, path, &target) && self.binds(db, root, pid, path, dst, via, rtype)
+    }
+
+    /// Whether the call leads to the package and type of `dst`, in builds that have its file.
+    #[allow(clippy::too_many_arguments)]
+    fn binds(
+        &mut self,
+        db: &Connection,
+        root: &std::path::Path,
+        pid: i64,
+        path: &str,
+        dst: i64,
+        via: Option<&str>,
+        rtype: Option<&str>,
+    ) -> bool {
         let Some((target, declared)) = self.target(db, dst) else { return false };
-        if !self.built_together(db, root, pid, path, &target) {
-            return false;
-        }
         let Some(rtype) = rtype else {
             return via.is_none()
                 && declared

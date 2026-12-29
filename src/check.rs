@@ -7,12 +7,14 @@
 //! edits move lines and add callers the index has not seen yet.
 
 use crate::checkouts::Base;
+use crate::moved::{self, Moved};
 use crate::project::Project;
 use crate::radar::{self, facts::Facts};
+use crate::tsjs::Rebound;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -29,13 +31,35 @@ pub struct Site {
     pub targets: Vec<String>,
     /// Same-name candidates of a guessed resolution (0 or -1: certain).
     pub amb: i64,
+    /// Why a guess is one, when its number of candidates does not say it.
+    pub reason: Option<String>,
+    /// The name and file of each definition behind `targets`.
+    from: BTreeSet<(String, String)>,
 }
 
 impl Site {
-    fn add_target(&mut self, target: &str) {
+    fn add_target(&mut self, target: &str, path: &str) {
         if !self.targets.iter().any(|name| name == target) {
             self.targets.push(target.to_string());
         }
+        self.from.insert((target.to_string(), path.to_string()));
+    }
+
+    /// Adds the targets of `other` called `name`.
+    fn take_targets(&mut self, other: &Site, name: &str) {
+        other.from.iter().filter(|(target, _)| target == name).for_each(|(target, path)| self.add_target(target, path));
+    }
+
+    fn drop_target(&mut self, from: &(String, String)) -> bool {
+        let had = self.from.remove(from);
+        if !self.from.iter().any(|(name, _)| *name == from.0) {
+            self.targets.retain(|name| *name != from.0);
+        }
+        had
+    }
+
+    fn without_targets(&self) -> Site {
+        Site { targets: Vec::new(), from: BTreeSet::new(), ..self.clone() }
     }
 }
 
@@ -463,6 +487,11 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
             }
             out.current.push(key);
         }
+        if crate::lang::for_path(path).is_some_and(|lang| lang.family == "js") {
+            let kept = |name: &str| new_defs.iter().any(|new| new.name == name);
+            let hidden = crate::tsjs::unexported(path, &old, &current).into_iter().filter(|(name, _)| kept(name));
+            out.removed.extend(hidden.map(|(name, line)| (path.clone(), name, line)));
+        }
         for old in &old_defs {
             if old.text.is_some() && diff.touches_old(old.start, old.end) && !new_defs.iter().any(|new| new.name == old.name) {
                 out.removed.push((path.clone(), old.name.clone(), old.line));
@@ -673,22 +702,40 @@ struct Sites {
 
 impl Sites {
     fn downgrade_python(&mut self) {
-        self.downgrade(|site| site.path.ends_with(".py"));
-    }
-
-    fn downgrade(&mut self, doubtful: impl Fn(&Site) -> bool) {
         self.certain.retain(|key, (site, hit)| {
-            if !doubtful(site) {
+            if !site.path.ends_with(".py") {
                 return true;
             }
             if !*hit {
-                let guess = self.guesses.entry(key.clone()).or_insert_with(|| Site { amb: 1, ..site.clone() });
-                for target in &site.targets {
-                    guess.add_target(target);
-                }
+                let guess = self.guesses.entry(key.clone()).or_insert_with(|| Site { amb: 1, ..site.without_targets() });
+                site.targets.iter().for_each(|name| guess.take_targets(site, name));
             }
             false
         });
+    }
+
+    /// Apply what became of the removed definition `from` to the calls at `key`.
+    fn judge(&mut self, key: &(String, i64), from: &(String, String), moved: &Moved) {
+        if *moved == Moved::Broken {
+            return;
+        }
+        if let Some((site, hit)) = self.certain.get_mut(key)
+            && site.drop_target(from)
+        {
+            if let Moved::Unclear(why) = moved
+                && !*hit
+            {
+                let guess = || Site { amb: 1, reason: Some(why.clone()), ..site.without_targets() };
+                self.guesses.entry(key.clone()).or_insert_with(guess).add_target(&from.0, &from.1);
+            }
+            if site.targets.is_empty() {
+                self.certain.remove(key);
+            }
+        } else if *moved == Moved::Fits
+            && let Some(site) = self.guesses.get_mut(key)
+        {
+            site.drop_target(from);
+        }
     }
 }
 
@@ -722,7 +769,7 @@ fn collect_sites(
             let (id, indexed, parent, kind, field_fn) = id?;
             let qualified = parent.filter(|p| !p.is_empty()).map_or_else(|| indexed.clone(), |p| format!("{p}.{indexed}"));
             if qualified == *key && (field_fn || crate::tsindex::is_callable_kind(&kind)) {
-                targets.insert(id, name);
+                targets.insert(id, (name, path));
                 if changes.added.contains(def) {
                     added.insert(id);
                 }
@@ -733,7 +780,7 @@ fn collect_sites(
         }
         sites.unmatched += usize::from(targets.len() == before);
     }
-    sites.targets = targets.iter().map(|(id, name)| (*id, name.to_string())).collect();
+    sites.targets = targets.iter().map(|(id, (name, _))| (*id, name.to_string())).collect();
     sites.targets.sort_unstable();
     if targets.is_empty() {
         return Ok(sites);
@@ -799,18 +846,32 @@ fn collect_sites(
         ))
     })?;
     for row in rows {
-        let (path, mut line, src, name, parent, start, end, amb, dst, indexed_hash, via, rtype, target_id, indirect, called) = row?;
-        let mut amb = if indirect == 1 { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), amb) };
+        let (path, mut line, src, name, parent, start, end, stored, dst, indexed_hash, via, rtype, target_id, indirect, called) = row?;
+        let mut amb = if indirect == 1 { 1 } else { proofs.ambiguity(&path, project_id, dst, via.as_deref(), rtype.as_deref(), stored) };
         if indirect == 2 {
             let args = rtype.as_deref().and_then(|r| crate::statictype::split_count(r).1);
             if amb <= 0 || !args.is_some_and(|n| crate::statictype::takes(former[&target_id].0, n)) {
                 continue;
             }
         }
-        let target = targets[&target_id];
-        // `export { load2 as load }`: the module still answers to the name the caller uses.
-        if added.contains(&target_id) && called != target && changes.removed.iter().any(|(_, name, _)| *name == called) {
-            amb = amb.max(1);
+        if amb > 0
+            && indirect == 0
+            && proofs.go_reaches_changed(&path, project_id, dst, via.as_deref(), rtype.as_deref(), stored, |id| targets.contains_key(&id))
+        {
+            amb = 0;
+        }
+        let (target, target_path) = targets[&target_id];
+        // `export { load2 as load }`: `moved_python` and `judge_exports` compare it with what the
+        // name was before.
+        if added.contains(&target_id) {
+            let script = |path: &str| crate::lang::for_path(path).is_some_and(|lang| lang.family == "js");
+            let renamed = called != target && changes.removed.iter().any(|(_, name, _)| *name == called);
+            if renamed && path.ends_with(".py")
+                || crate::tsindex::js_import_marker(via.as_deref()).is_some() && changes.removed.iter().any(|(path, ..)| script(path))
+            {
+                continue;
+            }
+            amb = if renamed { amb.max(1) } else { amb };
         }
         let file = files.get(&path);
         let indexed_line = line;
@@ -870,7 +931,7 @@ fn collect_sites(
         });
         let handle = caller.as_ref().filter(|_| !historical).map(|_| format!("c:{src:x}"));
         let key = (path.clone(), line);
-        let site = || Site { path, line, caller, handle, targets: Vec::new(), amb };
+        let site = || Site { path, line, caller, handle, targets: Vec::new(), amb, reason: None, from: BTreeSet::new() };
         let entry = if matches!(amb, -1 | 0) {
             let (entry, touched) = sites.certain.entry(key).or_insert_with(|| (site(), hit));
             *touched &= hit;
@@ -880,7 +941,7 @@ fn collect_sites(
         } else {
             continue;
         };
-        entry.add_target(target);
+        entry.add_target(target, target_path);
     }
     Ok(sites)
 }
@@ -935,7 +996,7 @@ fn collect_removed_calls(
             python_current.get_or_init(|| crate::account::python_proof_current(&tx, p));
         }
         if crate::lang::for_path(&path).is_some_and(|lang| lang.family == "js") {
-            js_targets.insert(*id, name.as_str());
+            js_targets.insert(*id, (name.as_str(), path.clone()));
         }
         let target = tx.query_row(
             "INSERT INTO node(project_id, kind, key, name, path, line, lang, meta, source, updated_at)
@@ -986,10 +1047,10 @@ fn collect_removed_calls(
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
             let via: Option<String> = row.get(7)?;
-            let (target, amb) = if let Some((specifier, export)) = crate::tsindex::js_import_marker(via.as_deref()) {
+            let (target, target_path, amb) = if let Some((specifier, export)) = crate::tsindex::js_import_marker(via.as_deref()) {
                 let Some((id, proven)) = js_live.removed_export(&mut js_base, &path, specifier, export) else { continue };
-                let Some(&target) = js_targets.get(&id) else { continue };
-                (target, i64::from(!proven))
+                let Some((target, target_path)) = js_targets.get(&id) else { continue };
+                (*target, target_path, i64::from(!proven))
             } else {
                 let dst = row.get(6)?;
                 let Some((target, target_path)) = targets.get(&dst) else { continue };
@@ -997,7 +1058,7 @@ fn collect_removed_calls(
                     continue;
                 }
                 let rtype: Option<String> = row.get(8)?;
-                (*target, proofs.ambiguity(&path, p.id, dst, via.as_deref(), rtype.as_deref(), row.get(5)?))
+                (*target, target_path, proofs.ambiguity(&path, p.id, dst, via.as_deref(), rtype.as_deref(), row.get(5)?))
             };
             if proofs.file_stale(p.id, &path) {
                 continue;
@@ -1017,17 +1078,110 @@ fn collect_removed_calls(
             let multiple = row.get::<_, i64>(9)? > 1;
             let amb = if multiple || path.ends_with(".py") && python_current.get() == Some(&false) { amb.max(1) } else { amb };
             let handle = caller.as_ref().map(|_| format!("c:{src:x}"));
-            let site = || Site { path, line, caller, handle, targets: Vec::new(), amb };
+            let site = || Site { path, line, caller, handle, targets: Vec::new(), amb, reason: None, from: BTreeSet::new() };
             if amb <= 0 {
                 let (entry, touched) = sites.certain.entry(key).or_insert_with(|| (site(), false));
                 *touched = false;
-                entry.add_target(target);
+                entry.add_target(target, target_path);
             } else {
-                sites.guesses.entry(key).or_insert_with(site).add_target(target);
+                sites.guesses.entry(key).or_insert_with(site).add_target(target, target_path);
             }
         }
     }
     tx.finish()?;
+    Ok(())
+}
+
+/// What the names of the removed Python functions lead to now, for modules that still exist.
+fn moved_python(root: &Path, base: &Path, removed: &[(String, String, i64)]) -> HashMap<(String, String), Moved> {
+    let mut out = HashMap::new();
+    for (path, name, line) in removed.iter().filter(|(path, name, _)| path.ends_with(".py") && !name.contains('.')) {
+        let package = path.replace(".py", "/__init__.py");
+        let module = [path, &package].into_iter().find(|file| root.join(file).is_file());
+        let old = std::fs::read_to_string(base.join(path)).ok().and_then(|text| moved::shape(path, &text, name, *line));
+        if let (Some(module), Some(old)) = (module, old)
+            && let Some(state) = (moved::Python { root, old: &old, active: Default::default() }).follow(module, name)
+        {
+            out.insert((name.clone(), path.clone()), state);
+        }
+    }
+    out
+}
+
+/// Judge the calls of imports that led to a removed or no longer exported JavaScript function.
+fn judge_exports(
+    c: &Connection,
+    p: &Project,
+    (baseline, base_id, base_tree): (&Connection, i64, &Path),
+    files: &BTreeMap<String, FileDiff>,
+    historical: &Sites,
+    sites: &mut Sites,
+) -> Result<()> {
+    let mut was = HashMap::new();
+    for (id, name) in &historical.targets {
+        let (path, line) =
+            baseline.query_row("SELECT path, line FROM node WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        if crate::lang::for_path(&path).is_some_and(|lang| lang.family == "js") {
+            let text = std::fs::read_to_string(base_tree.join(&path))?;
+            was.insert(*id, (moved::shape(&path, &text, name, line), (name.clone(), path)));
+        }
+    }
+    if was.is_empty() {
+        return Ok(());
+    }
+    let mut proofs = crate::tscode::CallProofFreshness::new(c, &p.root);
+    let mut live = crate::tsjs::Modules::live(c, &p.root, p.id);
+    let mut base = crate::tsjs::Modules::live(baseline, base_tree, base_id);
+    let mut calls = c.prepare(
+        "SELECT r.path, r.line, r.src, s.name, json_extract(s.meta,'$.parent'), s.line, s.end_line, r.via FROM ts_ref r
+         LEFT JOIN node s ON s.id = r.src WHERE r.project_id = ?1 AND r.kind = 'call' AND r.via GLOB 'js:import:*'",
+    )?;
+    let mut rows = calls.query([p.id])?;
+    while let Some(row) = rows.next()? {
+        let (path, via): (String, Option<String>) = (row.get(0)?, row.get(7)?);
+        let Some((specifier, export)) = crate::tsindex::js_import_marker(via.as_deref()) else { continue };
+        let Some((id, proven, now)) = live.rebound(&mut base, &path, specifier, export) else { continue };
+        let Some((old, from)) = was.get(&id) else { continue };
+        if proofs.file_stale(p.id, &path) {
+            continue;
+        }
+        let read = |path: &str| std::fs::read_to_string(p.root.join(path)).unwrap_or_default();
+        let line: i64 = row.get(1)?;
+        let (start, end) = (row.get::<_, Option<i64>>(5)?.unwrap_or(line), row.get::<_, Option<i64>>(6)?.unwrap_or(line));
+        let mut hit = false;
+        let moved = match now {
+            Rebound::Missing => Moved::Broken,
+            Rebound::Outside => Moved::Unclear("it comes from a module outside the project".into()),
+            Rebound::Open => Moved::Unclear("its module may give the name through export *".into()),
+            Rebound::Doubt { path, export } => moved::javascript_value(&path, &read(&path), &export),
+            Rebound::Function(id) => {
+                let (name, file, at) = c.query_row("SELECT name, path, line FROM node WHERE id = ?1", [id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                if (&name, &file) == (&from.0, &from.1) {
+                    continue;
+                }
+                hit = files.get(&path).is_some_and(|file| file.touches_new(start, end));
+                match (old, moved::shape(&file, &read(&file), &name, at)) {
+                    (Some(old), Some(new)) => old.fits(&new),
+                    _ => Moved::Unclear("fox cannot read its signature".into()),
+                }
+            }
+        };
+        let key = (path.clone(), line);
+        if moved != Moved::Fits {
+            let src: i64 = row.get(2)?;
+            let parent = row.get::<_, Option<String>>(4)?.filter(|parent| !parent.is_empty());
+            let caller = row.get::<_, Option<String>>(3)?.map(|name| parent.map_or(name.clone(), |parent| format!("{parent}.{name}")));
+            let handle = caller.as_ref().map(|_| format!("c:{src:x}"));
+            let site = || Site { path, line, caller, handle, targets: Vec::new(), amb: 0, reason: None, from: BTreeSet::new() };
+            let (site, touched) = sites.certain.entry(key.clone()).or_insert_with(|| (site(), true));
+            *touched &= hit;
+            site.add_target(&from.0, &from.1);
+        }
+        let moved = if moved == Moved::Broken && !proven { Moved::Unclear("its modules import each other".into()) } else { moved };
+        sites.judge(&key, from, &moved);
+    }
     Ok(())
 }
 
@@ -1113,6 +1267,7 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
             }
         }
         evidence.unread = old_sites.unread;
+        let python = moved_python(&p.root, &base_tree, &defs.removed);
         let mut hashes = HashMap::new();
         let mut unchanged_context = HashMap::new();
         let historical = old_sites
@@ -1155,7 +1310,8 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
                         }
                         _ => false,
                     };
-                    let still_possible = dst == 0 || cached_removal || !certain && amb > 0;
+                    let judged = certain && site.from.iter().any(|from| from.0 == name && python.contains_key(from));
+                    let still_possible = dst == 0 || cached_removal || !certain && amb > 0 || judged;
                     calls_by_name.entry(name).and_modify(|single| *single = false).or_insert(still_possible);
                 }
             }
@@ -1163,7 +1319,7 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
             if remaining.is_empty() {
                 continue;
             }
-            let new_site = || Site { targets: Vec::new(), ..site.clone() };
+            let new_site = || site.without_targets();
             let entry = if certain {
                 let (entry, touched) = sites.certain.entry(key.clone()).or_insert_with(|| (new_site(), false));
                 *touched = false;
@@ -1172,24 +1328,17 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
                 sites.guesses.entry(key.clone()).or_insert_with(new_site)
             };
             for name in remaining {
-                entry.add_target(name);
+                entry.take_targets(site, name);
             }
         }
         drop(live_calls);
         collect_removed_calls(c, p, &baseline, head_project_id, &base_tree, &old_sites, &mut sites)?;
-        // A module that binds a removed function's name again, as `from .new import load` does,
-        // still answers its callers.
-        let bound = |path: &str, name: &str| {
-            std::fs::read(p.root.join(path)).is_ok_and(|source| crate::tsindex::python_calls::module_binds(&source, name))
-        };
-        let moved: std::collections::HashSet<&str> = defs.removed.iter().map(|(_, name, _)| name.as_str()).collect();
-        let moved: std::collections::HashSet<&str> = moved
-            .into_iter()
-            .filter(|moved| {
-                defs.removed.iter().filter(|(_, name, _)| name == moved).all(|(path, name, _)| path.ends_with(".py") && bound(path, name))
-            })
-            .collect();
-        sites.downgrade(|site| site.path.ends_with(".py") && site.targets.iter().all(|name| moved.contains(name.as_str())));
+        for (from, moved) in &python {
+            let calls = |key: &&(String, i64)| key.0.ends_with(".py");
+            let keys: Vec<_> = sites.certain.keys().chain(sites.guesses.keys()).filter(calls).cloned().collect();
+            keys.iter().for_each(|key| sites.judge(key, from, moved));
+        }
+        judge_exports(c, p, (&baseline, head_project_id, &base_tree), &files, &old_sites, &mut sites)?;
         sites.guesses.retain(|key, site| {
             if let Some((certain, _)) = sites.certain.get(key) {
                 site.targets.retain(|name| !certain.targets.contains(name));
@@ -1263,7 +1412,13 @@ fn row(s: &Site) -> String {
         (Some(name), None) => name.clone(),
         (None, _) => "(top)".into(),
     };
-    format!("  {}:{} {caller} calls {}{}", s.path, s.line, s.targets.join(", "), crate::tscode::guess_note(s.amb))
+    format!(
+        "  {}:{} {caller} calls {}{}",
+        s.path,
+        s.line,
+        s.targets.join(", "),
+        s.reason.as_ref().map_or_else(|| crate::tscode::guess_note(s.amb), |why| format!(" guess: {why}"))
+    )
 }
 
 fn rows(out: &mut String, v: &[Site], cap: usize) {
@@ -1493,6 +1648,8 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         certainty: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         candidates: Option<Option<i64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
     }
     #[derive(Serialize)]
     struct Def<'a> {
@@ -1538,6 +1695,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
             targets: &s.targets,
             certainty: if guessed { "guessed" } else { "certain" },
             candidates: guessed.then_some((s.amb > 1).then_some(s.amb)),
+            reason: s.reason.as_deref(),
         }
     }
     serde_json::to_string(&Answer {

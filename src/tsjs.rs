@@ -66,9 +66,34 @@ enum Export<'a> {
 }
 
 enum ExportBinding {
-    Found { id: i64, path: String, hoisted: bool },
-    Missing { path: String },
-    MissingModule { importer: String, specifier: String },
+    Found {
+        id: i64,
+        path: String,
+        hoisted: bool,
+    },
+    Missing {
+        path: String,
+    },
+    MissingModule {
+        importer: String,
+        specifier: String,
+    },
+    /// The module gives the name something its syntax does not show.
+    Doubt {
+        path: String,
+        export: String,
+    },
+    /// The name may come through `export *`.
+    Open,
+}
+
+/// Where an import of a removed or no longer exported function leads now.
+pub(crate) enum Rebound {
+    Function(i64),
+    Doubt { path: String, export: String },
+    Open,
+    Outside,
+    Missing,
 }
 
 impl<'a> Modules<'a> {
@@ -137,6 +162,22 @@ impl<'a> Modules<'a> {
         }
     }
 
+    /// The function that the import led to in `base`, whether that is certain, and what it means now.
+    pub(crate) fn rebound(&mut self, base: &mut Self, importer: &str, specifier: &str, export: &str) -> Option<(i64, bool, Rebound)> {
+        let old_module = base.path(importer, specifier)?;
+        let ExportBinding::Found { id, hoisted, .. } = base.export_binding(importer, specifier, export)? else { return None };
+        let proven = hoisted || base.relative_graph_acyclic(&old_module, &mut HashSet::new(), &mut 1024);
+        let now = match self.export_binding(importer, specifier, export)? {
+            ExportBinding::Found { id, .. } => Rebound::Function(id),
+            ExportBinding::Missing { .. } => Rebound::Missing,
+            ExportBinding::MissingModule { specifier, .. } if !relative_specifier(&specifier) => Rebound::Outside,
+            ExportBinding::MissingModule { .. } => return None,
+            ExportBinding::Doubt { path, export } => Rebound::Doubt { path, export },
+            ExportBinding::Open => Rebound::Open,
+        };
+        Some((id, proven, now))
+    }
+
     fn export_binding(&mut self, importer: &str, specifier: &str, export: &str) -> Option<ExportBinding> {
         let mut importer = importer.to_owned();
         let mut specifier = specifier.to_owned();
@@ -149,11 +190,14 @@ impl<'a> Modules<'a> {
             if !seen.insert((path.clone(), export.clone())) {
                 return None;
             }
-            let module = self.module(&path)?;
-            let Some(target) = module.names.get(&export) else {
-                return (!module.open).then_some(ExportBinding::Missing { path });
+            let Some(module) = self.module(&path) else {
+                return self.exports_nothing(&path).then_some(ExportBinding::Missing { path });
             };
-            match target.clone()? {
+            let Some(target) = module.names.get(&export) else {
+                return Some(if module.open { ExportBinding::Open } else { ExportBinding::Missing { path } });
+            };
+            let Some(target) = target.clone() else { return Some(ExportBinding::Doubt { path, export }) };
+            match target {
                 Target::Local { name, line, hoisted } => {
                     let id = self.indexed_id(&path, &name, line)?;
                     return Some(ExportBinding::Found { id, path, hoisted });
@@ -162,6 +206,12 @@ impl<'a> Modules<'a> {
             }
         }
         None
+    }
+
+    /// Whether a file that is no ES module gives nothing to an import either.
+    fn exports_nothing(&self, path: &str) -> bool {
+        let source = indexed_source(self.db, self.root, self.pid, path);
+        source.and_then(|source| String::from_utf8(source).ok()).is_some_and(|text| shares_nothing(&text))
     }
 
     fn path(&mut self, importer: &str, specifier: &str) -> Option<String> {
@@ -252,6 +302,39 @@ impl<'a> Modules<'a> {
         }
         *self.functions[path].get(&(name.to_owned(), line))?
     }
+}
+
+fn shares_nothing(text: &str) -> bool {
+    !["export", "module", "import", "define", "\\"].iter().any(|word| text.contains(word))
+}
+
+/// The functions of `old` that some name exported, and that this name does not lead to in `new`:
+/// (name, line).
+pub(crate) fn unexported(path: &str, old: &str, new: &str) -> Vec<(String, i64)> {
+    let read = |text: &str| {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::lang::for_path(path)?.language()).ok()?;
+        let tree = parser.parse(text, None)?;
+        let nodes = named_nodes(tree.root_node());
+        Exports::read(&nodes, &occurrences(&nodes, text.as_bytes()), text.as_bytes())
+    };
+    let Some(was) = read(old) else { return vec![] };
+    let now = match read(new) {
+        Some(now) => now,
+        None if shares_nothing(new) => Exports::default(),
+        None => return vec![],
+    };
+    let mut out: Vec<(String, i64)> = was
+        .names
+        .into_iter()
+        .filter_map(|(export, target)| {
+            let Some(Target::Local { name, line, .. }) = target else { return None };
+            let kept = matches!(now.names.get(&export), Some(Some(Target::Local { name: now, .. })) if *now == name);
+            (!kept).then_some((name, line))
+        })
+        .collect();
+    out.dedup();
+    out
 }
 
 pub(crate) fn source_unchanged(db: &Connection, root: &Path, pid: i64, path: &str) -> bool {

@@ -648,31 +648,6 @@ fn binds<'t>(node: Node<'t>, parent: Node<'t>, ancestors: &[Node<'t>], name: &st
     }
 }
 
-/// Whether a module's own code may bind `name`.
-pub(crate) fn module_binds(source: &[u8], name: &str) -> bool {
-    let mut parser = tree_sitter::Parser::new();
-    let language = crate::lang::for_path("module.py").map(|lang| lang.language());
-    let Some(tree) = language.and_then(|language| parser.set_language(&language).ok()).and_then(|()| parser.parse(source, None)) else {
-        return true;
-    };
-    crate::tsjs::named_nodes(tree.root_node()).into_iter().any(|node| {
-        let Some(parent) = node.parent().filter(|_| node.kind() == "identifier") else { return node.kind() == "wildcard_import" };
-        let text = node.utf8_text(source);
-        if text != Ok(name) && text != Ok("__getattr__") {
-            return false;
-        }
-        let mut above: Vec<Node> = std::iter::successors(Some(parent), Node::parent).collect();
-        above.reverse();
-        let outermost = |nodes: &[Node]| !nodes.iter().any(|a| opens_scope(a.kind()));
-        if matches!(parent.kind(), "function_definition" | "class_definition") && field(parent, "name", node) {
-            return outermost(&above[..above.len() - 1]);
-        }
-        text == Ok(name)
-            && (parent.kind() == "global_statement"
-                || outermost(&above) && (parent.kind() == "aliased_import" || binds(node, parent, &above, name)))
-    })
-}
-
 /// `hasattr(sys, "name")` for a name outside the import system: the builtin only reads.
 fn probes(node: Node, parent: Node, src: &[u8]) -> bool {
     parent.kind() == "argument_list"

@@ -34,6 +34,7 @@ pub mod memcheck;
 mod memory;
 mod memstale;
 mod memsync;
+mod moved;
 pub mod notes;
 #[cfg(feature = "vectors")]
 mod notevec;
