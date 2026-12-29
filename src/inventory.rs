@@ -44,6 +44,7 @@ pub(crate) struct Entry {
     pub(crate) rel: String,
     pub(crate) size: u64,
     pub(crate) mtime: i64,
+    pub(crate) ctime: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,19 @@ pub(crate) enum DirNote {
 
 pub(crate) fn mtime_ms(md: &std::fs::Metadata) -> i64 {
     md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The time of the last change to the file, its name or its rights, in ns.
+pub(crate) fn ctime_ns(md: &std::fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        mtime_ms(md).saturating_mul(1_000_000)
+    }
 }
 
 pub(crate) fn rel_of(root: &Path, p: &Path) -> String {
@@ -222,10 +236,16 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
     let notes: Arc<Mutex<Vec<DirNote>>> = Arc::default();
     let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut wb = WalkBuilder::new(root);
-    wb.hidden(false).git_ignore(true).git_global(true).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
+    wb.standard_filters(false).follow_links(false);
+    let rules = crate::rules::Rules::new(root);
     {
         let (root, ov, notes, checked) = (root.to_path_buf(), ov.clone(), notes.clone(), checked.clone());
         wb.filter_entry(move |e| {
+            let rel = rel_of(&root, e.path());
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            if e.depth() > 0 && rules.ignored(&rel, is_dir) {
+                return false;
+            }
             // Yield the first excess entry so the walk can stop even if it would have been filtered.
             if max_files.is_some() && checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= AUTO_MAX_WALK_ENTRIES {
                 return true;
@@ -233,8 +253,6 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
             if e.depth() == 0 {
                 return true;
             }
-            let rel = rel_of(&root, e.path());
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             if !is_dir {
                 // Neither private files nor project metadata belong in the inventory.
                 let name = e.file_name();
@@ -322,7 +340,7 @@ pub(crate) fn walk_with_limit(root: &Path, ov: &Arc<Overrides>, keep: Option<Kee
                 );
             }
         }
-        entries.push(Entry { rel, size: md.len(), mtime: mtime_ms(&md) });
+        entries.push(Entry { rel, size: md.len(), mtime: mtime_ms(&md), ctime: ctime_ns(&md) });
     }
     let notes = notes.lock().unwrap().clone();
     Ok(Walk { entries, notes, dirs })
@@ -343,7 +361,7 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     let ov = Arc::new(overrides_of(c, p));
     // Big trees reuse their last walk and re-read only directories that changed since.
     let t0 = std::time::Instant::now();
-    let walked = crate::fresh::now_ms();
+    let (walked, looked) = (crate::fresh::now_ms(), crate::tree::now_ns());
     let scan = crate::walkcache::scan(p, &root, &ov, max_files)?;
     trace("inventory walk", t0);
     let recorded = scan.recorded();
@@ -352,13 +370,23 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     // The record's file list is the store's when no run changed the files since it was written:
     // then only the files whose size or time moved are looked up, not every row.
     let delta = scan.prev.as_ref().filter(|pv| pv.0 == filegen && !fill).map(|pv| &pv.1);
-    let entries = &scan.walk.entries;
+    let entries: Vec<(&Entry, Tier)> =
+        scan.walk.entries.iter().map(|e| (e, tiers::classify_file(&e.rel, e.size, &ov))).filter(|(_, tier)| *tier != Tier::Skip).collect();
+    st.files_seen = scan.walk.entries.len();
+    let resaved = crate::fresh::resaved(c, p, scan.walk.entries.iter())?;
 
     let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
     if delta.is_none() {
-        let mut q = c.prepare("SELECT id, path, size, mtime FROM node WHERE project_id = ?1 AND kind = 'file'")?;
+        let mut q = c.prepare("SELECT path, size, mtime, tier FROM node WHERE project_id = ?1 AND kind = 'file'")?;
         let rows = q.query_map([p.id], |r| {
-            Ok((r.get::<_, String>(1)?, (r.get(0)?, r.get::<_, Option<i64>>(2)?.unwrap_or(-1), r.get::<_, Option<i64>>(3)?.unwrap_or(-1))))
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(-1),
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(-1),
+                ),
+            ))
         })?;
         for r in rows.flatten() {
             existing.insert(r.0, r.1);
@@ -426,19 +454,21 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
         sink = Sink::open(&tx);
         sink.reset(&tx, p.id)?;
     }
-    let unchanged = |e: &Entry| match delta {
-        Some(d) => d.get(&e.rel) == Some(&(e.size, e.mtime)),
-        None => existing.get(&e.rel).is_some_and(|&(_, size, mtime)| size == e.size as i64 && mtime == e.mtime),
+    let unchanged = |e: &Entry, tier: Tier| {
+        !resaved.contains(&e.rel)
+            && match delta {
+                Some(d) => d.get(&e.rel) == Some(&(e.size, e.mtime)),
+                None => existing.get(&e.rel) == Some(&(e.size as i64, e.mtime, tier as i64)),
+            }
     };
     let known = |rel: &str| delta.map_or_else(|| existing.contains_key(rel), |d| d.contains_key(rel));
-    let edited: Vec<&str> = entries.iter().filter(|e| !unchanged(e) && known(&e.rel)).map(|e| e.rel.as_str()).collect();
+    let edited: Vec<&str> = entries.iter().filter(|(e, tier)| !unchanged(e, *tier) && known(&e.rel)).map(|(e, _)| e.rel.as_str()).collect();
     crate::handles::keep(&tx, p.id, &edited);
     let mut changed_paths: Vec<String> = vec![];
     let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
-    for e in entries {
-        st.files_seen += 1;
+    for &(e, tier) in &entries {
         seen.insert(e.rel.as_str());
-        if unchanged(e) && !fill {
+        if unchanged(e, tier) && !fill {
             continue;
         }
         st.files_changed += 1;
@@ -446,9 +476,9 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
             changed_paths.push(e.rel.clone());
         }
         remove_file(&tx, &sink, p.id, &e.rel)?;
-        let tier = tiers::classify_file(&e.rel, e.size, &ov);
-        if tier == Tier::Skip {
-            continue;
+        if resaved.contains(&e.rel) {
+            // The pass over the code compares times too.
+            tx.execute("UPDATE ts_file SET mtime = -1 WHERE project_id = ?1 AND path = ?2", params![p.id, e.rel])?;
         }
         index_file(&tx, &sink, &p.root, p.id, e, tier, st)?;
     }
@@ -526,6 +556,8 @@ fn index_tree(c: &mut Connection, p: &Project, st: &mut Stats, max_files: Option
     let now = if recorded { crate::walkcache::filegen(&tx, p.id) } else { 0 };
     tx.commit()?;
     trace("inventory store", t0);
+    let rules = crate::fresh::rule_files(c, p);
+    crate::tree::Tree::new(&root, walked, looked, rules, scan.walk.dirs.clone(), entries.iter().map(|(e, _)| *e)).write(p.id);
     crate::walkcache::save(&scan, &root, now, files_moved);
     Ok(())
 }

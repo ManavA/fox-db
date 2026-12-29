@@ -14,7 +14,7 @@
 //! record (a filesystem with coarse times could hide a change there). Smaller trees never write a
 //! record and always walk.
 
-use crate::inventory::{DirNote, Entry, Keep, Walk, mtime_ms, walk};
+use crate::inventory::{DirNote, Entry, Keep, Walk, ctime_ns, mtime_ms, walk};
 use crate::project::Project;
 use crate::tiers::Overrides;
 use rayon::prelude::*;
@@ -418,7 +418,7 @@ fn fast(root: &Path, ov: &Arc<Overrides>, r: &Record, outside_now: &[(PathBuf, O
         .map(|(d, f)| {
             let rel = if d.is_empty() { f.to_string() } else { format!("{d}/{f}") };
             let md = std::fs::symlink_metadata(root.join(&rel)).ok().filter(|m| m.is_file())?;
-            Some(Entry { rel, size: md.len(), mtime: mtime_ms(&md) })
+            Some(Entry { rel, size: md.len(), mtime: mtime_ms(&md), ctime: ctime_ns(&md) })
         })
         .collect();
     if stats.iter().any(Option::is_none) {

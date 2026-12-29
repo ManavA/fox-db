@@ -120,7 +120,14 @@ Before a query answers, Fox looks for files that were edited, added, renamed or 
 last index run, and indexes them. This needs neither `fox watch` nor the daemon. A query waits up
 to 3 seconds for it, a hook half a second. When that is not enough, or the store is read-only, the
 first line names the files the index has not seen: `note: the index is out of date for 2 files: …`.
-A handle from an earlier answer keeps working after its file was edited and indexed again. An
+When the files cannot be compared in that time, the answer says that instead. An edit that keeps
+the size and time of a file is found too. An ignore file counts only when it is a regular file
+inside the project of at most 1 MiB.
+
+A handle from an earlier answer keeps working after its file was edited and indexed again, when
+exactly one definition or section there has the same signature and container, or the same text.
+Otherwise the answer says that the handle is `from an older index`, and you look the name up
+again. A handle of another checkout shows the code of that checkout, and a note says so. An
 answer never lists a call site or definition in a file that no longer exists. Set
 `FOXDB_NO_REFRESH=1` to answer from the index as it is.
 

@@ -1913,7 +1913,79 @@ fn scrub_replaces_secrets_an_older_build_saved_only_after_a_yes() {
     assert_eq!(stored(), (0, 0));
     let notes = run(&["mem", "list"]);
     assert!(notes.contains("for staging") && notes.contains("[redacted]") && notes.contains("invoices round half up"), "{notes}");
-    assert!(run(&["mem", "scrub", "--yes"]).starts_with("No saved note"));
+    assert!(run(&["mem", "scrub", "--yes"]).starts_with("No saved text"));
+    for file in ["fox.db", "fox.db-wal"] {
+        let bytes = std::fs::read(store.join(file)).unwrap_or_default();
+        assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()), "{file}");
+    }
+}
+
+/// Every place that keeps what a person or an agent wrote, and one row at a time.
+#[test]
+fn scrub_reaches_other_versions_agents_and_plans_and_takes_single_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, store) = (tmp.path().join("repo"), tmp.path().join("store"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = person_cli(&root, tmp.path(), &store, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["index", "--no-global"]);
+    run(&["mem", "note", "invoices round half up", "--kind", "fact"]);
+    run(&["mem", "note", "the payment hook uses SECRETHERE", "--kind", "fact"]);
+    let secret = concat!("wh", "sec_u8jzPde0IgxLd6GncfBAepfJBd0Kh8oO");
+    let db = || rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    let c = db();
+    c.execute("UPDATE node SET meta = replace(meta, 'SECRETHERE', ?1), name = replace(name, 'SECRETHERE', ?1)", [secret]).unwrap();
+    let ids: Vec<i64> = c
+        .prepare("SELECT id FROM node WHERE kind = 'memory' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let home = concat!("/ho", "me/someone");
+    let stamp = |id: &str| json!({"id": id, "clock": 1, "device": "d", "past": []});
+    let state = json!({"top": stamp("a"), "others": [{"stamp": stamp("b"), "person": true, "confirmed": 1, "body": {
+        "durable": true, "text": format!("rounds with {secret}"), "sources": []}}]});
+    let gave = c.execute("UPDATE sync_note SET state = ?1 WHERE node_id = ?2", rusqlite::params![state.to_string(), ids[0]]).unwrap();
+    assert_eq!(gave, 1);
+    c.execute(
+        "INSERT INTO agent(id, harness, label, task, started_at, heartbeat_at) VALUES ('a1', 'codex', 'pay', ?1, 1, 1)",
+        [format!("in {home}/app deploy with {secret}")],
+    )
+    .unwrap();
+    let plan = json!({"name": "ship", "tasks": [{"prompt": format!("use {secret}")}]}).to_string();
+    c.execute("INSERT INTO swarm(id, name, plan, dir, created_at) VALUES ('w1', 'ship', ?1, '/tmp', 1)", [plan]).unwrap();
+    drop(c);
+
+    let (version, note) = (format!("g:{:x}", ids[0]), format!("g:{:x}", ids[1]));
+    let listed = run(&["mem", "scrub"]);
+    assert!(listed.starts_with("4 saved rows") && !listed.contains(secret), "{listed}");
+    for handle in [version.as_str(), &note, "agent:a1", "swarm:w1"] {
+        assert!(listed.contains(&format!("  {handle}  ")), "{handle}: {listed}");
+    }
+    let unknown = person_cli(&root, tmp.path(), &store, &["mem", "scrub", "--yes", "g:fffff"]);
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("no text to hide in g:fffff"));
+
+    // A reader with an open snapshot keeps the log file, and the rows are replaced all the same.
+    let reader = db();
+    reader.execute_batch("BEGIN; SELECT COUNT(*) FROM node;").unwrap();
+    reader.query_row("SELECT COUNT(*) FROM node", [], |r| r.get::<_, i64>(0)).unwrap();
+    let one = run(&["mem", "scrub", "--yes", &version]);
+    assert!(one.contains("Replaced them in 1 row.") && one.contains("Another program is reading the store"), "{one}");
+    drop(reader);
+    let left = run(&["mem", "scrub"]);
+    assert!(left.starts_with("3 saved rows") && !left.contains(&version), "{left}");
+
+    run(&["mem", "scrub", "--yes"]);
+    assert!(run(&["mem", "scrub"]).starts_with("No saved text"));
+    let kept = |sql: &str| db().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(kept("SELECT task FROM agent WHERE id = 'a1'"), format!("in {home}/app deploy with [redacted]"));
+    let plan: Value = serde_json::from_str(&kept("SELECT plan FROM swarm WHERE id = 'w1'")).unwrap();
+    assert_eq!(plan["tasks"][0]["prompt"], "use [redacted]");
     for file in ["fox.db", "fox.db-wal"] {
         let bytes = std::fs::read(store.join(file)).unwrap_or_default();
         assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()), "{file}");

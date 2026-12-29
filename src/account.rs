@@ -78,9 +78,6 @@ const TIME_MAX: Duration = Duration::from_millis(2000);
 /// Most source bytes one accounting parses to tell comments and strings from code; past it,
 /// lines that need a parse are counted as not parsed.
 const PARSE_MAX: u64 = 16 << 20;
-/// Most entries the freshness walk takes before it gives up proving freshness.
-const WALK_MAX: usize = 400_000;
-
 /// A line of a file: (path, line).
 pub type Line = (String, i64);
 /// A reference on a line: (kind, target, ambiguity).
@@ -557,10 +554,8 @@ fn doc_lines(c: &Connection, p: &Project, name: &str) -> Result<(usize, bool, Ve
     Ok((n, capped, read))
 }
 
-/// Files changed or added since indexing, per (store, project, generation): every indexed code
-/// file whose size or time moved, and every code file the index does not know in a directory
-/// created or changed since then (found by a walk with the index's ignore rules that enters only
-/// those directories and the ones above them). None when the walk ran past [`WALK_MAX`].
+/// Code files changed or added since indexing, per (store, project, generation). None when the
+/// tree could not be compared in time.
 type Changed = Arc<Option<Vec<(String, u64)>>>;
 /// (store, project, generation).
 type WalkKey = (String, i64, i64);
@@ -586,76 +581,22 @@ fn refresh_changed(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, 
 }
 
 fn changed_now(c: &Connection, p: &Project, indexed: &HashMap<String, (i64, i64, String)>) -> Option<Vec<(String, u64)>> {
-    let since = crate::fresh::walked(c, p.id).unwrap_or(0);
-    let mut q = c.prepare_cached("SELECT path FROM node WHERE project_id = ?1 AND kind = 'file'").ok()?;
-    let files: Vec<String> = q.query_map([p.id], |r| r.get::<_, String>(0)).ok()?.flatten().collect();
-    let known: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let mut dirs: HashSet<String> = HashSet::from([String::new()]);
-    for f in &files {
-        let mut d = f.as_str();
-        while let Some((up, _)) = d.rsplit_once('/') {
-            if !dirs.insert(up.to_string()) {
-                break;
-            }
-            d = up;
-        }
-    }
-    let dirs: Vec<String> = dirs.into_iter().collect();
-    let root = p.root.clone();
-    let (moved_dirs, mut out): (Vec<String>, Vec<(String, u64)>) = pool().install(|| {
-        use rayon::prelude::*;
-        let moved: Vec<String> = dirs
-            .par_iter()
-            .filter(|d| std::fs::metadata(root.join(d.as_str())).is_ok_and(|md| crate::inventory::mtime_ms(&md) >= since))
-            .cloned()
-            .collect();
-        let edited: Vec<(String, u64)> = indexed
-            .par_iter()
-            .filter_map(|(f, (size, mtime, _))| {
-                let md = std::fs::metadata(root.join(f)).ok()?;
-                (md.len() as i64 != *size || crate::inventory::mtime_ms(&md) != *mtime).then(|| (f.clone(), md.len()))
-            })
-            .collect();
-        (moved, edited)
-    });
-    // An ignore rule that changed may have let in files the index never saw: walk everything.
-    let ov_path = crate::db::home().join("projects").join(format!("{}.toml", p.name));
-    let mut sources: Vec<std::path::PathBuf> = vec![ov_path, p.root.join(".git/info/exclude")];
-    sources.extend(ignore::gitignore::gitconfig_excludes_path());
-    let ignores_moved = sources
-        .iter()
-        .chain(dirs.iter().flat_map(|d| [root.join(d).join(".gitignore"), root.join(d).join(".ignore")]).collect::<Vec<_>>().iter())
-        .any(|f| std::fs::metadata(f).is_ok_and(|md| crate::inventory::mtime_ms(&md) >= since));
-    if ignores_moved {
-        let ov = Arc::new(crate::inventory::overrides_of(c, p));
-        let w = crate::inventory::walk(&p.root, &ov, None);
-        if w.entries.len() > WALK_MAX {
-            return None;
-        }
-        out.extend(w.entries.into_iter().filter(|e| !known.contains(e.rel.as_str()) && family(&e.rel).is_some()).map(|e| (e.rel, e.size)));
-    } else if !moved_dirs.is_empty() {
-        let known_dirs: HashSet<String> = dirs.iter().cloned().collect();
-        let enter: HashSet<String> = moved_dirs
+    let look = crate::fresh::look(c, p, crate::fresh::CHANGED_WAIT).ok()??;
+    let mut paths: HashSet<String> = look
+        .found
+        .into_iter()
+        .filter(|(path, change)| *change != crate::fresh::Change::Gone && family(path).is_some())
+        .map(|(path, _)| path)
+        .collect();
+    // Files that the pass over the code has not read as the inventory has them.
+    paths.extend(
+        indexed
             .iter()
-            .flat_map(|d| {
-                let mut v = vec![d.clone()];
-                let mut x = d.as_str();
-                while let Some((up, _)) = x.rsplit_once('/') {
-                    v.push(up.to_string());
-                    x = up;
-                }
-                v
-            })
-            .collect();
-        let keep: crate::inventory::Keep = Arc::new(move |rel: &str| !known_dirs.contains(rel) || enter.contains(rel));
-        let ov = Arc::new(crate::inventory::overrides_of(c, p));
-        let w = crate::inventory::walk(&p.root, &ov, Some(keep));
-        if w.entries.len() > WALK_MAX {
-            return None;
-        }
-        out.extend(w.entries.into_iter().filter(|e| !known.contains(e.rel.as_str()) && family(&e.rel).is_some()).map(|e| (e.rel, e.size)));
-    }
-    Some(out)
+            .filter(|(path, (size, mtime, _))| look.tree.files.get(*path).is_some_and(|f| (f.size, f.mtime) != (*size, *mtime)))
+            .map(|(path, _)| path.clone()),
+    );
+    let size = |path: String| std::fs::metadata(p.root.join(&path)).ok().map(|md| (path, md.len()));
+    Some(paths.into_iter().filter_map(size).collect())
 }
 
 /// A Python binding proof also depends on other modules that could write it.

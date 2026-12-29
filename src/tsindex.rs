@@ -45,6 +45,9 @@ pub struct Def {
     start: usize,
     end: usize,
     signature: Option<(std::ops::Range<usize>, i64)>,
+    /// Short hashes of the signature and of the whole text, see [`marks`].
+    #[serde(default)]
+    mark: String,
     /// Index of the enclosing definition in `Parsed::defs`.
     pub container: Option<usize>,
     /// Explicit container name from a `@container` capture (Go receivers, C++ `A::f`).
@@ -1422,6 +1425,31 @@ impl Def {
     }
 }
 
+/// Two definitions of one name in one container are told apart by these. In Rust the header of the
+/// `impl` counts as part of a signature: the `fmt` of `Display` is not that of `Debug`.
+fn marks(defs: &mut [Def], src: &[u8], rust: Option<tree_sitter::Node>) {
+    let mut impls: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = vec![];
+    let mut open: Vec<tree_sitter::Node> = rust.into_iter().collect();
+    while let Some(node) = open.pop() {
+        for child in node.named_children(&mut node.walk()) {
+            let Some(body) = child.child_by_field_name("body") else { continue };
+            match child.kind() {
+                "impl_item" => impls.push((child.byte_range(), child.start_byte()..body.start_byte())),
+                "mod_item" => open.push(body),
+                _ => {}
+            }
+        }
+    }
+    let short = |text: &[u8]| content_hash(text)[..8].to_string();
+    for def in defs {
+        let text = &src[def.start.min(src.len())..def.end.min(src.len()).max(def.start.min(src.len()))];
+        let first_line = || text.split(|b| *b == b'\n').next().unwrap_or_default();
+        let signature = def.signature.as_ref().and_then(|(range, _)| src.get(range.clone())).unwrap_or_else(first_line);
+        let header = impls.iter().find(|(whole, _)| whole.contains(&def.start)).map_or(&[][..], |(_, header)| &src[header.clone()]);
+        def.mark = format!("{}{}", short(&[header, b"\0", signature.trim_ascii()].concat()), short(text));
+    }
+}
+
 fn signature_end(node: tree_sitter::Node, last: tree_sitter::Node) -> Option<usize> {
     if node.has_error() {
         return None;
@@ -1637,6 +1665,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 None
             };
             out.defs.push(Def {
+                mark: String::new(),
                 signature,
                 kind,
                 name,
@@ -1764,6 +1793,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
         out.defs.retain(|d| stubs.get(&d.start).is_none_or(|k| !real.contains(k)));
     }
     nest(&mut out, rust);
+    marks(&mut out.defs, src, rust.then(|| tree.root_node()));
     if l.family == "js" {
         mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
     } else if l.family == "python" {
@@ -3471,7 +3501,7 @@ fn store_file(
     for (i, d) in p.defs.iter().enumerate() {
         let parent = p.container_of(i);
         let pid_ref = d.container.map(|c| ids[c]);
-        let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1});
+        let mut meta = serde_json::json!({"k": d.kind, "parent": parent, "pid": pid_ref, "ts": 1, "h": d.mark});
         if lang == "rust" && (d.kind == "method" || is_type_kind(&d.kind)) {
             meta["rs_start"] = d.start.into();
         }

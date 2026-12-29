@@ -209,15 +209,13 @@ fn fresh_note(argv: &mut [String]) -> Option<String> {
         return None;
     }
     db::allow_lockless_reads();
-    let note = fresh::prepare(&cwd(), fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
-    if verb != "code" {
-        return note;
-    }
-    let Some(target) = argv.get_mut(1) else { return note };
-    if let Some(current) = fresh::current_target(&cwd(), target) {
+    let target = argv.get_mut(1).filter(|_| verb == "code");
+    let asked = target.as_deref().cloned().unwrap_or_default();
+    let (current, note) = fresh::prepare_for(&cwd(), &asked, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
+    if let (Some(target), Some(current)) = (target, current) {
         *target = current;
     }
-    note.or_else(|| fresh::handle_note(&db::open_ro()?, &cwd(), target))
+    note
 }
 
 fn main() -> ExitCode {

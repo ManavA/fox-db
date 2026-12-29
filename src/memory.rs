@@ -372,6 +372,34 @@ fn dedup_key(pid: i64, note: &Note) -> Result<String> {
     Ok(format!("durable:{pid}:{}", crate::tsindex::content_hash(&body)))
 }
 
+/// Give the notes of project `from` the keys they would have in project `to`, before they move, so
+/// saving one of them again finds it.
+pub(crate) fn rekey(c: &Connection, from: i64, to: i64) -> Result<()> {
+    let rows: Vec<(i64, i64, String, String)> = c
+        .prepare(
+            "SELECT id, project_id, key, meta FROM node WHERE kind = 'memory' AND source = 'note' AND json_valid(meta)
+             AND (project_id = ?1 OR json_extract(meta, '$.origin') = ?1) ORDER BY id",
+        )?
+        .query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, pid, key, meta) in rows {
+        let now = if pid == from { to } else { pid };
+        let key = if let Some(replaces) = key.strip_prefix(&format!("durable:{pid}:")).and_then(|rest| Some(rest.split_once(':')?.1)) {
+            let mut note = decode_note(&meta, pid)?;
+            note.origin = if note.origin == from { to } else { note.origin };
+            format!("{}:{replaces}", dedup_key(now, &note)?)
+        } else if let Some(hash) = key.strip_prefix(&format!("note:{from}:")) {
+            crate::memsync::born(c, id)?;
+            format!("note:{to}:{hash}")
+        } else {
+            continue;
+        };
+        // The same text can be saved in both. Then the other project's note keeps that key.
+        c.execute("UPDATE OR IGNORE node SET key = ?1 WHERE id = ?2", params![key, id])?;
+    }
+    Ok(())
+}
+
 fn row_meta(note: &Note) -> Result<String> {
     Ok(if note.durable {
         serde_json::to_string(note)?

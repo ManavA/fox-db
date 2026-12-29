@@ -4,13 +4,14 @@
 
 use crate::project::{self, Located, Project};
 use crate::tiers::{Tier, classify_file};
+use crate::tree::{self, Tree};
 use crate::{bg, db, inventory, query};
 use anyhow::Result;
 use rayon::prelude::*;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,28 +102,60 @@ pub fn with_note(text: String, note: Option<String>) -> String {
     format!("{note}\n{text}")
 }
 
-/// `target`, or the handle that took its place when its file was indexed again.
-pub fn current_target(cwd: &Path, target: &str) -> Option<String> {
-    let c = db::open_ro_without_migration()?;
-    crate::handles::current(&c, project(&c, cwd).ok()??.id, target)
+/// [`prepare`] for a question about `target`. Also returns the handle that took its place when its
+/// file was indexed again.
+pub fn prepare_for(cwd: &Path, target: &str, first: Duration, changed: Duration) -> (Option<String>, Option<String>) {
+    let note = prepare(cwd, first, changed);
+    match about(cwd, target, changed) {
+        Some((current, about)) => (current, about.or(note)),
+        None => (None, note),
+    }
 }
 
-/// A handle names a row of one checkout. This says so when that is another checkout of this
-/// repository.
-pub fn handle_note(c: &Connection, cwd: &Path, target: &str) -> Option<String> {
-    let id = i64::from_str_radix(target.trim_start_matches('~').get(2..)?, 16).ok()?;
-    if !matches!(target.trim_start_matches('~').get(..2)?, "c:" | "s:" | "f:" | "d:") {
-        return None;
+/// What to say about a handle that names no row of this checkout. A handle of another checkout
+/// is answered from that one's files, so its index has to match them too.
+fn about(cwd: &Path, target: &str, changed: Duration) -> Option<(Option<String>, Option<String>)> {
+    use crate::handles::Now;
+    crate::handles::code_id(target)?;
+    let shown = query::one_line(target);
+    let c = db::open_ro_without_migration()?;
+    let own = project(&c, cwd).ok()??;
+    let mut projects = vec![own.id];
+    projects.extend(project::checkouts(&c, &project::locate_checkout(cwd)).ok()?);
+    let mut now = crate::handles::current(&c, &projects, target)?;
+    let mut late = None;
+    if let Now::Here(pid) | Now::Moved(pid, _) = now
+        && pid != own.id
+        && let Some(other) = project::by_id(&c, pid).filter(|p| p.indexed_at.is_some() && p.kind != "huge" && p.root.is_dir())
+    {
+        late = refresh(&c, &other, changed);
+        now = crate::handles::current(&db::open_ro_without_migration()?, &[pid], target)?;
     }
-    let pid: i64 = c.query_row("SELECT project_id FROM node WHERE id = ?1", [id], |r| r.get(0)).ok()?;
-    let own = project(c, cwd).ok()??;
-    if own.id == pid {
-        return None;
+    let (pid, current) = match now {
+        Now::Here(pid) => (pid, None),
+        Now::Moved(pid, handle) => (pid, Some(handle)),
+        Now::Unknown => {
+            return Some((
+                None,
+                Some(format!("note: {shown} is from an older index and cannot be matched for certain, so look it up again.")),
+            ));
+        }
+    };
+    if pid == own.id {
+        return Some((current, None));
     }
-    let other = project::by_id(c, pid)?;
-    let common = |root: &Path| project::locate(root).common_dir;
-    let same = common(&other.root).is_some_and(|dir| Some(dir) == project::locate(cwd).common_dir);
-    same.then(|| format!("note: {target} is a row of another checkout of this repository, {}.", query::one_line(&other.name)))
+    let of = if projects.contains(&pid) { "another checkout of this repository" } else { "another project" };
+    let name = project::by_id(&c, pid)?.name;
+    let late = late.map(|late| format!(" {}", late.trim_start_matches("note: "))).unwrap_or_default();
+    Some((current, Some(format!("note: {shown} is a row of {of}, {}.{late}", query::one_line(&name)))))
+}
+
+/// The project that holds the row `target` names, or the one that answers in `cwd`.
+pub(crate) fn project_of(c: &Connection, cwd: &Path, target: &str) -> Result<Option<Project>> {
+    match crate::handles::current(c, &[], target) {
+        Some(crate::handles::Now::Here(pid)) => Ok(project::by_id(c, pid)),
+        _ => project(c, cwd),
+    }
 }
 
 // ---------------------------------------------------------------- the first index of a worktree
@@ -161,36 +194,31 @@ pub(crate) fn first_index(root: &Path, wait: Duration) -> Result<(), String> {
         return Err(reason);
     }
     let started = Instant::now();
-    let exe = bg::fox_exe().ok_or("this program cannot start `fox`")?;
-    use std::os::unix::process::CommandExt;
-    let mut child = Command::new(exe)
-        .args(["_mcp-index", "worktree"])
-        .current_dir(root)
-        .env("RAYON_NUM_THREADS", bg::FIRST_INDEX_THREADS.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("its index run did not start: {e}"))?;
     let loc = project::locate_checkout(root);
+    let marker = failure_path(root).with_extension("lock");
+    let start = || {
+        let mut run = Command::new(bg::fox_exe()?);
+        run.args(["_mcp-index", "worktree"]).current_dir(root).env("RAYON_NUM_THREADS", bg::FIRST_INDEX_THREADS.to_string());
+        Some(run)
+    };
+    bg::start_once(&marker, || own_index(&loc).is_some() || bg::runs(&marker), start)
+        .map_err(|e| format!("its index run did not start: {e}"))?;
     let mut pause = Duration::from_millis(2);
     loop {
+        let runs = bg::runs(&marker);
         // The run also drops the rows of deleted worktrees, which no answer has to wait for.
         if own_index(&loc).is_some() {
-            std::thread::spawn(move || child.wait());
             return Ok(());
         }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) | Err(_) => return Err(failure(root).unwrap_or_else(|| "its index run stopped".into())),
-            Ok(None) if started.elapsed() >= wait => break,
-            Ok(None) => std::thread::sleep(pause),
+        if !runs {
+            return Err(failure(root).unwrap_or_else(|| "its index run stopped".into()));
         }
+        if started.elapsed() >= wait {
+            return Err("its first index is still being built, so ask again soon".into());
+        }
+        std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(20));
     }
-    std::thread::spawn(move || child.wait());
-    Err("its first index is still being built, so ask again soon".into())
 }
 
 /// The files of the worktree at `root` that differ from what the index of `main` holds.
@@ -247,8 +275,8 @@ fn differences(c: &Connection, main: &Project, root: &Path) -> Option<String> {
 
 // ---------------------------------------------------------------- changed files
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Change {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Change {
     Gone,
     New,
     Edited,
@@ -291,60 +319,88 @@ pub(crate) fn record_walk(c: &Connection, pid: i64, at: i64) -> Result<()> {
     Ok(())
 }
 
-/// From when on a changed directory may hold files the index has not seen, in ms.
-pub(crate) fn walked(c: &Connection, pid: i64) -> Option<i64> {
-    // Kernel file times trail the clock by up to one tick.
-    const TICK_MS: i64 = 20;
-    c.query_row("SELECT v FROM meta WHERE k = 'walked:' || ?1", [pid], |r| r.get::<_, i64>(0)).ok().map(|at| at - TICK_MS)
+/// The index run that `tree` records name.
+fn walked(c: &Connection, pid: i64) -> Option<i64> {
+    c.query_row("SELECT v FROM meta WHERE k = 'walked:' || ?1", [pid], |r| r.get(0)).ok()
 }
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The files of `p` that an index run would read again, add or drop. It looks at every known file
-/// and directory, and lists only directories that changed since the last run.
-fn changes(c: &Connection, p: &Project) -> Result<Vec<(String, Change)>> {
-    let since = walked(c, p.id).unwrap_or(0);
-    let known = known_files(c, p.id)?;
-    let mut dirs: HashSet<&str> = HashSet::from([""]);
-    for path in known.keys() {
-        let mut path = path.as_str();
-        while let Some((up, _)) = path.rsplit_once('/') {
-            if !dirs.insert(up) {
-                break;
-            }
-            path = up;
+/// Files outside the tree whose change can alter what a walk takes, the tier rules first.
+pub(crate) fn rule_files(c: &Connection, p: &Project) -> Vec<PathBuf> {
+    let tiers = db::home().join("projects").join(format!("{}.toml", project::settings_name(c, p)));
+    std::iter::once(tiers).chain(crate::rules::outside_files(&p.root)).collect()
+}
+
+/// Whether a file with the size and time it had, but another change time, has another text than the
+/// index read. Only code files have a hash to tell. Any other counts as edited, unless its change
+/// time was not known before.
+fn text_changed(c: &Connection, p: &Project, path: &str, before: &tree::Stamp) -> bool {
+    let hash: Option<String> = c
+        .prepare_cached("SELECT hash FROM ts_file WHERE project_id = ?1 AND path = ?2")
+        .and_then(|mut q| q.query_row(params![p.id, path], |r| r.get(0)))
+        .ok();
+    let Some(hash) = hash else { return before.ctime != tree::UNKNOWN };
+    !crate::guard::is_source_file(&p.root, path)
+        || std::fs::read(p.root.join(path)).map_or(true, |text| crate::tsindex::content_hash(&text) != hash)
+}
+
+/// The files of a new walk that changed since the last one although their size and time did not.
+pub(crate) fn resaved<'a>(c: &Connection, p: &Project, files: impl Iterator<Item = &'a inventory::Entry>) -> Result<HashSet<String>> {
+    let Some(tree) = walked(c, p.id).and_then(|at| Tree::read(p.id, at)) else { return Ok(HashSet::new()) };
+    let changed = files.filter(|e| {
+        tree.files
+            .get(&e.rel)
+            .is_some_and(|was| (was.size, was.mtime) == (e.size as i64, e.mtime) && was.ctime != e.ctime && text_changed(c, p, &e.rel, was))
+    });
+    Ok(changed.map(|e| e.rel.clone()).collect())
+}
+
+/// The tree of a project next to its index.
+pub(crate) struct Look {
+    pub(crate) found: Vec<(String, Change)>,
+    /// What is known of the files, from the index run.
+    pub(crate) tree: Tree,
+    touched: Vec<String>,
+    rules_moved: bool,
+    /// The folders as they are now, when `tree` is out of date about them.
+    dirs: Option<Vec<String>>,
+    looked: i64,
+}
+
+/// Compare the tree at `root` with `tree`. It lists only folders that changed; all of them when
+/// `whole`, or when a rule file changed.
+fn look_around(root: &Path, tree: Tree, whole: bool) -> Look {
+    let looked = tree::now_ns();
+    let at = |dir: &str| if dir.is_empty() { root.to_path_buf() } else { root.join(dir) };
+    let (seen, moved): (Vec<(String, tree::Seen)>, Vec<&str>) = crate::account::pool().install(|| {
+        let files = || {
+            let seen = |(path, known): (&String, &tree::Stamp)| match tree::look(&root.join(path), known) {
+                tree::Seen::Same => None,
+                other => Some((path.clone(), other)),
+            };
+            tree.files.par_iter().filter_map(seen).collect()
+        };
+        rayon::join(files, || {
+            tree.dirs.par_iter().filter(|(dir, time)| tree::changed_at(&at(dir)) != *time).map(|(dir, _)| dir.as_str()).collect()
+        })
+    });
+    let (mut found, mut touched) = (Vec::new(), Vec::new());
+    for (path, seen) in seen {
+        match seen {
+            tree::Seen::Touched => touched.push(path),
+            tree::Seen::Gone => found.push((path, Change::Gone)),
+            _ => found.push((path, Change::Edited)),
         }
     }
-    let newer = |path: &Path| std::fs::metadata(path).is_ok_and(|md| inventory::mtime_ms(&md) >= since);
-    let (mut found, moved): (Vec<(String, Change)>, Vec<&str>) = crate::account::pool().install(|| {
-        rayon::join(
-            || {
-                known
-                    .par_iter()
-                    .filter_map(|(path, &(size, mtime))| {
-                        let change = match std::fs::symlink_metadata(p.root.join(path)) {
-                            Ok(md) if !md.is_file() => Change::Gone,
-                            Ok(md) if md.len() as i64 == size && inventory::mtime_ms(&md) == mtime => return None,
-                            Ok(_) => Change::Edited,
-                            Err(_) => Change::Gone,
-                        };
-                        Some((path.clone(), change))
-                    })
-                    .collect()
-            },
-            || dirs.par_iter().copied().filter(|dir| newer(&p.root.join(dir))).collect(),
-        )
-    });
-    let overrides_path = db::home().join("projects").join(format!("{}.toml", p.name));
-    let rules_moved = newer(&overrides_path)
-        || newer(&p.root.join(".git/info/exclude"))
-        || ignore::gitignore::gitconfig_excludes_path().is_some_and(|path| newer(&path));
-    if moved.is_empty() && !rules_moved {
-        return Ok(found);
+    let rules_moved = tree.rules.iter().any(|(path, time)| tree::changed_at(path) != *time);
+    let whole = whole || rules_moved;
+    if !whole && moved.is_empty() {
+        return Look { found, tree, touched, rules_moved, dirs: None, looked };
     }
-    let keep = (!rules_moved).then(|| {
+    let keep = (!whole).then(|| {
         let mut enter: HashSet<String> = HashSet::new();
         for dir in &moved {
             let mut dir = *dir;
@@ -353,18 +409,90 @@ fn changes(c: &Connection, p: &Project) -> Result<Vec<(String, Change)>> {
                 dir = up;
             }
         }
-        let known: HashSet<String> = dirs.iter().map(|dir| dir.to_string()).collect();
+        let known: HashSet<String> = tree.dirs.iter().map(|(dir, _)| dir.clone()).collect();
         Arc::new(move |rel: &str| !known.contains(rel) || enter.contains(rel)) as inventory::Keep
     });
-    let overrides = Arc::new(inventory::overrides_of(c, p));
-    let walk = inventory::walk(&p.root, &overrides, keep);
-    found.extend(
-        walk.entries
-            .into_iter()
-            .filter(|e| !known.contains_key(&e.rel) && classify_file(&e.rel, e.size, &overrides) != Tier::Skip)
-            .map(|e| (e.rel, Change::New)),
-    );
-    Ok(found)
+    let overrides = Arc::new(tree.rules.first().map_or_else(Default::default, |(path, _)| crate::tiers::Overrides::load(path)));
+    let walk = inventory::walk(root, &overrides, keep);
+    let taken: HashSet<&str> =
+        walk.entries.iter().filter(|e| classify_file(&e.rel, e.size, &overrides) != Tier::Skip).map(|e| e.rel.as_str()).collect();
+    if whole {
+        let gone: HashSet<&String> = found.iter().map(|(path, _)| path).collect();
+        let left_out: Vec<_> = tree.files.keys().filter(|path| !taken.contains(path.as_str()) && !gone.contains(path)).cloned().collect();
+        found.extend(left_out.into_iter().map(|path| (path, Change::Edited)));
+    }
+    found.extend(taken.iter().filter(|path| !tree.files.contains_key(**path)).map(|path| (path.to_string(), Change::New)));
+    let mut dirs: HashSet<String> = walk.dirs.iter().cloned().collect();
+    if !whole {
+        dirs.extend(tree.dirs.iter().map(|(dir, _)| dir.clone()));
+    }
+    Look { found, tree, touched, rules_moved, dirs: Some(dirs.into_iter().collect()), looked }
+}
+
+/// What an index run of `p` would read again, add or drop. None when finding out takes longer
+/// than `limit`.
+pub(crate) fn look(c: &Connection, p: &Project, limit: Duration) -> Result<Option<Look>> {
+    let at = walked(c, p.id);
+    let recorded = at.and_then(|at| Tree::read(p.id, at));
+    let whole = recorded.is_none();
+    let tree = match recorded {
+        Some(tree) => tree,
+        None => Tree {
+            walked: at.unwrap_or_default(),
+            rules: rule_files(c, p).into_iter().map(|path| (path, tree::UNKNOWN)).collect(),
+            dirs: vec![],
+            files: known_files(c, p.id)?
+                .into_iter()
+                .map(|(path, (size, mtime))| (path, tree::Stamp { size, mtime, ctime: tree::UNKNOWN }))
+                .collect(),
+        },
+    };
+    let root = p.root.clone();
+    let (send, receive) = std::sync::mpsc::channel();
+    // A slow disk can hold any of these calls up, and nothing can interrupt them.
+    std::thread::spawn(move || send.send(look_around(&root, tree, whole)));
+    let Ok(mut look) = receive.recv_timeout(limit) else { return Ok(None) };
+    if look.rules_moved || whole {
+        let overrides = crate::tiers::Overrides::load(&look.tree.rules[0].0);
+        let mut q = c.prepare("SELECT path, COALESCE(size, 0), tier FROM node WHERE project_id = ?1 AND kind = 'file'")?;
+        let rows = q.query_map([p.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+        let known: HashSet<String> = look.found.iter().map(|(path, _)| path.clone()).collect();
+        for (path, size, tier) in rows.flatten() {
+            if classify_file(&path, size as u64, &overrides) as i64 != tier && !known.contains(&path) {
+                look.found.push((path, Change::Edited));
+            }
+        }
+    }
+    let resaved: Vec<_> = look.touched.iter().filter(|path| text_changed(c, p, path, &look.tree.files[*path])).cloned().collect();
+    look.found.extend(resaved.into_iter().map(|path| (path, Change::Edited)));
+    Ok(Some(look))
+}
+
+/// Nothing changed: write down the times seen, so the next look has less to do.
+fn settle(p: &Project, look: Look) {
+    if look.dirs.is_none() && look.touched.is_empty() || !db::can_write() {
+        return;
+    }
+    let mut tree = look.tree;
+    if tree.walked == 0 {
+        // An older Fox did not name its index runs.
+        tree.walked = now_ms();
+        if !db::open_rw_hook().is_ok_and(|w| record_walk(&w, p.id, tree.walked).is_ok()) {
+            return;
+        }
+    }
+    let files: Vec<inventory::Entry> = tree
+        .files
+        .iter()
+        .map(|(rel, was)| {
+            let touched = was.ctime == tree::UNKNOWN || look.touched.contains(rel);
+            let ctime = if touched { tree::changed_at(&p.root.join(rel)) } else { was.ctime };
+            inventory::Entry { rel: rel.clone(), size: was.size as u64, mtime: was.mtime, ctime }
+        })
+        .collect();
+    let rules = tree.rules.into_iter().map(|(path, _)| path).collect();
+    let dirs = look.dirs.unwrap_or_else(|| tree.dirs.into_iter().map(|(dir, _)| dir).collect());
+    Tree::new(&p.root, tree.walked, look.looked, rules, dirs, files.iter()).write(p.id);
 }
 
 /// Files that an index run left as they were. Trying again at every query would not help.
@@ -376,7 +504,8 @@ fn signature(root: &Path, found: &[(String, Change)]) -> String {
     let mut rows: Vec<String> = found
         .iter()
         .map(|(path, change)| {
-            let stamp = std::fs::symlink_metadata(root.join(path)).map(|md| (md.len(), inventory::mtime_ms(&md))).ok();
+            let stamp =
+                std::fs::symlink_metadata(root.join(path)).map(|md| (md.len(), inventory::mtime_ms(&md), inventory::ctime_ns(&md))).ok();
             format!("{path}\0{}\0{stamp:?}", *change as u8)
         })
         .collect();
@@ -391,18 +520,16 @@ fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
     if std::env::var(NO_REFRESH).is_ok_and(|v| !matches!(v.as_str(), "" | "0")) {
         return None;
     }
-    let (started, at) = (Instant::now(), now_ms());
-    let mut found = changes(c, p).ok()?;
-    if found.is_empty() {
-        // An older Fox did not say when it looked at the tree. Without that, each query walks it.
-        if walked(c, p.id).is_none()
-            && db::can_write()
-            && let Ok(w) = db::open_rw_hook()
-        {
-            let _ = record_walk(&w, p.id, at);
-        }
+    let started = Instant::now();
+    let changes = |wait| look(c, p, wait).ok();
+    let Some(look) = changes(wait)? else {
+        return Some("note: the files could not be compared with the index in time, so this answer may be out of date.".into());
+    };
+    if look.found.is_empty() {
+        settle(p, look);
         return None;
     }
+    let mut found = look.found;
     let out_of_date = |found: &mut Vec<(String, Change)>, next: &str| {
         Some(format!("note: the index is out of date for {}: {}. {next}", files(found.len()), named(found)))
     };
@@ -420,7 +547,7 @@ fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
         if !bg::await_index(p.id, wait.saturating_sub(started.elapsed())) {
             return out_of_date(&mut found, "It is being updated; ask again soon.");
         }
-        found = changes(c, p).ok()?;
+        found = changes(CHANGED_WAIT)??.found;
         if signature(&p.root, &found) != before {
             continue;
         }
@@ -442,7 +569,7 @@ pub(crate) fn is_gone(root: &Path, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::with_note;
+    use super::*;
     use serde_json::{Value, json};
 
     #[test]
@@ -456,5 +583,17 @@ mod tests {
             parsed(json!({"stale": false, "coverage": {"complete": true, "notes": ["a"]}})),
             json!({"stale": true, "coverage": {"complete": false, "notes": ["a", "two files differ"]}})
         );
+    }
+
+    #[test]
+    fn a_look_at_the_tree_ends_at_its_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.py"), "x = 1\n").unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        db::migrate(&c).unwrap();
+        let p = project::ensure(&c, &project::locate(tmp.path())).unwrap();
+        assert!(look(&c, &p, Duration::ZERO).unwrap().is_none());
+        let found = look(&c, &p, CHANGED_WAIT).unwrap().unwrap().found;
+        assert_eq!(found, [("a.py".to_string(), Change::New)]);
     }
 }

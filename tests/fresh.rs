@@ -713,3 +713,306 @@ fn mcp_answers_from_a_store_it_cannot_write() {
         assert!(answer.contains("condor"), "{answer}");
     }
 }
+
+// ---------------------------------------------------------------- attacks of the review
+
+fn sql(lab: &Lab) -> rusqlite::Connection {
+    rusqlite::Connection::open(lab.store().join("fox.db")).unwrap()
+}
+
+/// Put every note and handoff under the project of the worktree at `side`, as an older build did.
+fn move_to_worktree(lab: &Lab, side: &Path) -> i64 {
+    let c = sql(lab);
+    let id = |root: &Path| c.query_row("SELECT id FROM project WHERE root = ?1", [root.to_str().unwrap()], |r| r.get::<_, i64>(0)).unwrap();
+    let (old, main) = (id(side), id(&lab.main()));
+    c.execute_batch(&format!(
+        "UPDATE node SET project_id = {old}, key = replace(key, ':{main}:', ':{old}:'),
+           meta = json_set(meta, '$.origin', {old}, '$.project', 'side') WHERE kind = 'memory' AND project_id = {main};
+         UPDATE handoff SET project_id = {old};"
+    ))
+    .unwrap();
+    old
+}
+
+#[test]
+fn moving_notes_to_the_repository_trims_nothing() {
+    let lab = Lab::new();
+    let (main, side) = (lab.main(), lab.worktree("../side", &["-b", "side"]));
+    lab.ask(&side, CALLERS);
+    note(&lab, &main, "seed");
+    let c = sql(&lab);
+    let copies = |project: &Path, word: &str| {
+        c.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+             INSERT INTO node(project_id, kind, key, name, line, tier, source, meta, updated_at)
+             SELECT p.id, 'memory', 'durable:' || p.id || ':' || ?2 || i, ?2 || i, 1, 2, 'note',
+                    json_set(s.meta, '$.text', ?2 || i, '$.origin', p.id, '$.person', json('false')), 1
+             FROM n, project p, (SELECT meta FROM node WHERE name = 'seed') s WHERE p.root = ?1",
+            [project.to_str().unwrap(), word],
+        )
+        .unwrap()
+    };
+    assert_eq!(copies(&main, "mainnote") + copies(&side, "sidenote"), 300);
+    for _ in 0..2 {
+        let list = lab.person(&main, &["mem", "list"]);
+        assert_eq!((list.matches("mainnote").count(), list.matches("sidenote").count()), (150, 150));
+    }
+}
+
+#[test]
+fn a_moved_note_or_decision_is_known_when_it_is_saved_again() {
+    let lab = Lab::new();
+    let (main, side) = (lab.main(), lab.worktree("../side", &["-b", "side"]));
+    lab.ask(&side, CALLERS);
+    let plain = ["mem", "note", "dunlin fact", "--kind", "fact"];
+    let filed = ["mem", "note", "dunlin file", "--kind", "fact", "--file", "src/price.py"];
+    let first = ["mem", "note", "Use dunlin", "--kind", "decision", "--reason", "Old"];
+    let saved: Vec<String> = [&plain[..], &filed, &first].iter().map(|args| handle(&lab.ask(&main, args), "g:")).collect();
+    let quick = lab.mcp(&main, "fox_memory", json!({"op": "note", "text": "dunlin quick"}));
+    lab.ask(&main, &["mem", "note", "Use plover", "--kind", "decision", "--reason", "New", "--supersedes", &saved[2]]);
+    move_to_worktree(&lab, &side);
+
+    assert_eq!(handle(&lab.ask(&main, &plain), "g:"), saved[0]);
+    assert_eq!(handle(&lab.ask(&main, &filed), "g:"), saved[1]);
+    assert_eq!(handle(&lab.mcp(&side, "fox_memory", json!({"op": "note", "text": "dunlin quick"})), "g:"), handle(&quick, "g:"));
+    let again = lab.fox(&main, &first);
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("was replaced"), "{again:?}");
+}
+
+#[test]
+fn the_stricter_memory_setting_wins_when_a_worktree_moves_to_the_repository() {
+    for config in [false, true] {
+        let lab = Lab::new();
+        let (main, side) = (lab.main(), lab.worktree("../side", &["-b", "side"]));
+        lab.ask(&side, CALLERS);
+        let c = sql(&lab);
+        if config {
+            fs::write(lab.store().join("config.toml"), "[memory.projects.side]\ncapture = false\n").unwrap();
+        } else {
+            c.execute("INSERT INTO meta(k, v) SELECT 'memory:capture:' || id, 0 FROM project WHERE name = 'side'", []).unwrap();
+        }
+        let refused = |dir: &Path| {
+            let out = lab.fox(dir, &["mem", "note", "godwit", "--kind", "fact"]);
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("saving is off")
+        };
+        assert!(refused(&main) && refused(&side), "config {config}");
+        lab.person(&main, &["mem", "capture", "on"]);
+        assert!(!refused(&main) && !refused(&side), "a person can turn it on again, config {config}");
+    }
+}
+
+fn shown(lab: &Lab, dir: &Path, target: &str) -> String {
+    let out = lab.fox(dir, &["code", target, "--rel", "src"]);
+    String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+}
+
+fn handle_at(lab: &Lab, path: &str, line: i64) -> String {
+    let id: i64 = sql(lab)
+        .query_row("SELECT id FROM node WHERE path = ?1 AND line = ?2 AND kind IN ('symbol', 'doc_section')", (path, line), |r| r.get(0))
+        .unwrap();
+    format!("{}:{id:x}", if path.ends_with(".md") { "d" } else { "c" })
+}
+
+#[test]
+fn an_old_handle_never_shows_another_definition_of_the_same_name() {
+    const LOOK: &str = "from an older index";
+    let lab = Lab::bare();
+    let main = lab.main();
+    let display = "impl Display for P {\n    fn fmt(&self, f: &mut F) -> R {\n        f.one()\n    }\n}\n";
+    let debug = "impl Debug for P {\n    fn fmt(&self, f: &mut F) -> R {\n        f.two()\n    }\n}\n";
+    write(&main, "src/p.rs", &format!("struct P;\n{display}{debug}"));
+    let getter = "    @property\n    def size(self):\n        return self._one\n";
+    let setter = "    @size.setter\n    def size(self, value):\n        self._two = value\n";
+    write(&main, "src/box.py", &format!("class Box:\n{getter}{setter}"));
+    write(&main, "docs/use.md", "# Tool\n\n## Usage\n\nfirst\n\n## Usage\n\nsecond\n");
+    write(&main, "docs/two.md", "# A\n\n## Usage\n\nfirst\n\n# B\n\n## Usage\n\nsecond\n");
+    lab.index(&main);
+    let fmt = (handle_at(&lab, "src/p.rs", 3), handle_at(&lab, "src/p.rs", 8));
+    let size = handle_at(&lab, "src/box.py", 3);
+    let usage = (handle_at(&lab, "docs/use.md", 3), handle_at(&lab, "docs/use.md", 7));
+    let under_b = handle_at(&lab, "docs/two.md", 9);
+
+    write(&main, "src/p.rs", &format!("struct P;\n{debug}"));
+    write(&main, "src/box.py", &format!("class Box:\n{setter}"));
+    write(&main, "docs/use.md", "# Tool\n\n## Usage\n\nsecond\n");
+    write(&main, "docs/two.md", "# B\n\nintro\n\n## Usage\n\nsecond\n");
+    for (gone, other) in [(&fmt.0, "two"), (&size, "_two")] {
+        let text = shown(&lab, &main, gone);
+        assert!(text.contains(LOOK) && !text.contains(other), "{gone}: {text}");
+        let read = lab.mcp(&main, "fox_graph", json!({"target": gone, "rel": "callees"}));
+        assert!(read.contains(LOOK), "{read}");
+    }
+    assert!(shown(&lab, &main, &fmt.1).contains("two"));
+    let read = |target: &str| {
+        let ask =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fox_read", "arguments": {"target": target}}});
+        let mut server = lab.command(&main).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(server.stdin.take().unwrap(), "{ask}").unwrap();
+        String::from_utf8(server.wait_with_output().unwrap().stdout).unwrap()
+    };
+    for section in [&usage.0, &usage.1] {
+        let text = read(section);
+        assert!(text.contains(LOOK) && !text.contains("second"), "{text}");
+    }
+    assert!(read(&under_b).contains("second"));
+
+    // The body of the only `fmt` left changes, and the only one is another trait's.
+    let left = handle_at(&lab, "src/p.rs", 3);
+    write(&main, "src/p.rs", &format!("struct P;\n{}", debug.replace("f.two()", "f.three()")));
+    assert!(shown(&lab, &main, &left).contains("three"));
+    let left = handle_at(&lab, "src/p.rs", 3);
+    write(&main, "src/p.rs", &format!("struct P;\n{display}"));
+    let text = shown(&lab, &main, &left);
+    assert!(text.contains(LOOK) && !text.contains("f.one"), "{text}");
+}
+
+#[test]
+fn a_handle_of_the_main_checkout_shows_the_main_checkouts_code() {
+    let lab = Lab::new();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    let total = handle_at(&lab, "src/till.py", 4);
+    write(&side, "src/till.py", "def early():\n    return 'early'\n\n\ndef wrong():\n    return 'wrong'\n");
+    lab.ask(&side, CALLERS);
+    for _ in 0..2 {
+        let text = shown(&lab, &side, &total);
+        assert!(text.contains("def total") && !text.contains("wrong"), "{text}");
+        let read = lab.mcp(&side, "fox_read", json!({"target": total}));
+        assert!(read.contains("def total") && !read.contains("wrong"), "{read}");
+        // The same after main's own file moved on.
+        write(&main, "src/till.py", "from price import price\n\nN = 1\n\n\ndef total():\n    return price(9)\n");
+    }
+}
+
+#[test]
+fn an_ignore_file_that_is_a_device_or_a_pipe_stops_nothing() {
+    for name in [".ignore", ".gitignore"] {
+        for dir in ["", "src/"] {
+            let lab = Lab::new();
+            let main = lab.main();
+            let at = main.join(format!("{dir}{name}"));
+            let _ = fs::remove_file(&at);
+            std::os::unix::fs::symlink("/dev/zero", &at).unwrap();
+            write(&main, "src/new.py", "def fresh_one():\n    pass\n");
+            let started = std::time::Instant::now();
+            let limited = |args: &[&str]| {
+                let mut c = Command::new("sh");
+                let fox = lab.command(&main);
+                c.args(["-c", "ulimit -v 4000000; exec timeout 20 \"$@\"", "sh"]).arg(fox.get_program()).args(args);
+                c.env_clear().envs(fox.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).current_dir(&main).output().unwrap()
+            };
+            let out = limited(&["find", "fresh_one"]);
+            assert!(String::from_utf8_lossy(&out.stdout).contains("src/new.py"), "{at:?}: {out:?}");
+            fs::remove_file(&at).unwrap();
+            assert!(Command::new("mkfifo").arg(&at).status().unwrap().success());
+            write(&main, "src/newer.py", "def fresher_one():\n    pass\n");
+            let out = limited(&["find", "fresher_one"]);
+            assert!(String::from_utf8_lossy(&out.stdout).contains("src/newer.py"), "{at:?}: {out:?}");
+            assert!(started.elapsed().as_secs() < 15);
+        }
+    }
+}
+
+#[test]
+fn hooks_at_the_same_time_start_one_index_run() {
+    let lab = Lab::new();
+    fs::write(lab.store().join("config.toml"), "[hooks]\nprompt_context = true\n").unwrap();
+    let main = lab.main();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    // Each run waits for this lock, so all that start are alive together.
+    let pid: i64 = sql(&lab).query_row("SELECT id FROM project WHERE name = 'shop'", [], |r| r.get(0)).unwrap();
+    let hold = fs::File::create(lab.store().join(format!("locks/run-{pid}.lock"))).unwrap();
+    hold.lock().unwrap();
+    let c = sql(&lab);
+    write(&main, "src/till.py", "from price import price\n\n\ndef total():\n    return price(3)\n");
+    let runs = || {
+        let mine = |dir: &fs::DirEntry| {
+            let env = fs::read(dir.path().join("environ")).unwrap_or_default();
+            let args = fs::read(dir.path().join("cmdline")).unwrap_or_default();
+            let has = |bytes: &[u8], word: &str| bytes.windows(word.len()).any(|part| part == word.as_bytes());
+            has(&env, lab.store().to_str().unwrap()) && (has(&args, "\0index\0") || has(&args, "_mcp-index"))
+        };
+        fs::read_dir("/proc").unwrap().flatten().filter(mine).count()
+    };
+    for dir in [&main, &side] {
+        if dir == &side {
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        }
+        let before = runs();
+        let ask = json!({"cwd": dir, "session_id": "s", "prompt": "what does `price` do in src/price.py"}).to_string();
+        let hooks: Vec<_> = (0..15)
+            .map(|_| {
+                let mut child = lab
+                    .command(dir)
+                    .args(["hook", "user-prompt-submit"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(ask.as_bytes()).unwrap();
+                child
+            })
+            .collect();
+        for mut hook in hooks {
+            hook.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(runs() - before, 1, "in {}", dir.display());
+    }
+    c.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn a_new_file_is_seen_whatever_the_folder_times_say() {
+    let touch = |path: &Path, when: &str| assert!(Command::new("touch").args(["-d", when]).arg(path).status().unwrap().success());
+    for case in ["empty folder", "restored time", "future index"] {
+        let lab = Lab::bare();
+        let main = lab.main();
+        fs::create_dir_all(main.join("lib/deep")).unwrap();
+        lab.index(&main);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        lab.ask(&main, CALLERS);
+        if case == "future index" {
+            sql(&lab).execute("UPDATE meta SET v = v + 86400000 WHERE k GLOB 'walked:*'", []).unwrap();
+        }
+        let file = if case == "empty folder" { "lib/deep/more.py" } else { "src/more.py" };
+        write(&main, file, "from price import price\n\n\ndef more_calls():\n    return price(7)\n");
+        if case == "restored time" {
+            touch(&main.join("src"), "2020-01-01");
+        }
+        let answer = lab.ask(&main, CALLERS);
+        assert!(answer.contains("more_calls"), "{case}: {answer}");
+    }
+}
+
+#[test]
+fn an_edit_that_keeps_size_and_time_is_read_again() {
+    let lab = Lab::new();
+    let main = lab.main();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    for (path, old, new) in [("src/till.py", "total", "tutti"), ("docs/guide.md", "adds", "eats")] {
+        let file = main.join(path);
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        let text = fs::read_to_string(&file).unwrap().replace(old, new);
+        fs::write(&file, text).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        let answer = lab.ask(&main, &["find", new]);
+        assert!(answer.contains(path) && !answer.contains("no matches"), "{path}: {answer}");
+    }
+}
+
+#[test]
+fn a_worktree_follows_the_tier_rules_of_the_main_checkout_at_once() {
+    let lab = Lab::new();
+    let side = lab.worktree("../side", &["-b", "side"]);
+    let rules = lab.store().join("projects/shop.toml");
+    fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    fs::write(&rules, "skip = [\"src/cart.py\"]\n").unwrap();
+    assert!(!lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    fs::write(&rules, "").unwrap();
+    assert!(lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
+    fs::write(&rules, "skip = [\"src/cart.py\"]\n").unwrap();
+    assert!(!lab.ask(&side, &["find", "cart_sum", "--kind", "symbol"]).contains("function cart_sum"));
+}
