@@ -18,6 +18,7 @@ pub mod docref;
 pub mod eval;
 pub mod fresh;
 pub mod gitsnap;
+mod gomodules;
 pub mod graph;
 pub mod guard;
 mod handles;

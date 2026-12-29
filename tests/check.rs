@@ -968,6 +968,47 @@ const GO_STORE: &str = "package store\n\ntype Store struct {\n\tdata map[string]
 const GO_SVC: &str = "package svc\n\nimport \"example.com/fx/store\"\n\nfunc Audit() {\n\ta := store.AuditStore{Store: store.New()}\n\ta.Put(\"audit\", \"1\")\n}\n";
 
 #[test]
+fn a_moved_definition_that_its_module_still_exports_blocks_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let app = "from pkg.core import load\n\n\ndef go():\n    return load(1)\n";
+    let python = [("pkg/__init__.py", ""), ("pkg/core.py", "def load(a):\n    return a\n\n\ndef k():\n    pass\n"), ("app.py", app)];
+    let rest = "\n\ndef k():\n    return load(2)\n";
+    for (code, top) in [
+        (0, "from .new import load\n"),
+        (0, "from pkg.new import load\n"),
+        (0, "from pkg.new import fetch as load\n"),
+        (0, "from .new import *\n"),
+        (3, "import pkg.new\n"),
+    ] {
+        let (home, repo) = setup(&python);
+        fs::write(repo.path().join("pkg/new.py"), "def load(a):\n    return a\n\n\ndef fetch(a):\n    return a\n").unwrap();
+        fs::write(repo.path().join("pkg/core.py"), format!("{top}{rest}")).unwrap();
+        let (got, text) = fox_check_text(home.path(), repo.path(), &[]);
+        assert_eq!(got, Some(code), "{top}{text}");
+    }
+    let script =
+        [("a.ts", "export function load(a: number) { return a }\n"), ("b.ts", "import { load } from './a'\nexport const x = load(1)\n")];
+    for (code, text) in
+        [(0, "function load2(a: number) { return a }\nexport { load2 as load }\n"), (3, "export function load2(a: number) { return a }\n")]
+    {
+        let (home, repo) = setup(&script);
+        fs::write(repo.path().join("a.ts"), text).unwrap();
+        let (got, out) = fox_check_text(home.path(), repo.path(), &[]);
+        assert_eq!(got, Some(code), "{text}{out}");
+    }
+}
+
+#[test]
+fn a_go_builtin_is_no_caller_of_a_method_of_its_name() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = "package a\n\ntype T struct{}\n\nfunc (T) close() {}\n\nfunc Go(c chan int) { close(c) }\n";
+    let (home, repo) = setup(&[("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("a/a.go", source)]);
+    edit(repo.path(), "a/a.go", "close() {}", "close(force bool) {}");
+    let (code, text) = fox_check_text(home.path(), repo.path(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
+#[test]
 fn go_promoted_method_caller_blocks_the_check() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (home, repo) = setup(&[("go.mod", "module example.com/fx\n\ngo 1.22\n"), ("store/store.go", GO_STORE), ("svc/svc.go", GO_SVC)]);

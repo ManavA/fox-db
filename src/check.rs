@@ -473,7 +473,7 @@ fn changed_definitions(root: &Path, head: &str, files: &BTreeMap<String, FileDif
 }
 
 // Bump the cache version when a change can alter the historical resolver's output.
-const HEAD_INDEX_VERSION: &str = concat!("2:", env!("CARGO_PKG_VERSION"));
+const HEAD_INDEX_VERSION: &str = concat!("3:", env!("CARGO_PKG_VERSION"));
 
 fn head_cache_key(head: &str, tree: &Path, files: &[crate::inventory::Entry]) -> std::io::Result<String> {
     let mut hash = Sha256::new();
@@ -673,8 +673,12 @@ struct Sites {
 
 impl Sites {
     fn downgrade_python(&mut self) {
+        self.downgrade(|site| site.path.ends_with(".py"));
+    }
+
+    fn downgrade(&mut self, doubtful: impl Fn(&Site) -> bool) {
         self.certain.retain(|key, (site, hit)| {
-            if !site.path.ends_with(".py") {
+            if !doubtful(site) {
                 return true;
             }
             if !*hit {
@@ -703,6 +707,7 @@ fn collect_sites(
     let mut targets = HashMap::new();
     let mut names = HashMap::new();
     let mut former = HashMap::new();
+    let mut added = std::collections::HashSet::new();
     let mut q = c.prepare(
         "SELECT id, name, json_extract(meta,'$.parent'), json_extract(meta,'$.k'), COALESCE(json_extract(meta,'$.f'),0) FROM node
          WHERE project_id = ?1 AND kind = 'symbol' AND source = 'treesitter' AND path = ?2 AND line = ?3",
@@ -718,6 +723,9 @@ fn collect_sites(
             let qualified = parent.filter(|p| !p.is_empty()).map_or_else(|| indexed.clone(), |p| format!("{p}.{indexed}"));
             if qualified == *key && (field_fn || crate::tsindex::is_callable_kind(&kind)) {
                 targets.insert(id, name);
+                if changes.added.contains(def) {
+                    added.insert(id);
+                }
                 names.extend(changes.renamed.get(def).map(|renamed| (id, renamed)));
                 let family = crate::lang::for_path(path).map_or("", |l| l.family);
                 former.extend(changes.former.get(def).map(|arity| (id, (*arity, family))));
@@ -800,6 +808,10 @@ fn collect_sites(
             }
         }
         let target = targets[&target_id];
+        // `export { load2 as load }`: the module still answers to the name the caller uses.
+        if added.contains(&target_id) && called != target && changes.removed.iter().any(|(_, name, _)| *name == called) {
+            amb = amb.max(1);
+        }
         let file = files.get(&path);
         let indexed_line = line;
         let (start, end) = (start.unwrap_or(line), end.unwrap_or(line));
@@ -1165,6 +1177,19 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         }
         drop(live_calls);
         collect_removed_calls(c, p, &baseline, head_project_id, &base_tree, &old_sites, &mut sites)?;
+        // A module that binds a removed function's name again, as `from .new import load` does,
+        // still answers its callers.
+        let bound = |path: &str, name: &str| {
+            std::fs::read(p.root.join(path)).is_ok_and(|source| crate::tsindex::python_calls::module_binds(&source, name))
+        };
+        let moved: std::collections::HashSet<&str> = defs.removed.iter().map(|(_, name, _)| name.as_str()).collect();
+        let moved: std::collections::HashSet<&str> = moved
+            .into_iter()
+            .filter(|moved| {
+                defs.removed.iter().filter(|(_, name, _)| name == moved).all(|(path, name, _)| path.ends_with(".py") && bound(path, name))
+            })
+            .collect();
+        sites.downgrade(|site| site.path.ends_with(".py") && site.targets.iter().all(|name| moved.contains(name.as_str())));
         sites.guesses.retain(|key, site| {
             if let Some((certain, _)) = sites.certain.get(key) {
                 site.targets.retain(|name| !certain.targets.contains(name));

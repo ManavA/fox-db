@@ -26,9 +26,21 @@ fn upgrades_both_schema_histories_without_changing_memory() {
     fs::write(repo.path().join("example.js"), "export function example() {}\n").unwrap();
     fs::write(repo.path().join("widget.ts"), "export type Widget = string;\n").unwrap();
 
-    for (version, main) in
-        [(43, false), (44, false), (45, true), (45, false), (46, false), (47, false), (48, false), (49, false), (50, false), (51, false)]
-    {
+    for (version, main) in [
+        (43, false),
+        (44, false),
+        (45, true),
+        (45, false),
+        (46, false),
+        (47, false),
+        (48, false),
+        (49, false),
+        (50, false),
+        (51, false),
+        (52, false),
+        (53, false),
+        (54, false),
+    ] {
         let store = home.path().join(format!("{version}-{main}"));
         fox(repo.path(), &store, &["index", "--no-global"]);
         fox(repo.path(), &store, &["mem", "note", "Keep the existing record", "--kind", "fact"]);
@@ -42,10 +54,20 @@ fn upgrades_both_schema_histories_without_changing_memory() {
 
         // Restore the schema of each source store while keeping the data written by the CLI.
         db.execute_batch(
-            "DROP TABLE sync_note; DROP TABLE sync_space; DROP TABLE sync_peer; DROP TABLE sync_cursor; DROP TABLE sync_mark;
-             DELETE FROM meta WHERE k GLOB 'sync_*';",
+            "INSERT INTO sync_cursor(peer, space, have) VALUES ('p', 1, '[]');
+             DROP INDEX memory_counted; DROP INDEX memory_archived; DROP INDEX memory_writerless;",
         )
         .unwrap();
+        if version != 53 {
+            db.execute_batch("ALTER TABLE ts_file DROP COLUMN js_exports").unwrap();
+        }
+        if version < 52 {
+            db.execute_batch(
+                "DROP TABLE sync_note; DROP TABLE sync_space; DROP TABLE sync_peer; DROP TABLE sync_cursor; DROP TABLE sync_mark;
+             DELETE FROM meta WHERE k GLOB 'sync_*';",
+            )
+            .unwrap();
+        }
         if version < 50 {
             db.execute_batch(
                 "DROP INDEX project_file_identity; DROP INDEX project_repo_identity;
@@ -79,10 +101,18 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         db.pragma_update(None, "user_version", version).unwrap();
         drop(db);
 
-        fox(repo.path(), &store, &["status"]);
+        // A reader upgrades an older schema; what an early build of this one lacks comes with a write.
+        fox(repo.path(), &store, if version == 54 { &["index", "--no-global"] } else { &["status"] });
         let db = Connection::open(&path).unwrap();
         let upgraded: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(upgraded, 54, "source schema {version}, main {main}");
+        let step = |sql: &str| rows(&db, sql) == vec![vec![Value::Integer(1)]];
+        assert!(step("SELECT COUNT(*) FROM pragma_table_info('ts_file') WHERE name = 'js_exports'"), "step 53 from {version}");
+        assert!(
+            step("SELECT COUNT(*) = 3 FROM sqlite_master WHERE name IN ('memory_counted', 'memory_archived', 'memory_writerless')"),
+            "step 54 from {version}"
+        );
+        assert!(step("SELECT COUNT(*) = 0 FROM sync_cursor WHERE have IS NOT NULL") || version == 54, "step 54 from {version}");
         assert_eq!((rows(&db, note), rows(&db, handoff)), before);
         assert_eq!(
             rows(&db, "SELECT length(gid), node_id = (SELECT id FROM node WHERE kind = 'memory') FROM sync_note"),

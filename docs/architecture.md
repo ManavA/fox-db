@@ -20,6 +20,11 @@ for indexing and memory hooks after upgrading.
 Schema 52 adds the tables of [memory sync](shared-memory.md#sync-between-your-computers)
 and gives each note an id that is the same on every computer. It leaves the notes unchanged.
 
+Schema 53 adds `ts_file.js_exports`: what each JavaScript and TypeScript module exports, so that
+proving a call reads no source file again while indexing. The next index run parses JavaScript,
+TypeScript and Python files once more; until then their proofs through imports are missing and the
+calls show as guesses.
+
 Code parsing and C call proof preparation run before taking SQLite's write
 lock. The first batch stays in memory and later batches go into a temporary
 file. The indexer checks the project's generation under the write lock before
@@ -181,6 +186,9 @@ The fused list is then re-ranked: the definition of the queried name (or a headi
 is the query) x3, a file whose stem is the query x1.5, test paths x0.3, vendored and generated
 code x0.3, and each further hit from a file already shown counts half as much again (a twentieth
 less for questions, whose answer often sits beside a sibling).
+In a question of five words or more, documents count x0.7 and example code x0.5, unless it asks
+for documentation, and a definition named with three or more of its words counts more (see
+[search-quality.md](search-quality.md#questions-about-code)).
 Definitions rank above same-name prototypes, and exact names precede longer prefix matches.
 Crowded prefixes promote the first hit from each file after the exact matches. A regex with
 a literal leading anchor also ranks matching symbols ahead of approximate hits. An exact

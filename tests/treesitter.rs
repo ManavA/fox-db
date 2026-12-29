@@ -4131,6 +4131,11 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
         "import lib\n\n\ndef test():\n    assert getattr(lib, \"target\") and getattr(lib, \"x\", None) is None\n",
         "import sys\n\n\ndef test():\n    assert hasattr(sys, \"argv\")\n",
         "class A:\n    pass\n\n\na, b = A(), A()\na.__dict__ = b.__dict__.copy()\n",
+        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
+        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
+        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
+        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
+        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
         "from unittest.mock import patch\n\n\ndef test(patch=None, *setattr, **getattr):\n    exec = 1\n    del exec\n",
     ];
     for test in cases {
@@ -4141,7 +4146,7 @@ fn python_caller_proofs_survive_constructs_that_write_nothing() {
 }
 
 #[test]
-fn python_literal_patches_disable_every_proof() {
+fn python_literal_patches_take_only_the_calls_of_the_patched_name() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(lib, \"other\", lambda: None)\n",
@@ -4153,10 +4158,16 @@ fn python_literal_patches_disable_every_proof() {
         "from unittest.mock import patch\nimport lib\n\n\ndef test():\n    with patch.object(lib, \"other\", None):\n        pass\n",
         "from unittest import mock\nimport lib\n\n\n@mock.patch.multiple(lib, other=None)\ndef test():\n    pass\n",
         "import sys\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(\"sys.argv\", [])\n    monkeypatch.setattr(\"lib.other\", None)\n",
+        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
+        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
+        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
+        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
+        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
+        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
     ];
     for test in cases {
         let (target, other) = python_with_test(test);
-        assert_eq!(certain_calls(&target), 0, "{test}\n{target}");
+        sure(&target, "run");
         assert_eq!(certain_calls(&other), 0, "{test}\n{other}");
     }
 }
@@ -4173,7 +4184,6 @@ fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
         "import importlib.machinery\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(importlib.machinery.SourceFileLoader, \"get_data\", fake):\n        pass\n",
         "import importlib._bootstrap_external as ext\nfrom unittest.mock import patch\n\n\ndef test(fake):\n    with patch.object(ext.SourceFileLoader, \"get_data\", fake):\n        pass\n",
         "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.chdir(d)\n",
-        "def test(monkeypatch, d):\n    with monkeypatch.context() as mp:\n        mp.setitem(d, \"k\", 1)\n",
         "def test(monkeypatch):\n    getattr(monkeypatch, \"setattr\")(\"lib.other\", None)\n",
         "import lib\n\n\ndef test(o):\n    getattr(o, \"exec\")(\"target = None\")\n",
         "def test(monkeypatch):\n    monkeypatch.setattr(\"elsewhere.target\", None)\n",
@@ -4195,29 +4205,19 @@ fn python_write_apis_outside_the_exempt_shapes_block_every_proof() {
         "import lib\n\nkeys = lib.__dict__.keys()\n",
         // Splats, computed names and keyword forms.
         "import lib\n\n\ndef test(args):\n    setattr(*args)\n",
-        "import lib\n\n\ndef test(rest):\n    setattr(lib, \"other\", *rest)\n",
-        "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.object(lib, \"other\", **kw)\n",
-        "from unittest.mock import patch\n\n\ndef test(a):\n    patch(\"lib.other\", *a)\n",
         "from unittest.mock import patch\nimport lib\n\n\ndef test(kw):\n    patch.multiple(lib, **kw)\n",
-        "import lib\n\n\ndef test(monkeypatch, kw):\n    monkeypatch.setattr(lib, \"other\", None, **kw)\n",
         "import lib\n\n\ndef test(x):\n    setattr(lib, f\"other{x}\", None)\n",
         "import lib\n\nsetattr(lib, \"oth\" \"er\", None)\n",
         "import lib\n\nsetattr(lib, b\"other\", None)\n",
         "import lib\n\nsetattr(lib, \"\\x74arget\", None)\n",
         "import lib\n\nsetattr(lib, name=\"other\")\n",
-        "import lib\n\n\ndef test(monkeypatch):\n    monkeypatch.setattr(target=lib, name=\"other\", value=None)\n",
         // Loads that are not calls of a recognised shape.
         "from unittest.mock import patch\n\np = patch\n",
         "def test(f):\n    f(setattr)\n",
         "def test():\n    return getattr\n",
-        "def test(monkeypatch):\n    mp = monkeypatch\n    mp.setattr(\"lib.other\", None)\n",
-        "def test(monkeypatch, helper):\n    helper(monkeypatch)\n",
-        "def test(monkeypatch):\n    monkeypatch.setitem({}, \"k\", 1)\n",
         "import lib\n\nf = getattr(lib, \"setattr\")\n",
         "import lib\n\n\ndef test(p, q):\n    setattr(lib, \"other\", getattr(p, q))\n",
         "from unittest.mock import patch\n\n\n@patch(\"builtins.setattr\")\ndef test(m):\n    pass\n",
-        "from unittest.mock import patch\n\n\ndef test():\n    patch(\"http://example.com/x\")\n",
-        "from unittest.mock import patch\nimport os\n\n\ndef test():\n    patch.dict(os.environ, {})\n",
         "def test(monkeypatch):\n    monkeypatch.setattr(\"sys.path\", [])\n",
         "from unittest.mock import patch\n\npatch += 1\n",
         "__builtins__ = {}\n",
@@ -4291,8 +4291,10 @@ fn python_literal_patch_edits_match_a_full_rebuild() {
     };
     std::fs::create_dir(repo.path().join("tests")).unwrap();
     let test = repo.path().join("tests/test_x.py");
-    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.target\", None)\n").unwrap();
     check(false);
+    std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setattr(\"lib.other\", None)\n").unwrap();
+    check(true);
     std::fs::remove_file(&test).unwrap();
     check(true);
     std::fs::write(&test, "def test(monkeypatch):\n    monkeypatch.setenv(\"X\", \"1\")\n").unwrap();
@@ -4522,7 +4524,7 @@ fn call_sites(out: &str) -> Vec<String> {
     let (mut dir, mut file, mut v) = (String::new(), String::new(), vec![]);
     for l in resolved(out).lines() {
         if let Some(row) = l.strip_prefix("  :") {
-            let guess = if row.contains(" guess ") { " guess" } else { "" };
+            let guess = if row.contains(" guess") { " guess" } else { "" };
             for line in row.split_whitespace().next().unwrap_or("").split(',') {
                 v.push(format!("{dir}{file}:{line}{guess}"));
             }
@@ -5173,4 +5175,35 @@ fn a_schema_44_store_gets_go_receiver_types() {
     assert_eq!(certain, 0, "old rows must not stay certain until the files are parsed");
     tsindex::index_project(&mut c, &p).unwrap();
     assert_eq!(rows(&c), full);
+}
+
+/// TypeScript: `env.graph.prune()` reaches the class that the field `graph` of `env`'s class is
+/// declared with, as a guess. Without a declared type it is no better than the names suggest.
+#[test]
+fn a_typescript_call_through_a_declared_field_is_a_guess_for_the_fields_class() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_h, repo, p) = inline_project(&[
+        ("graph.ts", "export class EnvGraph {\n  prune() {}\n}\n"),
+        ("mixed.ts", "export class Graph {\n  prune() {}\n}\nexport class Other {\n  prune() {}\n}\n"),
+        ("env.ts", "import { EnvGraph } from './graph';\nexport class Env {\n  graph: EnvGraph;\n  loose;\n}\n"),
+        ("same.ts", "import type { Far } from 'pkg';\nexport class Env {\n  graph: Far;\n}\n"),
+        (
+            "use.ts",
+            "import type { Env } from './env';\nexport function typed(env: Env) {\n  env.graph.prune();\n}\nexport function loose(env: Env) {\n  env.loose.prune();\n}\n",
+        ),
+        ("far.ts", "import type { Env } from './same';\nexport function far(env: Env) {\n  env.graph.prune();\n}\n"),
+    ]);
+    let callers = |class: &str| fox_code(&p, &format!("{class}.prune"), "callers", 4000);
+    let out = callers("EnvGraph");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess")), "{out}");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess by name")), "{out}");
+    assert!(row_of(&out, "loose").is_none_or(|row| row.contains("guess 1 of 3")), "{out}");
+    assert!(row_of(&out, "far").is_none(), "{out}");
+    let out = callers("Graph");
+    assert!(row_of(&out, "typed").is_none(), "{out}");
+
+    let env = "import { Graph } from './mixed';\nexport class Env {\n  graph: Graph;\n  loose;\n}\n";
+    reindex_matches_full(repo.path(), &p, &[("env.ts", env)]);
+    let out = callers("Graph");
+    assert!(row_of(&out, "typed").is_some_and(|row| row.contains("guess")), "{out}");
 }

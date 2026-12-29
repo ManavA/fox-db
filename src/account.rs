@@ -82,6 +82,9 @@ const PARSE_MAX: u64 = 16 << 20;
 pub type Line = (String, i64);
 /// A reference on a line: (kind, target, ambiguity).
 type RefAt = (String, i64, i64);
+/// The target of a bare Go call that no function or type answers: a method is not among those it
+/// can mean.
+const NO_METHOD: i64 = -1;
 
 /// How fresh the index is for this name.
 #[derive(Clone, Default)]
@@ -108,7 +111,7 @@ pub struct Ledger {
     counts: BTreeMap<Cat, usize>,
     same_defs: usize,
     /// (group, rows listed), in listing order.
-    rows: Vec<(Cat, Vec<String>)>,
+    rows: Vec<(Cat, Vec<(String, Row)>)>,
     /// `callers` of a function: lines of documentation files naming it (never listed), and
     /// whether the count stopped at its cap.
     docs: usize,
@@ -232,9 +235,17 @@ fn parsed(lang: &'static crate::lang::Lang, text: &str) -> Option<tree_sitter::T
     Some(tree)
 }
 
+/// A listed line: its number, a note after it and its code.
+#[derive(Clone)]
+struct Row {
+    line: i64,
+    note: String,
+    code: String,
+}
+
 /// A line's group, its row (sort rank, text) when it lists one, and whether it is another
 /// same-name definition's own line.
-type FileLine = (Cat, Option<(u8, String)>, bool);
+type FileLine = (Cat, Option<(u8, Row)>, bool);
 
 /// One file's lines: (group, row) per line naming it, and the uses of `linked` definitions.
 #[derive(Default)]
@@ -329,13 +340,22 @@ fn build(
         defs.entry(path).or_default().push(Def { id, line, decl, kind, qname });
     }
     let mut refs: HashMap<Line, Vec<RefAt>> = HashMap::new();
-    let mut q = c.prepare_cached("SELECT path, line, kind, dst, amb FROM ts_ref WHERE project_id = ?1 AND name = ?2")?;
-    for (path, line, kind, dst, amb) in q
+    let mut q = c.prepare_cached("SELECT path, line, kind, dst, amb, recv FROM ts_ref WHERE project_id = ?1 AND name = ?2")?;
+    let method = top.is_some_and(|t| t.parent.as_deref().is_some_and(|parent| !parent.is_empty()));
+    for (path, line, kind, dst, amb, recv) in q
         .query_map(params![pid, name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
         })?
         .flatten()
     {
+        let dst = if method && dst == 0 && kind == "call" && !recv && path.ends_with(".go") { NO_METHOD } else { dst };
         refs.entry((path, line)).or_default().push((kind, dst, amb));
     }
     // C: a function stored in the target member names it on that line (`.read_folio = foo,`):
@@ -413,7 +433,7 @@ fn build(
     if read < total {
         l.capped = Some((read, total));
     }
-    let mut rows: BTreeMap<Cat, Vec<(u8, String, i64, String)>> = BTreeMap::new();
+    let mut rows: BTreeMap<Cat, Vec<(u8, String, i64, Row)>> = BTreeMap::new();
     for (path, out) in files.iter().zip(outs) {
         let Some(out) = out else { continue };
         if out.stale {
@@ -425,13 +445,13 @@ fn build(
         for (n, (cat, row, same_def)) in out.lines.into_iter().enumerate() {
             *l.counts.entry(cat).or_default() += 1;
             l.same_defs += same_def as usize;
-            if let Some((rank, text)) = row {
-                rows.entry(cat).or_default().push((rank, path.clone(), n as i64, text));
+            if let Some((rank, row)) = row {
+                rows.entry(cat).or_default().push((rank, path.clone(), n as i64, row));
             }
         }
     }
     for v in rows.values_mut() {
-        v.sort();
+        v.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
     }
     // A few rows: each listed group up to its share, then the rest of the room in order.
     let mut keep: Vec<usize> = LISTED.iter().map(|(c, k)| rows.get(c).map_or(0, |v| v.len().min(*k))).collect();
@@ -446,7 +466,7 @@ fn build(
     for (i, (c, _)) in LISTED.iter().enumerate() {
         let Some(v) = rows.get(c) else { continue };
         if keep[i] > 0 {
-            l.rows.push((*c, v[..keep[i]].iter().map(|r| r.3.clone()).collect()));
+            l.rows.push((*c, v[..keep[i]].iter().map(|r| (r.1.clone(), r.3.clone())).collect()));
         }
     }
     l.fresh.pending = pending || files.iter().any(|f| indexed.get(f).is_some_and(|x| x.0 < 0 || x.2.is_empty()));
@@ -787,9 +807,8 @@ fn scan_file(cx: &Ctx, p: &Project, path: &str, raw: &[u8]) -> FileOut {
         let rs: &[RefAt] = cx.refs.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let def = def_at.get(&n).copied();
         let raw_line = line_text(ln);
-        let row = |note: &str, rank: u8| -> Option<(u8, String)> {
-            let code = clip_around(raw_line.trim(), name).unwrap_or_default();
-            Some((rank, format!("  {path}:{n}{note} | {code}")))
+        let row = |note: &str, rank: u8| -> Option<(u8, Row)> {
+            Some((rank, Row { line: n, note: note.into(), code: clip_around(raw_line.trim(), name).unwrap_or_default() }))
         };
         // Each occurrence needs its own reference row or definition; occurrences beyond those
         // must be shown by the parse to sit in comments or strings.
@@ -839,7 +858,7 @@ fn scan_file(cx: &Ctx, p: &Project, path: &str, raw: &[u8]) -> FileOut {
         if renamed_import(raw_line, name) {
             unresolved = Some(" renamed import");
         }
-        for r in rs {
+        for r in rs.iter().filter(|r| r.1 != NO_METHOD) {
             if r.1 == cx.top_id {
                 if cx.mode == Mode::Calls && r.0 != "call" {
                     not_call = true;
@@ -900,8 +919,7 @@ fn scan_file(cx: &Ctx, p: &Project, path: &str, raw: &[u8]) -> FileOut {
             match c {
                 Cat::Decl => {
                     let d = def.expect("a definition");
-                    let code = clip_around(raw_line.trim(), name).unwrap_or_default();
-                    (Cat::Decl, Some((0, format!("  {path}:{n} {} {} c:{:x} | {code}", d.kind, d.qname, d.id))), false)
+                    (Cat::Decl, row(&format!(" {} {} c:{:x}", d.kind, d.qname, d.id), 0), false)
                 }
                 Cat::Same => (Cat::Same, None, true),
                 c => (c, None, false),
@@ -1239,14 +1257,26 @@ impl Ledger {
         let shown = |c: &Cat| !complete || *c == Cat::Store;
         let mut out = vec![];
         for (c, v) in self.rows.iter().filter(|r| shown(&r.0)) {
+            if *c == Cat::Unresolved {
+                // A note that several rows share is said once, in a heading of its own.
+                let shared = |row: &Row| v.iter().filter(|(_, other)| other.note == row.note).count() > 1;
+                let heading = |row: &Row| if shared(row) { row.note.clone() } else { String::new() };
+                let mut said = HashSet::new();
+                for note in v.iter().map(|(_, row)| heading(row)) {
+                    if said.insert(note.clone()) {
+                        out.push(format!("unresolved mentions{}{note}:", if note.is_empty() { "" } else { "," }));
+                        push_rows(v.iter().filter(|(_, row)| heading(row) == note), !note.is_empty(), &mut out);
+                    }
+                }
+                continue;
+            }
             out.push(match c {
                 Cat::Store => format!("stores a function in it (not calls): {}", self.n(Cat::Store)),
-                Cat::Unresolved => "unresolved mentions:".into(),
                 Cat::NotCall => "references, not calls (what is called through them is not followed):".into(),
                 Cat::Decl => "declarations and prototypes:".into(),
                 _ => "import lines:".into(),
             });
-            out.extend(v.iter().cloned());
+            push_rows(v.iter(), false, &mut out);
         }
         // Lines of the shown groups without a row.
         let more = LISTED.iter().filter(|(c, _)| shown(c)).map(|(c, _)| self.n(*c)).sum::<usize>()
@@ -1256,6 +1286,24 @@ impl Ledger {
         }
         out
     }
+}
+
+/// Write the rows of a group, the places of one line of code together. `noted` when the heading
+/// holds the rows' note.
+fn push_rows<'a>(rows: impl Iterator<Item = &'a (String, Row)>, noted: bool, out: &mut Vec<String>) {
+    let mut lines: Vec<(String, &str, &str, &str)> = vec![];
+    for (path, row) in rows {
+        let note = if noted { "" } else { &row.note[..] };
+        match lines.iter_mut().find(|(_, _, n, code)| *n == note && *code == row.code && !row.code.is_empty()) {
+            Some((places, last, ..)) if *last == path => places.push_str(&format!(",{}", row.line)),
+            Some((places, last, ..)) => {
+                places.push_str(&format!(", {path}:{}", row.line));
+                *last = path;
+            }
+            None => lines.push((format!("{path}:{}", row.line), path, note, &row.code)),
+        }
+    }
+    out.extend(lines.into_iter().map(|(places, _, note, code)| format!("  {places}{note} | {code}")));
 }
 
 #[cfg(test)]

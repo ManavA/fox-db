@@ -140,6 +140,7 @@ pub struct Parsed {
     pub too_deep: bool,
     py_writes: HashSet<String>,
     rust_traits: Option<Box<crate::rusttrait::File>>,
+    js_exports: Option<Box<crate::tsjs::Exports>>,
 }
 
 impl Parsed {
@@ -973,6 +974,18 @@ fn is_scope(k: &str, c_lang: bool, rust: bool) -> bool {
         || c_lang && matches!(k, "compound_statement" | "for_statement" | "for_range_loop")
 }
 
+/// The statement after which a Rust or Go local is visible. `None` for a parameter, which the
+/// whole function sees.
+fn declared_by<'a, 't>(anc: &'a [tree_sitter::Node<'t>], rust: bool) -> Option<&'a tree_sitter::Node<'t>> {
+    if rust {
+        return anc.iter().rev().find(|a| a.kind() == "let_declaration");
+    }
+    anc.iter()
+        .rev()
+        .take_while(|a| !FN_KINDS.contains(&a.kind()))
+        .find(|a| matches!(a.kind(), "short_var_declaration" | "var_spec" | "const_spec" | "range_clause" | "receive_statement"))
+}
+
 /// C: is the innermost parameter list among `anc` (ancestors, parent last) another declarator's
 /// (a prototype, a function-pointer variable or a cast inside a body), not the parameters of the
 /// function definition it belongs to? Its names are declared nowhere in the body.
@@ -1203,8 +1216,8 @@ fn walk_tree<'t>(root: tree_sitter::Node<'t>, src: &[u8], c_lang: bool, cpp: boo
                 if let Some(t) = decl_types.as_mut() {
                     t.declare(scope, name, n, &anc, src);
                 }
-                if rust {
-                    match anc.iter().rev().find(|a| a.kind() == "let_declaration") {
+                if rust || fam == Some(tsrecv::Fam::Go) && scope != 0 {
+                    match declared_by(&anc, rust) {
                         Some(d) if fresh => {
                             let_from[scope].insert(name.to_string(), d.end_byte());
                         }
@@ -1666,6 +1679,9 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                     _ => None,
                 };
             }
+            if l.family == "js" && kind == FIELD {
+                ty = nn.parent().and_then(|field| tsrecv::js_field_type(field, src));
+            }
             let proto = cpp && !field_fn && kind == "method" && node.kind() == "field_declaration";
             let virt = cpp && !field_fn && kind == "method" && cpp_virtual(node);
             let dyn_bases = l.family == "python" && kind == "class" && py_dyn_bases(node);
@@ -1800,6 +1816,7 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
                 (false, "call", Some(p)) if l.family == "js" && recv && p.kind() == "member_expression" => {
                     p.child_by_field_name("object").and_then(|o| walk.typed.js(o, src))
                 }
+                (false, "call", _) if l.name == "go" => walk.typed.names_inner_type(nn, src).then(|| tsrecv::GO_UNCLEAR.to_string()),
                 (false, "call", _) => evidence.calls.get(&nn.start_byte()).cloned(),
                 _ => None,
             };
@@ -1844,7 +1861,10 @@ pub fn extract(l: &Lang, src: &[u8]) -> Parsed {
     nest(&mut out, rust);
     marks(&mut out.defs, src, tree.root_node());
     if l.family == "js" {
-        mark_js_call_proofs(tree.root_node(), src, &mut out.refs);
+        let nodes = crate::tsjs::named_nodes(tree.root_node());
+        let occurrences = crate::tsjs::occurrences(&nodes, src);
+        mark_js_call_proofs(&nodes, &occurrences, src, &mut out.refs);
+        out.js_exports = crate::tsjs::Exports::read(&nodes, &occurrences, src).map(Box::new);
     } else if l.family == "python" {
         out.py_writes = python_calls::mark(tree.root_node(), src, &mut out.defs, &mut out.refs);
     }
@@ -1939,46 +1959,122 @@ fn js_class_body_provable(body: JsNode<'_>, src: &[u8]) -> bool {
     true
 }
 
+/// What a file's test tools may put in the place of its imports.
+#[derive(Default)]
+struct JsMocks<'a> {
+    /// Any import.
+    every: bool,
+    /// The exports of these names.
+    names: HashSet<&'a str>,
+}
+
+/// The call that `node`, a function's name, `object.name` or `object['name']`, makes.
+fn js_called_as(node: JsNode<'_>) -> Option<JsNode<'_>> {
+    let mut callee = node;
+    while let Some(parent) = callee.parent() {
+        let through = match parent.kind() {
+            "string" | "parenthesized_expression" | "non_null_expression" | "as_expression" | "satisfies_expression" => true,
+            "member_expression" => parent.child_by_field_name("property") == Some(callee),
+            "subscript_expression" => parent.child_by_field_name("index") == Some(callee),
+            _ => return Some(parent).filter(|p| p.kind() == "call_expression" && p.child_by_field_name("function") == Some(callee)),
+        };
+        if !through {
+            return None;
+        }
+        callee = parent;
+    }
+    None
+}
+
+impl<'a> JsMocks<'a> {
+    /// A use of a mocking function that is no plain call may give it another name, so only the
+    /// uses known to be harmless leave the imports alone.
+    fn read(occurrences: &crate::tsjs::Occurrences<'_, '_>, calls: &[JsNode<'a>], src: &'a [u8]) -> Self {
+        let mut mocks = JsMocks::default();
+        let uses = |names: &'static [&'static str]| names.iter().flat_map(|name| occurrences.get(name).into_iter().flatten().copied());
+        // Where a file takes a function out of a test tool, under its own name or another.
+        let taken = |node: JsNode<'_>| {
+            node.kind() == "shorthand_property_identifier_pattern"
+                || node.parent().is_some_and(|p| {
+                    matches!(p.kind(), "pair_pattern" | "import_specifier")
+                        && [p.child_by_field_name("key"), p.child_by_field_name("name")].contains(&Some(node))
+                })
+        };
+        let member = |node: JsNode<'_>| matches!(node.kind(), "property_identifier" | "string_fragment");
+        for node in uses(&["mock", "doMock", "setMock", "mockModule", "unstable_mockModule"]) {
+            // `spy.mock.calls` reads what a mock recorded.
+            let recorded =
+                node.parent().filter(|p| p.kind() == "member_expression").and_then(|m| Some((m, m.parent()?))).is_some_and(|(m, up)| {
+                    up.kind() == "member_expression"
+                        && up.child_by_field_name("object") == Some(m)
+                        && up.child_by_field_name("property").and_then(|p| p.utf8_text(src).ok()).is_some_and(|name| {
+                            matches!(
+                                name,
+                                "calls" | "results" | "instances" | "contexts" | "lastCall" | "settledResults" | "invocationCallOrder"
+                            )
+                        })
+                });
+            let accessed = member(node) && node.parent().is_some_and(|p| matches!(p.kind(), "member_expression" | "string"));
+            mocks.every |= taken(node) || accessed && !recorded && (js_called_as(node).is_some() || node.kind() == "property_identifier");
+        }
+        for node in uses(&["module"]) {
+            let object = node.parent().and_then(|p| p.child_by_field_name("object")).and_then(|o| o.utf8_text(src).ok());
+            mocks.every |= member(node) && object.is_some_and(|o| o.ends_with("mock")) && js_called_as(node).is_some();
+        }
+        for node in uses(&["spyOn", "replaceProperty"]) {
+            let renamed = node
+                .parent()
+                .is_some_and(|p| p.kind() == "pair_pattern" || p.kind() == "import_specifier" && p.child_by_field_name("alias").is_some());
+            let bound = taken(node) && !renamed;
+            mocks.every |= !bound && js_called_as(node).is_none_or(|call| js_replaced_name(call, src).is_none());
+        }
+        // `spyOn(target, "name")`, `sinon.stub(target, "name")`: whatever the target is.
+        mocks.names = calls.iter().filter_map(|call| js_replaced_name(*call, src)).collect();
+        mocks
+    }
+}
+
+/// The name in `replace(target, "name", ..)`.
+fn js_replaced_name<'a>(call: JsNode<'a>, src: &'a [u8]) -> Option<&'a str> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let name = arguments.named_children(&mut arguments.walk()).filter(|n| n.kind() != "comment").nth(1)?;
+    let text = name.utf8_text(src).ok().filter(|_| matches!(name.kind(), "string" | "template_string"))?;
+    text.get(1..text.len().saturating_sub(1)).filter(|name| js_identifier(name))
+}
+
 /// Record only bindings whose uses the syntax scan can account for.
-fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
-    if root.has_error() || src.contains(&b'\\') || std::str::from_utf8(src).is_err() {
+fn mark_js_call_proofs<'t>(nodes: &[JsNode<'t>], occurrences: &crate::tsjs::Occurrences<'t, '_>, src: &[u8], refs: &mut [Ref]) {
+    let root = nodes[0];
+    if root.has_error() || std::str::from_utf8(src).is_err() {
         return;
     }
     let module = root.named_children(&mut root.walk()).any(|n| matches!(n.kind(), "import_statement" | "export_statement"));
-    let mut occurrences: HashMap<&str, HashSet<usize>> = HashMap::new();
-    let mut export_mentions = HashMap::new();
-    let mut nodes = vec![root];
+    let escapes = src.contains(&b'\\');
     let mut calls = Vec::new();
     let mut instances = HashMap::new();
     let mut classes = HashMap::new();
     let mut functions = HashMap::new();
     let mut imports = HashMap::new();
-    while let Some(node) = nodes.pop() {
-        nodes.extend(node.named_children(&mut node.walk()));
-        if node.named_child_count() == 0
-            && let Ok(name) = node.utf8_text(src)
-            && js_identifier(name)
-        {
-            occurrences.entry(name).or_default().insert(node.start_byte());
-            if node.parent().is_some_and(|n| n.kind() == "export_specifier") {
-                *export_mentions.entry(name).or_insert(0) += 1;
-            }
-        }
-        if node.kind() == "with_statement" {
+    for &node in nodes {
+        if escapes && crate::tsjs::escaped_identifier(node, src) {
             return;
         }
-        if node.kind() == "call_expression" {
+        let kind = node.kind();
+        if kind == "with_statement" {
+            return;
+        }
+        if kind == "call_expression" {
             calls.push(node);
         }
-        let scope = node.parent();
-        if node.kind() == "import_statement" {
+        if kind == "import_statement" {
             for (local, export, specifier) in js_imports(node, src) {
                 if let Ok(name) = local.utf8_text(src) {
                     imports.insert(name, (local, export, specifier));
                 }
             }
         }
-        if node.kind() == "class_declaration"
+        if kind == "class_declaration"
+            && let scope = node.parent()
             && scope.is_some_and(|n| n.kind() == "statement_block" || module && n == root)
             && let Some(name) = node.child_by_field_name("name")
             && let Ok(text) = name.utf8_text(src)
@@ -1988,14 +2084,14 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         {
             classes.insert(text, (name, body, scope));
         }
-        if node.kind() == "function_declaration"
-            && node.parent().is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root))
+        if kind == "function_declaration"
+            && node.parent().is_some_and(|n| n.kind() == "export_statement" && n.parent() == Some(root) || module && n == root)
             && let Some(name) = node.child_by_field_name("name")
             && let Ok(text) = name.utf8_text(src)
         {
             functions.insert(text, (name, 0, JS_LOCAL_DECL));
         }
-        if node.kind() == "variable_declarator"
+        if kind == "variable_declarator"
             && let Some(declaration) = node.parent().filter(|n| n.kind() == "lexical_declaration")
             && declaration.child_by_field_name("kind").is_some_and(|n| n.kind() == "const")
             && let Some(name) = node.child_by_field_name("name").filter(|n| n.kind() == "identifier")
@@ -2015,6 +2111,8 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
     if occurrences.contains_key("eval") {
         return;
     }
+    // The word index cannot track other names.
+    let uses_of = |name: &str| occurrences.get(name).filter(|_| js_identifier(name));
     let mut bare = HashMap::<&str, Vec<JsNode<'_>>>::new();
     for call in &calls {
         if let Some(name) = call.child_by_field_name("function").filter(|n| n.kind() == "identifier")
@@ -2023,13 +2121,19 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
             bare.entry(text).or_default().push(name);
         }
     }
+    let mocks = if imports.is_empty() { JsMocks::default() } else { JsMocks::read(occurrences, &calls, src) };
     let mut proofs = HashMap::new();
     for (text, sites) in bare {
-        let Some(uses) = occurrences.get(text) else { continue };
-        let known = sites.len() + 1 + export_mentions.get(text).copied().unwrap_or(0);
-        if let Some(&(binding, end, marker)) = functions.get(text)
-            && uses.len() == known
-            && uses.contains(&binding.start_byte())
+        let function = functions.get(text);
+        let import = imports.get(text).filter(|(_, export, _)| !mocks.every && !mocks.names.contains(export));
+        if function.is_none() && import.is_none() {
+            continue;
+        }
+        // The one occurrence that binds or writes the name.
+        let mut binders = uses_of(text).into_iter().flatten().filter(|n| !crate::tsjs::only_reads(**n));
+        let (Some(only), None) = (binders.next(), binders.next()) else { continue };
+        if let Some(&(binding, end, marker)) = function
+            && binding == *only
         {
             for site in &sites {
                 if site.start_byte() >= end {
@@ -2037,9 +2141,8 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
                 }
             }
         }
-        if let Some(&(binding, export, specifier)) = imports.get(text)
-            && uses.len() == known
-            && uses.contains(&binding.start_byte())
+        if let Some(&(binding, export, specifier)) = import
+            && binding == *only
         {
             for site in sites {
                 proofs.insert(site.start_byte(), format!("js:import:{export}:{specifier}"));
@@ -2056,10 +2159,10 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         let Some(constructor) = js_new(object).or_else(|| {
             let text = object.utf8_text(src).ok()?;
             let &(binding, constructor, end, declared) = instances.get(text)?;
-            let uses = occurrences.get(text)?;
+            let uses = uses_of(text)?;
             (object.kind() == "identifier"
                 && uses.len() == 2
-                && uses.contains(&binding.start_byte())
+                && uses.contains(&binding)
                 && binding.start_byte() != object.start_byte()
                 && object.start_byte() >= end
                 && scope.is_some()
@@ -2070,9 +2173,9 @@ fn mark_js_call_proofs(root: JsNode<'_>, src: &[u8], refs: &mut [Ref]) {
         };
         let Ok(class) = constructor.utf8_text(src) else { continue };
         let Some(&(binding, body, declared)) = classes.get(class) else { continue };
-        let Some(uses) = occurrences.get(class) else { continue };
+        let Some(uses) = uses_of(class) else { continue };
         if uses.len() != 2
-            || !uses.contains(&binding.start_byte())
+            || !uses.contains(&binding)
             || binding.start_byte() >= constructor.start_byte()
             || declared != Some(root) && declared != scope
         {
@@ -2837,7 +2940,7 @@ fn too_deep_files(c: &Connection, pid: i64) -> Result<HashMap<String, String>> {
 }
 
 // Bump the affected languages when extraction changes for unchanged source.
-const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 1), ("tsx", 1)];
+const PARSER_REVISIONS: &[(&str, i64)] = &[("typescript", 3), ("tsx", 3), ("javascript", 2), ("python", 2), ("go", 2)];
 
 fn parser_revision(lang: &str) -> i64 {
     PARSER_REVISIONS.iter().find(|(name, _)| *name == lang).map_or(0, |(_, revision)| *revision)
@@ -3216,8 +3319,9 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                     laps.lap(7);
                     store_file(&tx, &sink, p.id, &path, lang, &parsed, &texts, fill.then_some(&mut emitted), &mut laps)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        "INSERT OR REPLACE INTO ts_file(project_id, path, lang, hash, size, mtime, py_writes, rust_traits, parser_revision,
+                             js_exports)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             p.id,
                             path,
@@ -3225,9 +3329,10 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
                             hash,
                             size,
                             mtime,
-                            py_writes(&parsed),
+                            py_writes(&parsed, &path),
                             parsed.rust_traits.as_ref().map(serde_json::to_string).transpose()?,
-                            parser_revision(lang)
+                            parser_revision(lang),
+                            parsed.js_exports.as_ref().map(serde_json::to_string).transpose()?
                         ],
                     )?;
                     words_rows.push((path, words));
@@ -4232,7 +4337,9 @@ impl FileImports {
         self.go_dot |= go && source == Some(".");
         if go {
             // Go: `source` is the import's alias (`ilog "example.com/m/internal/log"`).
-            if let Some(alias) = source.filter(|a| !a.is_empty() && *a != "_" && *a != ".") {
+            if let Some(alias) = source.filter(|a| matches!(*a, "_" | ".")) {
+                i.qual = alias.to_string();
+            } else if let Some(alias) = source.filter(|a| !a.is_empty()) {
                 i.qual = alias.to_string();
                 self.lasts.insert(alias.to_string());
                 self.all.push(i);
@@ -4347,20 +4454,59 @@ fn stem_of(p: &str) -> &str {
     f.split('.').next().unwrap_or(f)
 }
 
-fn py_writes(parsed: &Parsed) -> Option<String> {
-    if parsed.py_writes.is_empty() {
-        return None;
-    }
-    let mut writes: Vec<&str> = parsed.py_writes.iter().map(String::as_str).collect();
+fn py_writes(parsed: &Parsed, path: &str) -> Option<String> {
+    let package = path == "__init__.py" || path.ends_with("/__init__.py");
+    let mut writes: Vec<&str> =
+        parsed.py_writes.iter().map(String::as_str).filter(|write| package || !write.starts_with(python_calls::BINDS)).collect();
     writes.sort_unstable();
-    Some(writes.join("\n"))
+    (!writes.is_empty()).then(|| writes.join("\n"))
+}
+
+/// What the object of a replacement is.
+#[derive(PartialEq)]
+enum Place {
+    Module(String),
+    /// A module or object from outside the project.
+    Library,
+    Unknown,
+}
+
+/// A replacement whose object the file names: the attribute, or [`python_calls::ANY`].
+struct PyWrite {
+    file: String,
+    name: String,
+    object: String,
+    /// The name in `file` that leads to the object.
+    root: String,
+    /// See [`python_calls::CALLED`] and [`python_calls::PASSED`].
+    called: bool,
+    passed: bool,
 }
 
 #[derive(Default)]
 struct PythonCalls {
     paths: HashSet<String>,
     dirs: HashSet<String>,
-    writes: HashSet<String>,
+    /// Some write has no bound, so no call has a proof.
+    unknown: bool,
+    seeded: bool,
+    /// See [`python_calls::LOOKUP`].
+    lookup: bool,
+    /// Names written on an object that could be any module.
+    names: HashSet<String>,
+    /// Names written in one module.
+    module_names: HashSet<(String, String)>,
+    /// Modules where a computed name is written.
+    modules: HashSet<String>,
+    /// Every name a replacement spells.
+    spelled: HashSet<String>,
+    package_names: HashSet<(String, String)>,
+    /// The last name of every module and directory.
+    modules_named: HashSet<String>,
+    /// By top-level module name: how many directories outside any package hold one.
+    tops: HashMap<String, usize>,
+    /// By call site's directory and top-level module: the source root that holds the module.
+    roots: HashMap<(String, String), Option<String>>,
 }
 
 impl PythonCalls {
@@ -4369,6 +4515,7 @@ impl PythonCalls {
         if !refs.iter().any(|r| r.kind == "call" && r.via.as_deref().is_some_and(python_calls::is_proof)) {
             return Ok(out);
         }
+        let mut stored = vec![];
         let mut q = tx.prepare_cached("SELECT path, py_writes FROM ts_file WHERE project_id = ?1 AND lang = 'python'")?;
         for row in q.query_map([pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))? {
             let (path, writes) = row?;
@@ -4377,60 +4524,234 @@ impl PythonCalls {
                 while !dir.is_empty() && out.dirs.insert(dir.to_string()) {
                     dir = dir_of(dir);
                 }
-                out.paths.insert(path);
-                if let Some(names) = writes {
-                    out.writes.extend(names.lines().map(str::to_string));
+                out.paths.insert(path.clone());
+                if let Some(writes) = writes {
+                    out.unknown |= writes.lines().any(|write| write == python_calls::UNKNOWN_WRITE);
+                    stored.push((path, writes));
                 }
             }
         }
+        if out.unknown {
+            return Ok(out);
+        }
+        for path in &out.paths {
+            let module = path.strip_suffix("/__init__.py").unwrap_or(path.strip_suffix(".py").unwrap_or(path));
+            let (dir, name) = module.rsplit_once('/').unwrap_or(("", module));
+            out.modules_named.insert(name.to_string());
+            if !out.paths.contains(&python_calls::under(dir, "__init__.py")) {
+                *out.tops.entry(name.to_string()).or_default() += 1;
+            }
+        }
+        out.modules_named.extend(out.dirs.iter().map(|dir| dir.rsplit('/').next().unwrap_or(dir).to_string()));
+        let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
+        let mut layouts = python_calls::Layouts::default();
+        for r in refs.iter().filter(|r| r.kind == "call") {
+            let Some(module) = r.via.as_deref().and_then(|via| via.strip_prefix(python_calls::IMPORT)) else { continue };
+            out.find_root(&root, &mut layouts, &r.path, module);
+        }
+        out.replacements(&root, &mut layouts, &stored)?;
         Ok(out)
     }
 
-    fn target(&self, r: &RefRow, cands: &[Cand]) -> Option<i64> {
-        if r.kind != "call"
-            || r.recv
-            || !self.paths.contains(&r.path)
-            || self.writes.contains(python_calls::UNKNOWN_WRITE)
-            || self.writes.contains(&r.name)
-        {
-            return None;
+    fn find_root(&mut self, root: &str, layouts: &mut python_calls::Layouts, caller: &str, module: &str) {
+        let first = module.split('.').next().unwrap_or_default();
+        let key = (dir_of(caller).to_string(), first.to_string());
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.roots.entry(key) {
+            let holds = |dir: &str| {
+                let module = python_calls::under(dir, first);
+                self.paths.contains(&format!("{module}.py")) || self.dirs.contains(&module)
+            };
+            entry.insert(layouts.root_of(std::path::Path::new(root), caller, holds));
         }
-        let module_path;
-        let package_path;
-        let path = match r.via.as_deref()? {
-            python_calls::LOCAL => r.path.as_str(),
-            python_calls::LOCAL_LATER if !self.writes.contains(python_calls::SEEDED_GLOBALS) => r.path.as_str(),
-            via => {
-                let module = via.strip_prefix(python_calls::IMPORT)?;
-                let first = module.split('.').next()?;
-                if python_calls::runtime_module(first) {
-                    return None;
-                }
-                let mut caller_dir = dir_of(&r.path);
-                while !caller_dir.is_empty() {
-                    if self.paths.contains(&format!("{caller_dir}/{first}.py"))
-                        || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
-                    {
-                        return None;
+    }
+
+    /// Bound each recorded write to the module it reaches.
+    fn replacements(&mut self, root: &str, layouts: &mut python_calls::Layouts, stored: &[(String, String)]) -> Result<()> {
+        let mut writes = vec![];
+        for (path, lines) in stored {
+            for line in lines.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                match parts[..] {
+                    [python_calls::SEEDED_GLOBALS] => self.seeded = true,
+                    [python_calls::LOOKUP] => self.lookup = true,
+                    [name] => {
+                        self.names.insert(name.to_string());
                     }
-                    caller_dir = dir_of(caller_dir);
-                }
-                let name = module.replace('.', "/");
-                for (end, _) in name.match_indices('/') {
-                    let parent = &name[..end];
-                    if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
-                        return None;
+                    [python_calls::BINDS, name] => {
+                        self.package_names.insert((path.clone(), name.to_string()));
                     }
-                }
-                module_path = format!("{name}.py");
-                package_path = format!("{name}/__init__.py");
-                match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
-                    (true, false) => &module_path,
-                    (false, true) => &package_path,
-                    _ => return None,
+                    [name, object, root, how] => {
+                        // `f("pkg.core")` gives the path of a module far more often than it replaces one.
+                        if how != python_calls::PASSED {
+                            self.spelled.insert(name.to_string());
+                        }
+                        writes.push(PyWrite {
+                            file: path.clone(),
+                            name: name.to_string(),
+                            object: object.to_string(),
+                            root: root.to_string(),
+                            called: how == python_calls::CALLED,
+                            passed: how == python_calls::PASSED,
+                        });
+                    }
+                    _ => anyhow::bail!("unreadable Python write in {path}"),
                 }
             }
+        }
+        self.spelled.extend(self.names.iter().cloned());
+        for write in &writes {
+            self.find_root(root, layouts, &write.file, &write.object);
+        }
+        // A computed name can rebind what leads to another object, so each is placed again once all are known.
+        let any = |write: &&PyWrite| write.name == python_calls::ANY;
+        for write in writes.iter().filter(any) {
+            if let Place::Module(path) = self.object(write) {
+                self.modules.insert(path);
+            }
+        }
+        for write in writes.iter().filter(any) {
+            self.unknown |= !matches!(self.object(write), Place::Module(_));
+        }
+        for write in writes.iter().filter(|write| !any(write)) {
+            match self.object(write) {
+                Place::Module(path) => {
+                    self.module_names.insert((path, write.name.clone()));
+                }
+                // Nearly every call has arguments from other libraries.
+                Place::Library if write.passed => {}
+                // `patch(target="pkg.core.load")`: `load` is no module to look for `target` in.
+                Place::Unknown if write.passed && self.in_plain_module(write) => {}
+                place => {
+                    let imports =
+                        python_calls::import_name(&write.name) && (place == Place::Unknown || python_calls::import_path(&write.object));
+                    self.unknown |= write.called && imports;
+                    self.names.insert(write.name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the object of `write` is an attribute of a module that is no package.
+    fn in_plain_module(&self, write: &PyWrite) -> bool {
+        let Some((module, _)) = write.object.rsplit_once('.') else { return false };
+        matches!(self.place(&write.file, module), Place::Module(path) if !path.ends_with("__init__.py"))
+    }
+
+    /// The object of `write`, unless another write can rebind the name that leads to it.
+    fn object(&self, write: &PyWrite) -> Place {
+        if !write.root.is_empty() && (self.spelled.contains(&write.root) || self.modules.contains(&write.file)) {
+            return Place::Unknown;
+        }
+        self.place(&write.file, &write.object)
+    }
+
+    /// Follow `dotted`, as `file` spells it, through packages to a module.
+    fn place(&self, file: &str, dotted: &str) -> Place {
+        if self.lookup {
+            return Place::Unknown;
+        }
+        let relative = dotted.starts_with('.');
+        let mut at = None;
+        if relative {
+            let mut dir = dir_of(file);
+            let names = dotted.trim_start_matches('.');
+            for _ in 1..dotted.len() - names.len() {
+                dir = dir_of(dir);
+            }
+            at = Some(python_calls::under(dir, "__init__.py"));
+        } else if let Some(first) = dotted.split('.').next()
+            && !self.modules_named.contains(first)
+        {
+            return Place::Library;
+        } else if dotted.split('.').next().and_then(|first| self.tops.get(first)).is_some_and(|&n| n > 1) {
+            return Place::Unknown;
+        }
+        let names: Vec<&str> = dotted.trim_start_matches('.').split('.').collect();
+        for name in &names {
+            let Some(parent) = at.take() else {
+                match self.module(file, name) {
+                    Some(path) => at = Some(path),
+                    None => return Place::Unknown,
+                }
+                continue;
+            };
+            let rebound = self.spelled.contains(*name) || self.modules.contains(&parent);
+            let module = parent.strip_suffix("__init__.py").and_then(|dir| {
+                let bound = [*name, python_calls::ANY].iter().any(|name| self.package_names.contains(&(parent.clone(), name.to_string())));
+                let (module, package) = (format!("{dir}{name}.py"), format!("{dir}{name}/__init__.py"));
+                match (self.paths.contains(&module), self.paths.contains(&package)) {
+                    (true, false) if !self.dirs.contains(&format!("{dir}{name}")) => (!bound).then_some(module),
+                    (false, true) => (!bound).then_some(package),
+                    _ => None,
+                }
+            });
+            match module {
+                _ if rebound => return Place::Unknown,
+                Some(path) => at = Some(path),
+                None => return Place::Unknown,
+            }
+        }
+        at.map_or(Place::Unknown, Place::Module)
+    }
+
+    /// The file of an absolute module that `caller` imports, when only one can answer.
+    fn module(&self, caller: &str, module: &str) -> Option<String> {
+        let first = module.split('.').next()?;
+        if python_calls::standard_module(first) {
+            return None;
+        }
+        let mut caller_dir = dir_of(caller);
+        let source = self.roots.get(&(caller_dir.to_string(), first.to_string()))?.as_deref()?;
+        // Another checkout of the package may be the one that is installed.
+        if !source.is_empty() && self.tops.get(first).copied().unwrap_or(0) > 1 {
+            return None;
+        }
+        while !caller_dir.is_empty() {
+            if caller_dir == source {
+                caller_dir = dir_of(caller_dir);
+                continue;
+            }
+            if self.paths.contains(&format!("{caller_dir}/{first}.py")) || self.paths.contains(&format!("{caller_dir}/{first}/__init__.py"))
+            {
+                return None;
+            }
+            caller_dir = dir_of(caller_dir);
+        }
+        let name = module.replace('.', "/");
+        for (end, _) in name.match_indices('/') {
+            let parent = python_calls::under(source, &name[..end]);
+            if self.paths.contains(&format!("{parent}.py")) || !self.paths.contains(&format!("{parent}/__init__.py")) {
+                return None;
+            }
+        }
+        let module_path = python_calls::under(source, &format!("{name}.py"));
+        let package_path = python_calls::under(source, &format!("{name}/__init__.py"));
+        match (self.paths.contains(&module_path), self.paths.contains(&package_path)) {
+            (true, false) => Some(module_path),
+            (false, true) => Some(package_path),
+            _ => None,
+        }
+    }
+
+    fn target(&self, r: &RefRow, cands: &[Cand]) -> Option<i64> {
+        if r.kind != "call" || r.recv || !self.paths.contains(&r.path) || self.unknown || self.names.contains(&r.name) {
+            return None;
+        }
+        let found;
+        let path = match r.via.as_deref()? {
+            python_calls::LOCAL => r.path.as_str(),
+            python_calls::LOCAL_LATER if !self.seeded => r.path.as_str(),
+            _ if self.lookup => return None,
+            via => {
+                found = self.module(&r.path, via.strip_prefix(python_calls::IMPORT)?)?;
+                found.as_str()
+            }
         };
+        let written = |module: &str| self.modules.contains(module) || self.module_names.contains(&(module.to_string(), r.name.clone()));
+        if written(&r.path) || written(path) {
+            return None;
+        }
         // Importing a child module installs it as an attribute of its parent package,
         // which can replace the package's function of the same name.
         if (path == "__init__.py" || path.ends_with("/__init__.py"))
@@ -4492,8 +4813,13 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
     if r.kind == "call" && lang::for_path(&r.path).is_some_and(|l| crate::statictype::applies(l.name)) {
         return static_score(r, cands, imp);
     }
-    // Go: only a receiver whose type the file names proves its method.
-    let untyped = r.kind == "call" && family == Some("go") && r.recv && r.rtype.is_none();
+    let go = r.kind == "call" && family == Some("go");
+    if go && !r.recv {
+        return go_bare_score(r, cands, imp);
+    }
+    // Go: only a receiver whose type the file names proves its method, and [`tsrecv::targets`]
+    // finds that one.
+    let untyped = go && !r.rtype.as_deref().is_some_and(|t| t == tsrecv::GO_PKG || t.starts_with("gf:"));
     let rust_recv = rust && r.recv;
     if rust_recv && let Some(x) = rust_self_score(r, cands) {
         return x;
@@ -4502,6 +4828,26 @@ fn score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
     // C++: a receiver type in doubt never makes the name-based pick certain. Rust: nor does a
     // receiver whose type is unknown (`ft.is_symlink()` may be a library type's method).
     if (r.recv_doubt || rust_recv || untyped) && d != 0 && a == 0 { (d, if r.recv_doubt { 2 } else { 1 }) } else { (d, a) }
+}
+
+/// A bare Go call names a function or type of its own package, or of a package the file imports
+/// with a dot. A method takes a receiver, and any other name is the language's own.
+fn go_bare_score(r: &RefRow, cands: &[Cand], imp: Option<&FileImports>) -> (i64, i64) {
+    let declared =
+        |s: &&Cand| s.family == "go" && s.pid == 0 && s.parent.is_empty() && (is_callable_kind(&s.kind) || is_type_kind(&s.kind));
+    let own: Vec<&Cand> = cands.iter().filter(declared).filter(|s| dir_of(&s.path) == dir_of(&r.path)).collect();
+    let same_file: Vec<&Cand> = own.iter().copied().filter(|s| s.path == r.path).collect();
+    let dotted = || cands.iter().filter(declared).filter(|s| imp.is_some_and(|i| i.qualifier_names_dir(".", dir_of(&s.path)))).collect();
+    let hits = if !same_file.is_empty() {
+        same_file
+    } else if !own.is_empty() {
+        own
+    } else {
+        dotted()
+    };
+    let Some(first) = hits.first() else { return (0, 0) };
+    let unclear = r.rtype.is_some() as i64;
+    (first.id, if hits.len() > 1 { hits.len() as i64 } else { unclear })
 }
 
 /// A call in a language whose calls carry [`crate::statictype`] evidence: the method of the type
@@ -5977,7 +6323,10 @@ fn resolve_with_proofs(
         .collect();
     if refs.iter().any(|r| r.kind == "call" && js_import_marker(r.via.as_deref()).is_some()) {
         let root: String = tx.query_row("SELECT root FROM project WHERE id = ?1", [pid], |r| r.get(0))?;
-        let mut modules = crate::tsjs::Modules::indexed(tx, std::path::Path::new(&root), pid);
+        let mut modules = crate::tsjs::Modules::indexed(tx, std::path::Path::new(&root), pid, |name, path| {
+            let mut functions = cands.get(name)?.iter().filter(|c| c.path == path && c.pid == 0 && c.kind == "function");
+            functions.next().filter(|_| functions.next().is_none()).map(|c| c.id)
+        });
         for (r, score) in refs.iter().zip(&mut scored) {
             if r.kind == "call"
                 && let Some((specifier, export)) = js_import_marker(r.via.as_deref())

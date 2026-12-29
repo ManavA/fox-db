@@ -169,9 +169,12 @@ INSERT OR IGNORE INTO meta(k, v) VALUES ('agent_seq', 0);
 "#;
 
 /// Add a column unless it is already there (ALTER TABLE has no IF NOT EXISTS).
+fn has_column(c: &Connection, table: &str, col: &str) -> Result<bool> {
+    Ok(c.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([col])?)
+}
+
 fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
-    let has: i64 = c.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |r| r.get(0))?;
-    if has == 0 {
+    if !has_column(c, table, col)? {
         c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
     }
     Ok(())
@@ -304,7 +307,8 @@ pub fn open_rw() -> Result<Connection> {
                 "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('node_sym_name', 'ts_file_parser_revision', 'memory_archived')",
                 [],
                 |r| r.get::<_, i64>(0),
-            )? != 3)
+            )? != 3
+            || !has_column(c, "ts_file", "js_exports")?)
     };
     if !is_wal(&c)? || need(&c)? {
         // Serialize first-time WAL setup and schema changes. Competing journal mode upgrades can
@@ -897,6 +901,17 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
         in_tx(c, || {
             crate::memsync::upgrade(c)?;
             c.pragma_update(None, "user_version", 52)?;
+            Ok(())
+        })?;
+    }
+    // What each JavaScript and TypeScript module exports, so that proving a call parses no
+    // file again. The parser revision makes the next index fill it in.
+    if v < 53 || !has_column(c, "ts_file", "js_exports")? {
+        in_tx(c, || {
+            add_column(c, "ts_file", "js_exports", "TEXT")?;
+            if v < 53 {
+                c.pragma_update(None, "user_version", 53)?;
+            }
             Ok(())
         })?;
     }

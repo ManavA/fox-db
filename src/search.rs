@@ -1087,6 +1087,45 @@ fn name_has_prefix(name: &str, prefix: &str) -> bool {
     name.len() > prefix.len() && name.as_bytes().get(..prefix.len()).is_some_and(|x| x.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// Fewer words than this are a phrase, which may be the title of a document.
+const QUESTION_WORDS: usize = 5;
+
+/// Multipliers for a question in words, on top of the fused score. Body text ranks a document or
+/// an example that talks about a thing above the code that does it, so those count less, unless
+/// the question asks for documentation. A definition whose own name and file name hold three or
+/// more words of the question counts more; one or two are often a coincidence. Nearby values gave
+/// about the same results (see docs/search-quality.md).
+fn question_boost(h: &Hit, words: &[String]) -> f64 {
+    const DOCUMENT: f64 = 0.7;
+    const EXAMPLE: f64 = 0.5;
+    const NAMED: f64 = 0.1;
+    const COINCIDENCE: usize = 2;
+    if words.iter().any(|w| DOC_WORDS.contains(&w.as_str())) {
+        return 1.0;
+    }
+    let path = h.path.as_deref().unwrap_or("");
+    let mut m = 1.0;
+    if matches!(h.kind.as_str(), "doc_section" | "file") {
+        m *= DOCUMENT;
+    }
+    if !is_test_path(path) && path.split('/').rev().skip(1).any(|dir| EXAMPLE_DIRS.contains(&dir.to_ascii_lowercase().as_str())) {
+        m *= EXAMPLE;
+    }
+    if h.kind == "symbol" {
+        let file = path.rsplit('/').next().unwrap_or("").split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let named: HashSet<String> = ident_parts(&h.name).into_iter().chain(file.flat_map(ident_parts)).collect();
+        let shared = words.iter().filter(|w| named.contains(*w)).count();
+        m *= 1.0 + NAMED * shared.saturating_sub(COINCIDENCE) as f64;
+    }
+    m
+}
+
+/// A question with one of these words asks for documentation.
+const DOC_WORDS: &[&str] = &["doc", "docs", "documentation", "documented", "readme", "guide", "tutorial", "changelog"];
+
+/// Directories of code that shows or tries what the project does.
+const EXAMPLE_DIRS: &[&str] = &["testing", "testdata", "example", "examples", "playground", "fixtures", "bench", "benches", "benchmarks"];
+
 /// Code-aware multipliers on top of the fused score.
 fn feature_boost(h: &Hit, q: &str, ident: Option<&str>, prefix: Option<&str>) -> f64 {
     let mut m = 1.0;
@@ -1774,6 +1813,7 @@ fn ranked(
     let parent = crate::handoff::parent_project(c)
         .and_then(|id| crate::project::by_id(c, id))
         .filter(|p| crate::memory::showing(crate::config::get(), c, Some(p)));
+    let question = route == Route::Text && pattern.is_none() && q.split_whitespace().count() >= QUESTION_WORDS;
     let mut scored: Vec<(Hit, f64)> = top
         .into_iter()
         .filter_map(|(id, s)| hits.remove(&id).map(|h| (h, s)))
@@ -1782,7 +1822,7 @@ fn ranked(
         })
         .filter(|(h, _)| (h.kind != "memory" || memory_showing) && crate::memory::visible(c, h, refs.viewer))
         .map(|(h, s)| {
-            let b = feature_boost(&h, q, exact, prefix);
+            let b = feature_boost(&h, q, exact, prefix) * if question { question_boost(&h, &t.words) } else { 1.0 };
             (h, s * b)
         })
         .collect();
