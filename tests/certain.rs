@@ -1323,7 +1323,8 @@ fn check_only(symbol: &str, files: &[(&str, &str)]) -> String {
             file = f.trim();
         }
     }
-    (got.sort(), want.sort());
+    got.sort();
+    want.sort();
     assert_eq!(got, want, "{out}");
     out
 }
