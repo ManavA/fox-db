@@ -1,13 +1,15 @@
 # fox-db
 
-**fox-db is a local code graph for Claude Code and Codex that finds proven callers and traces change impact across large codebases.**
+**fox-db is a local code graph and shared memory for coding agents. It finds proven callers and traces change impact across large codebases.**
+
+Use it with Claude Code, Codex, OpenCode, DeepSeek Harness, or any agent that can start an MCP server. In the [Fox app](https://github.com/ManavA/fox-app) it is built in, next to Grok Build, Muse Code, Gemini, Copilot and more.
 
 - **99.6% recall vs. 69.8% for GitNexus** across 40 compiler-checked direct-call tasks in Git, ripgrep and fzf. [Paired results](docs/compare-gitnexus.md#paired-direct-call-retrieval)
 - **200 of 200 `certain` results were correct** on those tasks, covering 77.5% of the expected functions. [Confidence and coverage](docs/compare-gitnexus.md#confidence-and-coverage)
 - **10 of 12 runs passed with a fox packet vs. 5 of 12 with bash and grep** for Inkling-2-Mini on compiler-checked C caller tasks. [Local model benchmark](docs/benchmarks.md#local-models)
 - **About 97–99% fewer estimated tokens per lookup** in a simulation against grep plus whole-file reads capped at 2,000 lines. [Simulation and baseline](docs/benchmarks.md#versus-grepread-and-caller-recall-021)
 
-**Install.** `curl -fsSL https://raw.githubusercontent.com/ManavA/fox-db/main/scripts/install.sh | sh` · [Connect Claude Code or Codex](AGENTS-SETUP.md)
+**Install.** `curl -fsSL https://raw.githubusercontent.com/ManavA/fox-db/main/scripts/install.sh | sh` · [Connect your agent](AGENTS-SETUP.md)
 
 ## Why fox
 
@@ -24,8 +26,8 @@
   the tests that reach a change, and `--run` runs only those under a CPU and time cap.
   `fox ready` joins both with `fox check` into one verdict: ready, blocked or unproven.
   [fox ready](docs/ready.md) · [fox radar](docs/radar.md) · [fox tests](docs/affected-tests.md)
-- **Carry work across sessions.** Claude Code and Codex share project memory and
-  handoffs in the local store. The fox-dev impact-first workflow lists call sites
+- **Carry work across sessions.** Agents share project memory and handoffs in the local store,
+  so one that starts in Codex can continue in Claude Code or OpenCode. The fox-dev impact-first workflow lists call sites
   before editing a signature, then checks the diff with `fox check`.
   [Shared workflows](docs/multi-agent.md) · [fox-dev](https://github.com/ManavA/fox-dev)
 
