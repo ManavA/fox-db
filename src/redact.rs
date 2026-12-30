@@ -38,7 +38,6 @@ fn patterns() -> &'static [Regex] {
             r"\b(?:dapi|key-|SK)[0-9a-f]{32}\b|\b[0-9a-f]{32}-us[0-9]{1,2}\b|\bpul-[0-9a-f]{40}\b",
             r"\bsecret_[A-Za-z0-9]{43}\b|\bcio[A-Za-z0-9]{32}\b|\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{24}\b",
             r"\bpat[A-Za-z0-9]{14}\.[0-9a-f]{64}\b|\b1//0[A-Za-z0-9_-]{30,}",
-            r"(?i)\b(?:sshpass\s+-p\s+|mysql\b[^\r\n]*?\s-p)[^\s]+",
             // An npmrc line: `//registry/:_authToken=...`.
             r#"(?i):_(?:authToken|password|auth)[ \t]*=[ \t]*["']?[^\s"'$]{6,}|(?:^|\s)_(?:authToken|password|auth)=["']?[A-Za-z0-9+/_.=-]{8,}"#,
             r"(?i)\bCookie[ \t]*:[ \t]*[^\r\n]+",
@@ -214,13 +213,6 @@ fn known_run(text: &str, start: usize, run: &str) -> bool {
             && TRACE.get_or_init(|| Regex::new(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$").unwrap()).is_match(run)
 }
 
-/// One word of a shell command, quoted or not.
-macro_rules! shell_word {
-    () => {
-        r#"(?P<value>(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\s"'\x60])+)"#
-    };
-}
-
 struct Rule {
     name: &'static str,
     pattern: Regex,
@@ -232,7 +224,7 @@ fn private_rules() -> &'static [Rule] {
         [
             ("credential assignment", concat!(
                 r#"(?i)\b(?P<label>(?:_(?:authToken|auth|password)|(?:[a-z0-9]+[_-])*(?:(?-i:[A-Z0-9]+PASSWORD|REDISCLI_AUTH|SSHPASS|PGPASS|DBPASS)|(?:db|pg|sql|user|admin|root|redis|smtp|ftp|ldap|sudo)?p[aа]ssw[oо]rd|passw[oо]rt|passwd|pwd|pass|passphrase|secret|api[_ -]?key|auth[_ -]?key|token|AccountKey))"#,
-                r#"(?:[_-][a-z0-9]+)*)\\*["'\x60]?[ \t]*(?P<separator>[:=]|->)[ \t]*(?:\\\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+|set[ \t]+)?"#,
+                r#"(?:[_-][a-z0-9]+)*)\\*["'\x60]?[ \t]*(?P<separator>:=|===?|[:=]|->)[ \t]*(?:\\\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+|set[ \t]+)?"#,
                 // JSON inside a string: `\"value\"`, with `\\\"` for a quote in the value.
                 r#"(?P<value>\\"(?:[^"\\\r\n]|\\\\\\"|\\\\|\\[^"\\\r\n])+\\"|\\+["'][^\\"'\r\n][^\r\n]*?\\+["']|"(?:[^"\\\r\n]|\\.)+"|"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60|&(?:'[a-z_][a-z0-9_]*[ \t]+(?:mut[ \t]+)?|mut[ \t]+)(?:str|String)\b|[^\s"',;]+)"#,
             )),
@@ -240,16 +232,7 @@ fn private_rules() -> &'static [Rule] {
                 r"(?i)--?(?:[a-z0-9]+-)*(?:password|passwd|passphrase|secret|token|(?:api|secret|access|auth)-?key)",
                 r#"(?P<gap>[ \t]*\\\r?\n[ \t]*|[ \t]+)(?P<value>"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;]+)"#,
             )),
-            ("credential command", concat!(r"\bsshpass(?:[ \t]+-(?:[veV]|P[ \t]*\S+))*[ \t]+-v?p[ \t]*", shell_word!())),
-            ("credential command", concat!(r"(?i:\b(?:plink|pscp|psftp|putty|kitty|ssh|scp|sftp)(?:\.exe)?)\b[^\r\n|;]*?[ \t]-pw(?:[ \t]+|=)", shell_word!())),
-            ("credential command", concat!(r"\bopenssl\b[^\r\n|;]*?[ \t]-[kK][ \t]+", shell_word!())),
-            ("credential command", concat!(r"\b(?:docker|podman)[ \t]+login\b[^\r\n|;]*?[ \t]-p[ \t]*", shell_word!())),
-            ("credential command", concat!(r"\bredis-cli\b[^\r\n|;]*?[ \t]-a[ \t]+", shell_word!())),
-            ("credential command", concat!(r"--password-stdin\b[^\r\n|;]*?<<<[ \t]*", shell_word!())),
-            ("credential command", concat!(
-                r"\b(?:echo|printf)[ \t]+(?P<value>[^\r\n|]+?)[ \t]*\|[^\r\n|]*?",
-                r"(?:--(?:password|passphrase|token)-stdin|--with-token|--passphrase-fd|-pass(?:in)?[ \t]+stdin|\bsudo[ \t]+(?:-\w+[ \t]+)*-S)\b",
-            )),
+            ("credential in SQL", r#"(?i)\bidentified[ \t]+(?:with[ \t]+\S+[ \t]+)?(?:by|as)[ \t]+(?P<value>'[^'\r\n]+'|"[^"\r\n]+")"#),
             ("credential phrase", concat!(
                 r"(?i)\bpassphrase[ \t]+(?:(?:is|was|equals|should be)[ \t]+)?",
                 r"(?P<value>[a-z]+)[ \t]+[a-z]+\b",
@@ -296,7 +279,7 @@ fn read_elsewhere(rest: &str) -> bool {
     READ.get_or_init(|| {
         Regex::new(concat!(
             r#"^(?:(?:os\.environ|process\.env|ENV)\[(?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\]"#,
-            r#"|(?:os\.environ\.get|os\.getenv|getenv|System\.getenv|ENV\.fetch|Deno\.env\.get|(?:std::)?env::var)\((?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\)"#,
+            r#"|(?:os\.environ\.get|os\.getenv|getenv|os\.Getenv|System\.getenv|ENV\.fetch|Deno\.env\.get|(?:std::)?env::var)\((?:'[A-Z][A-Z0-9_]*'|"[A-Z][A-Z0-9_]*")\)"#,
             r"|(?:process|import\.meta)\.env\.[A-Z][A-Z0-9_]*",
             r"|await[ \t]+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(\))",
             r"[?!]?[)\]},;.]*$",
@@ -305,6 +288,90 @@ fn read_elsewhere(rest: &str) -> bool {
     })
     .is_match(rest)
         && rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.bytes().any(|b| b.is_ascii_lowercase())).all(variable_name)
+}
+
+/// A variable of a shell, as the whole of `value`.
+fn shell_variable(value: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?::?[-?])?\}|\([^)]*\)?)$").unwrap()).is_match(value)
+        && !value.contains("echo ")
+        && !value.contains("printf ")
+}
+
+/// Text that stands where a secret goes: `<your key>`, `YOUR_API_KEY`, `***` or `{{ vault_password }}`.
+fn placeholder(value: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"^(?:\*{3,}|[xX]{3,}|\.{3}|YOUR(?:[_-][A-Z]+)+|your(?:[_-][a-z]+)+|<[A-Za-z][A-Za-z _-]*>|\{\{[ \t]*[A-Za-z_.]+[ \t]*\}\}|\[redacted\])$").unwrap()
+    })
+    .is_match(value)
+}
+
+/// What a secret's name is set to or compared with when it is no secret: a type, a placeholder, an
+/// expression that reads it, or a call with nothing but plain names in it. `rest` is the line from
+/// the value on.
+fn harmless_value(hit: &regex::Captures<'_>, rest: &str) -> bool {
+    static TYPE: OnceLock<Regex> = OnceLock::new();
+    static READ: OnceLock<Regex> = OnceLock::new();
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    static SETTING: OnceLock<Regex> = OnceLock::new();
+    let value = &hit["value"];
+    let bare = value.trim_matches(['"', '\'']);
+    if placeholder(bare) || !value.starts_with('\'') && shell_variable(bare) && bare.contains(['{', '(']) {
+        return true;
+    }
+    let compared = hit["separator"].starts_with("==");
+    if value.bytes().all(|b| b == b'=') || compared && rest.bytes().all(|b| b.is_ascii_alphabetic() || b"_. ){".contains(&b)) {
+        return true;
+    }
+    let of_type = TYPE.get_or_init(|| {
+        Regex::new(r#"^(?:(?:str|bytes|SecretStr|Optional\[str\])(?:[ \t]*\|[ \t]*None)?(?:[ \t]*=[ \t]*(?:None|""|''))?[,):]*|\{[ \t]*type:[ \t]*[A-Za-z]+(?:,[ \t]*[a-z]+:[ \t]*[a-z]+)*[ \t]*\},?)$"#).unwrap()
+    });
+    let setting = SETTING.get_or_init(|| Regex::new(r"^(?:var|local|module|data|random_password)(?:\.[a-z_]+)+$").unwrap());
+    if &hit["separator"] == ":" && of_type.is_match(rest) || setting.is_match(rest) {
+        return true;
+    }
+    let name = NAME.get_or_init(|| {
+        Regex::new(r"(?i)^(?:[a-z]+[ _-])*(?:x-)?(?:(?:access|refresh|api|auth)_?)?(?:token|password|passwd|passphrase|secret|key|credentials?|authorization)[:? ]*$").unwrap()
+    });
+    let read = READ.get_or_init(|| {
+        let text = r#"(?:"[^"\r\n]*"|'[^'\r\n]*')"#;
+        let chain = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\(\))*";
+        Regex::new(&format!(
+            r"^(?:await[ \t]+)?(?:{chain}\[{text}\]|(?:{chain}\.)?(?:get|Get|pop|fetch|header|param|query|cookie|input|prompt|getpass|ask|question)\({text}\))[!?]?[)\]}},;]*$"
+        ))
+        .unwrap()
+    });
+    let literals = || quoted_text().find_iter(rest).all(|m| name.is_match(m.as_str().trim_matches(['"', '\''])));
+    static RANDOM: OnceLock<Regex> = OnceLock::new();
+    let random = RANDOM.get_or_init(|| {
+        Regex::new(r#"^(?:[A-Za-z]+\.)?random[A-Za-z]*\(\d{0,3}\)(?:\.[A-Za-z]+\((?:["'][a-z0-9]{3,9}["'])?\))*;?$"#).unwrap()
+    });
+    if random.is_match(rest) || read.is_match(rest) && literals() {
+        return true;
+    }
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"^(?:await[ \t]+)?[A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)*\((?P<args>[A-Za-z_$.,{} \t]*)\)[!?]?[)\]},;]*$")
+            .unwrap()
+    });
+    call.captures(rest).is_some_and(|c| c["args"].split(',').all(|arg| plain_argument(arg.trim_matches([' ', '\t', '{', '}']))))
+}
+
+/// `userId`, `req.user` or a name every program uses. One lowercase word can be a password.
+fn plain_argument(name: &str) -> bool {
+    const COMMON: &[&str] = &[
+        "account", "app", "args", "auth", "body", "cfg", "client", "code", "conf", "config", "conn", "context", "ctx", "data", "db",
+        "email", "env", "event", "file", "headers", "id", "input", "key", "name", "options", "opts", "params", "password", "path",
+        "payload", "req", "request", "res", "response", "role", "scope", "scopes", "secret", "self", "session", "settings", "tenant",
+        "this", "token", "url", "user", "username", "users", "value",
+    ];
+    let camel = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_lowercase())
+            && s.bytes().any(|b| b.is_ascii_uppercase())
+            && chunks(s).iter().all(|c| wordy(c) || c.len() <= 3)
+    };
+    name.is_empty() || name.split('.').all(|part| COMMON.contains(&part) || camel(part) || part.split('_').all(|w| COMMON.contains(&w)))
 }
 
 /// `S3_BUCKET_KEY`, unlike a value that only looks like the name of a variable.
@@ -363,6 +430,59 @@ fn call_arguments(text: &str) -> Vec<std::ops::Range<usize>> {
             named = i == 0 && hit.name("env").is_some() && secret.is_match(value);
         }
     }
+    found.extend(key_arguments(text));
+    found
+}
+
+/// The key in a call that takes one at a fixed place, such as `jwt.sign(data, "...")`, and the
+/// literal that stands in for a missing variable: `process.env.API_KEY ?? "..."`.
+fn key_arguments(text: &str) -> Vec<std::ops::Range<usize>> {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static FALLBACK: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"(?:(?P<first>\b(?:hmac\.new|HMAC|Fernet|AES\.new))|\b(?:(?:jwt|JWT|jsonwebtoken)\.(?:sign|verify|encode|decode)|createHmac|create(?:C|Dec)ipheriv|CryptoJS\.AES\.(?:en|de)crypt)|(?P<third>\bhash_hmac))\(").unwrap()
+    });
+    let fallback = FALLBACK.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:\b|get)env(?:iron)?(?:\.|\[["']|\.get\(["']|\(["'])[a-z0-9_]*(?:token|secret|pass|pwd|key|credential)[a-z0-9_]*["']?[\])]*"#,
+            r#"[ \t]*(?:\?\?|\|\||\?:|\bor\b)[ \t]*(?P<value>"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|\x60[^\x60\r\n]{4,}\x60)"#,
+        ))
+        .unwrap()
+    });
+    let mut found: Vec<_> = fallback.captures_iter(text).map(|hit| hit.name("value").expect("value").range()).collect();
+    for hit in call.captures_iter(text) {
+        let key = if hit.name("first").is_some() { 0 } else { 1 + usize::from(hit.name("third").is_some()) };
+        let start = hit.get(0).expect("match").end();
+        let (mut depth, mut objects, mut place, mut skip_to) = (0usize, 0usize, 0, start);
+        for (i, c) in text[start..].char_indices().take(1_000).map(|(i, c)| (start + i, c)) {
+            if i < skip_to {
+                continue;
+            }
+            match c {
+                '"' | '\'' | '\x60' => {
+                    let Some(literal) = quoted_text().find_at(text, i).filter(|m| m.start() == i) else { break };
+                    skip_to = literal.end();
+                    if place == key && objects == 0 && literal.len() >= 6 {
+                        found.push(literal.range());
+                    }
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    objects += usize::from(c == '{');
+                }
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    objects -= usize::from(c == '}' && objects > 0);
+                }
+                ',' if depth == 0 => place += 1,
+                _ => {}
+            }
+            if place > key {
+                break;
+            }
+        }
+    }
     found
 }
 
@@ -410,14 +530,17 @@ fn expression_end(text: &str, start: usize) -> usize {
 fn limit(label: &str, value: &str, after: &str) -> bool {
     static LIMIT: OnceLock<Regex> = OnceLock::new();
     static TIME: OnceLock<Regex> = OnceLock::new();
-    let value = value.trim_end_matches('.');
+    let digits = value.trim_end_matches('.').replace('_', "");
+    let value = digits.as_str();
+    static TOKENS: OnceLock<Regex> = OnceLock::new();
+    let tokens = TOKENS.get_or_init(|| Regex::new(r"(?i)token[_-](?:limit|count|budget)$").unwrap());
     let time = TIME.get_or_init(|| Regex::new(r"(?i)[_-](?:ttl|timeout|expiry|rotation|max[_-]age)(?:[_-]|$)").unwrap());
-    (1..=if time.is_match(label) { 5 } else { 4 }).contains(&value.len())
+    (1..=if tokens.is_match(label) { 7 } else if time.is_match(label) { 5 } else { 4 }).contains(&value.len())
         && after.lines().next().unwrap_or_default().trim_end().chars().all(|c| ")]},;.".contains(c))
         && value.bytes().all(|b| b.is_ascii_digit())
         && LIMIT
             .get_or_init(|| {
-                Regex::new(r"(?i)[_-](?:length|len|size|count|ttl|timeout|expiry|rotation|max[_-]age|rounds|retries|attempts|limit)(?:[_-](?:seconds|secs|minutes|hours|days|ms))?$").unwrap()
+                Regex::new(r"(?i)[_-](?:length|len|size|count|budget|ttl|timeout|expiry|rotation|max[_-]age|rounds|retries|attempts|limit)(?:[_-](?:seconds|secs|minutes|hours|days|ms))?$").unwrap()
             })
             .is_match(label)
 }
@@ -456,7 +579,7 @@ fn variable_reference(raw: &str) -> bool {
         .is_match(value)
         || BARE
             .get_or_init(|| {
-                let word = "(?:token|secret|key|password|passwd|pwd|pass|pat|auth|credentials?)";
+                let word = "(?:token|secret|key|password|passwd|pwd|pass|pw|pat|auth|credentials?)";
                 Regex::new(&format!(
                     "^\\$(?:(?:[a-z][a-z0-9]*_)*{word}(?:_[a-z0-9]+)*|(?:[A-Z][A-Z0-9]*_)*{}(?:_[A-Z0-9]+)*)$",
                     word.to_uppercase()
@@ -478,13 +601,6 @@ fn explained(hit: &regex::Captures<'_>, after: &str) -> bool {
         && ["token", "secret", "key"].iter().any(|word| label.ends_with(word))
         && OPENERS.contains(&hit["value"].to_ascii_lowercase().as_str())
         && after.strip_prefix(' ').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
-}
-
-/// A word of a shell command that names where the secret is, or a placeholder.
-fn shell_reference(word: &str) -> bool {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r#"^(?:"?\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\}|\([^"]*\)?)"?|"?<[A-Za-z][\w -]*>"?|\[redacted\]|-[A-Za-z]+|["']?%s(?:\\n)?["']?)$"#).unwrap())
-        .is_match(word)
 }
 
 fn credential_value(hit: &regex::Captures<'_>, spoken: bool, source: bool) -> bool {
@@ -771,6 +887,7 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
             let elsewhere = read_elsewhere(from_value.lines().next().unwrap_or_default().trim_end());
             !status_count
                 && !elsewhere
+                && !harmless_value(hit, from_value.lines().next().unwrap_or_default().trim_end())
                 && !limit(&hit["label"], &hit["value"], after)
                 && !explained(hit, after)
                 && credential_value(hit, false, source)
@@ -781,11 +898,20 @@ fn private_match(rule: &Rule, text: &str, hit: &regex::Captures<'_>) -> bool {
             let cased = value.chars().skip(1).any(char::is_uppercase) && value.chars().any(char::is_lowercase);
             own && !value.starts_with(['-', '<']) && credential_value(hit, !cased && !hit["gap"].contains('\n'), false)
         }
-        "credential command" => !hit["value"].split_whitespace().all(shell_reference) && !shell_reference(&hit["value"]),
+        "credential in SQL" => {
+            let value = hit["value"].trim_matches(['"', '\'']);
+            !shell_variable(value) && !placeholder(value)
+        }
         "credential phrase" => {
             !matches!(hit["value"].to_ascii_lowercase().as_str(), "is" | "was" | "should" | "equals") && credential_value(hit, false, false)
         }
-        "credential statement" => credential_value(hit, true, false),
+        // `find-generic-password -a ann`: an option follows, no password.
+        "credential statement" => {
+            let option = hit["value"]
+                .strip_prefix('-')
+                .is_some_and(|o| o.len() == 1 || o.starts_with('-') && !o.bytes().any(|b| b.is_ascii_digit()));
+            !option && credential_value(hit, true, false)
+        }
         "credential identifier" => !before.trim_end().to_ascii_lowercase().ends_with("primary"),
         "home path" => private_home_path(value, before),
         "email address" => {
@@ -879,17 +1005,19 @@ fn private_spans(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(std::ops::Ra
     for rule in private_rules().iter().filter(|rule| wanted(rule.name)) {
         for hit in rule.pattern.captures_iter(text).filter(|hit| private_match(rule, text, hit)) {
             let mut span = hit.get(0).expect("match").range();
-            if let Some(value) = hit.name("value") {
-                if rule.name == "credential command" {
-                    span = value.range();
-                } else if rule.name == "credential assignment" && !value.as_str().starts_with(['"', '\'', '\x60', '\\']) {
-                    span.end = span.end.max(expression_end(text, value.start()));
-                }
+            if let Some(value) = hit.name("value")
+                && rule.name == "credential assignment"
+                && !value.as_str().starts_with(['"', '\'', '\x60', '\\'])
+            {
+                span.end = span.end.max(expression_end(text, value.start()));
             }
             found.push((span, rule.name));
         }
     }
     let token = "credential or opaque token";
+    if wanted("credential command") {
+        found.extend(command_secrets(text).into_iter().map(|span| (span, "credential command")));
+    }
     found.extend(call_arguments(text).into_iter().map(|span| (span, token)));
     for pattern in patterns() {
         found.extend(pattern.find_iter(text).filter(|hit| !harmless(text, hit)).map(|hit| (hit.range(), token)));
@@ -910,6 +1038,12 @@ pub(crate) fn check_private(text: &str) -> anyhow::Result<()> {
 /// (`gsk_buff_head_init`), or a content hash in the name of an image.
 fn harmless(text: &str, hit: &regex::Match<'_>) -> bool {
     let found = hit.as_str();
+    // `curl -u ann:$PW` and `https://ann:$PW@host`.
+    if let Some((_, value)) = found.trim_end_matches('@').rsplit_once(':')
+        && shell_variable(value.trim_matches(['"', '\'']))
+    {
+        return true;
+    }
     let plain = |part: &str| {
         (2..=16).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
             || (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
@@ -948,6 +1082,9 @@ fn hide(text: &str, wanted: impl Fn(&str) -> bool) -> String {
     }
     text
 }
+
+mod command;
+use command::command_secrets;
 
 #[cfg(test)]
 mod tests {
@@ -1444,6 +1581,31 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+    }
+
+    #[test]
+    fn commands_and_calls_save_no_password_and_harmless_text_is_kept() {
+        let mut wrong = vec![];
+        for shape in include_str!("../tests/fixtures/password-shapes.txt").lines() {
+            // A lone word after `vault login` reads as prose.
+            for value in ["hunter", "hunter22", "Tr0ub4dor&3"].into_iter().filter(|v| *v != "hunter" || !shape.starts_with("vault")) {
+                let shape = shape.replace("{pw}", value);
+                for text in [format!("I ran {shape} here"), format!("{shape}: that is done."), shape] {
+                    let out = redact(&text);
+                    if check_private(&text).is_ok() || out.contains(value) || redact(&out) != out {
+                        wrong.push(format!("saved: {text} -> {out}"));
+                    }
+                }
+            }
+        }
+        for text in include_str!("../tests/fixtures/harmless-text.txt").lines() {
+            if let Err(e) = check_private(text) {
+                wrong.push(format!("refused: {text} -> {} ({e})", redact(text)));
+            } else if redact(text) != text {
+                wrong.push(format!("changed: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]

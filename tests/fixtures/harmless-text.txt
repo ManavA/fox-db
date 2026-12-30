@@ -1,0 +1,173 @@
+token = await getToken(user)
+const token = await auth.getToken(userId)
+token = await getToken(req, ctx)
+TOKEN_LIMIT=100000
+token_limit: 128000
+MAX_TOKEN_COUNT = 200000
+sshpass -p "$PW" ssh root@host
+sshpass -p $PW ssh root@host
+sshpass -p "${DEPLOY_PW}" ssh root@host
+mysqldump -uroot -p"$MYSQL_PW" shop
+mysqldump -uroot -p$PW shop
+mysql -u root -p shop
+mysql -u root -p
+mysql -h db -P 3306 -u root -p shop
+mongosh -u root -p "$MONGO_PW"
+sqlcmd -S db -U sa -P "$SA_PASSWORD"
+ldapsearch -x -D cn=admin -W -b dc=example
+ldapsearch -w "$LDAP_PW" -x
+keytool -list -keystore a.jks -storepass "$STORE_PASS"
+zip -P "$ZIP_PW" out.zip a.txt
+zip -r out.zip dir
+7z x -p"$PW" a.7z
+7z x a.7z -oout
+htpasswd -b .htpasswd ann "$PW"
+htpasswd -c .htpasswd ann
+echo "root:$PW" | chpasswd
+echo "root:${ROOT_PW}" | sudo chpasswd
+echo "$PW" | sudo -S apt update
+helm registry login r.example.org -u ci -p "$TOKEN"
+docker login -u ci -p $CI_TOKEN r.example.org
+docker run -u root -p 8080:80 app
+docker run -u 1000 -p 5432:5432 -w /app app
+docker run --user app -p 80 app
+psql -U postgres -p 5432 shop
+ps -u root -p 1234
+sudo -u postgres psql -p 5433
+sudo -u app mkdir -p /srv/app
+sudo -u app mkdir -p releases
+mkdir -p src/login
+ssh -p 2222 root@host
+cp -p a b
+git log -p src/login.rs
+cargo test -p fox
+git push -u origin main
+echo "docs" | grep password
+echo hello | tee login.txt
+echo done | wc -l
+smbclient //host/share -U ann
+curl -u "$USER:$PW" https://example.org
+curl -u ann:$PW https://example.org
+curl -H "Authorization: Bearer $TOKEN" https://example.org
+wget --user=ann --password="$PW" https://example.org
+redis-cli -a "$REDIS_PW" ping
+openssl enc -aes-256-cbc -k "$KEY" -in a
+openssl enc -aes-256-cbc -pass env:KEY -in a
+openssl enc -aes-256-cbc -pass file:key.txt -in a
+vault login -method=github
+security find-generic-password -a ann -s x -w
+process.env.API_KEY ?? ""
+process.env.PORT ?? "8080"
+process.env.NODE_ENV || "development"
+os.environ.get("HOME") or "/tmp"
+jwt.sign(data, SECRET)
+jwt.sign({ id: "u1" }, process.env.JWT_SECRET, { expiresIn: "1h" })
+jwt.verify(input, publicKey)
+jwt.decode(token, options={"verify_signature": False})
+createHmac("sha256", key)
+createHash("sha256")
+hmac.new(key, msg, hashlib.sha256)
+Fernet(key)
+Fernet.generate_key()
+IDENTIFIED BY '$DB_PASSWORD'
+password = getpass.getpass("Password: ")
+password = input("Password: ")
+password = prompt("Enter your password")
+token = jwt.sign(payload, secret)
+token = generate_token()
+secret = secrets.token_hex(32)
+passwordHash = await bcrypt.hash(password, 10)
+password_hash = hash_password(password)
+token := os.Getenv("CI_TOKEN")
+token := r.Header.Get("Authorization")
+token = request.headers["Authorization"]
+token = response.json()["token"]
+token = data["token"]
+token = data.get("token")
+export TOKEN=$(gh auth token)
+export TOKEN="$(cat token.txt)"
+PASSWORD=${PW:-}
+password: str
+password: str | None = None
+api_key: str = ""
+token?: string
+token: string | null
+password: String,
+password: { type: String, required: true }
+api_key=YOUR_API_KEY
+api_key = "<your key>"
+password=***
+password: ********
+--token TOKEN
+--password <password>
+kubectl create secret generic app --from-file=key.txt
+the password is required
+the token is expired
+the secret is stored in the vault
+the token is refreshed every hour
+password must have 14 characters
+if password == "":
+if token is None:
+if (!token) return
+token == other
+delete the token before the test
+reset the password by e-mail
+The login page asks for a password twice
+secret: ${{ secrets.DEPLOY_KEY }}
+secretKeyRef: app-secrets
+password: "{{ vault_db_password }}"
+password = var.db_password
+password = random_password.db.result
+mysql -uroot -p$MYSQL_ROOT_PASSWORD shop
+docker exec db mysql -uroot -p"$MYSQL_ROOT_PASSWORD" shop
+mysqldump -u root -p"${DB_PW}" shop | gzip > a.sql.gz
+mysql -uroot -p"$(cat pw.txt)" shop
+7z a -p"$ZIP_PW" -mhe=on a.7z dir
+printf 'root:%s' "$PW" | chpasswd
+echo "$TOKEN" | docker login -u ci --password-stdin
+docker login -u "$USER" -p "$TOKEN" r.example.org
+helm registry login r.example.org --username ci --password-stdin
+keytool -list -storepass:env STORE_PASS
+gpg --passphrase-file key.txt -d a.gpg
+curl -w "%{http_code}" -u "$USER:$PW" https://example.org
+docker compose -p shop up -d
+docker run --user root -w /app -p 127.0.0.1:80:80 app
+cargo build -p fox --release
+npx tsc -p tsconfig.json
+tar -u -p file
+install -m 755 -p a b
+adduser -u 1000 ann
+ssh-keygen -p -f id
+token = await fetchToken(session)
+const token = await this.auth.getAccessToken(req.user)
+let token = await client.getToken({ scope });
+password = os.environ["DB_PASSWORD"]
+password = config.get("password")
+token = parse_token(line)
+token = tokens.next()
+secret = load_secret(name)
+token = request.cookies.get("token")
+max_tokens = 200000
+context_token_budget: 180000
+PASSWORD_MIN_LENGTH=12
+TOKEN_LIMIT=100_000
+api_key: Optional[str] = None
+password: string;
+password: z.string().min(8)
+password VARCHAR(255) NOT NULL
+apiKey: process.env.API_KEY!
+password: "$DB_PASSWORD"
+if (password === confirmPassword) {
+assert token != ""
+const secret = crypto.randomBytes(32).toString("hex")
+jwt.sign(claims, privateKey, { algorithm: "RS256" })
+jwt.verify(token, process.env.JWT_SECRET)
+createHmac("sha256", process.env.SECRET)
+process.env.AUTH_URL ?? "http://localhost:3000"
+process.env.LOG_LEVEL ?? "info"
+GRANT ALL ON shop TO ann IDENTIFIED BY '<password>'
+set the password with chpasswd
+run mysql -p and type the password
+pass the key with -p or --password
+echo "user:group" | cut -d: -f1
+we use zip -P for the old archive
