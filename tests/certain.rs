@@ -58,7 +58,7 @@ fn certain_rows(rel: &str, symbols: &[&str], files: &[(&str, &str)]) -> (Vec<Str
         let mut file = "";
         for l in out.lines() {
             if let Some(site) = l.strip_prefix("  :") {
-                if !site.contains("guess") {
+                if !site.contains("guess") && !site.contains(" only definition") {
                     got.push(format!("{file}:{}", site.split_whitespace().next().unwrap()));
                 }
             } else if let Some((f, _)) = l.split_once(" (") {
@@ -1301,4 +1301,59 @@ fn a_python_function_passed_as_a_value_is_not_a_certain_call() {
     let (sure, out) = certain_rows("impact", &["target"], &[("m.py", &near)]);
     assert_eq!(sure, ["m.py:13"], "{out}");
     assert!(out.contains("guess by name | :10 return wrap(target)"), "{out}");
+}
+
+/// Lines marked `/*1*/` must say `only definition`, all others must not.
+fn check_only(symbol: &str, files: &[(&str, &str)]) -> String {
+    let marked = |(path, text): &(&str, &str)| {
+        let name = path.rsplit('/').next().unwrap().to_string();
+        text.lines().enumerate().filter(|(_, l)| l.contains("/*1*/")).map(|(i, _)| format!("{name}:{}", i + 1)).collect::<Vec<_>>()
+    };
+    let mut want: Vec<String> = files.iter().flat_map(marked).collect();
+    let plain: Vec<(&str, String)> = files.iter().map(|(path, text)| (*path, text.replace("/*1*/", ""))).collect();
+    let plain: Vec<(&str, &str)> = plain.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let (_, out) = certain_lines(&[symbol], &plain);
+    let (mut got, mut file) = (vec![], "");
+    for l in out.lines() {
+        if let Some(site) = l.strip_prefix("  :") {
+            if site.contains(" only definition") {
+                got.push(format!("{file}:{}", site.split_whitespace().next().unwrap()));
+            }
+        } else if let Some((f, _)) = l.split_once(" (") {
+            file = f.trim();
+        }
+    }
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "{out}");
+    out
+}
+
+#[test]
+fn an_unproven_call_of_the_only_definition_says_so_and_the_list_is_complete() {
+    let go = "package a\n\ntype Pump struct{}\n\nfunc (p *Pump) Prime() {}\n";
+    let user = "package a\n\nfunc run() {\n\tp := pick()\n\tp.Prime() /*1*/\n}\n";
+    let out = check_only("Prime", &[("go.mod", "module a\n"), ("a/pump.go", go), ("a/run.go", user)]);
+    assert!(out.lines().next().unwrap().contains("so the list is complete; 1 call has no compiler proof"), "{out}");
+    assert!(out.contains("1 by only definition") && !out.contains("guess"), "{out}");
+    // One common word on an object of unknown type: only next to an import of its package.
+    let clock = "package clock\n\ntype Stamp struct{}\n\nfunc (s Stamp) Unix() int { return 1 }\n";
+    let near = "package near\n\nimport \"a/clock\"\n\nvar _ clock.Stamp\n\nfunc run() {\n\ts := pick()\n\ts.Unix() /*1*/\n}\n";
+    let far = "package far\n\nimport (\n\t\"lock\"\n\t\"time\"\n)\n\nvar _ time.Time\n\nfunc run() {\n\ts := pick()\n\ts.Unix()\n}\n";
+    check_only("Unix", &[("go.mod", "module a\n"), ("clock/time.go", clock), ("near/near.go", near), ("far/far.go", far)]);
+    // A second definition, also as a field, makes it a guess again.
+    let field = "package b\n\ntype Kit struct {\n\tPrime func()\n}\n";
+    let user = "package a\n\nfunc run() {\n\tp := pick()\n\tp.Prime()\n}\n";
+    let out = check_only("Pump.Prime", &[("go.mod", "module a\n"), ("a/pump.go", go), ("a/run.go", user), ("b/kit.go", field)]);
+    assert!(!out.contains("the list is complete"), "{out}");
+}
+
+#[test]
+fn an_import_or_a_scope_that_points_elsewhere_is_not_the_only_definition() {
+    let lib = "class Tree:\n    def walk_all(self):\n        return 1\n\n\ndef unpack(x):\n    return x\n";
+    let method = "import vendorlib\nfrom app.lib import make\n\n\ndef use():\n    vendorlib.walk_all()\n    tree = make()\n    tree.walk_all() /*1*/\n    walk_all()\n";
+    check_only("walk_all", &[("app/__init__.py", ""), ("app/lib.py", lib), ("app/use.py", method)]);
+    let bare = "from vendorlib import unpack\n\n\ndef use():\n    unpack(1)\n";
+    let none = "def use():\n    unpack(1)\n";
+    check_only("unpack", &[("app/__init__.py", ""), ("app/lib.py", lib), ("app/bare.py", bare), ("app/none.py", none)]);
 }

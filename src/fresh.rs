@@ -61,6 +61,36 @@ pub fn prepare(cwd: &Path, first: Duration, changed: Duration) -> Option<String>
     ))
 }
 
+/// The answer of `ask` for the files as they are, and its note. Nearly always nothing changed, so
+/// `ask` runs beside the check, and once more only when something did. It must leave no trace.
+pub fn beside<T>(cwd: &Path, first: Duration, changed: Duration, mut ask: impl FnMut() -> T) -> (T, Option<String>) {
+    if let Some(check) = start_check(cwd) {
+        let answer = ask();
+        if check.recv_timeout(changed) == Ok(true) {
+            return (answer, None);
+        }
+    }
+    let note = prepare(cwd, first, changed);
+    (ask(), note)
+}
+
+/// The index run it compares with is read here, so an answer that starts later is at least as new.
+fn start_check(cwd: &Path) -> Option<std::sync::mpsc::Receiver<bool>> {
+    let loc = project::locate_checkout(cwd);
+    if loc.kind == "huge" || switched_off() {
+        return None;
+    }
+    let (c, p) = own_index(&loc)?;
+    let (at, rules) = (walked(&c, p.id)?, rule_files(&c, &p));
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(tree::unchanged(p.id, at, &p.root, &rules)));
+    Some(receive)
+}
+
+fn switched_off() -> bool {
+    std::env::var(NO_REFRESH).is_ok_and(|v| !matches!(v.as_str(), "" | "0"))
+}
+
 /// The same for a hook, which has no time to wait for a first index: false when the checkout has
 /// no index of its own yet. That index is then being built.
 pub(crate) fn prepare_hook(cwd: &Path) -> (bool, Option<String>) {
@@ -583,8 +613,15 @@ fn signature(root: &Path, found: &[(String, Change)]) -> String {
 const NO_REFRESH: &str = "FOXDB_NO_REFRESH";
 
 fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
-    if std::env::var(NO_REFRESH).is_ok_and(|v| !matches!(v.as_str(), "" | "0")) {
+    if switched_off() {
         return None;
+    }
+    // Nearly always nothing changed, and that is quick to see.
+    if let Some(at) = walked(c, p.id) {
+        let (pid, root, rules) = (p.id, p.root.clone(), rule_files(c, p));
+        if within(wait, move || tree::unchanged(pid, at, &root, &rules)) == Some(true) {
+            return None;
+        }
     }
     refresh_with(p, wait, |wait| look(c, p, wait))
 }

@@ -453,3 +453,84 @@ fn a_question_in_words_puts_source_above_docs_and_examples() {
         assert!(out[0].contains("docs/uploads.md"), "{docs}: {out:#?}");
     }
 }
+
+/// Other projects in the store change neither what a question finds here nor its order, although
+/// words that are rare here are common there.
+#[test]
+fn a_question_ranks_a_project_the_same_beside_larger_projects() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = setup_with(|r| {
+        write(r, "a/retry.py", "def again(job):\n    \"\"\"Retry a failed upload after a pause.\"\"\"\n    return job\n");
+        write(r, "a/pause.py", "def rest(job):\n    \"\"\"Pause a job, pause the queue, pause it all.\"\"\"\n    return job\n");
+        write(r, "a/upload.py", "def send(job):\n    \"\"\"Upload a file, then upload the next file.\"\"\"\n    return job\n");
+        write(r, "a/fail.py", "def give_up(job):\n    \"\"\"Mark a failed job as failed.\"\"\"\n    return job\n");
+        for i in 0..40 {
+            write(r, &format!("b/job{i}.py"), &format!("def job_{i}(x):\n    \"\"\"Pause number {i}.\"\"\"\n    return x\n"));
+        }
+    });
+    let questions = ["what happens to an upload that failed", "retry after a pause", "how does a failed job pause its upload"];
+    // The rows without their counts and handles.
+    let order = |e: &Env, q: &str| files_in(&find(e, q, "symbol"));
+    let alone: Vec<_> = questions.iter().map(|q| order(&e, q)).collect();
+    assert_eq!(alone[1][0], "a/retry.py", "{alone:?}");
+    let other = tempfile::tempdir().unwrap();
+    for i in 0..400 {
+        let text = format!("def retry_{i}(x):\n    \"\"\"Retry the failed upload {i}: upload, fail, retry.\"\"\"\n    return x\n");
+        write(other.path(), &format!("m{i}.py"), &text);
+    }
+    let p = project::ensure(&e.c, &project::locate(other.path())).unwrap();
+    inventory::index_project(&mut e.c, &p).unwrap();
+    tsindex::index_project(&mut e.c, &p).unwrap();
+    for (q, alone) in questions.iter().zip(alone) {
+        assert_eq!(order(&e, q), alone, "{q}");
+    }
+}
+
+/// A field shares its words with a question easily. The type and the function come first, unless
+/// the question names the field.
+#[test]
+fn a_question_ranks_a_field_below_code_unless_it_names_the_field() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|r| {
+        write(
+            r,
+            "conf/types.go",
+            "package conf\n\ntype Settings struct {\n\t// Grace period before a node is evicted.\n\tEvictionGracePeriod int\n}\n",
+        );
+        write(
+            r,
+            "evict/run.go",
+            "package evict\n\n// Evicts a node once its grace period before eviction is over, and tells the owner of the node.\nfunc Run(n int) int {\n\treturn n\n}\n",
+        );
+        for i in 0..12 {
+            write(r, &format!("other/part{i}.go"), &format!("package other\n\nfunc Part{i}(x int) int {{\n\treturn x\n}}\n"));
+        }
+    });
+    let field_first = |q: &str| {
+        let out = find(&e, q, "symbol");
+        rank(&out, ".EvictionGracePeriod ").expect(&out) < rank(&out, "evict/run.go").expect(&out)
+    };
+    assert!(!field_first("when does the grace period of a node end before eviction"));
+    assert!(field_first("where is the EvictionGracePeriod of a node before eviction"));
+}
+
+/// The walk adds below the best text matches: five functions that say what is asked stay above a
+/// helper that they all call.
+#[test]
+fn a_neighbour_joins_below_the_best_text_matches() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = setup_with(|r| {
+        write(r, "lib/shared.py", "def zed(x):\n    return x\n");
+        for i in 0..5 {
+            let text = format!(
+                "from lib.shared import zed\n\n\ndef open{i}(x):\n    \"\"\"Open the session cache of a user.\"\"\"\n    return zed(x)\n"
+            );
+            write(r, &format!("app/s{i}.py"), &text);
+        }
+        for i in 0..12 {
+            write(r, &format!("other/part{i}.py"), &format!("def part_{i}(x):\n    return x\n"));
+        }
+    });
+    let out = find(&e, "how do we open the session cache of a user", "symbol");
+    assert_eq!(rank(&out, "lib/shared.py"), Some(5), "{out}");
+}

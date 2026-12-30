@@ -1118,13 +1118,13 @@ impl Ledger {
         self.counts.get(&c).copied().unwrap_or(0)
     }
 
-    /// The accounting line that leads the answer (with `guessed` resolved uses guessed by name);
-    /// None when nothing names it.
-    pub fn head(&self, guessed: usize) -> Option<String> {
-        self.head_with_stale(guessed, &BTreeSet::new())
+    /// The accounting line that leads the answer; None when nothing names it.
+    pub fn head(&self) -> Option<String> {
+        self.head_with_stale(0, 0, &BTreeSet::new())
     }
 
-    pub(crate) fn head_with_stale(&self, guessed: usize, stale: &BTreeSet<String>) -> Option<String> {
+    /// The same with `guessed` calls guessed by name, and `only` more that go to the only definition.
+    pub(crate) fn head_with_stale(&self, guessed: usize, only: usize, stale: &BTreeSet<String>) -> Option<String> {
         let stale: BTreeSet<&str> = self.fresh.stale.iter().chain(stale).map(String::as_str).collect();
         let name = &self.name;
         let total = self.resolved + self.counts.values().sum::<usize>();
@@ -1213,6 +1213,12 @@ impl Ledger {
                 plural(k, "line passes", "lines pass"),
                 if k == 1 { "it" } else { "them" }
             )
+        } else if guessed == 0 && only > 0 && self.guessed <= only {
+            format!(
+                "all accounted for in {}, so the list is complete; {} no compiler proof, but `{name}` has only this definition",
+                self.scope,
+                plural(only, "call has", "calls have")
+            )
         } else if self.guessed > 0 || self.mode == Mode::Calls && guessed > 0 {
             let k = self.guessed.max(guessed);
             format!(
@@ -1221,7 +1227,7 @@ impl Ledger {
                 if k == 1 { "it" } else { "them" }
             )
         } else {
-            format!("all accounted for in {}", self.scope)
+            format!("all accounted for in {}, so the list is complete", self.scope)
         };
         let total = plural(total, "line names", "lines name");
         // Documentation is no code: counted after the verdict, never listed.

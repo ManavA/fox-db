@@ -114,7 +114,7 @@ fn c_prototypes_are_declarations_and_unknown_uses_are_listed() {
     let out = fox_code(&p, "plan_query", "callers", 2000);
     assert_eq!(
         first(&out),
-        "7 lines name `plan_query`: 2 calls (2 guessed), 1 definition, 2 declarations/prototypes, 1 comment, 1 unresolved; may be incomplete: 1 unresolved line may use it",
+        "7 lines name `plan_query`: 2 calls, 1 definition, 2 declarations/prototypes, 1 comment, 1 unresolved; may be incomplete: 1 unresolved line may use it",
         "{out}"
     );
     assert!(out.contains("unresolved mentions:\n  src/other.c:3 | #define PQ(x) (plan_query(x) + 1)"), "{out}");
@@ -128,7 +128,7 @@ fn c_prototypes_are_declarations_and_unknown_uses_are_listed() {
     let out = fox_code(&p, "plan_query", "callers", 2000);
     assert_eq!(
         first(&out),
-        "4 lines name `plan_query`: 1 call, 1 definition, 2 declarations/prototypes; all accounted for in indexed C/C++/Objective-C/Swift code",
+        "4 lines name `plan_query`: 1 call, 1 definition, 2 declarations/prototypes; all accounted for in indexed C/C++/Objective-C/Swift code, so the list is complete",
         "{out}"
     );
 }
@@ -205,11 +205,15 @@ fn go_and_typescript_groups() {
     let out = fox_code(&p, "clock.NewFake", "callers", 2000);
     assert_eq!(
         first(&out),
-        "4 lines name `NewFake`: 1 call, 1 definition, 1 in 1 same-name definition elsewhere, 1 comment; all accounted for in indexed Go code",
+        "4 lines name `NewFake`: 1 call, 1 definition, 1 in 1 same-name definition elsewhere, 1 comment; all accounted for in indexed Go code, so the list is complete",
         "{out}"
     );
     let out = fox_code(&p, "stamp", "callers", 2000);
-    assert_eq!(first(&out), "3 lines name `stamp`: 1 call, 1 definition, 1 import; all accounted for in indexed JS/TS code", "{out}");
+    assert_eq!(
+        first(&out),
+        "3 lines name `stamp`: 1 call, 1 definition, 1 import; all accounted for in indexed JS/TS code, so the list is complete",
+        "{out}"
+    );
 }
 
 /// Python `@overload` stubs and a property's setter are no symbols of their own: the name
@@ -225,12 +229,9 @@ fn python_overload_stubs_and_setters_merge_into_one_symbol() {
         ("app/use.py", "from lib.defer import must_defer\n\n\ndef run():\n    return must_defer(1)\n"),
     ]);
     let out = fox_code(&p, "must_defer", "callers", 2000);
-    assert!(!out.contains("matches") && out.contains("guess by name"), "{out}");
+    assert!(!out.contains("matches") && out.contains("only definition"), "{out}");
     assert!(out.contains("callers of ~c:") && out.contains("lib/defer.py:7"), "{out}");
-    assert!(
-        first(&out).starts_with("5 lines name `must_defer`: 1 call (1 guessed), 1 definition, 1 import, 2 declarations/prototypes;"),
-        "{out}"
-    );
+    assert!(first(&out).starts_with("5 lines name `must_defer`: 1 call, 1 definition, 1 import, 2 declarations/prototypes;"), "{out}");
     let out = fox_code(&p, "Box.size", "callers", 2000);
     assert!(!out.contains("matches"), "{out}");
 }
@@ -832,7 +833,7 @@ fn c_member_stores_are_their_own_group_and_docs_are_only_counted() {
     let out = fox_code(&p, "dev_ops.op_mask", "callers", 4000);
     assert_eq!(
         first(&out),
-        "4 lines name `op_mask`: 1 call (1 guessed), 1 definition, 2 lines store a function in it (not calls); may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it; plus 3 in docs (not code, not listed)",
+        "4 lines name `op_mask`: 1 call, 1 definition, 2 lines store a function in it (not calls); all accounted for in indexed C/C++/Objective-C/Swift code, so the list is complete; 1 call has no compiler proof, but `op_mask` has only this definition; plus 3 in docs (not code, not listed)",
         "{out}"
     );
     // The call site comes first; the stores follow under their own title.
@@ -903,11 +904,12 @@ fn go_and_typescript_have_no_store_group() {
 #[test]
 fn the_details_that_all_guesses_share_are_said_once() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let calls = "def one(x):\n    x.fetch_page(1)\n\n\ndef two(x):\n    x.fetch_page(2)\n\n\ndef three(x):\n    x.fetch_page(3)\n";
-    let class = "class Fetcher:\n    def fetch_page(self, url):\n        return url\n";
-    let (_h, _r, p) = inline_project(&[("lib/fetch.py", class), ("app/run.py", calls)]);
-    for (rel, header) in [("callers", ", 3 guessed by name, likely\n"), ("impact", ", 3 through name guesses\n")] {
-        let out = fox_code(&p, "Fetcher.fetch_page", rel, 2000);
+    let calls =
+        "package app\n\nfun one() = top.net.fetchPage(1)\n\nfun two() = top.net.fetchPage(2)\n\nfun three() = top.net.fetchPage(3)\n";
+    let class = "package lib\n\nclass Fetcher {\n    fun fetchPage(n: Int): Int = n\n}\n";
+    let (_h, _r, p) = inline_project(&[("lib/Fetcher.kt", class), ("app/Run.kt", calls)]);
+    for (rel, header) in [("callers", ", 3 guessed by name\n"), ("impact", ", 3 through name guesses\n")] {
+        let out = fox_code(&p, "Fetcher.fetchPage", rel, 2000);
         assert!(out.contains(header) && out.lines().filter(|l| l.contains(" guess | ")).count() == 3, "{out}");
         assert!(!out.contains("guess by name | "), "{out}");
     }

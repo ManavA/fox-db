@@ -1161,18 +1161,20 @@ fn only_record(lab: &Lab, folder: &str) -> PathBuf {
 }
 
 #[test]
-fn a_record_that_is_a_pipe_or_lost_a_line_misleads_no_answer() {
+fn a_record_that_is_a_pipe_or_lost_a_folder_misleads_no_answer() {
     let lab = Lab::new();
     let main = lab.main();
     std::thread::sleep(Duration::from_millis(60));
     lab.ask(&main, CALLERS);
     let tree = only_record(&lab, "tree");
 
-    // Without its line a folder that got a file would not be looked at.
-    let text = fs::read_to_string(&tree).unwrap();
-    let cut: String = text.split_inclusive('\n').filter(|line| !line.starts_with("d\tsrc\t")).collect();
-    assert!(cut.len() < text.len());
-    fs::write(&tree, cut).unwrap();
+    // Without its entry (name, time, length of its files, files) a folder that got a file would
+    // not be looked at.
+    let mut record = fs::read(&tree).unwrap();
+    let at = record.windows(4).rposition(|bytes| bytes == b"src\0").unwrap();
+    let length = u64::from_le_bytes(record[at + 12..at + 20].try_into().unwrap()) as usize;
+    record.drain(at..at + 20 + length);
+    fs::write(&tree, record).unwrap();
     write(&main, "src/more.py", "from price import price\n\n\ndef more_calls():\n    return price(7)\n");
     let answer = lab.ask(&main, CALLERS);
     assert!(answer.contains("more_calls"), "{answer}");
@@ -1250,4 +1252,19 @@ fn a_note_from_a_moved_worktree_is_there_after_the_repair() {
         assert!(list.contains("whimbrel moved") && list.contains("whimbrel below") && !list.contains("godwit"), "{dir:?}: {list}");
     }
     assert!(lab.person(&plain, &["mem", "list"]).contains("godwit elsewhere"));
+}
+
+/// `fox find` searches while it checks the files, and once more when they changed.
+#[test]
+fn a_search_beside_the_check_answers_for_the_files_as_they_are() {
+    let lab = Lab::new();
+    let main = lab.main();
+    std::thread::sleep(Duration::from_millis(60));
+    let search = ["find", "brand_new_price"];
+    assert!(!lab.ask(&main, &search).contains("src/brand.py"));
+    write(&main, "src/brand.py", "def brand_new_price(kind):\n    return 3\n");
+    let answer = lab.ask(&main, &search);
+    assert!(answer.contains("src/brand.py") && !answer.contains("note:"), "{answer}");
+    fs::remove_file(main.join("src/brand.py")).unwrap();
+    assert!(!lab.ask(&main, &search).contains("src/brand.py"));
 }

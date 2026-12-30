@@ -16,6 +16,9 @@ use std::path::Path;
 #[path = "tsgo_build.rs"]
 pub(crate) mod go_build;
 
+#[path = "callpath.rs"]
+pub(crate) mod callpath;
+
 #[derive(Debug, Clone)]
 pub struct TSym {
     pub id: i64,
@@ -220,6 +223,8 @@ struct Sites {
     files: HashSet<String>,
     lines: HashSet<account::Line>,
     guessed: usize,
+    /// Calls to the only definition of their name, not counted in `guessed`.
+    only: usize,
     /// See [`every_row`].
     every: Option<Guess>,
     stale: usize,
@@ -243,6 +248,7 @@ pub(crate) struct CallProofFreshness<'a> {
     go_mods: crate::tsindex::GoMods,
     statics: crate::staticproof::Statics,
     python: crate::tsindex::python_calls::Layouts,
+    only: crate::onlydef::Only,
 }
 
 impl<'a> CallProofFreshness<'a> {
@@ -258,7 +264,16 @@ impl<'a> CallProofFreshness<'a> {
             go_mods: Default::default(),
             statics: Default::default(),
             python: Default::default(),
+            only: Default::default(),
         }
+    }
+
+    /// Whether a call that is not proven goes to the only definition of its name. A proof that the
+    /// index recorded and that no longer holds means that something changed: such a call is a guess.
+    /// C proofs also lapse when the project has no compile database.
+    pub(crate) fn only_definition(&mut self, pid: i64, call: &crate::onlydef::Call, amb: i64) -> bool {
+        let lost = call.indexed == 0 && crate::lang::for_path(call.path).is_none_or(|l| l.family != "c");
+        amb == 1 && !lost && self.only.reaches(self.db, pid, call)
     }
 
     /// A call that fits the number of arguments a changed definition took before still reaches it.
@@ -413,6 +428,7 @@ fn sites(
         if macros.contains_key(&src) || proofs.gone(&path) {
             continue;
         }
+        let indexed = amb;
         let amb = if interfaces.contains(&dst) { 1 } else { amb };
         let scip = amb < 0;
         let js = kind == "call" && crate::lang::for_path(&path).is_some_and(|l| l.family == "js");
@@ -452,7 +468,9 @@ fn sites(
         let stale = proofs.file_stale(pid, &path)
             | dpath.as_deref().is_some_and(|p| proofs.file_stale(pid, p))
             | proofs.file_stale(project.id, &top.path);
-        let evidence = EdgeEvidence::new(amb, scip, stale);
+        let call = crate::onlydef::Call { path: &path, src, dst, indexed, recv, via: via.as_deref(), rtype: rtype.as_deref() };
+        let only = kind == "call" && !interfaces.contains(&dst) && proofs.only_definition(pid, &call, amb);
+        let evidence = EdgeEvidence::new(amb, scip, stale).or_only(only);
         let site = SiteLine { who, evidence, spelling: named, caller };
         match sites.entry((path, line, src)) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -467,12 +485,13 @@ fn sites(
     }
     let weak = weak_sites.iter().filter(|key| !sites.contains_key(*key)).count();
     let n = sites.len();
-    let (mut guessed, mut stale) = (0, 0);
+    let (mut guessed, mut only, mut stale) = (0, 0, 0);
     let mut at = HashSet::new();
     let mut by: BTreeMap<String, Vec<(SiteLine, Vec<i64>)>> = BTreeMap::new();
     for ((path, line, _), site) in sites {
         at.insert((path.clone(), line));
-        guessed += usize::from(site.evidence.guess.is_some());
+        only += usize::from(site.evidence.guess == Some(Guess::Only));
+        guessed += usize::from(!matches!(site.evidence.guess, None | Some(Guess::Only)));
         stale += usize::from(site.evidence.guess == Some(Guess::Stale));
         let groups = by.entry(path).or_default();
         match groups
@@ -508,7 +527,7 @@ fn sites(
                             .as_ref()
                             .map_or_else(|| (None, "(top)".to_string()), |(handle, name)| (Some(handle.clone()), name.clone()));
                         let location = Location::new(handle, name, Some(path.clone()), line);
-                        graph.edges.push(Edge::new(location, code, evidence.guess.is_some(), evidence.resolver(), 1));
+                        graph.edges.push(evidence.edge(location, code, 1));
                     }
                 }
             }
@@ -516,7 +535,7 @@ fn sites(
         }),
         lines,
     );
-    Ok(Sites { count: n, files, lines: at, guessed, stale, weak, every })
+    Ok(Sites { count: n, files, lines: at, guessed, only, stale, weak, every })
 }
 
 /// Bytes kept for the accounting line that leads `callers`, `refs` and `impact`.
@@ -656,6 +675,10 @@ fn fit_code(lines: &mut Vec<String>, budget: usize) {
 /// A guess among more same-name definitions than this says nothing about which one is meant
 /// (`response.close()` with dozens of `close` methods): counted, not listed.
 pub(crate) const WEAK_GUESS: i64 = 8;
+
+/// What an answer lists: its lines, the linked definitions, how to count, and how many calls are
+/// guesses and go to the only definition.
+type Ledger = (HashSet<account::Line>, Vec<i64>, account::Mode, (usize, usize));
 
 /// Each calling file's imports, read once per file: a guess whose target's type or module the
 /// caller imports by name (`from scrapy.extensions.memdebug import MemoryDebugger`, then
@@ -1033,7 +1056,7 @@ pub(crate) fn run_with_graph(
     // Rows that go last: files naming the target that the answer could not resolve.
     let mut tail: Vec<String> = vec![];
     // The accounting of every line naming it (`callers`, `refs`, `impact`).
-    let mut ledger: Option<(HashSet<account::Line>, Vec<i64>, account::Mode, usize)> = None;
+    let mut ledger: Option<Ledger> = None;
     let mut dynamic_callers = None;
     match rel {
         "callers" | "refs" | "impact" if top.kind == crate::tsindex::FIELD => {
@@ -1079,14 +1102,15 @@ pub(crate) fn run_with_graph(
             let at = lines.len();
             // C: calls through a macro whose body is one call of the target count as its calls.
             let macros = if calls { alias_macros(c, top)? } else { HashMap::new() };
-            let Sites { count: n, files, lines: at_lines, guessed, stale, weak, every } =
+            let Sites { count: n, files, lines: at_lines, guessed, only, stale, weak, every } =
                 sites(&mut proofs, p, top, &macros, calls, &mut lines, graph.as_deref_mut())?;
             let g = match (guessed, stale) {
                 (0, _) => String::new(),
                 (n, 0) => format!(", {n} guessed by name"),
                 (n, s) if n == s => format!(", {n} guessed from a stale index"),
                 (n, s) => format!(", {n} guessed ({s} from a stale index)"),
-            } + &every_note(every)
+            } + &if only > 0 { format!(", {only} by only definition") } else { String::new() }
+                + &every_note(every)
                 + &weak_note(weak);
             lines.insert(at, format!("{n} {} in {} files{g}", if calls { "call sites" } else { "refs" }, files.len()));
             let warning = if weak > 0 {
@@ -1102,19 +1126,20 @@ pub(crate) fn run_with_graph(
                 lines.insert(at + 1, warning);
             }
             if calls && crate::lang::for_path(&top.path).is_some_and(|l| matches!(l.family, "js" | "python")) {
-                dynamic_callers = Some((at, n > 0 && guessed == 0 && !incomplete));
+                dynamic_callers = Some((at, n > 0 && guessed + only == 0 && !incomplete));
             }
             let mode = if calls { account::Mode::Calls } else { account::Mode::Refs };
-            ledger = Some((at_lines, vec![], mode, guessed));
+            ledger = Some((at_lines, vec![], mode, (guessed, only)));
         }
         "callees" => {
             let mut q = c.prepare_cached(&format!(
-                "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via, r.rtype FROM ts_ref r JOIN node n ON n.id = r.dst
+                "SELECT {COLS}, r.line, r.amb, r.path, r.project_id, r.via, r.rtype, r.recv FROM ts_ref r JOIN node n ON n.id = r.dst
                  WHERE r.src = ?1 AND r.src != 0 AND r.kind = 'call' ORDER BY n.path, n.line, n.id, r.line"
             ))?;
             let mut proofs = CallProofFreshness::new(c, &p.root);
-            let mut v: Vec<(TSym, String, i64)> = Vec::new();
-            for (target, line, amb, path, pid, via, rtype) in q
+            // Each with its lines, its ambiguity, and whether it is the only definition of its name.
+            let mut v: Vec<(TSym, String, i64, bool)> = Vec::new();
+            for (target, line, amb, path, pid, via, rtype, recv) in q
                 .query_map([top.id], |r| {
                     Ok((
                         map(r)?,
@@ -1124,33 +1149,46 @@ pub(crate) fn run_with_graph(
                         r.get::<_, i64>(10)?,
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, Option<String>>(12)?,
+                        r.get::<_, bool>(13)?,
                     ))
                 })?
                 .flatten()
             {
+                let indexed = amb;
                 let amb = proofs.ambiguity(&path, pid, target.id, via.as_deref(), rtype.as_deref(), amb);
-                if let Some((_, at, a)) = v.last_mut().filter(|x| x.0.id == target.id) {
+                let call = crate::onlydef::Call {
+                    path: &path,
+                    src: top.id,
+                    dst: target.id,
+                    indexed,
+                    recv,
+                    via: via.as_deref(),
+                    rtype: rtype.as_deref(),
+                };
+                let only = proofs.only_definition(pid, &call, amb);
+                if let Some((_, at, a, all)) = v.last_mut().filter(|x| x.0.id == target.id) {
                     at.push(',');
                     at.push_str(&line.to_string());
                     *a = (*a).min(amb);
+                    *all |= only;
                 } else {
-                    v.push((target, line.to_string(), amb));
+                    v.push((target, line.to_string(), amb, only));
                 }
             }
             // A target counts as a guess only when every call to it was resolved by name alone.
-            let guessed = v.iter().filter(|x| x.2 > 0).count();
+            let guessed = v.iter().filter(|x| x.2 > 0 && !x.3).count();
             lines.push(format!("callees of {}", top.row()));
             let g = if guessed > 0 { format!(", {guessed} guessed by name") } else { String::new() };
             lines.push(format!("{} callees (project symbols){g}", v.len()));
             let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (s, at, amb) in v {
+            for (s, at, amb, only) in v {
                 by.entry(s.path.clone()).or_default().push(format!(
                     "  :{} {} {} {} @{at}{}",
                     s.line,
                     s.kind,
                     s.qname(),
                     s.h(),
-                    guess_note(amb)
+                    if amb > 0 && only { Guess::Only.mark() } else { guess_note(amb) }
                 ));
             }
             group_by_dir(by.into_iter().map(|(p, rows)| (p, rows.len(), rows)), &mut lines);
@@ -1183,8 +1221,8 @@ pub(crate) fn run_with_graph(
             }
         }
         "impact" => {
-            let (d1, implementations) = impact(&mut proofs, p, top, depth, &mut lines, graph.as_deref_mut())?;
-            ledger = Some((d1, implementations, account::Mode::Impact, 0));
+            let (d1, only, implementations) = impact(&mut proofs, p, top, depth, &mut lines, graph.as_deref_mut())?;
+            ledger = Some((d1, implementations, account::Mode::Impact, (0, only)));
         }
         "overrides" if is_callable_kind(&top.kind) => method_overrides(c, p, top, &mut lines)?,
         "conforms" | "subtypes" | "extensions" | "overrides" => {
@@ -1216,7 +1254,9 @@ pub(crate) fn run_with_graph(
         fit_code(&mut lines, budget);
     }
     if let Some((l, guessed)) = accounting {
-        let head = l.head_with_stale(guessed, &proofs.stale).unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name));
+        let head = l
+            .head_with_stale(guessed.0, guessed.1, &proofs.stale)
+            .unwrap_or_else(|| format!("no line names `{}` in the indexed code", top.name));
         if let Some(graph) = graph {
             graph.stale = l.is_stale() || !proofs.stale.is_empty();
             graph.coverage.complete =
@@ -1247,7 +1287,7 @@ fn name_only(c: &Connection, p: &Project, name: &str, opts: &CodeOpts<'_>, graph
         return Ok(None);
     }
     let l = account::account(c, p, name, None, &HashSet::new(), &[], account::Mode::Name)?;
-    let Some(head) = l.head(0) else { return Ok(None) };
+    let Some(head) = l.head() else { return Ok(None) };
     if let Some(graph) = graph {
         graph.stale = l.is_stale();
         graph.coverage.notes.push(format!("{rel} of `{name}`: no indexed definition"));
@@ -1315,6 +1355,8 @@ const IMPACT_MAX_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Guess {
+    /// Not proven, but the project has one definition of the name and nothing points elsewhere.
+    Only,
     Stale,
     Caller,
     Name(i64),
@@ -1323,6 +1365,7 @@ enum Guess {
 impl Guess {
     fn mark(self) -> String {
         match self {
+            Guess::Only => " only definition".into(),
             Guess::Stale => " guess (stale index)".into(),
             Guess::Caller => " guess (via a guessed caller)".into(),
             Guess::Name(n) => guess_note(n),
@@ -1364,9 +1407,22 @@ impl EdgeEvidence {
         let guess = if self.guess == Some(Guess::Stale) || previous.guess == Some(Guess::Stale) {
             Some(Guess::Stale)
         } else {
-            self.guess.or_else(|| previous.guess.map(|_| Guess::Caller))
+            match (self.guess, previous.guess) {
+                (None | Some(Guess::Only), Some(Guess::Only)) => Some(Guess::Only),
+                (None | Some(Guess::Only), Some(_)) => Some(Guess::Caller),
+                (own, _) => own,
+            }
         };
         Self { guess, scip: self.scip || previous.scip }
+    }
+
+    /// The evidence of a call that goes to the only definition of its name.
+    fn or_only(self, only: bool) -> Self {
+        Self { guess: if only && self.guess == Some(Guess::Name(1)) { Some(Guess::Only) } else { self.guess }, ..self }
+    }
+
+    fn edge(self, location: Location, code: Option<String>, depth: usize) -> Edge {
+        Edge::new(location, code, self.guess.is_some(), self.resolver(), depth).only_definition(self.guess == Some(Guess::Only))
     }
 
     /// The mark of a row. A guess always says so on its own row; the header holds the details
@@ -1374,13 +1430,13 @@ impl EdgeEvidence {
     fn mark(self, every: Option<Guess>) -> String {
         match (self.guess, every) {
             (None, _) => String::new(),
-            (Some(_), Some(_)) => " guess".into(),
-            (Some(guess), None) => guess.mark(),
+            (Some(guess), Some(_)) if guess != Guess::Only => " guess".into(),
+            (Some(guess), _) => guess.mark(),
         }
     }
 
-    fn rank(self) -> (bool, bool) {
-        (self.guess.is_none(), self.scip)
+    fn rank(self) -> (bool, bool, bool) {
+        (self.guess.is_none(), self.guess == Some(Guess::Only), self.scip)
     }
 
     fn resolver(self) -> &'static str {
@@ -1413,7 +1469,8 @@ struct Level {
 /// makes its file a dependent; it has no symbol to expand further. Lines starting `partial` say
 /// where the answer may be missing something: names used in files it does not list, dependents
 /// found only through name guesses, or a walk that stopped early.
-/// Returns the lines its d1 rows stand for and the implementations it lists at d1.
+/// Returns the lines its d1 rows stand for, how many go to the only definition of the name, and the
+/// implementations it lists at d1.
 fn impact(
     proofs: &mut CallProofFreshness<'_>,
     p: &Project,
@@ -1421,7 +1478,7 @@ fn impact(
     depth: usize,
     lines: &mut Vec<String>,
     mut graph: Option<&mut Graph>,
-) -> Result<(HashSet<account::Line>, Vec<i64>)> {
+) -> Result<(HashSet<account::Line>, usize, Vec<i64>)> {
     let (c, pid, root) = (proofs.db, p.id, proofs.root);
     let top_stale = proofs.file_stale(pid, &top.path);
     let mut uses = HashMap::from([(top.id, ImpactUse { evidence: EdgeEvidence::new(0, false, top_stale), ..ImpactUse::default() })]);
@@ -1465,6 +1522,7 @@ fn impact(
     let mut d1_paths: HashSet<String> = dsp.down.iter().map(|m| m.path.clone()).collect();
     // The lines the d1 rows stand for.
     let mut d1_lines: HashSet<(String, i64)> = HashSet::new();
+    let mut d1_only: HashSet<(String, i64)> = HashSet::new();
     let max = depth.clamp(1, IMPACT_MAX_DEPTH);
     let mut cut = None;
     for d in 0..max {
@@ -1504,6 +1562,7 @@ fn impact(
                 continue;
             }
             let scip = amb < 0;
+            let indexed = amb;
             let amb = if kind == "call" { proofs.ambiguity(&path, ref_pid, dst, rvia.as_deref(), rtype.as_deref(), amb) } else { amb };
             if amb > WEAK_GUESS && {
                 let (dpath, parent) =
@@ -1547,13 +1606,31 @@ fn impact(
                 leaf.entry(src).and_modify(|x| *x &= only).or_insert(only);
             }
             let site = ImpactUse {
-                evidence: EdgeEvidence::new(amb, scip, stale).through(uses[&dst].evidence),
+                evidence: EdgeEvidence::new(amb, scip, stale)
+                    .or_only(
+                        kind == "call" && base.is_none() && {
+                            let call = crate::onlydef::Call {
+                                path: &path,
+                                src,
+                                dst,
+                                indexed,
+                                recv,
+                                via: rvia.as_deref(),
+                                rtype: rtype.as_deref(),
+                            };
+                            proofs.only_definition(ref_pid, &call, amb)
+                        },
+                    )
+                    .through(uses[&dst].evidence),
                 line: Some(line),
                 dispatch: base.map(|m| format!(" via {}", m.qname())),
             };
             if d == 0 {
                 d1_paths.insert(path.clone());
                 d1_lines.insert((path.clone(), line));
+                if site.evidence.guess == Some(Guess::Only) {
+                    d1_only.insert((path.clone(), line));
+                }
             }
             if src == 0 {
                 if top_seen.contains(&path)
@@ -1627,15 +1704,18 @@ fn impact(
     let guesses = levels.iter().flat_map(|l| {
         l.syms.iter().map(|id| uses[id].evidence.guess).chain(l.tops.values().flat_map(|sites| sites.values().map(|s| s.evidence.guess)))
     });
-    let (mut guessed, mut stale) = (0, 0);
+    let (mut guessed, mut only, mut stale) = (0, 0, 0);
     for guess in guesses.flatten() {
-        if guess == Guess::Stale {
-            stale += 1;
-        } else {
-            guessed += 1;
+        match guess {
+            Guess::Stale => stale += 1,
+            Guess::Only => only += 1,
+            _ => guessed += 1,
         }
     }
     let mut g = if guessed > 0 { format!(", {guessed} through name guesses") } else { String::new() };
+    if only > 0 {
+        g.push_str(&format!(", {only} by only definition"));
+    }
     if stale > 0 {
         g.push_str(&format!(", {stale} guessed from a stale index"));
     }
@@ -1697,7 +1777,7 @@ fn impact(
                 (Some(code), Some(u)) => format!("{head} | :{u} {code}"),
                 _ => with_code(&head, code.as_deref()),
             };
-            let edge = graph.as_ref().map(|_| Edge::new(s.location(), code, proof.guess.is_some(), proof.resolver(), depth));
+            let edge = graph.as_ref().map(|_| proof.edge(s.location(), code, depth));
             by.entry(s.path.clone()).or_default().push((s.line, row, edge.into_iter().collect()));
         }
         for (path, sites) in &lvl.tops {
@@ -1709,7 +1789,7 @@ fn impact(
                 let row = with_code(&head, code.as_deref());
                 let edge = graph.as_ref().map(|_| {
                     let location = Location::new(None, "(top)".into(), Some(path.clone()), line);
-                    Edge::new(location, code, proof.guess.is_some(), proof.resolver(), depth)
+                    proof.edge(location, code, depth)
                 });
                 by.entry(path.clone()).or_default().push((i64::MAX, row, edge.into_iter().collect()));
             }
@@ -1725,7 +1805,7 @@ fn impact(
             }
         }
     }
-    Ok((d1_lines, dsp.down.iter().map(|m| m.id).collect()))
+    Ok((d1_lines, d1_only.len(), dsp.down.iter().map(|m| m.id).collect()))
 }
 
 /// Same-name methods `top` is dispatched with: `up`, the interface or base methods it implements

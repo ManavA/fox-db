@@ -38,6 +38,7 @@ mod moved;
 pub mod notes;
 #[cfg(feature = "vectors")]
 mod notevec;
+mod onlydef;
 pub mod orch;
 pub mod outbox;
 pub mod packet;

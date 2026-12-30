@@ -87,12 +87,12 @@ fn guess_rows_sit_apart_from_certain_rows() {
     let out = packet(&p, "Who calls `wake_task` (defined at kernel/sched/core.c:1)?", 2000);
     let split = out.find("guesses by name").unwrap_or_else(|| panic!("{out}"));
     let (certain, guesses) = out.split_at(split);
-    assert!(!certain.lines().any(|l| l.starts_with("  :") && l.contains(" guess by name")), "{out}");
+    assert!(!certain.lines().any(|l| l.starts_with("  :") && l.contains(" only definition")), "{out}");
     assert!(certain.contains(" pick c:"), "{out}");
     assert!(guesses.contains("kernel/kthread.c:1 kthread_start") && guesses.contains("fs/exec.c:1 do_exec"), "{out}");
-    assert!(guesses.contains("guess by name"), "{out}");
+    assert!(guesses.contains("only definition"), "{out}");
     assert!(!certain.contains(" exec.c (1)") && !certain.contains("\nd2\n"), "{out}");
-    assert!(out.contains("may be incomplete"), "{out}");
+    assert!(out.contains("2 calls have no compiler proof"), "{out}");
 }
 
 #[test]

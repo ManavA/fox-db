@@ -79,7 +79,7 @@ def parse_graph(text: str) -> Graph:
         if m and cur_file:
             w = WHO.match(m["who"].strip())
             who, handle = (w["name"], w["handle"] or "") if w else (m["who"], "")
-            guess = bool(w and re.match(r" guess\b", w["rest"]))
+            guess = bool(w and re.match(r" (guess|only definition)\b", w["rest"]))
             for ln in m["lines"].split(","):
                 sites.append(Site(cur_file, int(ln), who, guess, handle))
             continue

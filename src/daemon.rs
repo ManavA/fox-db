@@ -170,12 +170,16 @@ pub fn call(argv: &[String], cwd: &Path) -> Option<Reply> {
     call_with(argv, cwd, session.as_deref())
 }
 
+pub fn in_use() -> bool {
+    std::env::var_os("FOXDB_NO_DAEMON").is_none() && socket_path().exists()
+}
+
 /// [`call`] with an explicit client session. The daemon never reads its own environment for it.
 pub fn call_with(argv: &[String], cwd: &Path, session: Option<&str>) -> Option<Reply> {
     if crate::memory::empty_session() {
         return None;
     }
-    if !argv.first().is_some_and(|v| serves(v)) || std::env::var_os("FOXDB_NO_DAEMON").is_some() || !socket_path().exists() {
+    if !argv.first().is_some_and(|v| serves(v)) || !in_use() {
         return None;
     }
     let v = roundtrip(&json!({"argv": argv, "cwd": cwd, "session": session, "no_global": crate::bg::no_global()}), Duration::from_secs(5))?;

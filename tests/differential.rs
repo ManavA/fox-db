@@ -778,3 +778,38 @@ fn capped_candidates_match_a_full_index() {
     let full = candidates(full_home.path());
     assert_eq!(inc, full);
 }
+
+/// Every kind of edit that can make a C call certain or stop it from being so.
+#[test]
+fn c_call_proofs_match_a_full_index() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let call = "#include \"t.h\"\nint first(void) { return target(); }\n";
+    check(
+        &[
+            ("t.h", "int target(void);\n"),
+            ("t.c", "#include \"t.h\"\nint target(void) { return 1; }\n"),
+            ("a.c", call),
+            ("b.c", "#include \"t.h\"\nint second(void) { return target() + 1; }\n"),
+            ("note.py", "def other():\n    return 1\n"),
+        ],
+        &[
+            ("nothing", &[]),
+            ("a file of another language", &[("note.py", Some("def target():\n    return 2\n"))]),
+            ("a call that moved", &[("a.c", Some("#include \"t.h\"\n\nint first(void) { return target(); }\n"))]),
+            ("a definition that moved", &[("t.c", Some("#include \"t.h\"\n\nint target(void) { return 3; }\n"))]),
+            ("a pointer to it elsewhere", &[("c.c", Some("int target(void);\nint (*p)(void) = target;\n"))]),
+            ("the pointer gone", &[("c.c", Some("int nothing(void) { return 0; }\n"))]),
+            ("a second definition", &[("c.c", Some("int target(void) { return 9; }\n"))]),
+            ("its file gone", &[("c.c", None)]),
+            ("a macro in the header", &[("t.h", Some("#define target other\nint target(void);\n"))]),
+            ("the header as before", &[("t.h", Some("int target(void);\n"))]),
+            ("another prototype", &[("t.h", Some("int target(int a);\n"))]),
+            ("the prototype as before", &[("t.h", Some("int target(void);\n"))]),
+            ("the header gone", &[("t.h", None)]),
+            ("the header back", &[("t.h", Some("int target(void);\n"))]),
+            ("a new function", &[("t.c", Some("#include \"t.h\"\nint more(void) { return 1; }\nint target(void) { return more(); }\n"))]),
+            ("the callers gone", &[("a.c", None), ("b.c", None)]),
+            ("a caller back", &[("a.c", Some(call))]),
+        ],
+    );
+}

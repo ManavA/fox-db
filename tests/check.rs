@@ -1205,7 +1205,7 @@ fn text_output_is_unchanged() {
         notes(&v),
         [
             "1 guessed caller is neither a proven caller nor a proven non-caller.",
-            "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+            "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code, so the list is complete",
             "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it",
         ]
     );

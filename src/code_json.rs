@@ -20,6 +20,9 @@ pub(crate) struct Edge {
     location: Location,
     code: Option<String>,
     certainty: Certainty,
+    /// A guess whose name has one definition in the project.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    only_definition: bool,
     resolver: &'static str,
     depth: usize,
 }
@@ -34,7 +37,11 @@ enum Certainty {
 impl Edge {
     pub(crate) fn new(location: Location, code: Option<String>, guessed: bool, resolver: &'static str, depth: usize) -> Self {
         let certainty = if guessed { Certainty::Guessed } else { Certainty::Certain };
-        Self { location, code, certainty, resolver, depth }
+        Self { location, code, certainty, only_definition: false, resolver, depth }
+    }
+
+    pub(crate) fn only_definition(self, only_definition: bool) -> Self {
+        Self { only_definition, ..self }
     }
 
     /// The edge's (path, line).

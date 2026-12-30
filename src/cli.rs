@@ -9,7 +9,7 @@ use std::path::Path;
 pub const USAGE: &str = "usage:
   fox --version
   fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all] [--limit N] [--budget TOKENS]
-  fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
+  fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact|path] [--to SYMBOL] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh]
   fox ready [--base REV] [--json]          one verdict for this checkout: ready, blocked (exit 3) or unproven (exit 5)
   fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
   fox tests [diff | SYMBOL...] [--base REV] [--json]   the tests that reach a change
@@ -859,7 +859,19 @@ pub fn ingest(a: &Args) -> anyhow::Result<String> {
     ))
 }
 
-pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {
+pub fn find(a: &Args, cwd: &Path, mut served: Option<Served>) -> anyhow::Result<String> {
+    let (pid, out) = search(a, cwd, served.as_mut())?;
+    Ok(account(&served, pid, "find", out))
+}
+
+/// [`find`] for the files as they are, with what the answer has to say about itself.
+pub fn find_fresh(a: &Args, cwd: &Path) -> (anyhow::Result<String>, Option<String>) {
+    use crate::fresh;
+    let (found, note) = fresh::beside(cwd, fresh::FIRST_WAIT, fresh::CHANGED_WAIT, || search(a, cwd, None));
+    (found.map(|(pid, out)| account(&None, pid, "find", out)), note)
+}
+
+fn search(a: &Args, cwd: &Path, served: Option<&mut Served>) -> anyhow::Result<(Option<i64>, String)> {
     let q = a.pos[1..].join(" ");
     if q.trim().is_empty() {
         anyhow::bail!("find needs a query\n{USAGE}");
@@ -901,12 +913,11 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let viewer = project::memory(c, &loc)?;
     let cur = if a.kind == "memory" { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
-    let mut served = served;
-    let out = match served.as_mut() {
+    let out = match served {
         Some(s) => crate::search::find_warm_for(s.warm, c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
         None => crate::search::find_warm_for(&mut crate::search::Warm::default(), c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
     };
-    Ok(account(&served, cur.as_ref().map(|p| p.id), "find", out))
+    Ok((cur.map(|p| p.id), out))
 }
 
 pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {
@@ -923,6 +934,10 @@ pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let Some(p) = crate::fresh::project_of(c, cwd, &sym)? else { anyhow::bail!("project not indexed; run `fox index`") };
     let o =
         code::CodeOpts { rel: &a.rel, depth: a.depth, budget: a.budget.unwrap_or(DEFAULT_BUDGET), cursor: a.cursor, fallback: a.fallback };
+    if a.rel == "path" {
+        let out = crate::tscode::callpath::run(c, &p, &sym, a.opt.get("to").map(String::as_str), o.budget)?;
+        return Ok(account(&served, Some(p.id), "code path", out));
+    }
     if a.flags.contains("json") && !sym.trim().is_empty() && matches!(a.rel.as_str(), "callers" | "impact") {
         let mut graph = crate::code_json::Graph::default();
         code::run_graph(c, &p, &sym, &o, &mut graph)?;
