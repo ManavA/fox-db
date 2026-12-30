@@ -2364,9 +2364,9 @@ fn schema_45_reconnects_an_older_checkout_even_after_its_files_change() {
 #[test]
 fn schema_45_reports_data_waiting_behind_a_new_checkout() {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
+    let home = &temp.path().canonicalize().unwrap();
     let store = home.join("store");
-    let repo = temp.path().join("workspace");
+    let repo = home.join("workspace");
     fs::create_dir(&repo).unwrap();
     let run = |args: &[&str]| {
         let output = person_cli(&repo, home, &store, args);
