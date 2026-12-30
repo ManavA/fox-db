@@ -586,6 +586,13 @@ fn refresh(c: &Connection, p: &Project, wait: Duration) -> Option<String> {
     if std::env::var(NO_REFRESH).is_ok_and(|v| !matches!(v.as_str(), "" | "0")) {
         return None;
     }
+    // Nearly always nothing changed, and that is quick to see.
+    if let Some(at) = walked(c, p.id) {
+        let (pid, root, rules) = (p.id, p.root.clone(), rule_files(c, p));
+        if within(wait, move || tree::unchanged(pid, at, &root, &rules)) == Some(true) {
+            return None;
+        }
+    }
     refresh_with(p, wait, |wait| look(c, p, wait))
 }
 

@@ -481,7 +481,7 @@ impl Pass {
     }
 }
 
-fn of_language<'a>(files: &'a HashMap<String, String>, cpp: bool) -> Vec<(&'a str, &'a str)> {
+fn of_language(files: &HashMap<String, String>, cpp: bool) -> Vec<(&str, &str)> {
     let mut found: Vec<_> =
         files.iter().filter(|(path, _)| applicable(path, cpp)).map(|(path, hash)| (path.as_str(), hash.as_str())).collect();
     found.sort_unstable();
