@@ -499,7 +499,8 @@ impl SearchBackend for Sqlite<'_> {
                     of
                 });
                 let run = |c: &Connection, table: &str, f: &Filter| -> Result<Vec<(i64, f64)>> {
-                    fts_keyword(c, table, &match_expr(&prune_common(c, table, &t.words), false), f, k)
+                    let words = if f.ranges.is_some() { t.words.clone() } else { prune_common(c, table, &t.words) };
+                    fts_keyword(c, table, &match_expr(&words, false), f, k)
                 };
                 let mut all: Vec<(i64, f64)> = vec![];
                 match (sym, other) {
@@ -640,6 +641,66 @@ fn scoped_keyword(c: &Connection, table: &str, expr: &str, f: &Filter, rs: &[(i6
     Ok(ids.into_iter().map(|id| (id, order[&id].1)).collect())
 }
 
+/// How many rows a full-text table has: the first varint of FTS5's own totals. Counting them reads
+/// every row's entry.
+fn fts_rows(c: &Connection, table: &str) -> Result<i64> {
+    let totals: Vec<u8> = c.query_row(&format!("SELECT block FROM {table}_data WHERE id = 1"), [], |r| r.get(0))?;
+    let mut rows = 0;
+    for byte in totals.iter().take(8) {
+        rows = rows << 7 | i64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+/// BM25 for whole words inside a project's id ranges, with the project's own word statistics, so a
+/// question finds there what it finds in a store of that project alone. FTS5 knows the statistics
+/// of all projects only; each word is scored by itself and its weight replaced.
+fn scoped_words(c: &Connection, table: &str, expr: &str, f: &Filter, rs: &[(i64, i64)], k: usize) -> Result<Vec<(i64, f64)>> {
+    // As in FTS5, a word in more than half of the rows still counts a little.
+    let weight = |total: f64, n: f64| ((total - n + 0.5) / (n + 0.5)).ln().max(1e-6);
+    let total = fts_rows(c, table)?;
+    let mut holding = c.prepare_cached(&format!("SELECT doc FROM {table}_v WHERE term = ?1"))?;
+    let mut words: Vec<(f64, HashMap<i64, f64>)> = vec![];
+    for word in expr.split('"').skip(1).step_by(2).collect::<std::collections::BTreeSet<_>>() {
+        let everywhere = holding.query_row([word], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let mut found = HashMap::new();
+        for (lo, hi) in rs {
+            let mut q = c.prepare_cached(&format!(
+                "SELECT rowid, -bm25({table}, 10.0, 4.0, 2.0, 1.0) FROM {table} WHERE {table} MATCH ?1 AND rowid BETWEEN {lo} AND {hi}"
+            ))?;
+            found.extend(q.query_map([format!("\"{word}\"")], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?.flatten());
+        }
+        let here = weight(f.size.max(1) as f64, found.len() as f64) / weight(total as f64, everywhere as f64);
+        found.values_mut().for_each(|score| *score *= here);
+        words.push((found.len() as f64, found));
+    }
+    words.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut score: HashMap<i64, f64> = HashMap::new();
+    for (i, (n, found)) in words.into_iter().enumerate() {
+        if i < MIN_WORDS || n <= (f.size as f64 * COMMON_SHARE).max(50.0) {
+            for (id, s) in found {
+                *score.entry(id).or_default() += s;
+            }
+        }
+    }
+    let mut ranked: Vec<(i64, f64)> = score.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut allowed = c.prepare_cached(&format!("SELECT 1 FROM node n WHERE n.id = ?1{}{}", f.kind_sql, f.scope_sql))?;
+    let mut out = vec![];
+    for (id, s) in ranked {
+        if out.len() == k {
+            break;
+        }
+        if allowed.exists([id])? {
+            out.push((id, s));
+        }
+    }
+    Ok(out)
+}
+
 /// The filter as a per-match condition inside the FTS query: only matches that pass are scored
 /// and ranked. Empty when nothing restricts the search.
 fn prefilter(f: &Filter, table: &str) -> String {
@@ -653,7 +714,7 @@ fn fts_keyword(c: &Connection, table: &str, expr: &str, f: &Filter, k: usize) ->
         return Ok(vec![]);
     }
     if let Some(rs) = &f.ranges {
-        return scoped_keyword(c, table, expr, f, rs, k);
+        return if expr.contains('*') { scoped_keyword(c, table, expr, f, rs, k) } else { scoped_words(c, table, expr, f, rs, k) };
     }
     // In a scope, only matches inside it are scored and ranked (one id lookup per match).
     let pre = if f.scope_sql.is_empty() { String::new() } else { prefilter(f, table) };
@@ -850,8 +911,10 @@ pub fn graph_arm(c: &Connection, g: Option<&Graph>, ident: &str, pid: i64, k: us
 pub const EXPAND_ANCHORS: usize = 5;
 /// Neighbours taken per anchor, most connected first.
 pub const EXPAND_PER_ANCHOR: usize = 8;
-/// A neighbour's share of its anchor's score (0.25 and 0.5 found fewer gold files).
-const W_EXPAND: f64 = 1.0;
+/// A neighbour's share of its anchor's score.
+const W_EXPAND: f64 = 0.5;
+/// A neighbour ranks below this many of the best text matches, unless its own text put it higher.
+const EXPAND_BELOW: usize = 5;
 /// A neighbour never outscores the best anchor that links it: at most this share of its score,
 /// so the definition a question describes stays above the helpers it calls.
 const EXPAND_CEILING: f64 = 0.97;
@@ -895,7 +958,13 @@ fn neighbours(c: &Connection, anchor: i64, k: usize) -> Result<Vec<i64>> {
 /// then id; neighbours by connection count, then id.
 /// Returns, for each neighbour the walk lifted (one that did not already outscore the ceiling on
 /// its own), the anchor that bounds it, for [`keep_below_anchors`].
-fn expand(c: &Connection, scored: &mut Vec<(Hit, f64)>, f: &Filter, q: &str, ident: Option<&str>) -> Result<HashMap<i64, i64>> {
+fn expand(
+    c: &Connection,
+    scored: &mut Vec<(Hit, f64)>,
+    f: &Filter,
+    (q, words): (&str, &[String]),
+    ident: Option<&str>,
+) -> Result<HashMap<i64, i64>> {
     let mut bound: HashMap<i64, i64> = HashMap::new();
     let usable = |h: &Hit| h.kind == "symbol" && !h.path.as_deref().is_some_and(|p| is_test_path(p) || is_vendor_or_generated(p));
     let mut order: Vec<(f64, i64)> = scored.iter().filter(|(h, _)| usable(h)).map(|(h, s)| (*s, h.id)).collect();
@@ -913,15 +982,20 @@ fn expand(c: &Connection, scored: &mut Vec<(Hit, f64)>, f: &Filter, q: &str, ide
             }
         }
     }
+    // The strongest text matches keep their places: a neighbour joins below them.
+    let mut texts: Vec<f64> = scored.iter().map(|x| x.1).collect();
+    texts.sort_by(|a, b| b.total_cmp(a));
+    let below = texts[(EXPAND_BELOW - 1).min(texts.len() - 1)] * EXPAND_CEILING;
     let mut fresh: Vec<i64> = vec![];
     let at: HashMap<i64, usize> = scored.iter().enumerate().map(|(i, (h, _))| (h.id, i)).collect();
     for (id, &(g, top, anchor)) in &gain {
         match at.get(id) {
             Some(&i) => {
                 let own = scored[i].1;
-                if own < top * EXPAND_CEILING {
+                let most = (top * EXPAND_CEILING).min(below);
+                if own < most {
                     let b = feature_boost(&scored[i].0, q, ident, ident);
-                    scored[i].1 = (own + g * b).min(top * EXPAND_CEILING);
+                    scored[i].1 = (own + g * b).min(most);
                     bound.insert(*id, anchor);
                 }
             }
@@ -933,7 +1007,8 @@ fn expand(c: &Connection, scored: &mut Vec<(Hit, f64)>, f: &Filter, q: &str, ide
     for id in fresh {
         if let Some(h) = loaded.remove(&id) {
             let (g, top, anchor) = gain[&id];
-            let s = g.min(top * EXPAND_CEILING) * feature_boost(&h, q, ident, ident);
+            let field = if is_unnamed_field(&h, words) { FIELD } else { 1.0 };
+            let s = g.min((top * EXPAND_CEILING).min(below)) * feature_boost(&h, q, ident, ident) * field;
             scored.push((h, s));
             bound.insert(id, anchor);
         }
@@ -1087,6 +1162,14 @@ fn name_has_prefix(name: &str, prefix: &str) -> bool {
     name.len() > prefix.len() && name.as_bytes().get(..prefix.len()).is_some_and(|x| x.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// A field that the question does not name. Its few words match a question easily, yet the answer is
+/// mostly the type that holds it or the function that uses it.
+const FIELD: f64 = 0.8;
+
+fn is_unnamed_field(h: &Hit, words: &[String]) -> bool {
+    h.kind == "symbol" && h.meta.as_deref().is_some_and(|x| x.contains("\"k\":\"field\"")) && !words.contains(&squash(&h.name))
+}
+
 /// Fewer words than this are a phrase, which may be the title of a document.
 const QUESTION_WORDS: usize = 5;
 
@@ -1105,6 +1188,9 @@ fn question_boost(h: &Hit, words: &[String]) -> f64 {
     }
     let path = h.path.as_deref().unwrap_or("");
     let mut m = 1.0;
+    if is_unnamed_field(h, words) {
+        m *= FIELD;
+    }
     if matches!(h.kind.as_str(), "doc_section" | "file") {
         m *= DOCUMENT;
     }
@@ -1846,7 +1932,7 @@ fn ranked(
     // A question in words folds in the neighbours of its best symbol hits (see `EXPAND_ANCHORS`).
     let mut bound = HashMap::new();
     if cur.is_some() && route == Route::Text && ranked_pattern.is_none() && matches!(o.kind, "any" | "symbol") && expansion_on() {
-        bound = expand(c, &mut scored, &f, q, ident.as_deref())?;
+        bound = expand(c, &mut scored, &f, (q, &t.words), ident.as_deref())?;
         trace("search expand", t0);
     }
     let hits = damp_same_file(scored, if route == Route::Text { DAMP_TEXT } else { DAMP_NAMES }, exact, prefix, ranked_pattern);
