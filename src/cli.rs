@@ -859,7 +859,19 @@ pub fn ingest(a: &Args) -> anyhow::Result<String> {
     ))
 }
 
-pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {
+pub fn find(a: &Args, cwd: &Path, mut served: Option<Served>) -> anyhow::Result<String> {
+    let (pid, out) = search(a, cwd, served.as_mut())?;
+    Ok(account(&served, pid, "find", out))
+}
+
+/// [`find`] for the files as they are, with what the answer has to say about itself.
+pub fn find_fresh(a: &Args, cwd: &Path) -> (anyhow::Result<String>, Option<String>) {
+    use crate::fresh;
+    let (found, note) = fresh::beside(cwd, fresh::FIRST_WAIT, fresh::CHANGED_WAIT, || search(a, cwd, None));
+    (found.map(|(pid, out)| account(&None, pid, "find", out)), note)
+}
+
+fn search(a: &Args, cwd: &Path, served: Option<&mut Served>) -> anyhow::Result<(Option<i64>, String)> {
     let q = a.pos[1..].join(" ");
     if q.trim().is_empty() {
         anyhow::bail!("find needs a query\n{USAGE}");
@@ -901,12 +913,11 @@ pub fn find(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<Stri
     let viewer = project::memory(c, &loc)?;
     let cur = if a.kind == "memory" { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
-    let mut served = served;
-    let out = match served.as_mut() {
+    let out = match served {
         Some(s) => crate::search::find_warm_for(s.warm, c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
         None => crate::search::find_warm_for(&mut crate::search::Warm::default(), c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
     };
-    Ok(account(&served, cur.as_ref().map(|p| p.id), "find", out))
+    Ok((cur.map(|p| p.id), out))
 }
 
 pub fn code(a: &Args, cwd: &Path, served: Option<Served>) -> anyhow::Result<String> {

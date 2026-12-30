@@ -6,6 +6,7 @@ use foxdb::{
     bg::{lock_path, spawn_background_index},
     codanna, config, db, hook, inventory, project, query, savings, swiftimport, tsindex, watch,
 };
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -187,8 +188,10 @@ fn vectors_after_index(c: &rusqlite::Connection, p: &project::Project) -> String
     String::new()
 }
 
-fn cmd_find(a: &Args) -> anyhow::Result<String> {
-    cli::find(a, &cwd(), None)
+fn cmd_find(a: &Args, note: &RefCell<Option<String>>) -> anyhow::Result<String> {
+    let (found, about) = cli::find_fresh(a, &cwd());
+    note.replace(about);
+    found
 }
 
 fn cmd_code(a: &Args) -> anyhow::Result<String> {
@@ -209,6 +212,9 @@ fn fresh_note(argv: &mut [String]) -> Option<String> {
         return None;
     }
     db::allow_lockless_reads();
+    if verb == "find" && !foxdb::daemon::in_use() {
+        return None; // `cmd_find` checks beside its search.
+    }
     let target = argv.get_mut(1).filter(|_| verb == "code");
     let asked = target.as_deref().cloned().unwrap_or_default();
     let (current, note) = fresh::prepare_for(&cwd(), &asked, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
@@ -431,9 +437,10 @@ fn main() -> ExitCode {
     if lockless {
         db::allow_lockless_reads();
     }
+    let note = RefCell::new(note);
     let run = || -> Option<anyhow::Result<String>> {
         Some(match verb.first().copied() {
-            Some("find") => cmd_find(&a),
+            Some("find") => cmd_find(&a, &note),
             Some("status") if a.opt.contains_key("workspace") || a.flags.contains("read-only") => cli::workspace_status(&a),
             Some("status") if a.flags.contains("agents") => db::open_rw().and_then(|w| {
                 foxdb::agents::refresh(&w)?;
@@ -529,6 +536,7 @@ fn main() -> ExitCode {
             r = Err(anyhow::anyhow!("the store changed while being read without locks (read-only sandbox); run the command again"));
         }
     }
+    let note = note.into_inner();
     if let (Err(_), Some(note)) = (&r, &note) {
         eprintln!("{note}");
     }

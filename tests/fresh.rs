@@ -1253,3 +1253,18 @@ fn a_note_from_a_moved_worktree_is_there_after_the_repair() {
     }
     assert!(lab.person(&plain, &["mem", "list"]).contains("godwit elsewhere"));
 }
+
+/// `fox find` searches while it checks the files, and once more when they changed.
+#[test]
+fn a_search_beside_the_check_answers_for_the_files_as_they_are() {
+    let lab = Lab::new();
+    let main = lab.main();
+    std::thread::sleep(Duration::from_millis(60));
+    let search = ["find", "brand_new_price"];
+    assert!(!lab.ask(&main, &search).contains("src/brand.py"));
+    write(&main, "src/brand.py", "def brand_new_price(kind):\n    return 3\n");
+    let answer = lab.ask(&main, &search);
+    assert!(answer.contains("src/brand.py") && !answer.contains("note:"), "{answer}");
+    fs::remove_file(main.join("src/brand.py")).unwrap();
+    assert!(!lab.ask(&main, &search).contains("src/brand.py"));
+}
