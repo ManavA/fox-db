@@ -55,7 +55,8 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         // Restore the schema of each source store while keeping the data written by the CLI.
         db.execute_batch(
             "INSERT INTO sync_cursor(peer, space, have) VALUES ('p', 1, '[]');
-             DROP INDEX memory_counted; DROP INDEX memory_archived; DROP INDEX memory_writerless;",
+             DROP INDEX memory_counted; DROP INDEX memory_archived; DROP INDEX memory_writerless;
+             DROP INDEX project_previous_git_dir; ALTER TABLE project DROP COLUMN previous_git_common_dir;",
         )
         .unwrap();
         if version != 53 {
@@ -105,7 +106,7 @@ fn upgrades_both_schema_histories_without_changing_memory() {
         fox(repo.path(), &store, if version == 54 { &["index", "--no-global"] } else { &["status"] });
         let db = Connection::open(&path).unwrap();
         let upgraded: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(upgraded, 54, "source schema {version}, main {main}");
+        assert_eq!(upgraded, foxdb::db::LATEST, "source schema {version}, main {main}");
         let step = |sql: &str| rows(&db, sql) == vec![vec![Value::Integer(1)]];
         assert!(step("SELECT COUNT(*) FROM pragma_table_info('ts_file') WHERE name = 'js_exports'"), "step 53 from {version}");
         assert!(
@@ -113,6 +114,7 @@ fn upgrades_both_schema_histories_without_changing_memory() {
             "step 54 from {version}"
         );
         assert!(step("SELECT COUNT(*) = 0 FROM sync_cursor WHERE have IS NOT NULL") || version == 54, "step 54 from {version}");
+        assert!(step("SELECT COUNT(*) FROM pragma_table_info('project') WHERE name = 'previous_git_common_dir'"), "step 55 from {version}");
         assert_eq!((rows(&db, note), rows(&db, handoff)), before);
         assert_eq!(
             rows(&db, "SELECT length(gid), node_id = (SELECT id FROM node WHERE kind = 'memory') FROM sync_note"),

@@ -60,6 +60,7 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     std::fs::metadata(&target).with_context(|| format!("cannot read project root {}", target.display()))?;
     let mut c = db::open_rw()?;
     let p = project::ensure(&c, &project::locate_checkout(&target))?;
+    cli::warn_attach(&target);
     let _lock = foxdb::bg::lock_index_run(p.id)?;
     let out = index_once(a, &mut c, &p);
     let _ = std::fs::remove_file(lock_path(p.id));
@@ -90,6 +91,7 @@ fn cmd_rebuild(a: &Args) -> anyhow::Result<String> {
     let target = a.pos.get(2).map(PathBuf::from).unwrap_or_else(cwd);
     let mut c = db::open_rw()?;
     let p = project::ensure(&c, &project::locate_checkout(&target))?;
+    cli::warn_attach(&target);
     let _lock = foxdb::bg::lock_index_run(p.id)?;
     match a.opt.get("backend").map(String::as_str).unwrap_or("tantivy") {
         "fts5" => {
@@ -204,11 +206,15 @@ fn cmd_status() -> anyhow::Result<String> {
     query::status(&c, cur.as_ref())
 }
 
+fn is_query(verb: &str) -> bool {
+    matches!(verb, "find" | "code" | "map" | "why" | "packet" | "notes" | "drift" | "pack" | "context")
+}
+
 /// Bring the index up to date for a query, and return what its answer must say about itself.
 fn fresh_note(argv: &mut [String]) -> Option<String> {
     use foxdb::fresh;
     let verb = argv.first()?.clone();
-    if !matches!(verb.as_str(), "find" | "code" | "map" | "why" | "packet" | "notes" | "drift" | "pack" | "context") {
+    if !is_query(&verb) {
         return None;
     }
     db::allow_lockless_reads();
@@ -233,6 +239,7 @@ fn main() -> ExitCode {
     let note = fresh_note(&mut argv);
     // Read verbs go to a running foxd first (warm graph, prepared statements, result cache).
     if let Some(r) = foxdb::daemon::call(&argv, &cwd()) {
+        cli::warn_attach(&cwd());
         if r.code == 0 {
             let text = foxdb::fresh::with_note(r.text, note);
             print!("{text}");
@@ -534,6 +541,11 @@ fn main() -> ExitCode {
         if db::lockless_changed() {
             r = Err(anyhow::anyhow!("the store changed while being read without locks (read-only sandbox); run the command again"));
         }
+    }
+    if verb.first().is_some_and(|v| is_query(v))
+        || verb == ["status"] && !a.opt.contains_key("workspace") && !a.flags.contains("read-only") && !a.flags.contains("agents")
+    {
+        cli::warn_attach(&cwd());
     }
     let note = note.into_inner();
     if let (Err(_), Some(note)) = (&r, &note) {

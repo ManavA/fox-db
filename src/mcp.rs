@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Closes the verdict given to an agent, whose sandbox can stop every `fox` command.
 const READY_AGAIN: &str = "After a fix or `fox tests --run`, call it again. If your sandbox stops that command, run the project's own tests and report them beside this verdict; the verdict will still say unproven.\n";
@@ -521,7 +522,13 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
         _ => false,
     };
     if !asks_code {
-        return answer(name, a);
+        let result = answer(name, a);
+        if matches!(name, "fox_find" | "fox_graph" | "fox_read")
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            return query_attach_hint(&cwd, result, None);
+        }
+        return result;
     }
     let cwd = std::env::current_dir()?;
     let (current, note) = fresh::prepare_for(&cwd, target, fresh::FIRST_WAIT, fresh::CHANGED_WAIT);
@@ -529,11 +536,25 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
     if let Some(current) = current {
         a["target"] = current.into();
     }
-    let text = match (answer(name, &a), &note) {
-        (Err(e), Some(note)) => bail!("{e:#}\n{note}"),
-        (text, _) => text?,
+    let result = match (answer(name, &a), &note) {
+        (Err(error), Some(note)) => Err(anyhow::anyhow!("{error:#}\n{note}")),
+        (result, _) => result,
     };
-    Ok(fresh::with_note(text, note))
+    query_attach_hint(&cwd, result, note)
+}
+
+fn query_attach_hint(cwd: &std::path::Path, result: Result<String>, note: Option<String>) -> Result<String> {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    let hint = (!SHOWN.load(Ordering::Relaxed)).then(|| project::ready_attach_hint(cwd)).flatten();
+    if hint.is_some() {
+        SHOWN.store(true, Ordering::Relaxed);
+    }
+    match (result, hint) {
+        (Ok(text), Some(hint)) => Ok(format!("{hint}\n{}", crate::fresh::with_note(text, note))),
+        (Ok(text), None) => Ok(crate::fresh::with_note(text, note)),
+        (Err(error), Some(hint)) => bail!("{error:#}\n{hint}"),
+        (Err(error), None) => Err(error),
+    }
 }
 
 fn answer(name: &str, a: &Value) -> Result<String> {

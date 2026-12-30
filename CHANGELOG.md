@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- An upgrade can reconnect a checkout whose files changed since its last index. When saved notes, handoffs or session digests are still waiting, index, status, queries and the session brief say how many and give the command to run in your terminal.
 
 ## 0.5.0 (2026-12-29)
 

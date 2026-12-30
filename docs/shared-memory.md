@@ -213,20 +213,21 @@ there. Applying a packet twice changes nothing.
 
 ## Project identity and removal
 
-A checkout keeps its project record when moved on the same filesystem or mounted
-at another path. A clone or replacement directory gets its own record. A backup
-can preserve the project marker while changing the directory's filesystem
-identity. From the restored checkout, run `fox mem attach PROJECT` to reconnect
-its memory. An owner can find the original record with `fox mem list --all`.
-Older stores identified a checkout only by its path. Their upgrade keeps a record
-connected when at least half of its indexed files are still there unchanged. The
-same command reconnects the other records.
-When the session brief finds a likely former record, it gives the command. It also does so in a
-linked worktree whose main checkout was deleted.
-Attach moves notes, session digests and board posts into the named record,
-keeps their handles and reports how many notes moved.
+A checkout keeps its project record when its directory identity survives a move.
+A clone or replacement directory gets its own record.
+A backup can preserve the project marker while changing the directory identity.
+A person can reconnect its memory by running `fox mem attach --project NAME` in their own terminal from the restored checkout.
+Use `fox mem list --all` to find the original name.
 
-All checkouts of a repository share one memory. Notes, proposals, handoffs, board posts,
+- An upgrade binds a path-only record when at least half the sampled indexed size and time stamps still match.
+- If fewer stamps match, an upgrade requires at least one matching stamp, both the checkout and its Git directory (if any) to predate registration, and a majority of sampled file paths still present, with at least three present.
+- An upgrade leaves the record unbound when the checkout path, Git directory or project kind disagrees, a saved marker conflicts, a directory birth time is at or after registration, or the evidence is insufficient.
+
+When saved memory is waiting, index, status, queries and the session brief give the counts and the attach command.
+The brief can also find saved memory in a linked worktree whose main checkout was deleted.
+Attach keeps the named project and moves notes, session digests, handoffs and board posts into it while preserving their handles.
+
+All checkouts in a repository share one memory. Notes, proposals, handoffs, board posts,
 session digests, sync and the capture and showing switches belong to the main checkout's
 project, whichever worktree uses them. Removing a worktree removes none of them. Records that an
 older build kept under a worktree move to the main checkout's project on the next use.

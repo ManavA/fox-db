@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -1839,7 +1840,23 @@ fn memory_attach_after_subagent_start_preserves_both_sets_of_handles() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
+    let transcripts = home.join("transcripts");
+    std::fs::create_dir(&transcripts).unwrap();
+    let ingest = |sid: &str, prompt: &str| {
+        let time = "2026-12-02T09:00:00Z";
+        let meta = json!({"type":"session_meta", "timestamp":time, "payload":{"id":sid, "cwd":root, "timestamp":time}});
+        let turn = json!({"type":"event_msg", "timestamp":time, "payload":{"type":"user_message", "message":prompt}});
+        std::fs::write(transcripts.join(format!("rollout-2026-12-02T09-00-00-{sid}.jsonl")), format!("{meta}\n{turn}\n")).unwrap();
+        let output = run(&["ingest", "sessions", "--codex", transcripts.to_str().unwrap()]);
+        assert!(output.contains("1 ingested"), "{output}");
+        let found = run(&["find", prompt, "--kind", "recall", "--no-global"]);
+        let digest = found.lines().find(|line| line.starts_with("x:") && line.contains(prompt)).unwrap_or_else(|| panic!("{found}"));
+        digest.split_whitespace().next().unwrap().to_owned()
+    };
+    run(&["index", "--no-global"]);
     let old = run(&["mem", "note", "Plover archive note"]);
+    let old_handoff = run(&["mem", "post", "--kind", "request", "Plover archive handoff"]);
+    let old_digest = ingest("archive", "Plover archive session");
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir(&root).unwrap();
     std::fs::copy(moved.join(".foxdb-project-id"), root.join(".foxdb-project-id")).unwrap();
@@ -1848,6 +1865,11 @@ fn memory_attach_after_subagent_start_preserves_both_sets_of_handles() {
     writeln!(hook.stdin.take().unwrap(), "{}", json!({"agent_id":"attach-worker","session_id":"attach-session"})).unwrap();
     assert!(hook.wait().unwrap().success());
     let new = run(&["mem", "note", "Tern current note"]);
+    let new_handoff = run(&["mem", "post", "--kind", "request", "Tern current handoff"]);
+    let new_digest = ingest("current", "Tern current session");
+    let new_handoff_handle = new_handoff.split_whitespace().nth(1).unwrap();
+    assert!(run(&["mem", "pickup", new_handoff_handle, "--by", "attach-worker"]).contains("claimed"));
+    assert!(run(&["mem", "sessions"]).contains("1 stored"));
     let old_handle = old.split_whitespace().nth(1).unwrap();
     let new_handle = new.split_whitespace().nth(1).unwrap();
     let brief = run(&["mem", "brief", "--no-global"]);
@@ -1859,6 +1881,17 @@ fn memory_attach_after_subagent_start_preserves_both_sets_of_handles() {
     for (note, handle) in [("Plover archive note", old_handle), ("Tern current note", new_handle)] {
         assert_eq!(list.matches(note).count(), 1, "{list}");
         assert!(run(&["mem", "show", handle]).contains(note));
+    }
+    let board = run(&["mem", "read"]);
+    for (title, posted) in [("Plover archive handoff", old_handoff), ("Tern current handoff", new_handoff)] {
+        assert!(board.contains(title), "{board}");
+        assert!(run(&["mem", "read", posted.split_whitespace().nth(1).unwrap()]).contains(title));
+    }
+    assert!(board.contains("claimed by attach-worker"), "{board}");
+    assert!(run(&["mem", "sessions"]).contains("2 stored"));
+    for (query, handle) in [("Plover archive session", old_digest), ("Tern current session", new_digest)] {
+        let found = run(&["find", query, "--kind", "recall"]);
+        assert!(found.lines().any(|line| line.starts_with(&format!("{handle} ")) && line.contains(query)), "{found}");
     }
     assert!(run(&["mem", "attach", "--project", "workspace"]).contains("moved 0 notes"));
     assert!(!run(&["mem", "brief", "--no-global"]).contains("fox mem attach"));
@@ -1889,7 +1922,11 @@ fn a_store_upgrade_keeps_notes_only_where_the_indexed_files_are_still_there() {
         std::fs::remove_file(root.join(".git/.foxdb-project-id")).unwrap();
     }
     let db = rusqlite::Connection::open(store.join("fox.db")).unwrap();
-    db.execute_batch("UPDATE project SET identity = NULL, repo_identity = NULL, restore_key = NULL; PRAGMA user_version=47").unwrap();
+    db.execute_batch(
+        "UPDATE project SET identity = NULL, repo_identity = NULL, restore_key = NULL, created_at = unixepoch() + 2;
+         PRAGMA user_version=47",
+    )
+    .unwrap();
     drop(db);
     std::fs::write(kept.join("part0.py"), "def edited_since_the_last_index():\n    return 0\n").unwrap();
     std::fs::rename(&reused, home.join("archive")).unwrap();
@@ -2255,4 +2292,161 @@ fn scrub_reaches_other_versions_agents_and_plans_and_takes_single_rows() {
         let bytes = std::fs::read(store.join(file)).unwrap_or_default();
         assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()), "{file}");
     }
+}
+
+fn legacy_layout(c: &rusqlite::Connection) {
+    c.execute_batch(
+        "DROP INDEX project_previous_git_dir;
+         ALTER TABLE project DROP COLUMN previous_git_common_dir;
+         DROP INDEX project_file_identity;
+         DROP INDEX project_repo_identity;
+         DROP INDEX project_identity;
+         DROP INDEX project_restore_key;
+         ALTER TABLE project DROP COLUMN identity;
+         ALTER TABLE project DROP COLUMN repo_identity;
+         ALTER TABLE project DROP COLUMN restore_key;
+         PRAGMA user_version = 45;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn schema_45_reconnects_an_older_checkout_even_after_its_files_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let store = home.join("store");
+    let repo = home.join("workspace");
+    let replacement = home.join("replacement");
+    for root in [&repo, &replacement] {
+        fs::create_dir(root).unwrap();
+        let git = Command::new("git").env("HOME", home).current_dir(root).args(["init", "-q"]).output().unwrap();
+        assert!(git.status.success(), "{}", String::from_utf8_lossy(&git.stderr));
+        for i in 0..5 {
+            fs::write(root.join(format!("f{i}.rs")), "fn initial() {}\n").unwrap();
+        }
+        for args in [&["index", "--no-global"][..], &["mem", "note", "Keep the original workspace note"]] {
+            let output = person_cli(root, home, &store, args);
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        fs::remove_file(root.join(".git/.foxdb-project-id")).unwrap();
+    }
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    c.execute_batch("UPDATE project SET created_at = unixepoch() + 2, indexed_at = unixepoch() - 38*86400 WHERE name = 'workspace'")
+        .unwrap();
+    let git_birth = fs::metadata(replacement.join(".git")).unwrap().created().unwrap();
+    let registered = git_birth.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    c.execute("UPDATE project SET created_at = ?1 WHERE name = 'replacement'", [registered]).unwrap();
+    c.execute_batch("DELETE FROM sync_note").unwrap();
+    legacy_layout(&c);
+    let backup = home.join("backup");
+    fs::create_dir(&backup).unwrap();
+    c.execute("VACUUM INTO ?1", [backup.join("fox.db").to_str().unwrap()]).unwrap();
+    drop(c);
+    for i in 0..4 {
+        fs::write(repo.join(format!("f{i}.rs")), "fn updated_with_a_different_size() {}\n").unwrap();
+    }
+    let notes = person_cli(&repo, home, &store, &["mem", "list"]);
+    assert!(notes.status.success());
+    assert!(String::from_utf8_lossy(&notes.stdout).contains("Keep the original workspace note"));
+    assert!(!String::from_utf8_lossy(&notes.stderr).contains("fox mem attach"));
+    assert!(person_cli(&repo, home, &backup, &["mem", "list"]).status.success());
+    let note_id = |store: &Path| -> String {
+        let sql = "SELECT s.gid FROM sync_note s JOIN node n ON n.id = s.node_id JOIN project p ON p.id = n.project_id WHERE p.name = 'workspace'";
+        rusqlite::Connection::open(store.join("fox.db")).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(note_id(&store), note_id(&backup), "a restored backup must keep the note's id");
+    let notes = person_cli(&replacement, home, &store, &["mem", "list"]);
+    assert!(notes.status.success());
+    assert!(!String::from_utf8_lossy(&notes.stdout).contains("Keep the original workspace note"));
+    assert!(String::from_utf8_lossy(&notes.stderr).contains("fox mem attach --project replacement"));
+}
+
+#[test]
+fn schema_45_reports_data_waiting_behind_a_new_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let store = home.join("store");
+    let repo = temp.path().join("workspace");
+    fs::create_dir(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let output = person_cli(&repo, home, &store, args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output
+    };
+    run(&["mem", "note", "An unindexed workspace note"]);
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    c.execute_batch(
+        "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < 513)
+         INSERT INTO handoff(project_id, kind, title, body, created_at)
+         SELECT id, 'handoff', 'Waiting', 'Waiting', unixepoch() FROM project, rows WHERE name = 'workspace';",
+    )
+    .unwrap();
+    c.execute_batch(
+        "INSERT INTO project(name, root, kind, created_at)
+         SELECT 'historical', root, kind, created_at FROM project WHERE name = 'workspace';
+         INSERT INTO node(project_id, kind, key, name, source, updated_at)
+         SELECT id, 'session', 'fixture-session', 'Saved digest', 'codex', unixepoch()
+         FROM project WHERE name = 'historical';",
+    )
+    .unwrap();
+    legacy_layout(&c);
+    drop(c);
+    fs::remove_file(repo.join(".foxdb-project-id")).unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn example() {}\n").unwrap();
+
+    let check = |out: &str| {
+        let matches = out.lines().filter(|line| line.contains("fox mem attach --project workspace")).collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "{out}");
+        assert!(matches[0].contains("1 saved note"), "{out}");
+        assert!(matches[0].contains("513 handoffs"), "{out}");
+        assert!(matches[0].contains("in their own terminal"), "{out}");
+        assert!(matches[0].contains("1 session digest") && matches[0].contains("fox mem attach --project historical"), "{out}");
+    };
+    let (error, query) = call(&repo, home, &store, "fox_find", json!({"q": "example"}));
+    assert!(!error, "{query}");
+    check(&query);
+    let first = run(&["find", "example", "--no-global"]);
+    check(&String::from_utf8_lossy(&first.stderr));
+    let workspace = repo.to_str().unwrap();
+    let indexed = person_cli(home, home, &store, &["index", workspace, "--no-global"]);
+    assert!(indexed.status.success(), "{}", String::from_utf8_lossy(&indexed.stderr));
+    let warning = String::from_utf8_lossy(&indexed.stderr);
+    check(&warning);
+    assert!(warning.contains(&format!("Go to {workspace} first.")), "{warning}");
+    let c = rusqlite::Connection::open(store.join("fox.db")).unwrap();
+    c.execute("UPDATE project SET root = ?1 WHERE name = 'workspace'", [home.join("old-root").to_str().unwrap()]).unwrap();
+    let saved_key: String = c
+        .query_row("SELECT previous_git_common_dir FROM project WHERE name = 'workspace' AND git_common_dir IS NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(Path::new(&saved_key), repo.canonicalize().unwrap());
+    drop(c);
+    let status = run(&["status"]);
+    check(&String::from_utf8_lossy(&status.stderr));
+    let json_status = run(&["status", "--workspace", workspace, "--read-only", "--json"]);
+    serde_json::from_slice::<Value>(&json_status.stdout).unwrap();
+    check(&String::from_utf8_lossy(&json_status.stderr));
+
+    let graph = run(&["code", "example", "--rel", "callers", "--json"]);
+    serde_json::from_slice::<serde_json::Value>(&graph.stdout).unwrap();
+    check(&String::from_utf8_lossy(&graph.stderr));
+    let brief = run(&["mem", "brief", "--no-global"]);
+    check(&String::from_utf8_lossy(&brief.stdout));
+    let mut hook = fox(&repo, home, &store).args(["hook", "session-start"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(hook.stdin.take().unwrap(), "{{}}").unwrap();
+    let reply = hook.wait_with_output().unwrap();
+    assert!(reply.status.success());
+    let reply: Value = serde_json::from_slice(&reply.stdout).unwrap();
+    check(reply["hookSpecificOutput"]["additionalContext"].as_str().unwrap());
+
+    let refused = fox(&repo, home, &store).args(["mem", "attach", "--project", "workspace", "--harness", "codex"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("requires a person at the CLI"));
+    run(&["mem", "attach", "--project", "workspace"]);
+    let status = run(&["status"]);
+    let projects = String::from_utf8_lossy(&status.stdout);
+    assert!(projects.lines().any(|line| line.starts_with("* workspace [")), "{projects}");
+    assert!(!projects.contains("workspace-2"), "{projects}");
+    let warning = String::from_utf8_lossy(&status.stderr);
+    assert!(!warning.contains("fox mem attach --project workspace"), "{warning}");
+    assert!(warning.contains("fox mem attach --project historical"), "{warning}");
 }

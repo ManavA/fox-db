@@ -880,6 +880,7 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
                 repo = crate::project::REPO_IDENTITY,
             ))?;
             crate::memory::hook_indexes(c)?;
+            // The note ids that step 52 writes come from this binding.
             crate::project::bind_unmoved_legacy(c)?;
             c.pragma_update(None, "user_version", 50)?;
             Ok(())
@@ -922,6 +923,18 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             // Notes the old limit deleted here may be on another computer: ask for them again.
             c.execute("UPDATE sync_cursor SET have = NULL", [])?;
             c.pragma_update(None, "user_version", 54)?;
+            Ok(())
+        })?;
+    }
+    if v < 55 {
+        in_tx(c, || {
+            add_column(c, "project", "previous_git_common_dir", "TEXT")?;
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS project_previous_git_dir ON project(previous_git_common_dir)
+                 WHERE previous_git_common_dir IS NOT NULL;",
+            )?;
+            crate::project::bind_unmoved_legacy(c)?;
+            c.pragma_update(None, "user_version", 55)?;
             Ok(())
         })?;
     }
@@ -1228,7 +1241,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 54;
+pub const LATEST: i64 = 55;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

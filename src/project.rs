@@ -224,12 +224,16 @@ fn record_marker(c: &Connection, key: &Path, id: i64) -> Result<()> {
     Ok(())
 }
 
+fn directory_birth(key: &Path) -> Option<i64> {
+    let metadata = std::fs::symlink_metadata(key).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    metadata.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
+}
+
 fn older_than_registration(key: &Path, registered: i64) -> bool {
-    std::fs::metadata(key)
-        .and_then(|m| m.created())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .is_some_and(|time| (time.as_secs() as i64) < registered)
+    directory_birth(key).is_some_and(|born| born < registered)
 }
 
 fn bind_legacy(c: &Connection, id: i64, key: &Path, root: &Path, identity: &str) -> Result<()> {
@@ -245,35 +249,64 @@ fn bind_legacy(c: &Connection, id: i64, key: &Path, root: &Path, identity: &str)
     Ok(())
 }
 
-/// Bind the records of a store that knew checkouts only by path, once, during its upgrade.
-/// Half of the files a record lists must still have their indexed size and time under its root:
-/// another project that took the path over does not get the notes.
 pub(crate) fn bind_unmoved_legacy(c: &Connection) -> Result<()> {
-    const SAMPLE: usize = 200;
-    let legacy: Vec<(i64, PathBuf, PathBuf)> = c
+    let legacy = c
         .prepare(
-            "SELECT id, root, git_common_dir FROM project
-             WHERE identity IS NULL AND git_common_dir IS NOT NULL AND kind NOT IN ('global', 'huge')",
+            "SELECT id, root, git_common_dir, kind, created_at, restore_key FROM project
+             WHERE identity IS NULL AND git_common_dir IS NOT NULL AND kind IN ('repo', 'dir')",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?.into(), r.get::<_, String>(2)?.into())))?
-        .collect::<rusqlite::Result<_>>()?;
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                PathBuf::from(r.get::<_, String>(1)?),
+                PathBuf::from(r.get::<_, String>(2)?),
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut files = c.prepare(
-        "SELECT path, size, mtime FROM node
-         WHERE project_id = ?1 AND kind = 'file' AND size > 0 AND mtime > 0 AND path IS NOT NULL LIMIT ?2",
+        "SELECT path, size, mtime FROM node WHERE project_id = ?1 AND kind = 'file'
+         AND stale = 0 AND path IS NOT NULL ORDER BY path LIMIT 200",
     )?;
-    for (id, root, key) in legacy {
-        let Some(identity) = directory_identity(&key) else { continue };
-        let (mut seen, mut same) = (0, 0);
-        let mut rows = files.query(params![id, SAMPLE as i64])?;
-        while let Some(row) = rows.next()? {
-            let (path, size, mtime): (String, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            seen += 1;
-            same += usize::from(
-                std::fs::symlink_metadata(root.join(path))
-                    .is_ok_and(|md| md.len() as i64 == size && crate::inventory::mtime_ms(&md) == mtime),
-            );
+    for (id, root, key, kind, registered, marker) in legacy {
+        let loc = locate_checkout(&root);
+        if loc.root != root
+            || loc.key() != key
+            || loc.kind != kind
+            || marker.is_some_and(|expected| restore_marker(&key).is_some_and(|found| found != expected))
+        {
+            continue;
         }
-        if same > 0 && same * 2 >= seen {
+        let Some(identity) = directory_identity(&key) else { continue };
+        let root_birth = directory_birth(&root);
+        let key_birth = if root == key { root_birth } else { directory_birth(&key) };
+        if [root_birth, key_birth].into_iter().flatten().any(|born| born >= registered) {
+            continue;
+        }
+        let (mut total, mut present, mut measured, mut same) = (0, 0, 0, 0);
+        let mut rows = files.query([id])?;
+        while let Some(row) = rows.next()? {
+            let (path, size, mtime): (String, Option<i64>, Option<i64>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let path = Path::new(&path);
+            if !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                continue;
+            }
+            total += 1;
+            let has_stamp = size.is_some_and(|n| n > 0) && mtime.is_some_and(|n| n > 0);
+            measured += usize::from(has_stamp);
+            let file = root.join(path);
+            if let Ok(md) = std::fs::symlink_metadata(&file)
+                && md.is_file()
+                && std::fs::canonicalize(&file).is_ok_and(|real| real == file)
+            {
+                present += 1;
+                same += usize::from(has_stamp && size == Some(md.len() as i64) && mtime == Some(crate::inventory::mtime_ms(&md)));
+            }
+        }
+        let predates_registration = [root_birth, key_birth].into_iter().all(|birth| birth.is_some_and(|born| born < registered));
+        if same > 0 && (same * 2 >= measured || (predates_registration && present >= 3 && present * 2 > total)) {
             bind_legacy(c, id, &key, &root, &identity)?;
         }
     }
@@ -293,38 +326,58 @@ pub(crate) fn attach_hint(c: &Connection, loc: &Located, current: Option<i64>) -
     if loc.kind == "huge" {
         return Ok(None);
     }
-    if let Some(name) = lost_repository(&loc.root)
-        .and_then(|git| {
-            c.query_row("SELECT name FROM project WHERE git_common_dir = ?1 AND id IS NOT ?2", params![git, current], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-        })
-        .filter(|name| crate::query::one_line(name) == *name)
-    {
-        return Ok(Some(format!(
-            "The repository of this worktree is gone. Move its memory here with fox mem attach --project {}",
-            crate::orch::sh_quote(&name)
-        )));
-    }
     let marker = restore_marker(loc.key());
-    let mut stmt = c.prepare_cached(
-        "SELECT p.name, p.restore_key IS ?3 AND ?3 IS NOT NULL AS marked
-         FROM project p WHERE p.kind = ?1 AND p.id IS NOT ?4
-           AND (p.root = ?2 OR p.restore_key = ?3)
-           AND (EXISTS (SELECT 1 FROM node WHERE project_id = p.id AND kind IN ('memory', 'session'))
-                OR EXISTS (SELECT 1 FROM handoff WHERE project_id = p.id))
-         ORDER BY marked DESC LIMIT 2",
-    )?;
-    let mut rows = stmt.query(params![loc.kind, loc.root.to_string_lossy(), marker, current])?;
-    let Some(first) = rows.next()? else { return Ok(None) };
-    let name: String = first.get(0)?;
-    let marked: bool = first.get(1)?;
-    let ambiguous = rows.next()?.map(|r| r.get::<_, bool>(1)).transpose()? == Some(marked);
-    if ambiguous || crate::query::one_line(&name) != name {
-        return Ok(None);
+    let lost = lost_repository(&loc.root);
+    let identity = directory_identity(loc.key());
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT p.name,
+            (SELECT COUNT(*) FROM node WHERE project_id = p.id AND kind = 'memory'),
+            (SELECT COUNT(*) FROM handoff WHERE project_id = p.id),
+            (SELECT COUNT(*) FROM node WHERE project_id = p.id AND kind = 'session')
+         FROM project p WHERE p.kind IN ('dir', 'repo') AND p.id IS NOT ?1
+         AND (p.root = ?2 OR p.git_common_dir IN (?3, ?4) OR p.previous_git_common_dir IN (?3, ?4) OR p.restore_key = ?5)
+         AND (?6 IS NULL OR ({IDENTITY}) IS NOT ?6)
+         ORDER BY p.restore_key IS ?5 AND ?5 IS NOT NULL DESC, p.id",
+    ))?;
+    let mut rows = stmt.query(params![current, loc.root.to_string_lossy(), loc.key().to_string_lossy(), lost, marker, identity])?;
+    let mut waiting = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (name, notes, handoffs, sessions): (String, i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        if notes + handoffs + sessions == 0 || name.chars().any(char::is_control) {
+            continue;
+        }
+        let spell = |count, noun| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+        waiting.push(format!(
+            "{}, {}, {} (fox mem attach --project {})",
+            spell(notes, "saved note"),
+            spell(handoffs, "handoff"),
+            spell(sessions, "session digest"),
+            crate::orch::sh_quote(&name)
+        ));
     }
-    Ok(Some(format!("Reconnect saved memory with fox mem attach --project {}", crate::orch::sh_quote(&name))))
+    Ok(match waiting.len() {
+        0 => None,
+        1 => Some(format!("Saved memory is waiting. A person must run the command in their own terminal. {}", waiting[0])),
+        _ => Some(format!(
+            "Saved memory is waiting. A person must choose the matching project and run its command in their own terminal. {}",
+            waiting.join(" | ")
+        )),
+    })
+}
+
+pub(crate) fn ready_attach_hint(cwd: &Path) -> Option<String> {
+    let c = crate::db::open_ro_without_migration()?;
+    let loc = locate_checkout(cwd).main();
+    attach_hint(&c, &loc, None).ok().flatten()
+}
+
+fn displace_path(c: &Connection, key: &Path, keep: Option<i64>) -> Result<()> {
+    c.execute(
+        "UPDATE project SET previous_git_common_dir = git_common_dir, git_common_dir = NULL
+         WHERE git_common_dir = ?1 AND id IS NOT ?2",
+        params![key.to_string_lossy(), keep],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<i64> {
@@ -363,10 +416,11 @@ pub(crate) fn attach(c: &Connection, loc: &Located, name: &str) -> Result<i64> {
         None
     };
     let repo = loc.common_dir.as_deref().filter(|path| *path != key).and_then(directory_identity);
-    tx.execute("UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id != ?2", params![key.to_string_lossy(), p.id])?;
+    displace_path(&tx, key, Some(p.id))?;
     tx.execute(
         &format!(
-            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4, kind = ?6,
+            "UPDATE project SET root = ?1, git_common_dir = ?2, previous_git_common_dir = NULL,
+             identity = ?3, repo_identity = ?4, kind = ?6,
          indexed_at = CASE WHEN ({IDENTITY}) IS ?3 THEN indexed_at ELSE NULL END WHERE id = ?5"
         ),
         params![loc.root.to_string_lossy(), key.to_string_lossy(), identity, repo, p.id, loc.kind],
@@ -593,13 +647,10 @@ pub fn ensure(c: &Connection, loc: &Located) -> Result<Project> {
     }
     let repo = loc.common_dir.as_deref().filter(|p| *p != key).and_then(directory_identity);
     let path = key.to_string_lossy();
-    tx.execute(
-        "UPDATE project SET git_common_dir = NULL WHERE git_common_dir = ?1 AND id IS NOT ?2",
-        params![path, found.as_ref().map(|p| p.id)],
-    )?;
+    displace_path(&tx, key, found.as_ref().map(|p| p.id))?;
     if let Some(p) = found {
         tx.execute(
-            "UPDATE project SET root = ?1, git_common_dir = ?2, identity = ?3, repo_identity = ?4 WHERE id = ?5
+            "UPDATE project SET root = ?1, git_common_dir = ?2, previous_git_common_dir = NULL, identity = ?3, repo_identity = ?4 WHERE id = ?5
              AND (root IS NOT ?1 OR git_common_dir IS NOT ?2 OR identity IS NOT ?3 OR repo_identity IS NOT ?4)",
             params![p.root.to_string_lossy(), path, identity, repo, p.id],
         )?;

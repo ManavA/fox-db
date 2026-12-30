@@ -166,6 +166,22 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
     Ok(a)
 }
 
+pub fn warn_attach(cwd: &Path) {
+    if let Some(hint) = project::ready_attach_hint(cwd) {
+        print_attach_hint(cwd, &hint);
+    }
+}
+
+fn print_attach_hint(cwd: &Path, hint: &str) {
+    if let Ok(target) = cwd.canonicalize()
+        && std::env::current_dir().ok().as_deref() != Some(target.as_path())
+    {
+        eprintln!("fox: Go to {} first. {hint}", query::one_line(&target.to_string_lossy()));
+    } else {
+        eprintln!("fox: {hint}");
+    }
+}
+
 /// Inspect a workspace without migrating the store or changing its data.
 pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
     let usage = "usage: fox status --workspace ABSOLUTE_PATH --read-only --json";
@@ -174,7 +190,7 @@ pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
     anyhow::ensure!(workspace.is_absolute(), "--workspace requires an absolute path");
     let workspace = workspace.canonicalize()?;
     let path = db::db_path();
-    let (schema, project, stale_files) = if path.try_exists()? {
+    let (schema, project, stale_files, hint) = if path.try_exists()? {
         db::read_stable_snapshot(&path, |c| {
             let schema: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let project = match schema {
@@ -188,12 +204,21 @@ pub fn workspace_status(a: &Args) -> anyhow::Result<String> {
                     c.query_row("SELECT COUNT(DISTINCT path) FROM node WHERE project_id = ?1 AND stale = 1", [p.id], |r| r.get::<_, i64>(0))
                 })
                 .transpose()?;
-            Ok((Some(schema), project, stale_files))
+            let hint = if schema >= db::LATEST {
+                let loc = project::locate_checkout(&workspace);
+                project::attach_hint(c, &loc.main(), None)?
+            } else {
+                None
+            };
+            Ok((Some(schema), project, stale_files, hint))
         })?
         .ok_or_else(|| anyhow::anyhow!("store is busy; retry when the SQLite journals are clear"))?
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
+    if let Some(hint) = hint {
+        print_attach_hint(&workspace, &hint);
+    }
     Ok(serde_json::json!({
         "version": 1,
         "fox_version": env!("CARGO_PKG_VERSION"),
@@ -248,8 +273,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
         anyhow::ensure!(person, "memory management requires a person at the CLI");
         if verb == "list"
             && !a.all
-            && p.is_none()
-            && let Some(hint) = project::attach_hint(&c, &loc.main(), None)?
+            && let Some(hint) = project::attach_hint(&c, &loc.main(), p.as_ref().map(|p| p.id))?
         {
             eprintln!("fox: {hint}");
         }
