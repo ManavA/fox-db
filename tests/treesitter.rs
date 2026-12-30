@@ -157,8 +157,8 @@ fn kotlin_kinds_are_specific() {
 fn certain_calls(out: &str) -> usize {
     let line = out.lines().find(|l| l.contains(" call sites in ")).unwrap_or("");
     let n = |s: &str| s.split_whitespace().next().and_then(|w| w.parse::<usize>().ok()).unwrap_or(0);
-    let guessed = line.split_once(", ").map_or(0, |x| n(x.1));
-    n(line) - guessed
+    let unproven = |p: &&str| p.contains(" guessed ") || p.ends_with(" by only definition");
+    n(line) - line.split(", ").filter(unproven).map(n).sum::<usize>()
 }
 
 fn setup(src: &Path) -> (tempfile::TempDir, tempfile::TempDir, project::Project) {
@@ -427,8 +427,8 @@ fn callers_say_when_the_name_occurs_in_unlisted_files() {
     ]);
     let out = fox_code(&p, "wake_task", "callers", 800);
     // Callbacks are references, not calls: counted and listed, and what calls through them is unknown.
-    assert!(out.starts_with("4 lines name `wake_task`: 1 call (1 guessed), 1 definition, 2 references, not calls; may be incomplete: 2 lines pass it as a value, and calls through them are not followed (rel=impact lists the code passing it)\n"), "{out}");
-    assert!(out.contains("1 call sites in 1 files, 1 guessed by name\n"), "{out}");
+    assert!(out.starts_with("4 lines name `wake_task`: 1 call, 1 definition, 2 references, not calls; may be incomplete: 2 lines pass it as a value, and calls through them are not followed (rel=impact lists the code passing it)\n"), "{out}");
+    assert!(out.contains("1 call sites in 1 files, 1 by only definition\n"), "{out}");
     // The mentions are listed with their code, not left to a grep.
     assert!(
         out.contains(
@@ -439,13 +439,13 @@ fn callers_say_when_the_name_occurs_in_unlisted_files() {
         "{out}"
     );
     assert!(!out.contains("rg -nw"), "{out}");
-    // Impact lists the users of the function value alongside the guessed call.
+    // Impact lists the users of the function value alongside the call.
     let out = fox_code(&p, "wake_task", "impact", 800);
-    assert!(out.contains(":2 use_a c:") && out.contains(":1 use_b c:") && out.contains("1 through name guesses"), "{out}");
+    assert!(out.contains(":2 use_a c:") && out.contains(":1 use_b c:") && out.contains("1 by only definition"), "{out}");
     let out = fox_code(&p, "run", "callers", 800);
     assert!(
         !out.contains("may be incomplete")
-            && out.starts_with("1 line names `run`: 0 calls, 1 definition; all accounted for in indexed C/C++/Objective-C/Swift code"),
+            && out.starts_with("1 line names `run`: 0 calls, 1 definition; all accounted for in indexed C/C++/Objective-C/Swift code, so the list is complete"),
         "{out}"
     );
 }
@@ -467,7 +467,7 @@ fn non_call_mentions_do_not_read_as_incomplete() {
     // are not counted; a complete answer lists no extra rows.
     assert!(
         out.starts_with(
-            "6 lines name `plan_query`: 1 call, 1 definition, 3 comments, 1 in strings (may be dynamic uses); all accounted for in indexed C/C++/Objective-C/Swift code\n"
+            "6 lines name `plan_query`: 1 call, 1 definition, 3 comments, 1 in strings (may be dynamic uses); all accounted for in indexed C/C++/Objective-C/Swift code, so the list is complete\n"
         ),
         "{out}"
     );
@@ -506,7 +506,8 @@ fn impact_rows_show_the_use_line() {
     ]);
     let out = fox_code(&p, "HttpError", "impact", 2000);
     assert!(out.contains("  :3 check c:") && out.contains(" | :5 raise HttpError(401)"), "{out}");
-    assert!(out.contains("  :3 (top) guess by name | print(HttpError(500))"), "{out}");
+    assert!(out.contains("  :3 (top) only definition | print(HttpError(500))"), "{out}");
+    assert!(out.starts_with("5 lines name `HttpError`: 2 uses (d1), 1 definition, 2 imports; all accounted for"), "{out}");
 }
 
 /// A Go call through an embedded field (`pl.Evaluator.Preempt()`) reaches the method of the type
@@ -557,8 +558,8 @@ fn completeness_counts_one_word_names_and_uses_outside_symbols() {
     // (what is called through them is not followed). The macro body names helper, and a caller
     // would have to expand the macro to call it.
     for (rel, head) in [
-        ("callers", "6 lines name `helper`: 1 call (1 guessed), 1 definition, 3 references, not calls, 1 unresolved"),
-        ("refs", "6 lines name `helper`: 5 refs (2 guessed), 1 definition; may be incomplete"),
+        ("callers", "6 lines name `helper`: 1 call, 1 definition, 3 references, not calls, 1 unresolved"),
+        ("refs", "6 lines name `helper`: 5 refs, 1 definition; all accounted for"),
         ("impact", "6 lines name `helper`: 5 uses (d1), 1 definition; partial at d1"),
     ] {
         let out = fox_code(&p, "helper", rel, 800);
@@ -1734,7 +1735,7 @@ fn arrow_field_method_callers_are_likely() {
     let fire = out.lines().find(|l| l.contains(" fire c:")).unwrap_or_default();
     assert!(fire.is_empty() || fire.contains("guess"), "{out}");
     let click = out.lines().find(|l| l.contains("Btn.click c:")).unwrap_or_default();
-    assert!(click.contains("guess") && out.contains("2 guessed by name, likely"), "{out}");
+    assert!(click.contains("only definition") && out.contains("1 guessed by name, 1 by only definition, likely"), "{out}");
 }
 
 /// Row code is clipped around the call, not the first mention of the name.
@@ -3257,7 +3258,7 @@ fn c_calls_through_an_alias_macro_reach_its_target() {
     ]);
     let out = fox_code(&p, "abbrev_ref", "callers", 6000);
     let r = rows(&out);
-    assert!(r.lines().any(|l| l.contains(":4 show c:") && l.contains("via macro abbrev_branch") && l.contains("guess")), "{out}");
+    assert!(r.lines().any(|l| l.contains(":4 show c:") && l.contains("via macro abbrev_branch") && l.contains("only definition")), "{out}");
     assert!(r.lines().any(|l| l.contains(":6 show c:") && !l.contains("via macro")), "{out}");
     assert!(!r.contains(":5 "), "{out}");
     let out = fox_code(&p, "abbrev_branch", "callers", 6000);
@@ -3943,7 +3944,7 @@ fn ecmascript_callers_stay_likely_for_names_the_word_index_cannot_track() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_h, _r, p) = inline_project(&[("main.js", "const $ = () => 1;\n$();\n")]);
     let out = fox_code(&p, "$", "callers", 2000);
-    assert!(out.contains("1 call sites in 1 files, 1 guessed by name, likely"), "{out}");
+    assert!(out.contains("1 call sites in 1 files, 1 by only definition, likely"), "{out}");
 }
 
 #[test]
@@ -3962,7 +3963,7 @@ fn python_caller_certainty_matches_runtime_oracle() {
         let mut found = 0;
         for row in out.lines().skip_while(|row| !row.contains(" call sites in ")).skip(1) {
             if let Some((number, _)) = row.strip_prefix("  :").and_then(|row| row.split_once(' ')) {
-                if !row.contains(" guess") {
+                if !row.contains(" guess") && !row.contains(" only definition") {
                     actual.insert(format!("{caller}:{number} {path}:{line}"));
                     found += 1;
                 }
@@ -4344,7 +4345,7 @@ fn c_caller_certainty_matches_compiler_oracle() {
             let mut path = "";
             for row in out.lines() {
                 if let Some((lines, site)) = row.trim_start().strip_prefix(':').and_then(|row| row.split_once(' ')) {
-                    if !site.contains(" guess") {
+                    if !site.contains(" guess") && !site.contains(" only definition") {
                         actual.extend(lines.split(',').map(|line| format!("{path}:{line} {target_path}:{target_line}")));
                     }
                 } else if let Some((file, _)) = row.split_once(" (")
@@ -4524,7 +4525,7 @@ fn call_sites(out: &str) -> Vec<String> {
     let (mut dir, mut file, mut v) = (String::new(), String::new(), vec![]);
     for l in resolved(out).lines() {
         if let Some(row) = l.strip_prefix("  :") {
-            let guess = if row.contains(" guess") { " guess" } else { "" };
+            let guess = [" guess", " only definition"].into_iter().find(|mark| row.contains(mark)).unwrap_or("");
             for line in row.split_whitespace().next().unwrap_or("").split(',') {
                 v.push(format!("{dir}{file}:{line}{guess}"));
             }

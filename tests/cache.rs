@@ -87,6 +87,8 @@ fn session_start_hook_emits_additional_context_json() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
     assert!(v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("Gate: QX-9 is active."));
+    // A brief that takes too long leaves the line that says how to call fox-db.
+    assert!(hook::out_of_time().unwrap().contains(query::BRIEF_TOOLS_LINE));
     // Fail open: garbage in, nothing out.
     assert_eq!(hook::run("session-start", "not json", hook::Harness::Claude), "");
 }
@@ -105,7 +107,7 @@ fn mcp_tool_definitions_are_frozen() {
     assert_eq!(tools, mcp::tools().to_string());
 }
 
-const FROZEN_TOOLS_HASH: &str = "d07f0d50acbedbb5";
+const FROZEN_TOOLS_HASH: &str = "b881326c1dc05d64";
 
 fn fnv_hex(s: &str) -> String {
     // FNV-1a 64: dependency-free and stable across platforms; collisions are irrelevant here.
@@ -468,7 +470,7 @@ fn brief_names_the_mcp_tools_even_when_cut() {
 }
 
 #[test]
-fn tools_are_deferred_and_routing_leaves_simple_work_alone() {
+fn tools_are_deferred_and_routing_sends_callers_to_the_graph() {
     let tools = mcp::tools();
     for tool in tools.as_array().unwrap() {
         assert_ne!(tool["_meta"]["anthropic/alwaysLoad"], true, "{tool}");
@@ -477,7 +479,7 @@ fn tools_are_deferred_and_routing_leaves_simple_work_alone() {
         assert!(!text.contains("even when a grep looks quicker"));
     }
     for text in [mcp::INSTRUCTIONS, query::BRIEF_TOOLS_LINE, include_str!("../skill/SKILL.md")] {
-        assert!(text.contains("known file") && text.contains("one grep"), "{text}");
+        assert!(text.contains("For callers, impact or tracing, call fox_graph first") && !text.contains("Skip Fox"), "{text}");
     }
     for tool in ["fox_find", "fox_graph", "fox_read", "fox_memory"] {
         assert!(query::BRIEF_TOOLS_LINE.contains(tool));

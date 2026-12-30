@@ -283,10 +283,9 @@ fn main() -> ExitCode {
         std::thread::spawn(move || {
             let _ = tx.send(hook::run(&event, &input, h));
         });
-        if let Ok(s) = rx.recv_timeout(deadline)
-            && !s.is_empty()
-        {
-            println!("{s}");
+        let text = rx.recv_timeout(deadline).unwrap_or_else(|_| hook::out_of_time().unwrap_or_default().to_string());
+        if !text.is_empty() {
+            println!("{text}");
         }
         return ExitCode::SUCCESS;
     }

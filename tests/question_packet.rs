@@ -83,6 +83,8 @@ fn guess_rows_sit_apart_from_certain_rows() {
         ("kernel/sched/core.c", "int wake_task(int p) { return 1; }\nstatic int pick(void) { return wake_task(0); }\n"),
         ("kernel/kthread.c", "int kthread_start(void) { return wake_task(0); }\n"),
         ("fs/exec.c", "int do_exec(void) { return wake_task(0); }\n"),
+        // A second definition of the name: what the calls elsewhere reach is a guess.
+        ("lib/fake.c", "static int wake_task(int p) { return 2; }\n"),
     ]);
     let out = packet(&p, "Who calls `wake_task` (defined at kernel/sched/core.c:1)?", 2000);
     let split = out.find("guesses by name").unwrap_or_else(|| panic!("{out}"));

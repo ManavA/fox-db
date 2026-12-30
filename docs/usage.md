@@ -355,11 +355,11 @@ deadline also covers time spent traversing ignored entries. Set `[index].auto_ma
 | Tool | Arguments | Does |
 |---|---|---|
 | `fox_find` | `q`, `kind?` (any/symbol/file/dir/doc/milestone/memory), `project?` (name or `all`), `budget?`, `cursor?` | Ranked search |
-| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/implementors/impact/packet/ready), `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=packet` takes a question as `target` (see `fox packet`); `rel=ready` gives the verdict of `fox ready` for this checkout |
+| `fox_graph` | `target?`, `rel` (callers/callees/refs/conforms/subtypes/extensions/overrides/implementors/impact/path/packet/ready), `to?`, `depth?`, `budget?`, `cursor?` | Code graph of a symbol; `rel=path` shows the calls from `target` to `to`, or from an entry point to `target`; `rel=packet` takes a question as `target` (see `fox packet`); `rel=ready` gives the verdict of `fox ready` for this checkout |
 | `fox_read` | `target`, `mode?` (outline/signature/body/section/context), `lines?` (`a-b`), `budget?`, `cursor?` | Read a handle or path compactly; `h:` handoffs and `x:` session digests too |
 | `fox_memory` | `op` (brief/recall/note/check/post/read/pickup/take/packet/agents/dispatch/wait), `q?`, `text?`, `kind?`, `topic?`, `since?`, `evidence?`, `next?`, `id?`, `harness?`, `writer?`, `reviewer?`, `any?`, `timeout?`, `budget?` | Session brief, recall, notes, the handoff board, packets, the agent tree, dispatch and bounded wait (see [multi-agent.md](multi-agent.md)) |
 
-Clients can defer all four tools. Skip Fox when a known file or one grep answers the question. Use the graph for callers across files and ambiguous names.
+Clients can defer all four tools. For callers, impact or tracing, call fox_graph first. For literal strings, use grep.
 
 - `fox_find`, `fox_graph` and `fox_read` carry `readOnlyHint: true`, so Claude Code may run them in
   parallel; `fox_memory` writes and carries none.
@@ -404,7 +404,7 @@ write one JSON object to stdout.
   "edges": [
     {"handle":"c:2","name":"main","path":"app.py","line":9,"code":"load_config()","certainty":"certain","resolver":"tree-sitter","depth":1}
   ],
-  "coverage": {"complete":true,"notes":["2 lines name `load_config`: 1 call, 1 definition; all accounted for in indexed Python code"]},
+  "coverage": {"complete":true,"notes":["2 lines name `load_config`: 1 call, 1 definition; all accounted for in indexed Python code, so the list is complete"]},
   "stale": false,
   "next_cursor": null
 }
@@ -546,7 +546,7 @@ Or, for any agent that only reads `AGENTS.md`, add:
 
 ```md
 ## Code navigation
-Skip Fox when a known file or one grep answers the question. Use `fox context "Who calls checkout_cart?"` for a cross-file trace or `fox_graph` for callers and impact.
+For callers, impact or tracing, call fox_graph first. For literal strings, use grep. Without MCP tools, use `fox context "Who calls checkout_cart?"`.
 For session history, use `fox mem brief`, `fox mem read` / `fox mem post <finding>`. Rows start with handles and end in path:line;
 `~` rows are tree-sitter, not compiler-resolved.
 ```
@@ -633,7 +633,7 @@ On an error it prints the message to stderr and no JSON. For the edit above:
     "complete": false,
     "notes": [
       "1 guessed caller is neither a proven caller nor a proven non-caller.",
-      "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code",
+      "4 lines name `compute`: 3 calls, 1 definition; all accounted for in indexed Rust code, so the list is complete",
       "3 lines name `area`: 1 call (1 guessed), 1 definition, 1 in 1 same-name definition elsewhere; may be incomplete: 1 line reaches the target only through a guess by name (marked guess); confirm it"
     ]
   },
@@ -1005,6 +1005,8 @@ a test checks the tool list, instructions, briefs, answers and the report schema
   - When the target leads to one module of the project (`patch("pkg.core.load")`, `setattr(core, "load", f)`, `core.load = f`), it takes the calls of that name in that module and the calls that import the name from it. A computed name (`setattr(core, name, f)`) takes every name of the module.
   - When fox cannot tell which object it is, a literal name takes every definition with that name, and a computed name turns certainty off for the whole project. `self`, `cls` and classes are unknown objects: a method can be given a module as its first argument, and a decorator or metaclass can return one. So `self.load = f` anywhere makes every call of a function `load` a guess, and `setattr(self, name, value)` turns certainty off. An object is also unknown when its name is bound twice in the file, when another file rebinds it, or when the `__init__.py` of a package binds the name of the submodule.
 - Some Python code turns certainty off for the whole project, because nothing in the source limits what it changes: `exec`, `eval`, `reload`, `__import__`, import hooks (`sys.meta_path`, `sys.path_hooks`), a `getattr` with a computed or unsafe name, a namespace (`__dict__`, `vars()`, `f_locals`, `f_globals`) used for more than its keys, a write to a part of the import system (`builtins.compile`, a loader's `get_data`), and a use of these names that fox does not recognise. `globals()` takes the calls of its own module. A change to what an import finds (`sys.path`, `sys.modules`, `monkeypatch.syspath_prepend` and `chdir`) takes every call of an imported function and leaves a call of a function in the same file certain.
+- `only definition` on a row marks a call without proof whose name has one definition in the project (in the language's files, fields included), while no import, receiver type or scope points elsewhere. It is more than a guess and less than certain: the receiver may still be an object of a library. `fox check` treats it as a guess, and `--json` gives `"certainty":"guessed","only_definition":true`.
+- `path` follows calls, functions passed as values and dispatch through interfaces, base methods and C function-pointer members. It prefers certain steps, stays out of tests unless an end is in one, and stops after 20,000 definitions or 1.5 seconds in one direction. It reads tree-sitter references only.
 - Python proofs trust code outside the index not to rebind project functions or change how imports resolve: installed packages, pytest plugins, `sitecustomize` and `.pth` files. fox does not model `os.chdir`. It does not follow values reached through `operator.attrgetter`, `inspect.getmembers` or unpickled data, nor a library that takes the module and the name in separate calls (`flexmock(core).should_receive("load")`).
 - `impact` lists, level by level, the definitions that call or name the symbol (a d1 row also shows the line that uses it, as `| :line code`) (a function passed as an argument or named in an initializer table counts; in Python its row is a guess, since nothing shows that it is called), and files that use it at their top level (a C command table, a Python module-level call, a test registered inside an anonymous callback) as `  :line (top)`; such a file is counted but not followed further. Through dispatch it also lists the callers of the interface or base methods the symbol implements or overrides (` via Router.add`) and, for an interface method, its implementations (` implements Router.add`) and their callers. Supertypes are the ones a class names (`implements`, `extends`, base classes). Go dispatch candidates must have every interface method (including embedded ones) and package evidence. This means the types share a directory or the type's package imports the interface's package and names the interface. Certainty requires compatible method signatures from fresh indexed source. A caller of the interface method found only by a name guess is listed but not followed further; in Python and JS it counts only through `self`/`this` or a receiver named like the base type. Lines starting `partial at dN:` say where the answer may be missing something: a line naming it is unresolved, a call that could have meant a dependent the walk expanded (through a receiver named like its type, or with no nearer candidate) was guessed to another same-name definition, the walk stopped (5000 dependents, or past depth 4), or the dispatch candidate list was capped. A longer proved path can take precedence over a shorter guessed path within the requested depth. Guessed rows are marked `guess`; a guess among more than eight same-name definitions, through a receiver not named like the target's type, is not listed, only counted in the header (`, 3 weak guesses left out`) with a `partial` (or, for `callers`, `may be incomplete`) line, since it may be real. Supertypes are followed only when resolved with certainty.
 - Go dispatch certainty requires a shared build configuration. Release tags such as `go1.22` need an exact `toolchain` version in the nearest enclosing `go.work`, or in the nearest project `go.mod` when there is no workspace file. A `go` directive sets a minimum version. Without an exact toolchain version, edges involving release tags stay guessed. Fox evaluates the toolchain suggested in the manifest. Ambient Go toolchain overrides are outside this check. Legacy `// +build` parsing is conservative. Blank-line placement, malformed terms and directives over 101 terms can leave valid edges guessed.

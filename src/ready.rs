@@ -213,7 +213,7 @@ fn callers(c: &mut Connection, w: &mut Work) -> (Callers, String) {
         for note in notes {
             w.note("callers", note);
         }
-        if names.iter().any(|n| !n.contains("all accounted for")) {
+        if names.iter().any(|n| !n.contains("all accounted for") || n.contains("no compiler proof")) {
             w.note("callers", format!("Fox cannot resolve every use of the changed names; `fox check{}` lists them.", w.check_base));
         }
     }

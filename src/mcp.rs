@@ -68,9 +68,9 @@ fn warm() -> &'static std::sync::Mutex<crate::search::Warm> {
 /// Short server instructions, sent once in `initialize`. Frozen with the tool list (see the
 /// hash test): both sit in every request's cached prefix.
 pub const INSTRUCTIONS: &str = "fox-db answers code questions from an index of this repo. \
-Where is X, or what the docs say about X: fox_find q=X. Who calls X, what breaks if X changes: fox_graph target=X rel=callers or impact. \
+For callers, impact or tracing, call fox_graph first: target=X rel=callers or impact, or rel=path target=A to=B. \
+Where is X, or what the docs say about X: fox_find q=X. \
 X's body, or a file's declarations: fox_read target=X. A past decision or handoff: fox_memory op=recall. \
-Skip Fox when a known file or one grep answers the question. \
 After a signature change, rename or removal, run fox check in the checkout before stopping; it lists untouched certain callers. \
 For a literal string, error message or config value, use Grep. \
 Rows end in path:line; pass a row's handle to fox_read or fox_graph.";
@@ -96,11 +96,12 @@ pub fn tools() -> Value {
             "project": {"type": "string", "description": "project name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X? Tree-sitter graph rows show source. Impact without a target uses git diff. Packet takes a question. Ready: can this land?",
+         "description": "Who calls X, what breaks if X changes, how does A reach B? Call this before grep: tree-sitter rows show each call's source and say when the list is complete. rel=path traces target to `to`, or an entry point to target, in one call. Impact without a target uses git diff. Packet takes a question. Ready: can this land?",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
-            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "packet", "ready"]},
+            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "path", "packet", "ready"]},
+            "to": {"type": "string", "description": "path: where it ends"},
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read",
@@ -578,6 +579,10 @@ fn answer(name: &str, a: &Value) -> Result<String> {
             }
             let target = normalize_code_handle(target);
             let (c, p) = target_project(ro, target)?;
+            if rel == "path" {
+                let to = arg_s(a, "to").map(normalize_code_handle);
+                return Ok(while_indexing(Some(&p), crate::tscode::callpath::run(&c, &p, target, to, budget)?));
+            }
             let o = code::CodeOpts { rel, depth: arg_n(a, "depth").unwrap_or(2), budget, cursor, fallback: false };
             Ok(while_indexing(Some(&p), code::run(&c, &p, target, &o)?))
         }

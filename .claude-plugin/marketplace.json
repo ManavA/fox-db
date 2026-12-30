@@ -1,6 +1,6 @@
 {
   "name": "foxdb",
-  "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. Skip Fox when a known file or one grep answers the question. Share memory and handoffs across Claude Code and Codex.",
+  "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. For callers, impact or tracing, call fox_graph first. For literal strings, use grep. Share memory and handoffs across Claude Code and Codex.",
   "owner": {
     "name": "ManavA",
     "url": "https://github.com/ManavA"
@@ -9,7 +9,7 @@
     {
       "name": "foxdb",
       "source": "./plugin",
-      "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. Skip Fox when a known file or one grep answers the question. Includes the foxdb skill and session hooks. Install fox first with scripts/install.sh.",
+      "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. For callers, impact or tracing, call fox_graph first. For literal strings, use grep. Includes the foxdb skill and session hooks. Install fox first with scripts/install.sh.",
       "category": "development"
     }
   ]

@@ -118,6 +118,15 @@ pub(crate) fn context(event: &str, text: String) -> String {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}).to_string()
 }
 
+/// What a session start says when its time is up before the brief is there. The first read of a
+/// large store that is not in memory yet can take longer than the deadline.
+static SHORT_BRIEF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The hook's answer when it ran out of time.
+pub fn out_of_time() -> Option<&'static str> {
+    SHORT_BRIEF.get().map(String::as_str)
+}
+
 fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_only: bool) -> Result<String> {
     if h == Harness::Antigravity {
         // This startup hook exposes only a system-message channel.
@@ -133,6 +142,10 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         return Ok(hint.map_or_else(String::new, |text| context("SessionStart", cap_marked(&text, h.cap_chars()))));
     };
     let branch = loc.git_dir.as_deref().and_then(project::branch);
+    if !memory_only {
+        let short = format!("foxdb \u{b7} {}\n{}\n", query::one_line(&p.name), query::BRIEF_TOOLS_LINE);
+        SHORT_BRIEF.get_or_init(|| context("SessionStart", short));
+    }
     let mut text = if memory_only {
         let notes = crate::memory::brief_with(cfg, &c, &m, &m.root)?;
         let hint = if crate::memory::showing(cfg, &c, Some(&m)) { project::attach_hint(&c, &loc.main(), Some(m.id))? } else { None };

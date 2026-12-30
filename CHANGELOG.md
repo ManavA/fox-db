@@ -3,6 +3,14 @@
 ## Unreleased
 
 - `fox radar` and `fox ready` report every conflict Git finds between two checkouts, whatever the file type. Before, a conflict in HTML, CSS, Markdown or between two imports passed as "no conflict".
+- `fox code A --rel path --to B` (MCP: `fox_graph rel=path target=A to=B`) shows how A reaches B in one answer: each function on the way, with the source line of each call. Without `--to` it starts at an entry point.
+- A call without proof is marked `only definition` when the project defines the name once and no import, receiver type or scope points elsewhere. Before, it was a guess like any other. `callers` says `the list is complete` when every line that names the target is accounted for.
+- The session brief, the MCP instructions and the skill tell agents to call `fox_graph` first for callers, impact and tracing, and to use grep for literal strings.
+- A session start on a large store that is not in memory yet says at least how to call fox-db. Before, it ran out of time and said nothing.
+- `fox index` reads the calls of C files again only for changed files. On a Linux kernel checkout a run without changes took about 40 seconds.
+- `fox find` checks for changed files while it searches, against a smaller record.
+- A question in words ranks a struct field below types and functions unless it names the field, and code that is only reached through a call below the best text matches.
+- A question in one project of a shared store ranks its code by the words of that project alone.
 - `fox mem sync` shares notes between your own computers, for the projects you turn on. Edits, replaced decisions and deletions follow. It is off by default, and fox still has no network code: it writes and reads change packets that another program carries. See [docs/shared-memory.md](docs/shared-memory.md#sync-between-your-computers).
 - A note that a person wrote on another of your computers names that computer as its author, for example `person at "Desk"`. Only what you wrote or confirmed here says `person`.
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.

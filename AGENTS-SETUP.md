@@ -1,7 +1,7 @@
 # Setting up fox-db (for AI agents)
 
 fox-db gives Claude Code, Codex and other coding agents a local code graph for
-finding callers and tracing change impact. Skip Fox when a known file or one grep answers the question.
+finding callers and tracing change impact. For callers, impact or tracing, call fox_graph first. For literal strings, use grep.
 For a shared API, use `fox_graph` with `rel=callers` or `rel=impact`. After a
 signature change, run `fox check` before stopping to list untouched `certain` callers.
 Agents using the same fox-db store share durable memory and handoffs.
@@ -393,7 +393,7 @@ project's `AGENTS.md` (show them to the user; do not edit `CLAUDE.md` or memory 
 
 ```md
 ## Code navigation
-Skip Fox when a known file or one grep answers the question. Use `fox context "Who calls checkout_cart?"` for a cross-file trace or `fox_graph` for callers and impact.
+For callers, impact or tracing, call fox_graph first. For literal strings, use grep. Without MCP tools, use `fox context "Who calls checkout_cart?"`.
 - Shared agent context lives in fox-db: `fox_memory op=read since=me` for new board posts, `op=take id=h:…` before working a handoff, `op=post` for findings; packets via `fox handoff render h:…`.
 ```
 
