@@ -3075,6 +3075,9 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
         })
         .collect();
     let todo_paths: HashSet<&str> = todo.iter().map(|f| f.0.as_str()).collect();
+    let left = |path: &String| !now.contains(path.as_str()) && only.is_none_or(|paths| paths.contains(path));
+    // Files that stay too deep to read, of which a partial run does not list all.
+    let unread_c = too_deep.keys().any(|path| crate::ccalls::applies(path) && !todo_paths.contains(path.as_str()) && !left(path));
     // Keep one batch in memory and stage the rest in an anonymous file. Every
     // source read and parse happens before we take the store's write lock.
     const PARSE_BATCH: usize = 256;
@@ -3130,7 +3133,8 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
     };
     let mut work_count = first.len();
     let mut replaced = Vec::new();
-    let mut c_files = crate::ccalls::stored_files(c, p.id)?;
+    let c_before = crate::ccalls::stored_files(c, p.id)?;
+    let mut c_files = c_before.clone();
     for path in &removed {
         c_files.remove(path);
     }
@@ -3178,20 +3182,24 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
         })
         .transpose()?;
     trace("ts parse", t0);
-    let evidence = (!c_files.is_empty()).then(|| {
+    // A store upgraded past the ambiguity column re-scores every reference once.
+    let rescore = db::rescore_pending(c, p.id);
+    let evidence = if c_files.is_empty() {
+        None
+    } else if unread_c || files.iter().any(|(path, ..)| crate::ccalls::applies(path) && !c_files.contains_key(path)) {
         // A new translation unit that we could not read may contain another definition.
-        if files.iter().any(|(path, ..)| crate::ccalls::applies(path) && !c_files.contains_key(path)) {
-            crate::ccalls::Evidence::unavailable()
-        } else {
-            crate::ccalls::Evidence::gather(&p.root, c_files)
-        }
-    });
+        Some(crate::ccalls::Evidence::unavailable())
+    } else {
+        let others = work_count > 0 || !removed.is_empty() || rescore || reindex;
+        crate::ccalls::Evidence::after(c, p.id, &p.root, &c_before, c_files, others)
+    };
     trace("ts c calls", t0);
     let bulk = work_count > 5000 && (old.is_empty() || replaced.len() > old.len() / 2);
     let tx = db::write_tx(c)?;
     if db::project_generation(&tx, p.id) != generation
         || outbox::state(&tx, p.id).is_some_and(|s| s.1 == "filling") != fill
         || (db::reindex_pending(&tx, p.id) || fill) != reindex
+        || db::rescore_pending(&tx, p.id) != rescore
     {
         return Ok(None);
     }
@@ -3237,7 +3245,7 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
         tx.execute("DELETE FROM ts_file WHERE project_id = ?1 AND path = ?2", params![p.id, path])?;
         st.removed += 1;
     }
-    for path in too_deep.keys().filter(|path| todo_paths.contains(path.as_str()) || (only.is_none() && !now.contains(path.as_str()))) {
+    for path in too_deep.keys().filter(|path| todo_paths.contains(path.as_str()) || left(path)) {
         tx.execute("DELETE FROM meta WHERE k = ?1", [too_deep_key(p.id, path)])?;
     }
     // Each file's word row, written after the loop in rowid order (see `store_words`).
@@ -3358,8 +3366,6 @@ fn try_index_project(c: &mut Connection, p: &Project, delta: Option<&crate::inve
         )?;
     }
     trace("ts parse+store", t0);
-    // A store upgraded past the ambiguity column re-scores every reference once.
-    let rescore = db::rescore_pending(&tx, p.id);
     let mut call_proofs_changed = false;
     if st.parsed > 0 || st.removed > 0 || rescore || evidence.is_some() {
         let proofs = evidence.map(|evidence| evidence.store(&tx, p.id)).transpose()?;
@@ -6136,7 +6142,11 @@ fn resolve_with_proofs(
                 refs.extend(q.query_map([pid], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
             }
             // A prototype, included file or compile command can change an otherwise untouched call.
-            if let Some(proofs) = call_proofs {
+            if let Some(changed) = call_proofs.and_then(|proofs| proofs.changed()) {
+                for path in changed {
+                    refs.extend(by_path.query_map(params![pid, path], map_ref)?.flatten().filter(|r| seen.insert(r.rowid)));
+                }
+            } else if let Some(proofs) = call_proofs {
                 let mut q = tx.prepare_cached(&format!(
                     "SELECT {REF_COLS} FROM ts_ref WHERE project_id = ?1 AND kind = 'call' AND dst != 0 AND amb <= 0
                      AND path IN (SELECT path FROM ts_file WHERE project_id = ?1 AND lang IN ('c', 'cpp'))"
