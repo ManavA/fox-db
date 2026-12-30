@@ -395,6 +395,36 @@ fn an_archived_note_is_among_the_first_three_and_never_above_an_active_match() {
 }
 
 #[test]
+fn in_a_store_of_two_notes_the_active_one_comes_first() {
+    for (outdated, current, question) in [
+        ("The deploy port is 8080", "The deploy port is 9090", "deploy port"),
+        ("deploy port is 8080", "deploys on port 9090 now", "which deploy port is it"),
+        ("backup hour is four", "backups start at six since May", "what is the backup hour"),
+        ("invoice courier is Heron Post", "invoices go out by Gull Mail", "who is the invoice courier"),
+    ] {
+        for old_first in [true, false] {
+            let lab = Lab::new(&["repo"]);
+            let mut texts = [outdated, current];
+            if !old_first {
+                texts.reverse();
+            }
+            let handles = texts.map(|text| lab.note("repo", text, &[]));
+            let (old, new) = if old_first { (&handles[0], &handles[1]) } else { (&handles[1], &handles[0]) };
+            lab.db().execute("UPDATE node SET meta = json_set(meta, '$.archived', 5, '$.person', NULL) WHERE id = ?1", [id(old)]).unwrap();
+            let out = lab.recall("repo", question);
+            let place = |handle: &str| out.lines().filter(|l| l.starts_with("g:")).position(|l| l.starts_with(&format!("{handle} ")));
+            assert_eq!((place(new), place(old)), (Some(0), Some(1)), "{question}\n{out}");
+        }
+    }
+    let lab = Lab::new(&["repo"]);
+    let old = lab.note("repo", "Zebra crossing lights blink amber", &[]);
+    lab.note("repo", "The deploy port is 9090", &[]);
+    lab.db().execute("UPDATE node SET meta = json_set(meta, '$.archived', 5, '$.person', NULL) WHERE id = ?1", [id(&old)]).unwrap();
+    let out = lab.recall("repo", "zebra crossing lights");
+    assert!(out.lines().find(|l| l.starts_with("g:")).is_some_and(|l| l.starts_with(&format!("{old} "))), "{out}");
+}
+
+#[test]
 fn hooks_leave_archived_notes_out() {
     let lab = Lab::new(&["repo"]);
     fs::write(lab.root("repo").join("harbour.py"), "def crane_roster():\n    return 1\n").unwrap();

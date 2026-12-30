@@ -21,6 +21,7 @@ pub(crate) const BESIDE_BEST: f64 = 0.6;
 pub(crate) const CLEARLY: f64 = 0.1;
 /// Without a model the best rows stay whatever they hold.
 const KEPT: usize = 3;
+const FEW: i64 = 10;
 /// Matches counted for one word; one with more tells rows apart no better.
 const COUNTED: usize = 1_000;
 /// Matches of one word read in one pass.
@@ -102,6 +103,8 @@ impl Held {
 /// A question's words and how much each tells, taken from one scope.
 pub(crate) struct Question {
     words: Vec<Word>,
+    /// Too few rows to say which words are common.
+    few: bool,
 }
 
 impl Question {
@@ -126,14 +129,14 @@ impl Question {
             let weight = ((total as f64 + 1.0) / (n as f64 + 0.5)).ln().max(0.0);
             Ok(Word { tokens: tokens(&stem), expr, prefix, weight })
         };
-        Ok(Question { words: stems(question).into_iter().take(64).map(weigh).collect::<Result<_>>()? })
+        Ok(Question { words: stems(question).into_iter().take(64).map(weigh).collect::<Result<_>>()?, few: total < FEW })
     }
 
     /// What each of `hits` holds. The text of notes and digests is at hand; for the rest the index
     /// is asked.
     pub(crate) fn held(&self, c: &Connection, hits: &[Hit]) -> Result<HashMap<i64, Held>> {
         let all: f64 = self.words.iter().map(|w| w.weight).sum();
-        let telling = all / self.words.len().max(1) as f64 / 2.0;
+        let telling = if self.few { 0.0 } else { all / self.words.len().max(1) as f64 / 2.0 };
         let mut held: HashMap<i64, Held> = HashMap::new();
         let mut add = |id: i64, i: usize| {
             let (row, weight) = (held.entry(id).or_default(), self.words[i].weight);
