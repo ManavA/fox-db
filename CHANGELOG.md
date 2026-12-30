@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `fox radar` and `fox ready` report every conflict Git finds between two checkouts, whatever the file type. Before, a conflict in HTML, CSS, Markdown or between two imports passed as "no conflict".
 - `fox mem sync` shares notes between your own computers, for the projects you turn on. Edits, replaced decisions and deletions follow. It is off by default, and fox still has no network code: it writes and reads change packets that another program carries. See [docs/shared-memory.md](docs/shared-memory.md#sync-between-your-computers).
 - A note that a person wrote on another of your computers names that computer as its author, for example `person at "Desk"`. Only what you wrote or confirmed here says `person`.
 - `fox mem show` lists the other versions of a note that was edited on two computers at once.

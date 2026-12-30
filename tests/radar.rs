@@ -237,6 +237,61 @@ fn a_textual_conflict_says_so() {
 }
 
 #[test]
+fn a_textual_conflict_in_a_file_without_definitions_is_certain() {
+    let lab = Lab::new(&[RUST, &[("web/index.html", "<body>\n<p>one</p>\n<h1>Title</h1>\n</body>\n")]].concat());
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    edit(&a, "web/index.html", "Title", "Harvest");
+    edit(&b, "web/index.html", "Title", "Orchard");
+    let expected = ["same_definition certain conflict web/index.html a:web/index.html:3:body b:web/index.html:3:body"];
+    let (code, v) = lab.radar(&a, &["--mine"]);
+    assert_eq!((code, rows(&v)), (3, expected.map(String::from).to_vec()), "{v}");
+    lab.commit(&a);
+    lab.commit(&b);
+    let (code, v) = lab.radar(&a, &["--mine"]);
+    assert_eq!((code, rows(&v)), (3, expected.map(String::from).to_vec()), "{v}");
+}
+
+#[test]
+fn a_textual_conflict_with_a_main_branch_that_moved_on_is_found() {
+    let lab = Lab::new(&[RUST, &[("notes.txt", "one\ntwo\nthree\n")]].concat());
+    let a = lab.worktree("a");
+    edit(&a, "notes.txt", "two", "a side");
+    lab.commit(&a);
+    edit(&lab.main(), "notes.txt", "two", "main side");
+    lab.commit(&lab.main());
+    let (code, v) = lab.radar(&a, &["--mine"]);
+    assert_eq!((code, v["conflicts"].as_u64(), v["rows"][0]["definition"].as_str()), (3, Some(1), Some("notes.txt")), "{v}");
+}
+
+#[test]
+fn git_conflicts_outside_definitions_and_between_new_or_removed_files_count() {
+    let lab = Lab::new(&[RUST, &[("a.css", "p {}\n"), ("far.txt", "1\n2\n3\n4\n5\n6\n7\n")]].concat());
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    edit(&a, "src/lib.rs", "pub mod parser;", "// a\npub mod parser;");
+    edit(&b, "src/lib.rs", "pub mod parser;", "// b\npub mod parser;");
+    write(&a, "new.md", "a\n");
+    write(&b, "new.md", "b\n");
+    fs::remove_file(a.join("a.css")).unwrap();
+    edit(&b, "a.css", "{}", "{ margin: 0 }");
+    edit(&a, "far.txt", "1", "one");
+    edit(&b, "far.txt", "7", "seven");
+    let (_, v) = lab.radar(&a, &["--mine"]);
+    let found: Vec<_> = v["rows"].as_array().unwrap().iter().map(|r| r["definition"].as_str().unwrap()).collect();
+    assert_eq!(found, ["a.css", "new.md", "src/lib.rs"], "{v}");
+    assert_eq!((&v["rows"][0]["left"]["change"], &v["rows"][1]["right"]["change"]), (&"removed".into(), &"added".into()));
+}
+
+#[test]
+fn a_secret_file_both_sides_changed_is_not_read_and_said() {
+    let lab = Lab::new(&[RUST, &[(".env", "KEY=1\n")]].concat());
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    edit(&a, ".env", "1", "2");
+    edit(&b, ".env", "1", "3");
+    let (_, v) = lab.radar(&a, &["--mine"]);
+    assert!(rows(&v).is_empty() && notes(&v).contains("a and b both changed 1 file that was not compared"), "{v}");
+}
+
+#[test]
 fn identical_and_formatting_edits_are_no_conflict() {
     let lab = Lab::new(RUST);
     let (a, b, c) = (lab.worktree("a"), lab.worktree("b"), lab.worktree("c"));
@@ -468,8 +523,13 @@ fn an_overload_is_never_certain() {
     edit(&a, "src/Price.java", "return a;", "return a + 1;");
     edit(&b, "src/Price.java", "return a;", "return a + 2;");
     let (code, v) = lab.radar(&a, &[]);
-    assert_eq!(rows(&v), ["same_definition guessed conflict Price.of a:src/Price.java:2:body b:src/Price.java:2:body"], "{v}");
-    assert_eq!(code, 0);
+    // Only the text is certain: Git cannot merge the two lines.
+    let expected = [
+        "same_definition certain conflict src/Price.java a:src/Price.java:3:body b:src/Price.java:3:body",
+        "same_definition guessed conflict Price.of a:src/Price.java:2:body b:src/Price.java:2:body",
+    ];
+    assert_eq!(rows(&v), expected, "{v}");
+    assert_eq!(code, 3);
 }
 
 #[test]

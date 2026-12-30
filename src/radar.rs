@@ -36,6 +36,9 @@ const TEXT_CERTAIN: usize = 30;
 const TEXT_OTHER: usize = 10;
 /// Calls of one callee in one changed function that are looked up.
 const MAX_CALLS: usize = 5;
+/// A larger file that Git does not track, such as a data set, is not compared as text.
+const MAX_UNTRACKED: u64 = 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct Options {
     pub revs: Vec<String>,
@@ -128,6 +131,8 @@ struct FileSide {
 /// What one checkout changed since one merge base.
 #[derive(Default)]
 struct Side {
+    /// Every changed path, code or not.
+    touched: BTreeSet<String>,
     files: BTreeMap<String, FileSide>,
     changes: Vec<Change>,
     notes: Vec<String>,
@@ -219,7 +224,7 @@ impl Merger {
         c
     }
 
-    /// The checkout as a commit: HEAD plus its uncommitted code files.
+    /// The checkout as a commit: HEAD plus its uncommitted files that may be read.
     fn commit(&mut self, i: usize, side: &Checkout) -> Option<String> {
         if let Some(known) = self.commits.get(&i) {
             return known.clone();
@@ -230,8 +235,7 @@ impl Merger {
     }
 
     fn snapshot(&self, i: usize, side: &Checkout) -> Result<String> {
-        let paths: Vec<&str> =
-            side.uncommitted.keys().map(String::as_str).filter(|path| lang::for_path(path).is_some() && !left_out(path)).collect();
+        let paths: Vec<&str> = side.uncommitted.keys().map(String::as_str).filter(|path| in_snapshot(side, path)).collect();
         let Some(root) = side.root.as_deref().filter(|_| !paths.is_empty()) else { return Ok(side.head.clone()) };
         let index = self.dir.path().join(format!("index-{i}"));
         output(self.git(root).env("GIT_INDEX_FILE", &index).args(["read-tree", &side.head]))?;
@@ -266,6 +270,18 @@ impl Merger {
 
 fn left_out(path: &str) -> bool {
     crate::tiers::is_denied_path(path) || search::is_vendor_or_generated(path)
+}
+
+/// Whether the merge sees the file's uncommitted text.
+fn in_snapshot(side: &Checkout, path: &str) -> bool {
+    let small = || {
+        let root = side.root.as_deref()?;
+        Some(std::fs::symlink_metadata(root.join(path)).ok()?.len() <= MAX_UNTRACKED)
+    };
+    match side.uncommitted.get(path) {
+        Some(Uncommitted::Untracked) => !left_out(path) && small() == Some(true),
+        _ => !crate::tiers::is_denied_path(path),
+    }
 }
 
 /// Languages where a second definition of a name in one scope is an error or replaces the first.
@@ -487,11 +503,19 @@ impl<'a> Radar<'a> {
         read_diff(&output(&mut c)?)
     }
 
+    /// Every path that differs from `base`.
+    fn touched(&self, checkout: &Checkout, base: &str) -> Result<BTreeSet<String>> {
+        let mut c = git(self.repo);
+        c.args(["diff-tree", "-r", "--name-only", "--no-renames", "-z", base, &checkout.head, "--"]);
+        Ok(checkouts::fields(&output(&mut c)?).chain(checkout.uncommitted.keys().cloned()).collect())
+    }
+
     fn read_side(&mut self, checkout: &Checkout, base: &str) -> Result<Side> {
         let mut out = Side::default();
         if checkout.head == base && checkout.uncommitted.is_empty() {
             return Ok(out);
         }
+        out.touched = self.touched(checkout, base)?;
         struct Todo {
             path: String,
             old: Option<String>,
@@ -646,14 +670,27 @@ impl<'a> Radar<'a> {
         self.duplicates((i, &a), (j, &b), &mut found);
         self.calls((i, &a), (j, &b), &mut found)?;
         self.calls((j, &b), (i, &a), &mut found)?;
-        if found.is_empty() {
-            return Ok(Vec::new());
-        }
         let list = self.list;
         let (left, right) = (&list[i], &list[j]);
+        let shared: Vec<&String> = a.touched.intersection(&b.touched).collect();
+        if found.is_empty() && shared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unread = |side: &Checkout, path: &str| side.uncommitted.contains_key(path) && !in_snapshot(side, path);
+        let skipped = shared.iter().filter(|path| unread(left, path) || unread(right, path)).count();
+        if skipped > 0 {
+            let files = count(skipped, "file that was not compared", "files that were not compared");
+            self.notes.insert(format!(
+                "{} and {} both changed {files} (a secret-like name, or untracked and vendored, generated or over 1 MiB).",
+                left.name, right.name
+            ));
+        }
         let merge = self.merger.as_mut().and_then(|m| m.merge(self.repo, given, (i, left), (j, right)));
         if merge.is_none() {
-            self.notes.insert(format!("Git could not merge {} and {} in memory, so `git` is null for their rows.", left.name, right.name));
+            self.notes.insert(format!(
+                "Git could not merge {} and {} in memory, so `git` is null for their rows and conflicts in text are missing.",
+                left.name, right.name
+            ));
         }
         let mut rows = Vec::new();
         for Found { mut row, check } in found {
@@ -683,7 +720,49 @@ impl<'a> Radar<'a> {
             }
             rows.push(row);
         }
+        for path in merge.iter().flat_map(|m| &m.conflicts) {
+            let told = |r: &Row| r.certainty == "certain" && r.level == "conflict" && (r.left.path == *path || r.right.path == *path);
+            if !rows.iter().any(told) {
+                rows.push(self.text_conflict(path, (left, &a), (right, &b), base)?);
+            }
+        }
         Ok(rows)
+    }
+
+    /// A conflict that Git reports in a file and no definition explains. The file is its `definition`.
+    fn text_conflict(&self, path: &str, a: (&Checkout, &Side), b: (&Checkout, &Side), base: &str) -> Result<Row> {
+        let read = |(checkout, side): (&Checkout, &Side)| -> Result<Option<Changed>> {
+            let known = side.touched.contains(path) && !matches!(checkout.uncommitted.get(path), Some(Uncommitted::Untracked));
+            Ok(if known { self.diff(checkout, base, Some(&[path]))?.pop() } else { None })
+        };
+        let (x, y) = (read(a)?, read(b)?);
+        let hunks = |c: &Option<Changed>| c.as_ref().and_then(|c| c.hunks.clone()).unwrap_or_default();
+        let (left, right) = (hunks(&x), hunks(&y));
+        let touch = |p: &Hunk, q: &Hunk| p.old <= q.old + q.old_len && q.old <= p.old + p.old_len;
+        let first = left.iter().find_map(|p| right.iter().find(|q| touch(p, q)).map(|q| (p.new, q.new)));
+        let (at_left, at_right) = first.unwrap_or((1, 1));
+        let place = |(checkout, _): (&Checkout, &Side), c: &Option<Changed>, line: i64| Place {
+            checkout: checkout.name.clone(),
+            path: path.to_string(),
+            line: line.max(1),
+            change: match (c.as_ref().map(|c| c.status), checkout.uncommitted.get(path)) {
+                (Some(b'A'), _) | (_, Some(Uncommitted::Untracked)) => "added",
+                (Some(b'D'), _) => "removed",
+                _ => "body",
+            },
+            before: None,
+            after: None,
+            caller: None,
+        };
+        Ok(Row {
+            kind: "same_definition",
+            level: "conflict",
+            certainty: "certain",
+            definition: path.to_string(),
+            git: Some("conflict"),
+            left: place(a, &x, at_left),
+            right: place(b, &y, at_right),
+        })
     }
 
     fn place(&self, i: usize, c: &Change) -> Place {
@@ -1168,6 +1247,7 @@ fn told(r: &Row) -> String {
         "removed" if p.after.is_some() => "renames it",
         "removed" => "removes it",
         "signature" => "changes the signature",
+        _ if r.definition == p.path => "edits it",
         _ => "changes the body",
     };
     let right = match &r.right.after {
