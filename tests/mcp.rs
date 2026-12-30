@@ -513,9 +513,11 @@ fn concurrent_first_calls_can_open_the_same_cold_store() {
     let store = home.join("store");
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(&home).unwrap();
-    let barrier = std::sync::Barrier::new(64);
+    // macOS allows this test process 256 open files, and each call needs several.
+    let count = if cfg!(target_os = "macos") { 32 } else { 64 };
+    let barrier = std::sync::Barrier::new(count);
     std::thread::scope(|scope| {
-        let calls: Vec<_> = (0..64)
+        let calls: Vec<_> = (0..count)
             .map(|_| {
                 scope.spawn(|| {
                     barrier.wait();
