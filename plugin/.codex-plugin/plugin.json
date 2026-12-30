@@ -1,6 +1,6 @@
 {
   "name": "foxdb",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Find callers across files, tell same-name definitions apart and trace the impact of a change from a local code index. After a signature change, fox check lists certain callers you have not touched. For callers, impact or tracing, call fox_graph first. For literal strings, use grep. Share memory and handoffs with Claude Code. Install fox first with scripts/install.sh.",
   "author": {
     "name": "ManavA",

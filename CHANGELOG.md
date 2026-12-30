@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0 (2026-12-29)
+
 - `fox radar` and `fox ready` report every conflict Git finds between two checkouts, whatever the file type. Before, a conflict in HTML, CSS, Markdown or between two imports passed as "no conflict".
 - `fox code A --rel path --to B` (MCP: `fox_graph rel=path target=A to=B`) shows how A reaches B in one answer: each function on the way, with the source line of each call. Without `--to` it starts at an entry point.
 - A call without proof is marked `only definition` when the project defines the name once and no import, receiver type or scope points elsewhere. Before, it was a guess like any other. `callers` says `the list is complete` when every line that names the target is accounted for.
