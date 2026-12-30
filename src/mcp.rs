@@ -68,10 +68,10 @@ fn warm() -> &'static std::sync::Mutex<crate::search::Warm> {
 /// Short server instructions, sent once in `initialize`. Frozen with the tool list (see the
 /// hash test): both sit in every request's cached prefix.
 pub const INSTRUCTIONS: &str = "fox-db answers code questions from an index of this repo. \
-For callers, impact or tracing, call fox_graph first: target=X rel=callers or impact, or rel=path target=A to=B. \
-Where is X, or what the docs say about X: fox_find q=X. \
+For callers, impact or tracing, call fox_graph first: target=X rel=callers|impact, or target=A rel=path to=B. \
+Where is X, or docs on X: fox_find q=X. \
 X's body, or a file's declarations: fox_read target=X. A past decision or handoff: fox_memory op=recall. \
-After a signature change, rename or removal, run fox check in the checkout before stopping; it lists untouched certain callers. \
+After a signature change, rename or removal, run fox check before stopping; it lists untouched certain callers. \
 For a literal string, error message or config value, use Grep. \
 Rows end in path:line; pass a row's handle to fox_read or fox_graph.";
 
@@ -84,8 +84,8 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26
 /// read tools carry `readOnlyHint` so Claude Code may run them in parallel; `fox_memory` writes.
 pub fn tools() -> Value {
     let ro = json!({"readOnlyHint": true});
-    let budget = json!({"type": "integer", "description": "tokens, default 500, max 4000"});
-    let cursor = json!({"type": "integer", "description": "from a '+N more · cursor=K' footer"});
+    let budget = json!({"type": "integer", "description": "tokens (500, max 4000)"});
+    let cursor = json!({"type": "integer", "description": "K from '+N more · cursor=K'"});
     json!([
         {"name": "fox_find",
          "description": "Where is X? Finds symbols, files and docs. For a literal string, error message or config value, use Grep. Earlier decisions: fox_memory op=recall. ~ = not compiler-resolved (tree-sitter, or Swift changed since the build).",
@@ -93,15 +93,15 @@ pub fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["q"], "properties": {
             "q": {"type": "string"},
             "kind": {"type": "string", "enum": ["any", "symbol", "file", "dir", "doc", "milestone", "memory"]},
-            "project": {"type": "string", "description": "project name or 'all'"},
+            "project": {"type": "string", "description": "name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X, what breaks if X changes, how does A reach B? Call this before grep: tree-sitter rows show each call's source and say when the list is complete. rel=path traces target to `to`, or an entry point to target, in one call. Impact without a target uses git diff. Packet takes a question. Ready: can this land?",
+         "description": "Who calls X, what breaks if X changes, how does A reach B? Call before grep; tree-sitter rows, says when a list is complete. path: calls from target to `to`, or from an entry point. Impact without target: git diff. Packet: a question. Ready: can this land?",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
             "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "path", "packet", "ready"]},
-            "to": {"type": "string", "description": "path: where it ends"},
+            "to": {"type": "string"},
             "depth": {"type": "integer", "description": "impact depth, default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read",
@@ -133,9 +133,9 @@ pub fn tools() -> Value {
             "next": {"type": "string", "description": "packet next steps"},
             "id": {"type": "string", "description": "h: handle; for wait, agent ids or h: (space-separated)"},
             "harness": {"type": "string", "enum": ["codex", "claude"]},
-            "writer": {"type": "boolean", "description": "dispatch holding the repo writer lease"},
-            "reviewer": {"type": "boolean", "description": "dispatch a reviewer: task only, no brief"},
-            "any": {"type": "boolean", "description": "wait until any one target finishes"},
+            "writer": {"type": "boolean", "description": "holds the repo writer lease"},
+            "reviewer": {"type": "boolean", "description": "reviewer: task only, no brief"},
+            "any": {"type": "boolean", "description": "wait for any one"},
             "timeout": {"type": "integer", "description": "wait seconds, max 50"},
             "budget": budget}}}
     ])

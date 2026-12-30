@@ -36,18 +36,16 @@ fn family(path: &str) -> &'static str {
     crate::lang::for_path(path).map_or("", |l| l.family)
 }
 
-/// Whether `module` can be the one that holds `path`: relative, or sharing a part with it.
+/// Whether an import of `module` can bring in what `path` declares: in Go it names the folder,
+/// elsewhere the last part of its name is part of the path. `.` and `..` name a package.
 fn holds(module: &str, path: &str) -> bool {
-    let words = |s: &str| s.split(['.', '/', ':']).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
-    let place = words(path);
-    module.starts_with('.') || words(module).iter().any(|w| matches!(w.as_str(), "crate" | "self" | "super") || place.contains(w))
-}
-
-/// Whether an import of `module` can bring in what `path` declares: the last part of its name is
-/// part of the path.
-fn brings(module: &str, path: &str) -> bool {
-    let last = module.rsplit(['.', '/', ':']).find(|w| !w.is_empty());
-    last.is_some_and(|last| path.split(['.', '/']).any(|w| w == last))
+    if family(path) == "go" {
+        let place = folder(path);
+        return !place.is_empty() && (place.ends_with(module) || module.ends_with(place));
+    }
+    let bare = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"].iter().find_map(|ext| module.strip_suffix(ext)).unwrap_or(module);
+    let last = bare.rsplit(['.', '/', ':']).find(|w| !w.is_empty());
+    last.is_none_or(|last| path.split(['.', '/']).any(|w| w == last))
 }
 
 /// Languages whose calls were checked against a compiler or language server (docs/usage.md).
@@ -59,7 +57,11 @@ impl Only {
     pub(crate) fn reaches(&mut self, c: &Connection, pid: i64, call: &Call) -> bool {
         let target = self.targets.entry(call.dst).or_insert_with(|| target(c, pid, call.dst));
         let Some(Target { sym, private }) = target else { return false };
-        if !checked(call.path) || *private && sym.path != call.path {
+        if !checked(call.path) || family(call.path) != family(&sym.path) || *private && sym.path != call.path {
+            return false;
+        }
+        // What a macro body names is called wherever the macro is used.
+        if family(call.path) == "c" && crate::tscode::by_id(c, call.src).is_some_and(|caller| caller.kind == "macro") {
             return false;
         }
         let imports = self.imports.entry(call.path.to_string()).or_insert_with(|| imports(c, pid, call.path).unwrap_or_default());
@@ -106,8 +108,7 @@ impl Only {
         }
         // An object of unknown type: a library may have a method of the name too, the more so when
         // the name is one common word or the definition is itself in a library.
-        let near = family(call.path) == "go" && folder(call.path) == folder(&sym.path)
-            || imports.iter().any(|(_, m)| brings(m, &sym.path) && holds(m, &sym.path));
+        let near = family(call.path) == "go" && folder(call.path) == folder(&sym.path) || imports.iter().any(|(_, m)| holds(m, &sym.path));
         let library = crate::search::is_vendor_or_generated;
         let distinct = crate::search::ident_parts(&sym.name).len() > 1 && (!library(&sym.path) || library(call.path));
         member.is_some() && (near || distinct)

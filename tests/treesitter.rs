@@ -559,7 +559,7 @@ fn completeness_counts_one_word_names_and_uses_outside_symbols() {
     // would have to expand the macro to call it.
     for (rel, head) in [
         ("callers", "6 lines name `helper`: 1 call, 1 definition, 3 references, not calls, 1 unresolved"),
-        ("refs", "6 lines name `helper`: 5 refs, 1 definition; all accounted for"),
+        ("refs", "6 lines name `helper`: 5 refs (1 guessed), 1 definition; may be incomplete"),
         ("impact", "6 lines name `helper`: 5 uses (d1), 1 definition; partial at d1"),
     ] {
         let out = fox_code(&p, "helper", rel, 800);

@@ -3,7 +3,7 @@
 //! does the hops for it: for each symbol the question names, the definition line, `callers` and
 //! 2-hop `impact`, with implementors for Rust traits, trait methods and types.
 //!
-//! Rows resolved only by a guess by name move under a `guesses by name` heading after the certain
+//! Rows resolved only by a guess by name, or without proof to the only definition, move under a `guesses by name` heading after the certain
 //! rows of their answer. The budget drops guesses first and prioritizes proven Rust implementors
 //! and affected functions. A question naming no indexed symbol gets `fox find` results instead.
 
@@ -317,6 +317,7 @@ fn is_guess(row: &str) -> bool {
         || head.contains(" guess 1 of ")
         || head.contains(" guess by name")
         || head.contains(" guess (via")
+        || head.contains(" only definition")
 }
 
 /// Rank certain rows by depth and ledger group. The trimmer handles marked guesses first.
@@ -469,7 +470,7 @@ fn parse(answer: &str, impact: bool, rust: bool, callers: &[String], lines: &mut
     lines.extend(certain);
     if !guessed.is_empty() {
         lines.push(Line {
-            text: "guesses by name (not certain; confirm each before relying on it):".into(),
+            text: "guesses by name and calls marked `only definition` (not certain; confirm each before relying on it):".into(),
             part: Part::Head,
             heads: vec![],
             code: false,

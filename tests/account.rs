@@ -904,11 +904,12 @@ fn go_and_typescript_have_no_store_group() {
 #[test]
 fn the_details_that_all_guesses_share_are_said_once() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let calls = "import web\n\n\ndef one(x):\n    web.fetch_page(1)\n\n\ndef two(x):\n    web.fetch_page(2)\n\n\ndef three(x):\n    web.fetch_page(3)\n";
-    let class = "class Fetcher:\n    def fetch_page(self, url):\n        return url\n";
-    let (_h, _r, p) = inline_project(&[("lib/fetch.py", class), ("app/run.py", calls)]);
-    for (rel, header) in [("callers", ", 3 guessed by name, likely\n"), ("impact", ", 3 through name guesses\n")] {
-        let out = fox_code(&p, "Fetcher.fetch_page", rel, 2000);
+    let calls =
+        "package app\n\nfun one() = top.net.fetchPage(1)\n\nfun two() = top.net.fetchPage(2)\n\nfun three() = top.net.fetchPage(3)\n";
+    let class = "package lib\n\nclass Fetcher {\n    fun fetchPage(n: Int): Int = n\n}\n";
+    let (_h, _r, p) = inline_project(&[("lib/Fetcher.kt", class), ("app/Run.kt", calls)]);
+    for (rel, header) in [("callers", ", 3 guessed by name\n"), ("impact", ", 3 through name guesses\n")] {
+        let out = fox_code(&p, "Fetcher.fetchPage", rel, 2000);
         assert!(out.contains(header) && out.lines().filter(|l| l.contains(" guess | ")).count() == 3, "{out}");
         assert!(!out.contains("guess by name | "), "{out}");
     }

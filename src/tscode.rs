@@ -676,6 +676,10 @@ fn fit_code(lines: &mut Vec<String>, budget: usize) {
 /// (`response.close()` with dozens of `close` methods): counted, not listed.
 pub(crate) const WEAK_GUESS: i64 = 8;
 
+/// What an answer lists: its lines, the linked definitions, how to count, and how many calls are
+/// guesses and go to the only definition.
+type Ledger = (HashSet<account::Line>, Vec<i64>, account::Mode, (usize, usize));
+
 /// Each calling file's imports, read once per file: a guess whose target's type or module the
 /// caller imports by name (`from scrapy.extensions.memdebug import MemoryDebugger`, then
 /// `ext.spider_closed()`) is no weak guess. A shared module stem (`conn`) says nothing.
@@ -1052,7 +1056,7 @@ pub(crate) fn run_with_graph(
     // Rows that go last: files naming the target that the answer could not resolve.
     let mut tail: Vec<String> = vec![];
     // The accounting of every line naming it (`callers`, `refs`, `impact`).
-    let mut ledger: Option<(HashSet<account::Line>, Vec<i64>, account::Mode, (usize, usize))> = None;
+    let mut ledger: Option<Ledger> = None;
     let mut dynamic_callers = None;
     match rel {
         "callers" | "refs" | "impact" if top.kind == crate::tsindex::FIELD => {
