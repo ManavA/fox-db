@@ -41,7 +41,8 @@ fn family(path: &str) -> &'static str {
 fn holds(module: &str, path: &str) -> bool {
     if family(path) == "go" {
         let place = folder(path);
-        return !place.is_empty() && (place.ends_with(module) || module.ends_with(place));
+        let within = |whole: &str, end: &str| whole.strip_suffix(end).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
+        return !place.is_empty() && (within(place, module) || within(module, place));
     }
     let bare = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"].iter().find_map(|ext| module.strip_suffix(ext)).unwrap_or(module);
     let last = bare.rsplit(['.', '/', ':']).find(|w| !w.is_empty());

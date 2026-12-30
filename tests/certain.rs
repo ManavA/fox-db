@@ -1339,7 +1339,7 @@ fn an_unproven_call_of_the_only_definition_says_so_and_the_list_is_complete() {
     // One common word on an object of unknown type: only next to an import of its package.
     let clock = "package clock\n\ntype Stamp struct{}\n\nfunc (s Stamp) Unix() int { return 1 }\n";
     let near = "package near\n\nimport \"a/clock\"\n\nvar _ clock.Stamp\n\nfunc run() {\n\ts := pick()\n\ts.Unix() /*1*/\n}\n";
-    let far = "package far\n\nimport \"time\"\n\nvar _ time.Time\n\nfunc run() {\n\ts := pick()\n\ts.Unix()\n}\n";
+    let far = "package far\n\nimport (\n\t\"lock\"\n\t\"time\"\n)\n\nvar _ time.Time\n\nfunc run() {\n\ts := pick()\n\ts.Unix()\n}\n";
     check_only("Unix", &[("go.mod", "module a\n"), ("clock/time.go", clock), ("near/near.go", near), ("far/far.go", far)]);
     // A second definition, also as a field, makes it a guess again.
     let field = "package b\n\ntype Kit struct {\n\tPrime func()\n}\n";
