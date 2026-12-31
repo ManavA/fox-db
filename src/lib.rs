@@ -61,6 +61,8 @@ mod scrub;
 pub mod search;
 pub mod sessions;
 pub mod spare;
+mod stale_model;
+mod stale_notes;
 mod staticproof;
 mod statictype;
 pub mod swarm;

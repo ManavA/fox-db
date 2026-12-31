@@ -38,6 +38,16 @@ pub const TOP_ROWS: usize = 5;
 /// rows if they fit, else the top [`TOP_ROWS`] in the richest tier they fit, else as many ids as
 /// fit. Hidden rows are counted in a cursor footer.
 pub fn tiered(rows: &[Row], offset: usize, budget_tokens: usize, max_rows: usize) -> (String, Tier) {
+    tiered_with_positions(rows, offset, budget_tokens, max_rows, None)
+}
+
+pub(crate) fn tiered_with_positions(
+    rows: &[Row],
+    offset: usize,
+    budget_tokens: usize,
+    max_rows: usize,
+    mut positions: Option<&mut Vec<usize>>,
+) -> (String, Tier) {
     let max = budget_tokens.clamp(32, 4000) * 4;
     let window: Vec<&Row> = rows.iter().skip(offset).take(max_rows).collect();
     let after = rows.len().saturating_sub(offset + window.len());
@@ -63,6 +73,11 @@ pub fn tiered(rows: &[Row], offset: usize, budget_tokens: usize, max_rows: usize
         let l = crate::query::strip_controls(pick(r));
         if shown > 0 && out.len() + l.len() + 1 > room {
             break;
+        }
+        if tier != Tier::Ids
+            && let Some(positions) = positions.as_deref_mut()
+        {
+            positions.push(out.len() + l.find('\n').unwrap_or(l.len()));
         }
         out.push_str(&l);
         out.push('\n');

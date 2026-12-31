@@ -152,7 +152,12 @@ fn notes_edits_and_deletions_follow_without_private_details() {
     let there = b.find("Alpha needs beta").unwrap();
     let note = b.get(there);
     assert_eq!((note.project.as_str(), note.origin, note.file.as_deref()), (b.p.name.as_str(), b.p.id, Some("a.rs")));
-    assert!(memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root).unwrap().iter().any(|l| l.contains("Alpha needs beta")));
+    assert!(
+        memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root)
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("Alpha needs beta"))
+    );
     assert!(b.find("Configuration lives in [path] today").is_some());
     b.c.execute("DELETE FROM sync_cursor", []).unwrap();
     a.take(&b, &b.write(&a));
@@ -1503,7 +1508,12 @@ fn what_a_person_wrote_elsewhere_never_counts_as_the_person_here() {
         assert_eq!((&record["person"], &record["person_at"]), (&json!(false), &json!("one")), "{record}");
         assert!(record["sources"].as_array().unwrap().iter().all(|s| s["author"] != "person"), "{record}");
     }
-    let brief = memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root).unwrap().join("\n");
+    let brief = memory::brief_with(&config::Config::default(), &b.c, &b.p, &b.root)
+        .unwrap()
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(brief.contains("person at \"one\"") && !brief.contains("(person session"), "{brief}");
     let export = memory::list(&b.c, Some(&b.p), &b.root, false, memory::List::Export).unwrap();
     assert!(!export.contains("\"person\":true"), "{export}");

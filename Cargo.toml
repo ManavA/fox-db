@@ -12,7 +12,7 @@ libc = "0.2.191"
 notify = "9.0.1"
 rayon = "1.12.0"
 regex = "1.13.1"
-rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled", "hooks"] }
 ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -41,7 +41,7 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-scala = "0.26.13"
 tree-sitter-swift = "0.7.4"
 tree-sitter-typescript = "0.23.2"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
+ureq = { version = "3.5.2", default-features = false }
 
 [features]
 # A tantivy index for big projects (docs/architecture.md). Small projects never use it; in the
@@ -52,7 +52,7 @@ tantivy = ["dep:tantivy"]
 # An opt-in vector arm for questions in words (docs/architecture.md#vector-arm): static
 # model2vec embeddings, a flat in-process index, `fox vectors setup` to fetch the model.
 # Not in the default build.
-vectors = ["dep:unicode-normalization", "dep:ureq"]
+vectors = ["dep:unicode-normalization", "ureq/rustls"]
 
 [lib]
 name = "foxdb"

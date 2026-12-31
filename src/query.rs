@@ -26,22 +26,43 @@ impl Out {
         self.buf.push('\n');
         true
     }
+    pub(crate) fn note_line(&mut self, line: &str, id: i64, marks: Option<&mut Vec<(usize, i64)>>) {
+        if self.line(line)
+            && let Some(marks) = marks
+        {
+            marks.push((self.buf.len() - 1, id));
+        }
+    }
+
+    pub(crate) fn finish_notes(self, hint: &str, c: &Connection, mut marks: Vec<(usize, i64)>) -> String {
+        let max = self.max;
+        let (text, kept) = self.finish_fit_inner(hint);
+        marks.retain(|(end, _)| *end < kept);
+        annotate_notes(c, text, max, marks)
+    }
+
     /// Like `finish`, but the `+N more` footer also fits the budget: lines are dropped from the
     /// end until it does.
-    pub fn finish_fit(mut self, more_hint: &str) -> String {
+    pub fn finish_fit(self, more_hint: &str) -> String {
+        self.finish_fit_inner(more_hint).0
+    }
+
+    fn finish_fit_inner(mut self, more_hint: &str) -> (String, usize) {
         if self.dropped > 0 {
             loop {
                 let footer = format!("+{} more{more_hint}", self.dropped);
                 if self.buf.len() + footer.len() < self.max || self.buf.is_empty() {
+                    let kept = self.buf.len();
                     let _ = writeln!(self.buf, "{footer}");
-                    return self.buf;
+                    return (self.buf, kept);
                 }
                 let cut = self.buf[..self.buf.len() - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
                 self.buf.truncate(cut);
                 self.dropped += 1;
             }
         }
-        self.buf
+        let kept = self.buf.len();
+        (self.buf, kept)
     }
     pub fn finish(mut self, more_hint: &str) -> String {
         if self.dropped > 0 {
@@ -49,6 +70,27 @@ impl Out {
         }
         self.buf
     }
+}
+
+pub(crate) fn annotate_notes(c: &Connection, mut text: String, max: usize, marks: impl IntoIterator<Item = (usize, i64)>) -> String {
+    let mut remaining = max.saturating_sub(text.len());
+    let mut additions = Vec::new();
+    for (end, id) in marks {
+        if remaining == 0 {
+            break;
+        }
+        if let Some(label) = crate::stale_notes::label(c, id) {
+            let suffix = format!(" · {label}");
+            if suffix.len() <= remaining {
+                remaining -= suffix.len();
+                additions.push((end, suffix));
+            }
+        }
+    }
+    for (end, suffix) in additions.into_iter().rev() {
+        text.insert_str(end, &suffix);
+    }
+    text
 }
 
 /// Characters that let quoted text forge a line, steer the terminal, or reorder what a reader sees:
@@ -372,6 +414,7 @@ fn render_brief(
     let loc = crate::project::locate_checkout(&p.root);
     let memory_project = crate::project::memory(c, &loc)?.unwrap_or_else(|| p.clone());
     let mut out = Out::new(budget);
+    let mut marks = memory_config.filter(|_| crate::stale_notes::enabled()).map(|_| Vec::new());
     let count = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [p.id], |r| r.get(0))?) };
     let (files, docs) = (count(BRIEF_NODE_SQL[0])?, count(BRIEF_NODE_SQL[1])?);
     // No clocks or relative ages: the brief must be byte-identical while nothing changes.
@@ -404,8 +447,8 @@ fn render_brief(
         let memory = crate::memory::brief_with(cfg, c, &memory_project, &p.root)?;
         if !memory.is_empty() {
             out.line(crate::memory::HEADING);
-            for line in memory {
-                out.line(&line);
+            for (id, line) in memory {
+                out.note_line(&line, id, marks.as_mut());
             }
         }
     }
@@ -495,7 +538,11 @@ fn render_brief(
     if let Some(l) = crate::savings::brief_line(c) {
         out.line(&l);
     }
-    Ok(out.finish_fit(&format!(" lines {}", crate::hook::CUT_MARK)))
+    let hint = format!(" lines {}", crate::hook::CUT_MARK);
+    Ok(match marks {
+        Some(marks) => out.finish_notes(&hint, c, marks),
+        None => out.finish_fit(&hint),
+    })
 }
 
 pub fn status(c: &Connection, cur: Option<&Project>) -> Result<String> {

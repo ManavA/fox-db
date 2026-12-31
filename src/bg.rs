@@ -114,13 +114,34 @@ pub(crate) fn start_once(
     needless: impl FnOnce() -> bool,
     program: impl FnOnce() -> Option<std::process::Command>,
 ) -> std::io::Result<bool> {
+    start_with_turn(marker, needless, program, true)
+}
+
+pub(crate) fn try_start_once(
+    marker: &Path,
+    needless: impl FnOnce() -> bool,
+    program: impl FnOnce() -> Option<std::process::Command>,
+) -> std::io::Result<bool> {
+    start_with_turn(marker, needless, program, false)
+}
+
+fn start_with_turn(
+    marker: &Path,
+    needless: impl FnOnce() -> bool,
+    program: impl FnOnce() -> Option<std::process::Command>,
+    wait: bool,
+) -> std::io::Result<bool> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     if let Some(dir) = marker.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(marker.with_extension("turn"))?;
-    turn.lock()?;
+    if wait {
+        turn.lock()?;
+    } else if turn.try_lock().is_err() {
+        return Ok(false);
+    }
     if needless() {
         return Ok(false);
     }

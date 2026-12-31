@@ -938,6 +938,44 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             Ok(())
         })?;
     }
+    if v < 56 {
+        in_tx(c, || {
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS note_staleness (
+                     older INTEGER NOT NULL,
+                     newer INTEGER NOT NULL,
+                     probability REAL,
+                     model TEXT,
+                     checked_at INTEGER NOT NULL,
+                     newer_at INTEGER,
+                     PRIMARY KEY (older, newer)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS note_staleness_newer ON note_staleness(newer);
+                 CREATE TRIGGER IF NOT EXISTS forget_deleted_note_staleness AFTER DELETE ON node
+                 WHEN OLD.kind = 'memory' AND OLD.source = 'note'
+                 BEGIN
+                     DELETE FROM note_staleness WHERE older = OLD.id;
+                     DELETE FROM note_staleness WHERE newer = OLD.id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS forget_changed_note_staleness AFTER UPDATE OF project_id, kind, source, meta ON node
+                 WHEN OLD.kind = 'memory' AND OLD.source = 'note'
+                  AND (EXISTS(SELECT 1 FROM note_staleness WHERE older = OLD.id AND probability IS NOT NULL)
+                       OR EXISTS(SELECT 1 FROM note_staleness WHERE newer = OLD.id AND probability IS NOT NULL))
+                  AND (OLD.project_id IS NOT NEW.project_id OR OLD.kind IS NOT NEW.kind OR OLD.source IS NOT NEW.source
+                       OR json_remove(OLD.meta, '$.used_at') IS NOT json_remove(NEW.meta, '$.used_at'))
+                 BEGIN
+                     DELETE FROM note_staleness WHERE older = OLD.id AND probability IS NOT NULL;
+                     DELETE FROM note_staleness WHERE newer = OLD.id AND probability IS NOT NULL;
+                 END;
+                 DELETE FROM note_staleness
+                 WHERE probability IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM node WHERE id = older AND json_extract(meta, '$.person') = 1
+                 );",
+            )?;
+            c.pragma_update(None, "user_version", 56)?;
+            Ok(())
+        })?;
+    }
     // Cheap when already set: the setting lives in each table's own config.
     for t in MERGE_TABLES {
         defer_merges(c, t)?;
@@ -1241,7 +1279,7 @@ pub fn minority(c: &Connection, ranges: &[(i64, i64)]) -> bool {
 }
 
 /// The schema version this build writes.
-pub const LATEST: i64 = 55;
+pub const LATEST: i64 = 56;
 
 /// Open a ready store for an advisory hook without waiting on SQLite or running migrations.
 pub(crate) fn open_ro_ready() -> Option<Connection> {

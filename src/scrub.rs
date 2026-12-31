@@ -61,6 +61,7 @@ const LEFT: &[(&str, &str, &str)] = &[
     ("dispatch_access", "*", "ids"),
     ("claude_import_scope", "*", "ids"),
     ("sync_note", "gid origin link seen", "ids and hashes"),
+    ("note_staleness", "model", "model name checked for credentials before storage"),
     ("sync_space", "keys", "hashes"),
     ("sync_peer", "peer", "ids"),
     ("sync_cursor", "*", "ids and marks"),

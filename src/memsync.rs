@@ -293,6 +293,11 @@ fn tidy(b: Body) -> Result<Body> {
     })
 }
 
+pub(crate) fn model_text(note: &Note) -> Result<String> {
+    crate::redact::check_private(&note.text)?;
+    Ok(content(note)?.1.text)
+}
+
 fn content(note: &Note) -> Result<(bool, Body)> {
     let person = note.person.context("unverified note")?;
     let sources = note

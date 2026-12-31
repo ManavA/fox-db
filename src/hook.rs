@@ -122,6 +122,10 @@ pub(crate) fn context(event: &str, text: String) -> String {
 /// large store that is not in memory yet can take longer than the deadline.
 static SHORT_BRIEF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+fn line_survived(full: &str, capped: &str, end: usize) -> bool {
+    capped.get(..=end).is_some_and(|prefix| full.get(..=end) == Some(prefix))
+}
+
 /// The hook's answer when it ran out of time.
 pub fn out_of_time() -> Option<&'static str> {
     SHORT_BRIEF.get().map(String::as_str)
@@ -146,12 +150,21 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         let short = format!("foxdb \u{b7} {}\n{}\n", query::one_line(&p.name), query::BRIEF_TOOLS_LINE);
         SHORT_BRIEF.get_or_init(|| context("SessionStart", short));
     }
+    let mut marks = (memory_only && crate::stale_notes::enabled()).then(Vec::new);
     let mut text = if memory_only {
         let notes = crate::memory::brief_with(cfg, &c, &m, &m.root)?;
         let hint = if crate::memory::showing(cfg, &c, Some(&m)) { project::attach_hint(&c, &loc.main(), Some(m.id))? } else { None };
         let mut text = hint.map_or_else(String::new, |line| format!("{line}\n"));
         if !notes.is_empty() {
-            text.push_str(&format!("{}\n{}\n", crate::memory::HEADING, notes.join("\n")));
+            text.push_str(crate::memory::HEADING);
+            text.push('\n');
+            for (id, line) in notes {
+                text.push_str(&line);
+                if let Some(marks) = marks.as_mut() {
+                    marks.push((text.len(), id));
+                }
+                text.push('\n');
+            }
         }
         text
     } else {
@@ -168,7 +181,14 @@ fn session_start(cfg: &crate::config::Config, input: &Value, h: Harness, memory_
         )
     {
         let hs = crate::handoff::handle(id);
-        text = cap_marked(&format!("{text}pre-compact packet {hs} (fox_read target={hs})\n"), h.cap_chars());
+        let full = format!("{text}pre-compact packet {hs} (fox_read target={hs})\n");
+        text = cap_marked(&full, h.cap_chars());
+        if let Some(marks) = marks.as_mut() {
+            marks.retain(|(end, _)| line_survived(&full, &text, *end));
+        }
+    }
+    if let Some(marks) = marks {
+        text = query::annotate_notes(&c, text, h.cap_chars(), marks);
     }
     Ok(context("SessionStart", text))
 }
@@ -290,13 +310,27 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     let cap = SUBAGENT_BRIEF_CHARS.min(h.cap_chars());
     let wrap = |prefix: &str, tail: &str| -> Result<String> {
         let notes = crate::memory::brief_with(cfg, &c, &m, &m.root)?;
-        let brief = if let Some(note) = notes.first() {
+        let mut mark = None;
+        let brief = if let Some((id, note)) = notes.first() {
             let (title, rest) = prefix.split_once('\n').unwrap_or((prefix, ""));
-            cap_marked(&format!("{title}\n{}\n{note}\n{rest}", crate::memory::HEADING), SUBAGENT_BRIEF_TOKENS * 4)
+            let heading = crate::memory::HEADING;
+            let full = format!("{title}\n{heading}\n{note}\n{rest}");
+            let capped = cap_marked(&full, SUBAGENT_BRIEF_TOKENS * 4);
+            let end = title.len() + heading.len() + note.len() + 2;
+            if crate::stale_notes::enabled() && line_survived(&full, &capped, end) {
+                mark = Some((end, *id));
+            }
+            capped
         } else {
             prefix.to_string()
         };
-        Ok(context("SubagentStart", cap_marked(&format!("{brief}{tail}"), cap)))
+        let full = format!("{brief}{tail}");
+        let text = cap_marked(&full, cap);
+        let text = match mark {
+            Some((end, id)) if line_survived(&full, &text, end) => query::annotate_notes(&c, text, cap, [(end, id)]),
+            _ => text,
+        };
+        Ok(context("SubagentStart", text))
     };
     let sent = |c: &Connection| -> Option<(String, String)> {
         let stored: String = c
@@ -317,24 +351,23 @@ fn subagent_start(cfg: &crate::config::Config, input: &Value, h: Harness) -> Res
     // that snapshot on; the subagent carries its own cursor (`since=h:N`), since subagents call
     // through their parent's MCP server and share its identity.
     let w = db::open_rw_hook_wait(Duration::from_millis(250)).ok();
-    if showing
-        && let Some(w) = &w
-        && let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty())
-    {
+    if showing && let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty()) {
         let owner = owner_of(input).unwrap_or_else(|| sid.to_string());
+        let session = format!("session:{sid}");
         // Let concurrent siblings agree on one snapshot while keeping the wait within the hook budget.
-        if w.busy_timeout(Duration::from_millis(250)).is_ok() {
-            let snapshot = crate::handoff::snapshot(w, m.id, &format!("session:{sid}"), Some(&owner));
+        let made = w.as_ref().filter(|w| w.busy_timeout(Duration::from_millis(250)).is_ok()).and_then(|w| {
+            let id = crate::handoff::snapshot(w, m.id, &session, Some(&owner)).ok();
             let _ = w.busy_timeout(Duration::ZERO);
-            if let Ok(id) = snapshot {
-                let pointer = crate::handoff::handle(id);
-                tail.push_str(&format!("parent packet {pointer} - open decisions/requests (fox_read target={pointer})\n"));
-                if cfg.hooks.swarm_board {
-                    tail.push_str(&format!(
-                        "board: before each new lead, fox_memory op=read since={pointer}, then the since=h:N it ends with. \
-                         Post fact|failed (approach, why)|question with agent=<your name>, evidence=handles, not content.\n"
-                    ));
-                }
+            id
+        });
+        if let Some(id) = made.or_else(|| crate::handoff::usable_packet(&c, m.id, &session, Some(&owner)).ok()?.0) {
+            let pointer = crate::handoff::handle(id);
+            tail.push_str(&format!("parent packet {pointer} - open decisions/requests (fox_read target={pointer})\n"));
+            if cfg.hooks.swarm_board {
+                tail.push_str(&format!(
+                    "board: before each new lead, fox_memory op=read since={pointer}, then the since=h:N it ends with. \
+                     Post fact|failed (approach, why)|question with agent=<your name>, evidence=handles, not content.\n"
+                ));
             }
         }
     }

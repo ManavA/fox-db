@@ -821,6 +821,30 @@ fn snapshots_are_one_per_owner_under_concurrency() {
 }
 
 #[test]
+fn a_sibling_reads_the_shared_snapshot_while_another_process_writes() {
+    let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
+    let e = setup();
+    ok(&e, &["mem", "post", "Keep SQLite", "--kind", "decision"], &[]);
+    let start = |id: &str| {
+        let v = json!({"hook_event_name": "SubagentStart", "session_id": "busy", "cwd": e.repo.path(),
+            "agent_type": "hana-impl", "agent_id": id});
+        let mut c = env_cmd(&e, FOX, e.repo.path());
+        c.args(["hook", "subagent-start", "--harness", "claude"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        use std::io::Write;
+        ch.stdin.take().unwrap().write_all(v.to_string().as_bytes()).unwrap();
+        String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout).into_owned()
+    };
+    let first = start("a");
+    assert!(first.contains("parent packet h:"), "{first}");
+    let writer = rusqlite::Connection::open(e.home.path().join("fx/fox.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE; UPDATE meta SET v = v;").unwrap();
+    let second = start("b");
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
 fn a_subagent_start_waits_for_a_briefly_locked_store() {
     let _g = SERIAL.lock().unwrap_or_else(|x| x.into_inner());
     let e = setup();

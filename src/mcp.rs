@@ -584,7 +584,10 @@ fn answer(name: &str, a: &Value) -> Result<String> {
             let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
             let loc = project::locate_checkout(&std::env::current_dir()?);
             let viewer = project::memory(&c, &loc).ok().flatten();
-            Ok(while_indexing(cur.as_ref(), crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref())?))
+            Ok(while_indexing(
+                cur.as_ref(),
+                crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref(), crate::stale_notes::enabled())?,
+            ))
         }
         "fox_graph" => {
             let rel = arg_s(a, "rel").unwrap_or("callers");
@@ -792,7 +795,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let cur = crate::fresh::project(&c, &std::env::current_dir()?)?.or_else(|| viewer.clone());
                 let o = query::FindOpts { kind: "recall", all: false, budget, limit: FIND_ROWS, offset: cursor };
                 let mut w = warm().lock().unwrap_or_else(|e| e.into_inner());
-                crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref())
+                crate::search::find_warm_for(&mut w, &c, cur.as_ref(), q, &o, viewer.as_ref(), crate::stale_notes::enabled())
             }
             "context" => {
                 let Some(c) = ro else { return Ok(String::new()) };
@@ -834,6 +837,7 @@ fn memory_tool(ro: Option<Connection>, a: &Value, budget: usize, cursor: usize) 
                 let len = draft.text.chars().count();
                 let saved = crate::memory::save(&w, &p, &loc.root, draft, author, session.as_deref(), false)?;
                 project::record_note_checkout(&w, saved.id, &loc)?;
+                crate::stale_notes::schedule(&p, saved.id);
                 let suffix = if crate::memory::is_proposal(&w, saved.id)? { "; proposal" } else { "" };
                 Ok(format!("saved {} ({len} chars{suffix})\n{}", query::handle("memory", saved.id), saved.notice()))
             }

@@ -15,7 +15,7 @@
 use crate::graph::Graph;
 use crate::project::Project;
 use crate::query::{FindOpts, Hit, render, render_id, render_skeleton};
-use crate::spare::{Row, Tier, tiered};
+use crate::spare::{Row, Tier, tiered_with_positions};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -1670,12 +1670,13 @@ pub fn find(c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Res
     let mut pool: Vec<Connection> = (0..4).filter_map(|_| crate::db::open_ro()).collect();
     trace("search pool", t0);
     let viewer = cur.map(|p| crate::project::memory(c, &crate::project::locate_checkout(&p.root))).transpose()?.flatten();
-    Ok(find_inner(c, &mut pool, SearchRefs::new(viewer.as_ref().or(cur)), None, cur, q, o)?.0)
+    let refs = SearchRefs { stale_notes: crate::stale_notes::enabled(), ..SearchRefs::new(viewer.as_ref().or(cur)) };
+    Ok(find_inner(c, &mut pool, refs, None, cur, q, o)?.0)
 }
 
 /// Warm search: graph and connections from `w`, and the generation-keyed result cache.
 pub fn find_warm(w: &mut Warm, c: &Connection, cur: Option<&Project>, q: &str, o: &FindOpts) -> Result<String> {
-    find_warm_for(w, c, cur, q, o, cur)
+    find_warm_for(w, c, cur, q, o, cur, crate::stale_notes::enabled())
 }
 
 pub(crate) fn find_warm_for(
@@ -1685,6 +1686,7 @@ pub(crate) fn find_warm_for(
     q: &str,
     o: &FindOpts,
     viewer: Option<&Project>,
+    stale_notes: bool,
 ) -> Result<String> {
     w.refresh(c)?;
     let key = format!("{:?}|{:?}|{}|{q}|{}|{}|{}|{}", cur.map(|p| p.id), viewer.map(|p| p.id), o.kind, o.all, o.budget, o.limit, o.offset);
@@ -1705,7 +1707,7 @@ pub(crate) fn find_warm_for(
         _ => false,
     };
     let Warm { graphs, pool, derived, .. } = w;
-    let refs = SearchRefs { graph: cur.filter(|_| current).and_then(|p| graphs.get(&p.id)).map(|x| &x.1), viewer };
+    let refs = SearchRefs { graph: cur.filter(|_| current).and_then(|p| graphs.get(&p.id)).map(|x| &x.1), viewer, stale_notes };
     let (out, live_memory) = find_inner(c, pool, refs, Some(derived), cur, q, o)?;
     if !live_memory {
         if w.cache.len() >= CACHE_MAX {
@@ -1720,11 +1722,12 @@ pub(crate) fn find_warm_for(
 struct SearchRefs<'a> {
     graph: Option<&'a Graph>,
     viewer: Option<&'a Project>,
+    stale_notes: bool,
 }
 
 impl<'a> SearchRefs<'a> {
     fn new(viewer: Option<&'a Project>) -> Self {
-        Self { graph: None, viewer }
+        Self { graph: None, viewer, stale_notes: false }
     }
 }
 
@@ -1769,14 +1772,22 @@ fn find_inner(
     let live_memory = hits.iter().any(|hit| matches!(hit.kind.as_str(), "memory" | "session"));
     let reserve = if live_memory { crate::memory::HEADING.len().div_ceil(4) + 1 } else { 0 };
     let reserve = reserve + if left_out > 0 { 16 } else { 0 };
-    let (mut output, tier) = tiered(&rows, o.offset, o.budget.saturating_sub(reserve), o.limit);
+    let mut positions = (live_memory && refs.stale_notes).then(Vec::new);
+    let (mut output, tier) = tiered_with_positions(&rows, o.offset, o.budget.saturating_sub(reserve), o.limit, positions.as_mut());
     if left_out > 0 {
         let noun = if left_out == 1 { "match" } else { "matches" };
         output.push_str(&format!("{left_out} weaker {noun} left out \u{b7} cursor={strong}\n"));
     }
     // Handles alone quote nothing.
-    let output =
-        if live_memory && o.budget >= reserve && tier != Tier::Ids { format!("{}\n{output}", crate::memory::HEADING) } else { output };
+    let heading = live_memory && o.budget >= reserve && tier != Tier::Ids;
+    if let Some(positions) = positions {
+        let max = o.budget.clamp(32, 4000) * 4;
+        let room = max.saturating_sub(if heading { crate::memory::HEADING.len() + 1 } else { 0 });
+        let marks =
+            positions.into_iter().zip(hits.iter().skip(o.offset)).filter_map(|(end, hit)| (hit.kind == "memory").then_some((end, hit.id)));
+        output = crate::query::annotate_notes(c, output, room, marks);
+    }
+    let output = if heading { format!("{}\n{output}", crate::memory::HEADING) } else { output };
     Ok((output, live_memory))
 }
 

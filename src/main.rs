@@ -498,7 +498,21 @@ fn main() -> ExitCode {
                 cli::durable_memory(&a, &cwd())
             }
             Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("post" | "read" | "pickup")) => cli::board(&a, &cwd()),
-            Some("mem") if a.pos.get(1).map(String::as_str) == Some("stale") => cli::mem_stale(&cwd()),
+            Some("mem") if matches!(a.pos.get(1).map(String::as_str), Some("stale" | "still-true")) => {
+                if a.pos.get(1).map(String::as_str) == Some("stale") && a.pos.get(2).map(String::as_str) != Some("notes") {
+                    cli::mem_stale(&cwd())
+                } else {
+                    cli::durable_memory(&a, &cwd())
+                }
+            }
+            Some("_stale-note") => {
+                if let (Some(origin), Some(id), Some(identity)) =
+                    (a.pos.get(1).and_then(|id| id.parse().ok()), a.pos.get(2).and_then(|id| id.parse().ok()), a.pos.get(3))
+                {
+                    cli::stale_note_worker(origin, id, identity);
+                }
+                Ok(String::new())
+            }
             Some("mem") if a.pos.get(1).map(String::as_str) == Some("check") => cli::mem_check(&a, &cwd()),
             Some("drift" | "pack") => cli::docref(&a, &cwd()),
             Some("notes") => cli::notes(&a, &cwd()),

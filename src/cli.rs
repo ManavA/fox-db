@@ -49,6 +49,9 @@ pub const USAGE: &str = "usage:
   fox mem sync changes --peer ID [--max N]  write what that computer lacks     fox mem sync apply --peer ID [--name NAME]   read it from stdin
   fox mem check                            memory lines citing symbols, paths or flags that are gone
   fox mem stale                            indexed auto-memory references missing from indexed code
+  fox mem stale notes [g:ID]               check for contradictions in saved notes
+  fox mem still-true <older g:ID> <newer g:ID>
+                                           dismiss a possible contradiction for this pair
   fox drift [doc.md]                       cited symbols/paths changed, moved or vanished since the doc's last commit
   fox pack <doc.md> [--budget TOKENS]      the doc plus skeletons of the code it cites (for a fresh reviewer)
   fox notes [list] | links <note[#Heading]> | check [note] | read <note[#Heading]|[[link]]> [--mode context|outline] [--budget TOKENS]
@@ -100,6 +103,7 @@ pub struct Args {
     /// The caller's session id for "already sent" dedup and handoff attribution. `parse` reads
     /// it from the caller's `FOXDB_SESSION`; the daemon replaces it with the one the client sent.
     pub session: Option<String>,
+    pub(crate) stale_notes: Option<bool>,
 }
 
 pub fn parse(argv: Vec<String>) -> Result<Args, String> {
@@ -123,6 +127,7 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
         budget: None,
         harness: "claude".into(),
         session: std::env::var("FOXDB_SESSION").ok().filter(|s| !s.is_empty()),
+        stale_notes: None,
     };
     let mut it = argv.into_iter();
     while let Some(x) = it.next() {
@@ -252,6 +257,12 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     let verb = a.pos.get(1).map(String::as_str).unwrap_or("");
     let argument = || a.pos.get(2).map(String::as_str).ok_or_else(|| anyhow::anyhow!("missing memory argument"));
     let handle = || memory::prior(argument()?);
+    if verb == "stale" {
+        anyhow::ensure!(a.pos.len() <= 4, "use fox mem stale notes [g:ID]");
+        let id = a.pos.get(3).map(|id| memory::prior(id)).transpose()?;
+        let marked = crate::stale_notes::scan(cwd, id)?;
+        return Ok(if marked == 0 { String::new() } else { format!("Saved {marked} possible staleness marks\n") });
+    }
     let loc = project::locate_checkout(cwd);
     if matches!(verb, "show" | "list" | "export") {
         let c = match db::open_ro_without_migration() {
@@ -324,6 +335,11 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
     }
     let p = project::ensure_memory(&c, &loc)?;
     match verb {
+        "still-true" => {
+            anyhow::ensure!(a.pos.len() == 4, "use fox mem still-true <older g:ID> <newer g:ID>");
+            crate::stale_notes::still_true(&c, &p, handle()?, memory::prior(&a.pos[3])?)?;
+            Ok(format!("Recorded that {} is still true\n", argument()?))
+        }
         "edit" => {
             memory::edit(&c, &p, handle()?, &a.pos[3..].join(" "))?;
             Ok(format!("edited {}\n", argument()?))
@@ -351,6 +367,7 @@ pub fn durable_memory(a: &Args, cwd: &Path) -> anyhow::Result<String> {
             let session = a.opt.get("session").or(a.session.as_ref()).map(String::as_str);
             let saved = memory::save(&c, &p, &loc.root, note, author.as_deref().unwrap_or("person"), session, person)?;
             project::record_note_checkout(&c, saved.id, &loc)?;
+            crate::stale_notes::schedule(&p, saved.id);
             let label = if memory::is_proposal(&c, saved.id)? { "saved proposal" } else { "saved" };
             Ok(format!("{label} {}\n{}", query::handle("memory", saved.id), saved.notice()))
         }
@@ -660,6 +677,11 @@ pub fn mem_check(_a: &Args, cwd: &Path) -> anyhow::Result<String> {
     Ok(text)
 }
 
+#[doc(hidden)]
+pub fn stale_note_worker(origin: i64, id: i64, identity: &str) {
+    crate::stale_notes::worker(origin, id, identity);
+}
+
 pub fn mem_stale(cwd: &Path) -> anyhow::Result<String> {
     if crate::memory::empty_session() {
         return Ok(String::new());
@@ -937,9 +959,12 @@ fn search(a: &Args, cwd: &Path, served: Option<&mut Served>) -> anyhow::Result<(
     let viewer = project::memory(c, &loc)?;
     let cur = if a.kind == "memory" { viewer.clone() } else { cur };
     let opts = query::FindOpts { kind: &a.kind, all: a.all, budget: a.budget.unwrap_or(DEFAULT_BUDGET), limit: a.limit, offset: a.cursor };
+    let stale_notes = a.stale_notes.unwrap_or_else(crate::stale_notes::enabled);
     let out = match served {
-        Some(s) => crate::search::find_warm_for(s.warm, c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
-        None => crate::search::find_warm_for(&mut crate::search::Warm::default(), c, cur.as_ref(), &q, &opts, viewer.as_ref())?,
+        Some(s) => crate::search::find_warm_for(s.warm, c, cur.as_ref(), &q, &opts, viewer.as_ref(), stale_notes)?,
+        None => {
+            crate::search::find_warm_for(&mut crate::search::Warm::default(), c, cur.as_ref(), &q, &opts, viewer.as_ref(), stale_notes)?
+        }
     };
     Ok((cur.map(|p| p.id), out))
 }

@@ -494,7 +494,7 @@ pub(crate) fn insert(c: &Connection, pid: i64, gid: &str, note: &Note) -> Result
     Ok(id)
 }
 
-fn note_date(note: &Note) -> String {
+pub(crate) fn note_date(note: &Note) -> String {
     note.sources.first().map_or_else(|| crate::mcp::ymd(note.confirmed_at), |s| s.date.clone())
 }
 
@@ -901,6 +901,7 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     }
     let proposals = proposals(c, pid, id)?;
     let others = crate::memsync::others(c, id)?;
+    let annotate = crate::stale_notes::enabled();
     if json {
         let mut record = exported(&note)?;
         let end = cursor.saturating_add((budget / 80).clamp(1, 10)).min(note.sources.len());
@@ -925,18 +926,31 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
         for internal in ["durable", "origin", "fingerprint", "used_at", "confirmed_at", "archived"] {
             record.as_object_mut().expect("note object").remove(internal);
         }
-        return Ok(Some(format!("{}\n", serde_json::to_string(&record)?)));
+        let mut text = format!("{}\n", serde_json::to_string(&record)?);
+        if annotate && let Some(mark) = crate::stale_notes::label(c, id) {
+            record["staleness"] = mark.into();
+            let annotated = format!("{}\n", serde_json::to_string(&record)?);
+            if annotated.len() <= budget.clamp(48, 2000) * 4 {
+                text = annotated;
+            }
+        }
+        return Ok(Some(text));
     }
     let mut out = query::Out::new(budget.clamp(48, 2000));
+    let mut marks = annotate.then(Vec::new);
     out.line(HEADING);
-    out.line(&format!(
-        "{} {} ({}) · {evidence_status} · {}: {}",
-        query::handle("memory", id),
-        note.kind,
-        note.scope,
-        source_label(&note),
-        quote(&note.text)
-    ));
+    out.note_line(
+        &format!(
+            "{} {} ({}) · {evidence_status} · {}: {}",
+            query::handle("memory", id),
+            note.kind,
+            note.scope,
+            source_label(&note),
+            quote(&note.text)
+        ),
+        id,
+        marks.as_mut(),
+    );
     if let Some(reason) = &note.reason {
         out.line(&format!("Reason: {}", quote(reason)));
     }
@@ -968,7 +982,10 @@ pub(crate) fn read(c: &Connection, id: i64, cwd: &Path, budget: usize, cursor: u
     if more < note.sources.len() {
         out.line(&format!("More sources: cursor={more}"));
     }
-    Ok(Some(out.finish_fit("")))
+    Ok(Some(match marks {
+        Some(marks) => out.finish_notes("", c, marks),
+        None => out.finish_fit(""),
+    }))
 }
 
 fn proposals(c: &Connection, pid: i64, id: i64) -> Result<Vec<(String, String)>> {
@@ -1233,14 +1250,14 @@ fn active(
         .collect())
 }
 
-pub(crate) fn brief_with(cfg: &config::Config, c: &Connection, p: &project::Project, root: &Path) -> Result<Vec<String>> {
+pub(crate) fn brief_with(cfg: &config::Config, c: &Connection, p: &project::Project, root: &Path) -> Result<Vec<(i64, String)>> {
     if !showing(cfg, c, Some(p)) {
         return Ok(vec![]);
     }
     let mut evidence = FileEvidence::default();
     let notes = active(c, p, None, None, 3, |id, note| !evidence.stale(c, p, root, id, note))?;
     mark_used(notes.iter().map(|(id, _)| *id));
-    Ok(notes.iter().map(|(id, note)| context_line(*id, note, 150, note.origin == p.id)).collect())
+    Ok(notes.iter().map(|(id, note)| (*id, context_line(*id, note, 150, note.origin == p.id))).collect())
 }
 
 fn context_line(id: i64, note: &Note, limit: usize, local: bool) -> String {

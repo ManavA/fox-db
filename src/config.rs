@@ -33,6 +33,8 @@ pub struct Config {
 pub struct Memory {
     #[serde(default)]
     pub share_imports: bool,
+    pub stale_model: Option<String>,
+    pub stale_key_file: Option<std::path::PathBuf>,
     pub capture: Option<bool>,
     pub show: Option<bool>,
     /// Keep a digest of each session when it stops (`fox mem sessions`). Off unless set.

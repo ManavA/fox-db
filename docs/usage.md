@@ -716,6 +716,53 @@ memory/cli.md:5 | Preview with `my-app sync --dry-run`. | `--dry-run` (no such f
   reproducible context a fresh reviewer gets. Citations that no longer resolve are listed as
   `not found:`.
 
+## Saved note staleness
+
+You can opt in to checks for contradictions between [saved memory notes](shared-memory.md).
+Start a trusted local `llama-server` build that serves `POST /v1/systemone`, with a local
+PPLX Decider Flash 4B GGUF model. Use the runtime and any extra launch options
+specified for your checkpoint. [llama.cpp decision model guide](https://huggingface.co/blog/ggml-org/decision-models-in-llamacpp)
+
+```sh
+llama-server --model "$DECIDER_GGUF" --host 127.0.0.1 --port 8080
+```
+
+Set the address in `$FOXDB_HOME/config.toml` under the existing `[memory]` section.
+
+```toml
+[memory]
+stale_model = "http://127.0.0.1:8080"
+# stale_key_file = "decider.key"
+```
+
+`FOXDB_STALE_MODEL` overrides the address. An empty value turns the feature off for that
+process. Only HTTP on a numeric loopback address with an explicit port is accepted. If the
+server requires a bearer key, set `FOXDB_STALE_KEY_FILE` or `stale_key_file` to a file
+containing the key. Relative key paths are resolved under `FOXDB_HOME`. Use a service
+you trust with saved note text. The feature is off by default.
+
+- After saving a durable note, Fox can start a background check for up to three similar
+  older notes from the same project and scope. Fox uses recorded source and confirmation
+  dates and skips comparisons when their date ranges overlap. Concurrent saves can share
+  one available worker slot. A busy
+  store, absent server, invalid reply or timeout can leave a note unchecked.
+- Run `fox mem stale notes g:ID` to check from a specific newer note, or
+  `fox mem stale notes` to check up to three recent notes in the current project. Each
+  model request has a 250 ms deadline. The existing `fox mem stale` report checks
+  references in imported memory.
+- A replacement probability of at least 0.85 can add `may be out of date, see g:ID`
+  to recall, brief and show when it fits. The notes keep their text, visibility and
+  ranking. Editing or deleting either note clears the mark. Run
+  `fox mem still-true <older g:ID> <newer g:ID>` to dismiss the suggestion and remember
+  your answer for that pair in this store. You can dismiss a visible global pair
+  from any project.
+- Fox sends only note text with local paths masked. It skips notes held back as private,
+  unverified notes, proposals, archived notes and external evidence. Fox never
+  automatically marks a note written by a person, regardless of its kind.
+- Plans, proposals and rejected ideas are supposed to leave a saved note alone. The
+  model can still make mistakes. The shortlist and the threshold miss many contradictions.
+  An unmarked note may be out of date.
+
 ## Project notes
 
 Project notes are plain Markdown files under `notes/` (set `[notes] dirs` in config.toml). People

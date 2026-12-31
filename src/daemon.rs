@@ -176,13 +176,14 @@ pub fn in_use() -> bool {
 
 /// [`call`] with an explicit client session. The daemon never reads its own environment for it.
 pub fn call_with(argv: &[String], cwd: &Path, session: Option<&str>) -> Option<Reply> {
-    if crate::memory::empty_session() {
+    if crate::memory::empty_session() || !argv.first().is_some_and(|v| serves(v)) || !in_use() {
         return None;
     }
-    if !argv.first().is_some_and(|v| serves(v)) || !in_use() {
-        return None;
+    let mut request = json!({"argv": argv, "cwd": cwd, "session": session, "no_global": crate::bg::no_global()});
+    if argv.first().is_some_and(|verb| verb == "find") && crate::stale_notes::enabled() {
+        request["stale_notes"] = true.into();
     }
-    let v = roundtrip(&json!({"argv": argv, "cwd": cwd, "session": session, "no_global": crate::bg::no_global()}), Duration::from_secs(5))?;
+    let v = roundtrip(&request, Duration::from_secs(5))?;
     match v["code"].as_i64()? {
         0 => Some(Reply { code: 0, text: v["out"].as_str().unwrap_or_default().to_string() }),
         1 => Some(Reply { code: 1, text: v["err"].as_str().unwrap_or_default().to_string() }),
@@ -205,6 +206,7 @@ fn answer(state: &Mutex<State>, req: &Value) -> Value {
     // The client's session, not whatever the daemon was started with.
     a.session = req["session"].as_str().filter(|s| !s.is_empty()).map(String::from);
     a.no_global = req["no_global"] == true;
+    a.stale_notes = Some(req["stale_notes"] == true);
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if st.ro.is_none() {
         st.ro = db::open_ro();

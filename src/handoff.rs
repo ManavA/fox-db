@@ -719,9 +719,15 @@ pub fn snapshot_secs() -> i64 {
 /// decisions and requests, keyed by `owner`). Siblings started together get the same handle, so
 /// their briefs stay byte-identical; a snapshot is rebuilt only once it is older than
 /// [`snapshot_secs`] and the board has new decisions or requests. Check and insert run in one
-/// write transaction, so parallel spawns cannot each make their own.
+/// write transaction, so parallel spawns cannot each make their own. A usable packet is read
+/// without the write lock, and once more when the lock did not come free in time.
 pub fn snapshot(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -> Result<i64> {
-    w.execute_batch("BEGIN IMMEDIATE")?;
+    if let (Some(id), _) = usable_packet(w, pid, owner, author)? {
+        return Ok(id);
+    }
+    if let Err(e) = w.execute_batch("BEGIN IMMEDIATE") {
+        return usable_packet(w, pid, owner, author)?.0.ok_or_else(|| e.into());
+    }
     let r = snapshot_in_tx(w, pid, owner, author);
     match &r {
         Ok(_) => w.execute_batch("COMMIT")?,
@@ -732,7 +738,8 @@ pub fn snapshot(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -> 
     r
 }
 
-fn snapshot_in_tx(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -> Result<i64> {
+/// The packet to reuse, if any, and the parent's own packet.
+pub(crate) fn usable_packet(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -> Result<(Option<i64>, Option<i64>)> {
     let latest = |sql: &str, who: &str| -> Result<Option<(i64, i64)>> {
         Ok(w.query_row(sql, params![pid, who], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     };
@@ -758,8 +765,16 @@ fn snapshot_in_tx(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -
             |r| r.get(0),
         )?;
         if !moved || db::now() - at < snapshot_secs() {
-            return Ok(id);
+            return Ok((Some(id), own.map(|o| o.0)));
         }
+    }
+    Ok((None, own.map(|o| o.0)))
+}
+
+fn snapshot_in_tx(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -> Result<i64> {
+    let (usable, own) = usable_packet(w, pid, owner, author)?;
+    if let Some(id) = usable {
+        return Ok(id);
     }
     let lines = brief_lines(w, pid, 8);
     let mut body = if lines.is_empty() {
@@ -767,7 +782,7 @@ fn snapshot_in_tx(w: &Connection, pid: i64, owner: &str, author: Option<&str>) -
     } else {
         format!("open decisions/requests:\n{}\n", lines.join("\n"))
     };
-    if let Some((o, _)) = own {
+    if let Some(o) = own {
         let _ = writeln!(body, "parent's packet: {} (fox_read target={})", handle(o), handle(o));
     }
     post(
