@@ -153,13 +153,15 @@ def main():
                 else:
                     repo.git("checkout", "-q", commit, "--", path)
             repo.git("reset", "-q")
-            answer, seconds = repo.fox("tests", "diff", "--base", "HEAD", "--json")
+            answer, seconds = repo.fox("tests", "diff", "--base", "HEAD", "--wide", "--json")
             if answer.returncode:
                 print("skipped", commit[:10], answer.stderr.decode(errors="replace").strip()[:200], flush=True)
                 continue
             v = json.loads(answer.stdout)
             rows = v["tests"]
             changed = set().union(*(repo.changed_tests(commit, t) for t in tests))
+            wider, everything = v["wider"], v["full_run"]["needed"]
+            unsure = bool(wider["why"] if wider else v["full_run"]["why"])
             places = [(r["path"], r["line"]) for r in rows]
             row = {
                 "commit": commit,
@@ -171,6 +173,11 @@ def main():
                 "test_rank": rank(places, lambda place: place in changed) if changed else None,
                 "full": v.get("full_run", {}).get("needed"),
                 "why": v.get("full_run", {}).get("why"),
+                "unsure": unsure,
+                "wider": len(wider["files"]) if wider else None,
+                "of": wider["of"] if wider else None,
+                "chosen": len({r["path"] for r in rows}),
+                "wider_holds": everything or any(t in wider["files"] for t in tests),
                 "notes": v["coverage"]["notes"],
                 "uncovered": v["uncovered"],
                 "seconds": round(seconds, 2),
@@ -200,9 +207,17 @@ def report(path):
         print(f"{name}: first 5 {first}, first 20 {twenty}, all {every}")
     left = sorted(1 - min(1, r["selected"] / r["suite"]) for r in rows if r["suite"])
     print(f"left out of the suite: median {100 * left[len(left) // 2]:.1f}%, mean {100 * sum(left) / len(left):.1f}%")
-    if rows[0]["full"] is not None:
-        quiet = [r for r in rows if not r["full"]]
-        print(f"no full run asked: {share(len(quiet), len(rows))}; test file listed there: {share(sum(1 for r in quiet if r['file_rank']), len(quiet))}")
+    trusted = [r for r in rows if not r["unsure"]]
+    limited = [r for r in rows if r["unsure"] and not r["full"]]
+    print(f"no doubt: {share(len(trusted), len(rows))}; test file listed there: {share(sum(1 for r in trusted if r['file_rank']), len(trusted))}")
+    print(f"doubt with a limit: {share(len(limited), len(rows))}, run all: {share(sum(1 for r in rows if r['unsure'] and r['full']), len(rows))}")
+    print(f"test file in the wider set: {share(sum(1 for r in rows if r['wider_holds']), len(rows))}")
+    most = max(r["of"] or 1 for r in rows)
+    kept = sorted(r["wider"] / r["of"] if r["wider"] is not None else 1 for r in rows)
+    print(f"wider set, share of the {most} test files: median {100 * kept[len(kept) // 2]:.0f}%, mean {100 * sum(kept) / len(kept):.0f}%")
+    followed = [1 if r["full"] else (r["wider"] if r["unsure"] else r["chosen"]) / r["of"] for r in rows]
+    followed.sort()
+    print(f"when the advice is followed: median {100 * followed[len(followed) // 2]:.0f}%, mean {100 * sum(followed) / len(followed):.0f}%")
     times = sorted(r["seconds"] for r in rows)
     print(f"seconds: median {times[len(times) // 2]}, slowest {times[-1]}; commits {len(rows)}, suite {rows[0]['suite']} tests")
 

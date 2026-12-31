@@ -79,32 +79,65 @@ that are not tests. Then `fox tests` ran, and the test file the author changed w
 
 The exact test that the commit changed is harder: in the first 20 it was 85%, 68%, 36% and 33%, and
 anywhere in the list 85%, 86%, 64% and 67%. In the TypeScript monorepo, which has no "before" run, it was 4 of 7 and 6 of 7.
+These lists did not change in the later work on the test files to be sure.
 
 Bad results: in xwaykeyz, a small project where most tests load every module, the selection is often
-the whole suite. In tau2-bench one of five changed test files is not listed at all. Fox says `run all`
-for every replayed commit of the four projects other than yay, where it did so in 65%. Among the 14
-yay commits without it, the list held the test file in 13. The ranking uses which test files changed
+the whole suite. In tau2-bench one of five changed test files is not listed at all.
+The ranking uses which test files changed
 with the code before, and this measurement counts the same habit, so it favors that signal.
 
 ```
 python3 bench/affected_replay.py --fox target/release/fox --home SCRATCH --repo COPY --out rows.jsonl
 ```
 
+### The test files to be sure
+
+The same commits with `fox tests --wide`. "Kept" is the share of the test files that can run the change;
+`run all` counts as 100%. An earlier build answered `run all` for all of these commits except 14 of yay.
+
+| Repository | Commits | Kept, median | Kept, mean | Commits that keep under half | `run all` |
+|---|---|---|---|---|---|
+| yay | 40 | 29% | 39% | 32 | 2 |
+| tau2-bench | 40 | 95% | 70% | 12 | 2 |
+| the TypeScript monorepo | 8 | 12% | 42% | 5 | 3 |
+| xwaykeyz | 37 | 91% | 92% | 0 | 14 |
+| fox-db | 20 | 100% | 100% | 0 | 20 |
+
+Bad results: xwaykeyz has 12 test files that load nearly every module, and fox-db is one crate, so neither
+saves anything. More than half of the tau2-bench commits change something that most tests load. The test
+file of the commit was outside the set for 2 commits of yay and 1 of tau2-bench. In all three the commit
+also changed a test that does not use the changed code. These are shares of files, not of time: only the
+planted faults below ran the tests.
+
 ### Planted faults
 
 One operator, constant or return value in code that is not a test was changed at a time. The full
 suite and the commands `fox tests` gives ran on it, in a sandbox.
 
-| | Faults | Caught by the full suite | Caught by the selected tests | Time of the selected tests against the full suite |
-|---|---|---|---|---|
-| a TypeScript package, 1,852 tests | 14 | 6 | 5 | 516 s against 1,159 s, the choice included |
-| Sphinx (Python), 1,974 tests | 8 | 6 | 2 | 31 s against 2,654 s |
+The advice is the selected tests when Fox has no doubt, else the test files to be sure, else the full suite.
 
-Fox said `run all` for all five faults that the selected tests missed. For the four faults it was
-sure about, the selected tests caught all four. Following each `run all` saves almost nothing on these
-two suites: 1% and 0%. Sphinx is the bad case: its tests start the whole program through a fixture and
-load extensions by name, which no call shows. The sample is small, 22 faults instead of the 60 that
-were planned, because each full run took minutes. 22 Sphinx tests that fail without a fault are left out.
+| | Faults | Caught by the full suite | By the selected tests | By following the advice | Time of the advice against the full suite, the choice included |
+|---|---|---|---|---|---|
+| a TypeScript package, 1,852 tests | 16 | 8 | 7 | 8 | 389 s against 1,102 s |
+| Kubernetes apimachinery (Go), 14,978 tests | 14 | 8 | 7 | 8 | 743 s against 867 s |
+| gonum (Go) | 2 | 2 | 2 | 2 | 763 s against 829 s |
+| mpmath (Python) | 10 | 5 | 0 | 5, all by `run all` | 899 s against 990 s |
+| toolz (Python) | 10 | 7 | 7 | 7 | 15 s against 15 s |
+| yay (Go), the 9 packages that build offline | 8 | 0 | 0 | 0 | 5 s against 2 s |
+| networkx (Python) | 1 | 1 | 0 | 1, by `run all` | no saving |
+
+No fault was missed without a warning in this table. But the first mpmath run found one: Fox said that no
+test file can run the change, and a test failed. The project collects its functions with a decorator, and no
+file names them. Fox now counts such code as used by every file that loads it. The run above came after that
+change, on the same faults. The gonum, Kubernetes, yay and networkx runs are from builds before it; the
+later changes concern Python, registries and the limit on files read.
+
+Only the TypeScript package saves much. In Kubernetes 7 of 14 faults were in packages that most others
+load, and choosing took 3 to 129 s on the busy computer, because each fault was a first run after an edit.
+In mpmath nearly every change got `run all`. The yay faults show nothing, since its suite
+caught none of them, and in 26 tests it fails without a fault. An earlier run on Sphinx (8 faults) caught 2 of 6 with the
+selected tests and said `run all` for the other four: its tests start the whole program and load
+extensions by name.
 
 ```
 python3 bench/affected_faults.py --fox target/release/fox --home SCRATCH --repo COPY \
@@ -132,15 +165,17 @@ Best of five after one changed line, with a current index.
 
 | | Kubernetes, 32,016 files | TypeScript monorepo, 41,600 files |
 |---|---|---|
-| `fox tests`, before | 2.2 s | 4.0 s |
-| `fox tests` | 2.9 s | 9.2 s |
-| `fox tests --depends` | 4.2 s | 8.8 s |
-| `fox check`, before | 0.6 s | 1.1 s |
-| `fox check` | 0.9 s | 3.0 s |
-| `fox review` | 4.4 s | 11.8 s |
+| `fox check`, before | 0.23 s | 1.42 s |
+| `fox check` | 0.23 s | 1.37 s |
+| `fox tests`, before | 7.6 s | 4.5 s |
+| `fox tests` | 15.0 s, in doubt | 4.4 s, no doubt |
+| `fox tests --wide` | 15.2 s | 16.4 s |
 
-Every command got slower. The history, the imports of the test files and the ranking are the added
-work. The first run after the edit is slower: 39 s and 21 s for `fox tests`.
+"Before" is the build before this work. The change is in a validation file that much of Kubernetes uses,
+and in one function of a shared TypeScript package. When Fox is in doubt, it also works out the test files
+to be sure, and that is the added time. The first run after an edit is slower: up to 129 s for `fox tests`
+on Kubernetes, on the busy computer. In an earlier build `fox review` took 4.4 s and 11.8 s, and
+`fox tests --depends` 4.2 s and 8.8 s.
 
 ## Status of the targets
 

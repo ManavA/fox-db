@@ -49,6 +49,8 @@ def mutate(text, kind, rng):
         if not inside(lines, i, kind):
             continue
         for old, new in SWAPS:
+            if new is None and kind not in ("py", "js"):
+                continue
             for found in re.finditer(old, line):
                 options.append((i, found, new))
     if not options:
@@ -70,7 +72,7 @@ def sandbox(*writable):
     """A fault can turn a cleanup into a deletion of something else, so a suite only ever runs in
     here: the disk is read-only except for the copy, with no network and no other processes."""
     argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
-    for path in writable:
+    for path in filter(None, map(os.path.abspath, filter(None, writable))):
         argv += ["--bind", path, path]
     return [*argv, "--unshare-all", "--die-with-parent", "--new-session"]
 
@@ -85,6 +87,8 @@ class Suite:
     def one(self, argv, cwd):
         """Failed test ids, how many ran, and the seconds, without the wait for a free slot."""
         report = tempfile.mktemp(suffix=".xml", dir=self.reports)
+        if self.a.runner == "go":
+            return self.go(argv, cwd, report)
         argv = [*argv, *([f"--junitxml={report}", "-o", "junit_family=xunit1"] if self.a.runner == "pytest" else ["--reporter=junit", f"--outputFile={report}"])]
         timed = ["bash", "-c", 'begun=$EPOCHREALTIME; "$@" >/dev/null 2>&1; echo "$begun $EPOCHREALTIME" > "$0"', report + ".time", *argv]
         inside = sandbox(self.root, self.reports)
@@ -100,6 +104,26 @@ class Suite:
         cases = [c for c in root.iter("testcase") if c.find("skipped") is None]
         failed = {f"{c.get('file') or c.get('classname') or ''}::{c.get('name', '')}" for c in cases if c.find("failure") is not None or c.find("error") is not None}
         return failed, len(cases), end - begun
+
+    def go(self, argv, cwd, report):
+        argv = [*argv[:2], "-json", "-count=1", *argv[2:]]
+        timed = ["bash", "-c", 'begun=$EPOCHREALTIME; "$@" > "$0" 2>/dev/null; echo "$begun $EPOCHREALTIME" > "$0.time"', report, *argv]
+        inside = sandbox(self.root, self.reports, self.a.cache)
+        subprocess.run([*self.a.wrap.split(), *inside, *timed], cwd=os.path.join(self.root, cwd), env=self.env, capture_output=True, check=False)
+        with open(report + ".time", encoding="utf-8") as f:
+            begun, end = map(float, f.read().split())
+        os.unlink(report + ".time")
+        failed, count = set(), 0
+        with open(report, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                event = json.loads(line) if line.startswith("{") else {}
+                action, test = event.get("Action"), event.get("Test")
+                count += bool(test) and action in ("pass", "fail")
+                # A package that does not build fails without a test name.
+                if action == "fail" and (test or event.get("FailedBuild")):
+                    failed.add(f"{event['Package']}::{test}")
+        os.unlink(report)
+        return failed, count, end - begun
 
     def full(self):
         return self.one(self.a.full.split(), self.a.package)
@@ -120,9 +144,10 @@ def main():
     p.add_argument("--home", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--package", default="", help="directory the runner starts in")
-    p.add_argument("--source", required=True, help="where faults go")
-    p.add_argument("--runner", choices=["pytest", "vitest"], required=True)
+    p.add_argument("--source", required=True, nargs="+", help="where faults go")
+    p.add_argument("--runner", choices=["pytest", "vitest", "go"], required=True)
     p.add_argument("--full", required=True, help="the command for the full suite")
+    p.add_argument("--cache", default="", help="a writable build cache for Go")
     p.add_argument("--faults", type=int, default=30)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--start", type=int, default=0, help="skip this many faults, to share the work between copies")
@@ -130,11 +155,14 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     root = os.path.abspath(a.repo)
-    env = dict(os.environ, PYTHONPATH=root, CI="true")
+    # pnpm must not install again because a checkout has new file times.
+    env = dict(os.environ, PYTHONPATH=root, CI="true", pnpm_config_verify_deps_before_run="false")
+    if a.cache:
+        env.update(GOCACHE=os.path.abspath(a.cache), GOFLAGS="-vet=off", GOPROXY="off")
     fox_env = dict(os.environ, HOME=a.home, FOXDB_HOME=os.path.join(a.home, "fox"), FOXDB_NO_DAEMON="1", FOXDB_NO_GLOBAL="1")
     git = lambda *args: subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, check=True).stdout
     git("checkout", "-q", "-f")
-    files = [f for f in git("ls-files", "--", a.source).splitlines() if language(f) and not is_test(f) and not f.endswith(".d.ts")]
+    files = [f for f in git("ls-files", "--", *a.source).splitlines() if language(f) and not is_test(f) and not f.endswith(".d.ts")]
     rng = random.Random(a.seed)
     subprocess.run([a.fox, "index", "--no-global", "--quiet"], cwd=root, env=fox_env, capture_output=True)
     suite = Suite(a, env)
@@ -163,6 +191,9 @@ def main():
             v = json.loads(answer.stdout)
             names = v["tests"]
             chosen = suite.selected(v["commands"])
+            wider = v.get("wider")
+            sure = suite.selected(wider["commands"]) if wider else (set(), 0, 0.0)
+            # Last, so that what the earlier runs built only makes the full suite faster.
             full = suite.full()
             with open(os.path.join(root, path), "w", encoding="utf-8") as f:
                 f.write(before)
@@ -171,11 +202,13 @@ def main():
                 "selected": len(names), "ran": chosen[1], "suite": full[1],
                 "caught": sorted(chosen[0] - broken)[:20], "full": sorted(full[0] - broken)[:20], "full_failures": len(full[0] - broken),
                 "run_all": v.get("full_run", {}).get("needed"), "why": v.get("full_run", {}).get("why"),
+                "unsure": wider and wider["why"], "wider_files": wider and len(wider["files"]), "files": wider and wider["of"],
+                "wider_caught": sorted(sure[0] - broken)[:20], "wider_failures": len(sure[0] - broken), "wider_ran": sure[1], "wider_seconds": round(sure[2], 1),
                 "choose": round(choose, 2), "selected_seconds": round(chosen[2], 1), "full_seconds": round(full[2], 1),
             }
             out.write(json.dumps(row) + "\n")
             out.flush()
-            print(done, path, line, "full", row["full_failures"], "caught", len(row["caught"]), "of", len(names), "selected; run all:", row["run_all"], flush=True)
+            print(done, path, line, "full", row["full_failures"], "caught", len(row["caught"]), "of", len(names), "selected; wider", row["wider_failures"], "in", row["wider_files"], "of", row["files"], "files; run all:", row["run_all"], row["choose"], row["selected_seconds"], row["wider_seconds"], row["full_seconds"], flush=True)
     report([a.out])
 
 
@@ -187,15 +220,20 @@ def report(paths):
     real = [r for r in rows if r["full"]]
     caught = [r for r in real if r["caught"]]
     missed = [r for r in real if not r["caught"]]
-    trusted = [r for r in real if not r["run_all"]]
-    print(f"faults {len(rows)}, caught by the full suite {len(real)}, by the selected tests {len(caught)}")
-    print(f"missed: {len(missed)}, of those with a call to run all: {sum(1 for r in missed if r['run_all'])}")
-    print(f"no call to run all: {len(trusted)} faults, {sum(1 for r in trusted if r['caught'])} caught")
-    spent = sum(r["choose"] + r["selected_seconds"] for r in rows)
+    unsure = [r for r in real if r.get("unsure") is not None and not r["run_all"]]
+    print(f"missed: {len(missed)}, of those with a call to run all {sum(1 for r in missed if r['run_all'])}, with a wider set {sum(1 for r in missed if r in unsure)}")
+    print(f"wider set given: {len(unsure)} faults, {sum(1 for r in unsure if r['wider_caught'])} caught by it")
+    silent = [r for r in missed if not r["run_all"] and not r.get("wider_caught")]
+    print(f"missed without a warning, or by the wider set too: {len(silent)}")
+    for r in silent:
+        print("  ", r["path"], r["line"], r["full"][:3])
     whole = sum(r["full_seconds"] for r in rows)
+    spent = sum(r["choose"] + r["selected_seconds"] for r in rows)
     print(f"seconds: selected {spent:.0f}, full {whole:.0f}, saved {100 * (1 - spent / whole):.0f}%")
-    followed = sum(r["choose"] + (r["full_seconds"] if r["run_all"] else r["selected_seconds"]) for r in rows)
-    print(f"seconds when the call to run all is followed: {followed:.0f}, saved {100 * (1 - followed / whole):.0f}%")
+    followed = 0
+    for r in rows:
+        followed += r["choose"] + (r["full_seconds"] if r["run_all"] else r["wider_seconds"] if r.get("unsure") is not None else r["selected_seconds"])
+    print(f"seconds when the advice is followed: {followed:.0f}, saved {100 * (1 - followed / whole):.0f}%")
 
 
 if __name__ == "__main__":
