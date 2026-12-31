@@ -457,7 +457,7 @@ fn main() -> ExitCode {
     // Short read verbs may open the store lockless in a read-only sandbox (see db::open_ro).
     let lockless = matches!(
         verb.first().copied(),
-        Some("find" | "code" | "packet" | "context" | "status" | "stats" | "drift" | "pack" | "notes" | "map" | "why")
+        Some("find" | "code" | "packet" | "context" | "status" | "leftovers" | "stats" | "drift" | "pack" | "notes" | "map" | "why")
     ) || matches!(&verb[..], ["mem", "check" | "stale" | "list" | "show" | "export"]);
     if lockless {
         db::allow_lockless_reads();
@@ -472,6 +472,7 @@ fn main() -> ExitCode {
                 foxdb::agents::live(&w)
             }),
             Some("status") => cmd_status(),
+            Some("leftovers") => cli::leftovers(&a),
             Some("agents" | "agent") => cli::agent(&a),
             Some("handoff") => cli::handoff_cmd(&a, &cwd()),
             Some("lease") => cli::lease(&a, &cwd()),

@@ -46,7 +46,7 @@ pub mod outbox;
 pub mod packet;
 pub mod procinfo;
 pub mod project;
-mod prune;
+pub mod prune;
 pub mod qpacket;
 pub mod query;
 pub mod radar;

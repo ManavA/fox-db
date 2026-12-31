@@ -277,6 +277,6 @@ fn projects_whose_folder_is_gone_stand_apart() {
     fs::remove_dir_all(base.join("left")).unwrap();
     let text = String::from_utf8(success(fox(&home).arg("status").current_dir(base.join("kept")).output().unwrap())).unwrap();
     assert!(text.contains("* kept [dir]"), "{text}");
-    assert!(text.contains("\n1 project whose folder is gone: left\n"), "{text}");
+    assert!(text.contains("\n1 project whose folder is gone: left (see fox leftovers)\n"), "{text}");
     assert!(!text.contains("left ["), "{text}");
 }

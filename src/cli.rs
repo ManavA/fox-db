@@ -27,6 +27,8 @@ pub const USAGE: &str = "usage:
   fox daemon status|stop        (run `foxd` to start the daemon)
   fox status
   fox status --workspace PATH --read-only --json
+  fox leftovers                 projects whose folder is gone or temporary
+  fox leftovers remove NAME...|--all   delete their index, after a question; notes stay
   fox stats
   fox index [PATH] [--quiet] [--no-global]      fox index optimize   (merge the full-text tables now)
   fox index rebuild [PATH] [--backend tantivy|fts5]   build (or drop) a big project's tantivy index
@@ -789,6 +791,62 @@ the arm is off: set `vectors = true` in config.toml to use it";
             None => Ok(db::why_no_store()),
         },
         _ => anyhow::bail!("usage: fox vectors setup [--yes] | build [--project P] | status"),
+    }
+}
+
+/// `fox leftovers [remove NAME...|--all]`. Only a person at a terminal can remove.
+pub fn leftovers(a: &Args) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let line = |l: &crate::prune::Leftover| {
+        let why = if l.gone { "folder is gone" } else { "temporary folder" };
+        let notes = if l.written > 0 { format!(", {} notes, digests and handoffs stay", l.written) } else { String::new() };
+        format!("  {}  {}  ({why}, {} files{notes})\n", l.name, l.root, l.files)
+    };
+    let names = a.pos.get(2..).unwrap_or_default();
+    match a.pos.get(1).map(String::as_str) {
+        None if !a.all => {
+            let Some(c) = db::open_ro() else { return Ok(db::why_no_store()) };
+            let found = crate::prune::leftovers(&c)?;
+            if found.is_empty() {
+                return Ok("no project with a folder that is gone or temporary".into());
+            }
+            Ok(format!(
+                "{}Nothing was removed. A folder on a disk that is not connected looks gone too.\nTo delete their index: fox leftovers remove NAME... (or --all)",
+                found.iter().map(line).collect::<String>()
+            ))
+        }
+        Some("remove") if names.is_empty() == a.all => {
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("nothing removed: `fox leftovers remove` asks a person, so run it in a terminal");
+            }
+            let c = db::open_rw()?;
+            anyhow::ensure!(crate::agents::memory_agent(&c).is_none(), "nothing removed: this requires a person at the CLI");
+            let mut found = crate::prune::leftovers(&c)?;
+            if let Some(name) = names.iter().find(|name| !found.iter().any(|l| l.name == **name)) {
+                anyhow::bail!("nothing removed: {name} is not in the list of fox leftovers");
+            }
+            found.retain(|l| a.all || names.contains(&l.name));
+            if found.is_empty() {
+                return Ok("nothing to remove".into());
+            }
+            print!(
+                "This deletes the index of:\n{}Files in the folders and saved notes are not touched. Delete the index? [y/N] ",
+                found.iter().map(line).collect::<String>()
+            );
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer)?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                return Ok("nothing removed".into());
+            }
+            let mut out = String::new();
+            for l in &found {
+                let done = crate::prune::remove_leftover(&c, l.id)?;
+                out += &format!("{}: {}\n", l.name, if done { "index removed" } else { "kept, because it is being indexed now" });
+            }
+            Ok(out)
+        }
+        _ => anyhow::bail!("usage: fox leftovers | fox leftovers remove NAME...|--all"),
     }
 }
 

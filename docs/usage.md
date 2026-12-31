@@ -154,6 +154,8 @@ fox watch [PATH]
 fox mcp
 fox status
 fox status --workspace /absolute/path --read-only --json
+fox leftovers
+fox leftovers remove NAME...|--all
 fox stats
 fox index [PATH] [--quiet] [--no-global]
 fox index optimize
@@ -180,6 +182,11 @@ fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 
 Six commands have a page of their own: [`fox review`](review.md), [`fox ready`](ready.md), [`fox tests`](affected-tests.md),
 [`fox radar`](radar.md), [`fox map`](map.md) and [`fox why`](why.md).
+
+`fox leftovers` lists projects whose folder is gone or lies in a temporary folder, such as the scratch
+projects of tests. It changes nothing. `fox leftovers remove` deletes the index of the ones you name. It
+works only in a terminal and asks first. Saved notes, session digests and handoffs stay, and so do your
+files. `fox index` in the folder makes the index again.
 
 `fox status --workspace /absolute/path --read-only --json` inspects the nearest
 indexed ancestor of the resolved workspace path. A linked worktree needs an index

@@ -138,6 +138,69 @@ fn moved_key(id: i64) -> String {
 }
 
 const WRITTEN: &str = "kind IN ('memory', 'session')";
+const INDEXED: &str = "kind NOT IN ('memory', 'session')";
+
+/// A project that nobody is likely to open again: its folder is gone, or is a temporary one.
+pub struct Leftover {
+    pub id: i64,
+    pub name: String,
+    pub root: String,
+    pub gone: bool,
+    pub files: i64,
+    /// Saved notes, session digests and handoffs.
+    pub written: i64,
+}
+
+fn is_temporary(root: &Path) -> bool {
+    const PLACES: &[&str] = &["/tmp", "/var/tmp", "/var/folders", "/private/tmp", "/private/var/tmp", "/private/var/folders"];
+    root.starts_with(std::env::temp_dir()) || PLACES.iter().any(|place| root.starts_with(place))
+}
+
+/// The leftover projects that still hold an index, or nothing at all.
+pub fn leftovers(c: &Connection) -> Result<Vec<Leftover>> {
+    let mut q = c.prepare(&format!(
+        "SELECT p.id, p.name, p.root, (SELECT COUNT(*) FROM node WHERE project_id = p.id AND kind = 'file'),
+           (SELECT COUNT(*) FROM node WHERE project_id = p.id AND {WRITTEN}) + (SELECT COUNT(*) FROM handoff WHERE project_id = p.id),
+           EXISTS(SELECT 1 FROM node WHERE project_id = p.id AND {INDEXED}) OR EXISTS(SELECT 1 FROM ts_file WHERE project_id = p.id)
+         FROM project p WHERE p.kind != 'global' ORDER BY p.name"
+    ))?;
+    let found = q.query_map([], |r| {
+        let root: String = r.get(2)?;
+        let gone = missing(Path::new(&root));
+        Ok((Leftover { id: r.get(0)?, name: r.get(1)?, root, gone, files: r.get(3)?, written: r.get(4)? }, r.get::<_, bool>(5)?))
+    })?;
+    let found = found.collect::<rusqlite::Result<Vec<_>>>()?;
+    let left = |(l, indexed): &(Leftover, bool)| (l.gone || is_temporary(Path::new(&l.root))) && (*indexed || l.written == 0);
+    Ok(found.into_iter().filter(left).map(|(l, _)| l).collect())
+}
+
+/// Delete the index of a leftover project, and its entry when nobody wrote anything there.
+/// False when an index run holds it.
+pub fn remove_leftover(c: &Connection, id: i64) -> Result<bool> {
+    let Some(_lock) = crate::bg::try_lock_index_run(id) else { return Ok(false) };
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let written: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM node WHERE project_id = ?1 AND {WRITTEN}) OR EXISTS(SELECT 1 FROM handoff WHERE project_id = ?1)
+               OR EXISTS(SELECT 1 FROM agent WHERE project_id = ?1) OR EXISTS(SELECT 1 FROM dispatch_access WHERE project_id = ?1)
+               OR EXISTS(SELECT 1 FROM meta WHERE k IN ('memory:capture:' || ?1, 'memory:show:' || ?1))
+               OR EXISTS(SELECT 1 FROM sync_space WHERE space = ?1)"
+        ),
+        [id],
+        |r| r.get(0),
+    )?;
+    drop_index_rows(&tx, id)?;
+    if written {
+        tx.execute("UPDATE project SET indexed_at = NULL, index_ms = NULL, truncated = 0 WHERE id = ?1", [id])?;
+    } else {
+        tx.execute("DELETE FROM id_range WHERE project_id = ?1", [id])?;
+        drop_project_row(&tx, id)?;
+    }
+    db::bump_project(&tx, id)?;
+    tx.commit()?;
+    remove_project_files(id);
+    Ok(true)
+}
 
 /// Give the notes, digests, handoffs and agents of project `id` to `heir`.
 fn move_written(tx: &Connection, id: i64, heir: i64) -> Result<()> {
@@ -192,7 +255,15 @@ fn drop_project(c: &Connection, id: i64, heir: i64) -> Result<()> {
 
 pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<()> {
     move_written(tx, id, heir)?;
-    let nodes = "SELECT id FROM node WHERE project_id = ?1";
+    drop_index_rows(tx, id)?;
+    // The heir's rows lie in ranges that now hold nothing else.
+    tx.execute("UPDATE id_range SET project_id = ?2 WHERE project_id = ?1", [id, heir])?;
+    drop_project_row(tx, id)
+}
+
+/// Delete what an index run can make again. Notes, digests and handoffs stay.
+fn drop_index_rows(tx: &Connection, id: i64) -> Result<()> {
+    let nodes = &format!("SELECT id FROM node WHERE project_id = ?1 AND {INDEXED}");
     for sql in [
         format!("DELETE FROM edge WHERE src IN ({nodes})"),
         format!("DELETE FROM edge WHERE dst IN ({nodes})"),
@@ -210,12 +281,15 @@ pub(crate) fn drop_project_rows(tx: &Connection, id: i64, heir: i64) -> Result<(
     for path in &paths {
         tx.prepare_cached("DELETE FROM fts_word WHERE rowid = ?1")?.execute([crate::tsindex::word_rowid(id, path)])?;
     }
-    for table in ["node", "ts_ref", "ts_file", "ingest_state", "read_cursor"] {
+    tx.execute(&format!("DELETE FROM node WHERE project_id = ?1 AND {INDEXED}"), [id])?;
+    for table in ["ts_ref", "ts_file", "ingest_state"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id])?;
     }
-    outbox::disable(tx, id)?;
-    // The heir's rows lie in ranges that now hold nothing else.
-    tx.execute("UPDATE id_range SET project_id = ?2 WHERE project_id = ?1", [id, heir])?;
+    outbox::disable(tx, id)
+}
+
+fn drop_project_row(tx: &Connection, id: i64) -> Result<()> {
+    tx.execute("DELETE FROM read_cursor WHERE project_id = ?1", [id])?;
     // The generation stays: a later project can get this id, and a warm cache keys on both.
     tx.execute("DELETE FROM meta WHERE (k GLOB '*:' || ?1 OR k GLOB 'toodeep:' || ?1 || ':*') AND k != 'gen:' || ?1", [id])?;
     tx.execute("INSERT INTO meta(k, v) VALUES ('project_high_water', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", [id])?;
