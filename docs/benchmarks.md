@@ -173,7 +173,10 @@ Best of five after one changed line, with a current index.
 
 "Before" is the build before this work. The change is in a validation file that much of Kubernetes uses,
 and in one function of a shared TypeScript package. When Fox is in doubt, it also works out the test files
-to be sure, and that is the added time. The first run after an edit is slower: up to 129 s for `fox tests`
+to be sure. In the table that work comes after the selection. It now runs beside it: the same change in
+Kubernetes took 10.7 s, against 18.6 s for the build before that step, in runs that took turns on a busier
+computer. Without doubt Fox does not wait for it: 1.83 s against 1.75 s for a small change.
+The first run after an edit is slower: up to 129 s for `fox tests`
 on Kubernetes, on the busy computer. In an earlier build `fox review` took 4.4 s and 11.8 s, and
 `fox tests --depends` 4.2 s and 8.8 s.
 

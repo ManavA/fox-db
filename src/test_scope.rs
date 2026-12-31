@@ -10,7 +10,8 @@ use crate::gitsnap::Blobs;
 use crate::mentions::{self, Names, Outline};
 use crate::project::Project;
 use crate::test_deps::{Deps, FOLLOWED, PACKAGE};
-use anyhow::Result;
+use crate::{check, test_selection};
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -107,14 +108,17 @@ fn keeps_classes(text: &str) -> bool {
     MARKS.iter().any(|mark| text.replace("metaclass=ABCMeta", "").replace("metaclass=abc.ABCMeta", "").contains(mark))
 }
 
+/// For the difference between the checkout and the commit `base`, on an own connection.
+pub(crate) fn of_diff(p: &Project, base: &str) -> Result<Scope> {
+    let c = crate::db::open_ro().context("the store cannot be read")?;
+    let (mut changed, _) = test_selection::changed_paths(&p.root, base)?;
+    changed.retain(|path, _| !test_selection::is_documentation(path));
+    let (diffs, _) = check::diff(&p.root, base)?;
+    of(&c, p, base, &changed, &diffs)
+}
+
 /// `changed` holds the changed paths and whether each is gone.
-pub(crate) fn of(
-    c: &Connection,
-    p: &Project,
-    base: &str,
-    changed: &BTreeMap<String, bool>,
-    diffs: &BTreeMap<String, FileDiff>,
-) -> Result<Scope> {
+fn of(c: &Connection, p: &Project, base: &str, changed: &BTreeMap<String, bool>, diffs: &BTreeMap<String, FileDiff>) -> Result<Scope> {
     let read = |path: &str| crate::guard::read_text(&p.root, path, crate::tsindex::MAX_FILE as usize, false);
     let mut deps = Deps::new(c, p.id, &p.root)?;
     let mut graph = Graph { ids: HashMap::new(), names: Vec::new(), used_by: Vec::new() };

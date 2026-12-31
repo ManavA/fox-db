@@ -1628,10 +1628,14 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
     let p = crate::mcp::checkout_project(&c, cwd)?.context("project not indexed; run `fox index` first")?;
     selection::refresh(&mut c, &p, cwd, !a.flags.contains("no-fresh"))?;
     let mut base = None;
+    let mut ahead = None;
     let mut found = if a.all {
         Selection { complete: true, ..Default::default() }
     } else if diff {
         let since = crate::checkouts::base(&p.root, a.opt.get("base").map(String::as_str))?;
+        // Beside the selection, which does not need it. Without doubt nobody waits for it.
+        let (project, commit) = (p.clone(), since.commit.clone());
+        ahead = Some(std::thread::spawn(move || crate::test_scope::of_diff(&project, &commit)));
         let found = selection::for_diff(&c, &p, &since.commit, Default::default())?;
         base = Some(since);
         found
@@ -1643,8 +1647,8 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
     let mut commands = if a.all { suite.clone() } else { plan(&p.root, &mut found, a.flags.contains("certain"), max) };
     let mut full_run = if a.all { FullRun::default() } else { FullRun::of(&found) };
     let mut wider = None;
-    if let Some(base) = base.as_ref().filter(|_| wide || full_run.needed) {
-        let mut scope = crate::test_scope::of(&c, &p, &base.commit, &found.changed, &found.diffs)?;
+    if let Some(ahead) = ahead.filter(|_| wide || full_run.needed) {
+        let mut scope = ahead.join().expect("the thread for the test files to be sure")?;
         scope.files.extend(found.tests.iter().map(|test| test.path.clone()));
         if let Some(open) = scope.open {
             full_run.needed = true;

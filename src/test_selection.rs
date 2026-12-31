@@ -108,9 +108,6 @@ pub struct Selection {
     /// Why the selected tests cannot stand for the whole suite. Empty when nothing known says so.
     pub doubts: Vec<String>,
     pub(crate) history: History,
-    /// The changed files, documentation left out, and whether each is gone.
-    pub(crate) changed: BTreeMap<String, bool>,
-    pub(crate) diffs: BTreeMap<String, FileDiff>,
     /// By file and qualified name of a changed definition.
     pub(crate) links: Links,
 }
@@ -1971,8 +1968,6 @@ impl<'a> Walk<'a> {
             complete,
             stale: self.stale,
             history: self.history,
-            changed: BTreeMap::new(),
-            diffs: BTreeMap::new(),
         })
     }
 }
@@ -2102,10 +2097,7 @@ pub fn for_diff(c: &Connection, p: &Project, base: &str, caps: Caps) -> Result<S
     }
     let changed: Vec<String> = diffs.keys().cloned().collect();
     walk.stale |= check::files_behind_index(c, p, &changed)? > 0;
-    let mut found = walk.finish()?;
-    found.changed = paths.into_iter().filter(|(path, _)| !is_documentation(path)).collect();
-    found.diffs = diffs;
-    Ok(found)
+    walk.finish()
 }
 
 /// The tests that reach the named definitions.
