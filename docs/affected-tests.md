@@ -5,7 +5,7 @@ memory cap that covers the build too. Both read the local index and Git. Neither
 
 ```
 fox tests [diff | SYMBOL...] [--base REV] [--json [--depends]]
-fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
+fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain | --wide] [--json]
 ```
 
 - `diff` is the default: all work on the branch, committed or not, untracked files included. The base
@@ -31,9 +31,16 @@ three times, comes right after the certain tests that call the change directly, 
 starts the program. When no call leads to it, its tests are `possible` and the reason reads
 `its file changed with src/cli.rs in 9 of 20 commits`.
 
-When the selection cannot stand for the suite, the answer says `run all:` and why: a changed
-configuration file, code outside every definition, a removed name, a change no test reaches, or calls
-that Fox cannot follow. That is common. The list is then a good first run, not a replacement. Fox
+Often the selection cannot stand for the suite: a configuration file or code outside every definition
+changed, a name was removed, no test reaches the change, or Fox cannot follow some calls. The answer
+then has two steps:
+
+```
+run 38 of 204 test files to be sure (fox tests --run --wide); unsure: no test was found that reaches net
+```
+
+The selected tests come first. The [test files to be sure](#the-test-files-to-be-sure) hold every test
+file that can run the change. Only when Fox cannot set that limit does it say `run all:` and why. Fox
 never claims that a list is complete unless `coverage.complete` says so.
 
 | Language | Tests it recognizes |
@@ -64,6 +71,33 @@ runner may not build the test: a function, module or import under a `cfg` other 
 a macro that Fox does not know to evaluate them, and a test file that no Cargo target compiles.
 
 `certain` means that a chain of calls exists. It does not mean that the test runs the changed line.
+
+## The test files to be sure
+
+`--wide` lists these files also when Fox has no doubt about the selection, and `--run --wide` runs them.
+A test file is among them when one of these holds:
+
+- It loads a changed file, itself or through other files, and a chain of names leads from it to the
+  changed definition. A name counts only in a file that imports it, or gets it from a file that hands it
+  on. Strings count as names too.
+- It loads code that runs the change when it is loaded, such as a call outside every function. This
+  includes code that loading hands to a registry: a Python decorator other than a known wrapper, a
+  function written inside a call to a function of the project, and a class whose base keeps a list of its classes.
+- It loads modules by a computed name. In JavaScript and TypeScript such a name reaches the files of
+  its package, in Python any file. `import(`./parts/${name}.ts`)` reaches only `./parts`.
+- It reads a changed file by its name, or lists a directory that the file is in.
+- It starts a program of the project, or drives one through a browser. A directory with its own
+  lockfile is a project of its own.
+- It is selected.
+
+Imports of types only do not count. This follows JavaScript, TypeScript, Python, Go and Rust; Swift, Java
+and Kotlin count as one unit for each build. When a changed Python file seems to be loaded by no test,
+Fox says `run all:`, because a loader that it does not know may load it. The same holds when every test
+file can run the change, which is usual for a single Rust crate and for projects that load everything
+through plugins.
+
+This is a careful limit, not a proof. It cannot see a program that another service starts, a name
+that the code puts together from parts, or a library that keeps a function written inside a call to it.
 
 ## What no test covers
 
@@ -129,7 +163,7 @@ After a failing command, the others run only when they look sure to fit in the t
 | CPU and parallel jobs | a quarter of the cores, from 1 to 4 | `--jobs N` |
 | Memory, without swap | 8 GB | `--memory 4G` |
 | Time for the whole run, build included | 600 seconds | `--timeout 1200` |
-| Number of tests | all selected | `--max N`, `--certain` |
+| Number of tests | all selected | `--max N`, `--certain`, `--wide` for more |
 
 On Linux with a systemd user session, each command runs in its own scope with these limits, at low
 CPU and disk priority. Elsewhere Fox sets the job limits and the low priority, and a note says that
@@ -178,7 +212,7 @@ Fox keeps the last 4 KB of each command's output, with secrets and home paths re
   "limits":{"jobs":4,"memory_bytes":8589934592,"timeout_seconds":600,"enforced_by":"systemd"},
   "results":[{"argv":["cargo","test","-j","4","--test","sum","--","--test-threads=4","--exact","adds_two"],
    "exit_code":0,"seconds":3.1,"tests":1,"output_tail":"..."}]},
- "coverage":{"complete":false,"notes":[]},"stale":false}
+ "coverage":{"complete":false,"notes":[]},"stale":false,"full_run":{"needed":false,"why":[]},"wider":null}
 ```
 
 - `name` is the test's name in its file: `tests::adds`, `TestSum::test_two`, `group > title`.
@@ -186,6 +220,9 @@ Fox keeps the last 4 KB of each command's output, with secrets and home paths re
   history ties them), and `via`, those calls as `{name, path, line}`. `history` is
   `{path, together, of}` where the file usually changes with a changed one.
 - `full_run` is `{needed, why}`: whether the whole suite should run, and the reasons.
+- `wider` is `{why, files, of, commands, without_command}`: the test files to be sure, out of how many,
+  and how to run them. It is null when the selection raises no doubt or the whole suite should run.
+  `without_command` counts files that no known runner takes, such as Playwright tests.
 - `--depends` adds `depends`: `files`, and for each test file `{path, on, complete, why}` where `on`
   holds indexes into `files`. When one of those files changes, an old result of that test file is
   stale. `complete` is false when the test reads files, starts a program or imports a computed name;

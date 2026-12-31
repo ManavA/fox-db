@@ -162,7 +162,7 @@ const MISSED_ROWS: usize = 30;
 const GUESS_ROWS: usize = 10;
 type Hunks = HashMap<String, Vec<(i64, i64)>>;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Hunk {
     pub old: i64,
     pub old_len: i64,
@@ -197,7 +197,7 @@ impl Hunk {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct FileDiff {
     pub tracked: bool,
     pub hunks: Vec<Hunk>,
@@ -1747,14 +1747,20 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     same_checkout(&p, &at)?;
     let base = a.opt.get("base").map(|rev| crate::checkouts::base(&p.root, Some(rev))).transpose()?;
     let index = if a.flags.contains("no-fresh") { Index::Stored } else { Index::Refresh };
-    let mut r = since(&mut c, &p, base.as_ref(), index)?;
-    r.strict = a.flags.contains("strict");
     let from = base.as_ref().map_or("HEAD", |base| base.commit.as_str());
-    let (changed, _) = crate::test_selection::changed_paths(&p.root, from)?;
-    let changed: BTreeSet<String> = changed.into_keys().collect();
-    if !changed.is_empty() {
-        r.usual = crate::cochange::read(&p.root, from).strongest(&p.root, &changed);
-    }
+    let usual = || -> Result<_> {
+        let (changed, _) = crate::test_selection::changed_paths(&p.root, from)?;
+        let changed: BTreeSet<String> = changed.into_keys().collect();
+        Ok(if changed.is_empty() { None } else { crate::cochange::read(&p.root, p.id, from).strongest(&p.root, &changed) })
+    };
+    // Both wait for Git most of the time.
+    let mut r = std::thread::scope(|s| -> Result<Report> {
+        let usual = s.spawn(usual);
+        let mut r = since(&mut c, &p, base.as_ref(), index)?;
+        r.usual = usual.join().expect("the history thread")?;
+        Ok(r)
+    })?;
+    r.strict = a.flags.contains("strict");
     if a.flags.contains("json") {
         prove(&c, &p, &mut r)?;
     }

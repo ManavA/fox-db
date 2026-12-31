@@ -14,7 +14,7 @@ pub const USAGE: &str = "usage:
   fox review [--base REV] [--json]         the parts of a change, what to look at first and why
   fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]   certain callers of changed signatures the diff missed (exit 3)
   fox tests [diff | SYMBOL...] [--base REV] [--json [--depends]]   the tests that reach a change, nearest first
-  fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
+  fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain | --wide] [--json]
                                            run them under a CPU and memory cap (exit 4 failed, 5 nothing ran, 6 timed out)
   fox radar [REV...] [--mine] [--all] [--base REV] [--json]   work in parallel checkouts that will not fit together (exit 3)
   fox radar --watch [--interval SECS] [--all] [--base REV] [--json]   print each new certain conflict of this checkout until Ctrl-C
@@ -138,8 +138,8 @@ pub fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--fallback" => a.fallback = true,
             "--fresh" => a.fresh = true,
             "--tree" | "--any" | "--writer" | "--reviewer" | "--inline" | "--exec" | "--agents" | "--json" | "--archived" | "--no-wait"
-            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" | "--mine" | "--watch"
-            | "--depends" => {
+            | "--trust-mtime" | "--yes" | "--no-fresh" | "--read-only" | "--strict" | "--run" | "--certain" | "--wide" | "--mine"
+            | "--watch" | "--depends" => {
                 a.flags.insert(x.trim_start_matches('-').to_string());
             }
             "--title" | "--evidence" | "--by" | "--since-days" | "--claude" | "--codex" | "--goal" | "--state" | "--next"

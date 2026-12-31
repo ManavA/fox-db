@@ -756,6 +756,86 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// Commands that run whole test files, and how many of the files no command runs. A runner gets no
+/// list when it would hold every test file of its directory.
+fn file_commands(root: &Path, files: &BTreeSet<String>, every: &BTreeSet<String>) -> (Vec<Planned>, usize) {
+    let mut planner = Planner::new(root, &[]);
+    let mut homes = |path: &str| -> Option<(&'static str, String, Vec<String>, Vec<String>)> {
+        Some(match crate::lang::for_path(path)?.family {
+            "rust" => {
+                let mut home = planner.rust_home(path)?;
+                let package = if home.args[0] == "-p" { 2 } else { 0 };
+                let target = home.args.split_off(package);
+                ("cargo", home.cwd, strings(&["cargo", "test"]).into_iter().chain(home.args).collect(), target)
+            }
+            "go" => {
+                let dir = parent_dir(path);
+                let module = upward(dir).find(|d| root.join(join(d, "go.mod")).is_file())?;
+                let package = below(dir, module);
+                let package = if package.is_empty() { ".".to_string() } else { format!("./{package}") };
+                ("go", module.to_string(), strings(&["go", "test"]), vec![package])
+            }
+            "python" => {
+                let dir = upward(parent_dir(path)).find(|d| is_python_root(root, d)).unwrap_or("");
+                ("pytest", dir.to_string(), pytest(root, dir), vec![below(path, dir).to_string()])
+            }
+            "swift" => {
+                let dir = upward(parent_dir(path)).find(|d| root.join(join(d, "Package.swift")).is_file())?;
+                ("swift", dir.to_string(), strings(&["swift", "test"]), Vec::new())
+            }
+            "jvm" => {
+                let (cwd, prefix) = planner.gradle(path)?;
+                ("gradle", cwd, prefix, Vec::new())
+            }
+            _ => {
+                let home = planner.js_home(path)?;
+                let mut exec = home.exec;
+                // After an option, Vitest reads `run` as a file filter.
+                let at = exec.iter().position(|a| a.starts_with("--config=")).unwrap_or(exec.len());
+                match home.runner {
+                    "vitest" => exec.insert(at, "run".into()),
+                    "jest" => exec.push("--runTestsByPath".into()),
+                    _ => exec.push("--".into()),
+                }
+                (home.runner, home.dir.clone(), exec, vec![below(path, &home.dir).to_string()])
+            }
+        })
+    };
+    struct Group {
+        runner: &'static str,
+        targets: BTreeSet<Vec<String>>,
+        whole: bool,
+    }
+    let mut groups: BTreeMap<(String, Vec<String>), Group> = BTreeMap::new();
+    let mut without = 0;
+    for path in files {
+        match homes(path) {
+            Some((runner, cwd, prefix, target)) if !path.starts_with('-') => {
+                let group = groups.entry((cwd, prefix)).or_insert_with(|| Group { runner, targets: BTreeSet::new(), whole: true });
+                group.targets.insert(target);
+            }
+            _ => without += 1,
+        }
+    }
+    for path in every.difference(files) {
+        if let Some((_, cwd, prefix, target)) = homes(path)
+            && let Some(group) = groups.get_mut(&(cwd, prefix))
+        {
+            group.whole &= group.targets.contains(&target);
+        }
+    }
+    let commands = groups.into_iter().map(|((cwd, mut argv), Group { runner, targets, whole })| {
+        match (runner, whole) {
+            ("go", true) => argv.push("./...".into()),
+            // Settings from another directory can hold for more tests than this one's.
+            ("vitest" | "pytest", true) if !argv.iter().any(|a| a.starts_with("--config=")) => {}
+            _ => argv.extend(targets.into_iter().flatten()),
+        }
+        Planned { runner, cwd: shown_dir(&cwd), argv, tests: None, members: Vec::new() }
+    });
+    (commands.collect(), without)
+}
+
 fn is_js(path: &str) -> bool {
     crate::lang::for_path(path).is_some_and(|l| l.family == "js")
 }
@@ -1462,6 +1542,7 @@ struct Answer<'a> {
     coverage: Coverage<'a>,
     stale: bool,
     full_run: &'a FullRun,
+    wider: Option<&'a Wider>,
     /// Only with `--depends`.
     #[serde(skip_serializing_if = "Option::is_none")]
     depends: Option<&'a crate::test_deps::Depends>,
@@ -1481,6 +1562,19 @@ impl FullRun {
     }
 }
 
+/// The test files that can run the change, for when the selection cannot be trusted: those that load
+/// it and lead to it by name, read it, or start the project's programs.
+#[derive(Debug, Serialize)]
+pub struct Wider {
+    pub why: Vec<String>,
+    pub files: BTreeSet<String>,
+    /// All test files of the project.
+    pub of: usize,
+    pub commands: Vec<Planned>,
+    /// Files among them that no known runner takes.
+    pub without_command: usize,
+}
+
 #[derive(Serialize)]
 struct Coverage<'a> {
     complete: bool,
@@ -1488,7 +1582,7 @@ struct Coverage<'a> {
 }
 
 fn usage(why: impl Into<String>) -> anyhow::Error {
-    Usage(why.into() + "\nusage: fox tests [diff | SYMBOL... | --all] [--base REV] [--json [--depends]]\n       [--run [--jobs N] [--memory SIZE] [--timeout SECS]] [--max N] [--certain]").into()
+    Usage(why.into() + "\nusage: fox tests [diff | SYMBOL... | --all] [--base REV] [--json [--depends]]\n       [--run [--jobs N] [--memory SIZE] [--timeout SECS]] [--max N] [--certain | --wide]").into()
 }
 
 fn number(a: &crate::cli::Args, name: &str) -> Result<Option<usize>> {
@@ -1510,6 +1604,13 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
     }
     if !run && let Some(option) = ["jobs", "memory", "timeout"].iter().find(|o| a.opt.contains_key(**o)) {
         return Err(usage(format!("--{option} needs --run")));
+    }
+    let wide = a.flags.contains("wide");
+    if wide && !diff {
+        return Err(usage("--wide needs diff"));
+    }
+    if wide && (a.flags.contains("certain") || a.opt.contains_key("max")) {
+        return Err(usage("--wide leaves nothing out, so it takes no --certain or --max"));
     }
     let max = number(a, "max")?;
     let wanted = Wanted {
@@ -1539,7 +1640,26 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         selection::for_symbols(&c, &p, &names, Default::default())?
     };
     let suite = full_suite(&c, &p)?;
-    let commands = if a.all { suite.clone() } else { plan(&p.root, &mut found, a.flags.contains("certain"), max) };
+    let mut commands = if a.all { suite.clone() } else { plan(&p.root, &mut found, a.flags.contains("certain"), max) };
+    let mut full_run = if a.all { FullRun::default() } else { FullRun::of(&found) };
+    let mut wider = None;
+    if let Some(base) = base.as_ref().filter(|_| wide || full_run.needed) {
+        let mut scope = crate::test_scope::of(&c, &p, &base.commit, &found.changed, &found.diffs)?;
+        scope.files.extend(found.tests.iter().map(|test| test.path.clone()));
+        if let Some(open) = scope.open {
+            full_run.needed = true;
+            full_run.why.insert(0, open);
+        } else if scope.every.is_subset(&scope.files) {
+            full_run.needed |= wide;
+        } else {
+            let (commands, without_command) = file_commands(&p.root, &scope.files, &scope.every);
+            let why = std::mem::take(&mut full_run).why;
+            wider = Some(Wider { why, files: scope.files, of: scope.every.len(), commands, without_command });
+        }
+        if wide {
+            commands = wider.as_ref().map_or_else(|| suite.clone(), |wider| wider.commands.clone());
+        }
+    }
     let mut code = PASSED;
     let mut finished = None;
     if run {
@@ -1563,7 +1683,6 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         finished = Some(done.run);
     }
     found.complete &= found.notes.is_empty();
-    let full_run = if a.all { FullRun::default() } else { FullRun::of(&found) };
     let depends = if a.flags.contains("depends") {
         let paths: BTreeSet<&str> = found.tests.iter().map(|t| t.path.as_str()).collect();
         Some(crate::test_deps::of(&c, &p, &paths)?)
@@ -1590,6 +1709,7 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         coverage: Coverage { complete: found.complete, notes: &found.notes },
         stale: found.stale,
         full_run: &full_run,
+        wider: wider.as_ref(),
         depends: depends.as_ref(),
     };
     let text = if a.flags.contains("json") {
@@ -1644,7 +1764,12 @@ fn render(r: &Answer, base: Option<&crate::checkouts::Base>, limit: usize) -> Re
         writeln!(out, "base: {}{name}", &base.commit[..12])?;
     }
     if r.full_run.needed {
-        writeln!(out, "run all: {}", r.full_run.why.join("; "))?;
+        let why = if r.full_run.why.is_empty() { "every test file can run the change".into() } else { r.full_run.why.join("; ") };
+        writeln!(out, "run all: {why}")?;
+    }
+    if let Some(wider) = r.wider {
+        let why = if wider.why.is_empty() { String::new() } else { format!("; unsure: {}", wider.why.join("; ")) };
+        writeln!(out, "run {} of {} test files to be sure (fox tests --run --wide){why}", wider.files.len(), wider.of)?;
     }
     for (title, certainty) in [("certain", Certainty::Certain), ("possible", Certainty::Guessed)] {
         let rows: Vec<&Test> = r.tests.iter().filter(|t| t.certainty == certainty).collect();
@@ -1682,7 +1807,13 @@ fn render(r: &Answer, base: Option<&crate::checkouts::Base>, limit: usize) -> Re
             for command in r.commands.iter().take(limit) {
                 writeln!(out, "run: {}", shown(command))?;
             }
-            if r.target != "all" {
+            for command in r.wider.iter().flat_map(|wider| &wider.commands).filter(|c| !r.commands.iter().any(|r| r.argv == c.argv)) {
+                writeln!(out, "to be sure: {}", shown(command))?;
+            }
+            if let Some(n) = r.wider.map(|wider| wider.without_command).filter(|&n| n > 0) {
+                writeln!(out, "note: Fox knows no command for {n} of the test files to be sure (--json lists them)")?;
+            }
+            if r.target != "all" && r.wider.is_none() {
                 for command in r.full_suite {
                     writeln!(out, "full suite: {}", shown(command))?;
                 }

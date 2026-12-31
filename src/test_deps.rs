@@ -5,13 +5,13 @@
 //! list is `complete: false`, and any edit may count.
 
 use anyhow::Result;
+use rayon::prelude::*;
 use regex::Regex;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Files followed for one test file.
 const FILES_MAX: usize = 20_000;
@@ -39,21 +39,41 @@ pub(crate) struct Direct {
     pub files: BTreeSet<String>,
     /// What it loads without naming it.
     open: BTreeSet<&'static str>,
+    /// It loads a module of the project by a computed name.
+    pub computed: bool,
+    /// It reads files by a path that can lie in the project.
+    pub reads: bool,
+    /// It starts a program that can be the project's own.
+    pub starts: bool,
+    /// It lists directories.
+    pub lists: bool,
+    pub tests: bool,
+}
+
+/// Whether `path` says how tests run, as a script that loads more files.
+pub(crate) fn lists(text: &str) -> bool {
+    LISTS.is_match(text)
+}
+
+pub(crate) fn is_runner_script(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    family(path) == "js"
+        && ["vite.config.", "vitest.", "jest.config.", "jest.setup", "babel.config."].iter().any(|start| name.starts_with(start))
 }
 
 pub(crate) struct Deps<'a> {
     root: &'a Path,
-    files: HashSet<String>,
+    files: Arc<HashSet<String>>,
     /// By directory: the files in it.
-    by_dir: BTreeMap<String, Vec<String>>,
+    by_dir: Arc<BTreeMap<String, Vec<String>>>,
     /// JavaScript packages of the project: name, then directory.
-    packages: HashMap<String, String>,
+    packages: Arc<HashMap<String, String>>,
     /// Go modules of the project: path, then directory.
-    modules: Vec<(String, String)>,
-    direct: HashMap<String, Rc<Direct>>,
-    settings: HashMap<String, Rc<Vec<String>>>,
-    json: HashMap<String, Option<Rc<serde_json::Value>>>,
-    trees: HashMap<String, Rc<Vec<String>>>,
+    modules: Arc<Vec<(String, String)>>,
+    direct: HashMap<String, Arc<Direct>>,
+    settings: HashMap<String, Arc<Vec<String>>>,
+    json: HashMap<String, Option<Arc<serde_json::Value>>>,
+    trees: HashMap<String, Arc<Vec<String>>>,
 }
 
 fn parent(path: &str) -> &str {
@@ -85,19 +105,34 @@ fn family(path: &str) -> &'static str {
     crate::lang::for_path(path).map_or("", |l| l.family)
 }
 
+/// Whether the code at `at` is a member such as `Buffer.from`, or in a comment.
+fn aside(text: &str, at: usize) -> bool {
+    let line = text[..at].rsplit('\n').next().unwrap_or("");
+    line.ends_with('.') || ["//", "*", "/*"].iter().any(|mark| line.trim_start().starts_with(mark))
+}
+
+/// The directory that `./parts/${name}.ts` or `./parts/*.ts` names.
+fn fixed_dir(pattern: &str) -> Option<&str> {
+    let end = ["${", "*", "{", "["].iter().filter_map(|mark| pattern.find(mark)).min()?;
+    pattern[..end].rsplit_once('/').map(|(dir, _)| dir).filter(|dir| dir.starts_with('.'))
+}
+
+/// With ASCII word borders: the fast engines give up on Unicode ones at the first other letter.
+fn quick(text: &str) -> Regex {
+    Regex::new(&text.replace(r"\b", r"(?-u:\b)")).expect("pattern")
+}
+
 macro_rules! pattern {
     ($name:ident, $text:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($text).expect("pattern"));
+        static $name: LazyLock<Regex> = LazyLock::new(|| quick($text));
     };
 }
 pattern!(
     JS_LOADS,
     r#"(?:\bfrom|\bimport|\brequire(?:\.resolve)?|\b(?:do|un)?[mM]ock|\bimportActual(?:<[^>(]*>)?|\bURL)\s*\(?\s*["'`]([^"'`\n]+)["'`]"#
 );
-pattern!(
-    JS_OPEN,
-    r#"\b(?:import|require)\s*\(\s*(?:/\*[^*]*\*/\s*)?[^"'`\s)/]|import\.meta\.glob|\$\{[^}]*\}[^"'`\n]*["'`]\s*\)\s*(?:\.then|as\b)"#
-);
+pattern!(JS_OPEN, r#"\b(?:import|require)\s*\(\s*(?:/\*[^*]*\*/\s*)?[^"'`\s)/]|\bimport\.meta\.glob(?:Eager)?(?:<[^>(]*>)?\(\s*[^"'`\s]"#);
+pattern!(JS_TYPES, r#"(?m)^\s*(?:import|export)\s+type\s+(?:\{[^}]*\}|\*\s+as\s+\w+|\*|\w+)\s+from\s*["'][^"'\n]+["']"#);
 pattern!(
     READS,
     r"\breadFile|\breaddir|\bcreateReadStream|\bread_text\(|\bread_bytes\(|(?:^|[^\w.])open\(|\bFile::open|\bfs::read|\bos\.(?:ReadFile|Open)\b"
@@ -106,16 +141,90 @@ pattern!(
     STARTS,
     r"\bspawn(?:Sync)?\(|\bexec(?:File)?(?:Sync)?\(|\bsubprocess\b|\bCommand::new|\bexec\.Command|\bProcessBuilder\b|CARGO_BIN_EXE"
 );
+// These drive a running program, which something else can have started.
+pattern!(
+    DRIVES,
+    r#"["'](?:@playwright/test|playwright(?:-core)?|puppeteer(?:-core)?|selenium-webdriver|webdriverio|testcontainers|cypress)["']|\bcy\.visit\(|(?m:^\s*(?:from|import)\s+(?:playwright|selenium|testcontainers)\b)|\bXCUIApplication\b"#
+);
+pattern!(LISTS, r"(?i)\breaddir|\bread_dir\b|\bglob|\brglob\b|\bwalk|\biterdir\b|\blistdir\b|\bscandir\b");
+pattern!(JS_TEST, r"\b(?:it|test)\b[^\n(]*\(");
+pattern!(JS_LITERAL, r#"["'`](\.{0,2}/?[\w./-]+\.[cm]?[jt]sx?)["'`]"#);
 pattern!(PY_FROM, r"(?m)^[ \t]*from[ \t]+(\.*)[ \t]*([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n]*)");
 pattern!(PY_IMPORT, r"(?m)^[ \t]*import[ \t]+([^\n#]+)");
-pattern!(PY_OPEN, r"\bimportlib\b|\b__import__\(|\bpytest_plugins\b");
+// Also loaders of other libraries, such as `load_module_from_file` and `import_string`.
+pattern!(
+    PY_OPEN,
+    r"\bspec_from_file_location\b|\brunpy\b|\bpkgutil\b|\bentry_points\(|\bimport_module_\w+\(|\bload_module\w*\(|\bimport_(?:string|object|class|file|by|from|plugin|extension)\w*\(|\bload_(?:class|object|plugin|extension|source|dynamic|entry_point)\w*\(|\bsymbol_by_name\(|\bexec\(|\bstevedore\b"
+);
+pattern!(PY_BY_NAME, r#"\b(?:import_module|__import__)\(\s*(?:(f?)["']([\w.]*)(["'{])\s*([,)+]?)|([A-Za-z_]\w*)\s*([,)\[]))?"#);
+pattern!(
+    JS_SETUP,
+    r#"\b(?:setupFiles\w*|globalSetup|globalTeardown|snapshotSerializers|\w*[eE]nvironment|runner|preset|transform)["']?\s*:\s*(?:\[[^\]]*\]|[^,\n]*)|\b(?:resolve|join|URL)\([^)]*\)|=\s*["'`][^"'`\n]*["'`]|["'`]\.\.?/[^"'`\n]*["'`]"#
+);
+pattern!(PY_PATCH, r#"\b(?:patch(?:\.\w+)?|setattr|delattr)\(\s*["']([\w.]+\.\w+)["']"#);
+pattern!(PY_PLUGINS, r"(?m)^pytest_plugins\b[^=\n]*=\s*(\[[^\]]*\]|\([^)]*\)|.*)");
+pattern!(PY_STRING, r#"["']([A-Za-z_][\w.]*)["']"#);
+// A path into the project starts at the file itself, at the working directory or in a literal.
+pattern!(
+    ANCHOR,
+    r#"\b__dirname\b|\b__filename\b|\bimport\.meta\.(?:url|dirname|filename|resolve)\b|\bprocess\.cwd\(|\b__file__\b|\bgetcwd\(|\.cwd\(|\bruntime\.Caller\b|\bCARGO_MANIFEST_DIR\b|\bfile!\(|\bcurrent_dir\(|\bos\.Getwd\b"#
+);
+pattern!(
+    READS_LITERAL,
+    r#"(?:\breadFile(?:Sync|String)?|\breaddir(?:Sync)?|\bcreateReadStream|(?:^|[^\w.])open|\bPath|\bFile::open|\bfs::read\w*|\bos\.(?:ReadFile|Open|ReadDir))\(\s*[rbf]?["'`][^"'`/~$\n]"#
+);
+pattern!(
+    STARTS_OWN,
+    r#"\bprocess\.execPath\b|\bsys\.executable\b|\bCARGO_BIN_EXE|\bcargo_bin\b|["'](?:node|bun|deno|python3?|go|cargo|npm|pnpm|npx|uv|tsx|vp)["']"#
+);
 pattern!(GO_NAME, r#""([\w.~\-]+(?:/[\w.~\-]+)*)""#);
 pattern!(RUST_INCLUDE, r#"include(?:_str|_bytes)?!\s*\(\s*"([^"]+)""#);
 
+pattern!(JS_GLOB, r#"\bimport\.meta\.glob(?:Eager)?(?:<[^>(]*>)?\(\s*["'`]([^"'`\n]+)["'`]"#);
+pattern!(JS_STARTS, r"child_process|\bChildProcess\b|\bBun\.spawn|\bexeca\b|\bnode-pty\b|\bnew Worker\b|\bDeno\.Command\b|\bfork\(");
+/// Stands for the files of a Go package: each file loads all of them.
+pub(crate) const PACKAGE: &str = "*.go";
+/// The files that stand for a build whose tool decides what a test sees.
+const BUILDS: &[&str] = &["Package.swift", "settings.gradle", "settings.gradle.kts", "pom.xml"];
 const COMPUTED: &str = "it loads a module by a computed name";
 const READS_FILES: &str = "it reads files that the list does not name";
 const STARTS_PROGRAM: &str = "it starts a program";
 const UNFOUND: &str = "an import of it was not found in the project";
+
+/// The modules that `text` loads by a string, where a last dot stands for all below. None when a
+/// name can come from elsewhere.
+fn computed_names(text: &str) -> Option<Vec<String>> {
+    let strings = |text: &str| PY_STRING.captures_iter(text).map(|s| s[1].to_string()).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for found in PY_BY_NAME.captures_iter(text) {
+        if let Some(literal) = found.get(2) {
+            let (name, whole) = (literal.as_str(), &found[3] != "{" && matches!(&found[4], "," | ")"));
+            let name = if whole { name } else { &name[..=name.rfind('.')?] };
+            if name.is_empty() || name.starts_with('.') {
+                return None;
+            }
+            out.push(name.to_string());
+            continue;
+        }
+        let name = found.get(5)?.as_str();
+        // A constant of this file, or the argument of a test that lists its values.
+        let constant = Regex::new(&format!(r"(?m)^{name}\b[^=\n]*=\s*[\[({{\x22']")).expect("a word");
+        let listed = Regex::new(&format!(r#"parametrize\(\s*[\[(]?["'][^\[\n]*\b{name}\b[^\[]*\["#)).expect("a word");
+        let is_constant = name.chars().all(|c| !c.is_lowercase()) && constant.is_match(text);
+        if !(is_constant || &found[6] != "[" && listed.is_match(text)) {
+            return None;
+        }
+        out.extend(strings(text));
+    }
+    for found in PY_PLUGINS.captures_iter(text) {
+        let names = strings(&found[1]);
+        if names.is_empty() {
+            return None;
+        }
+        out.extend(names);
+    }
+    Some(out)
+}
 
 impl<'a> Deps<'a> {
     pub(crate) fn new(c: &Connection, pid: i64, root: &'a Path) -> Result<Self> {
@@ -141,15 +250,31 @@ impl<'a> Deps<'a> {
         modules.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
         Ok(Deps {
             root,
-            files: all.into_iter().collect(),
-            by_dir,
-            packages,
-            modules,
+            files: Arc::new(all.into_iter().collect()),
+            by_dir: Arc::new(by_dir),
+            packages: Arc::new(packages),
+            modules: Arc::new(modules),
             direct: HashMap::new(),
             settings: HashMap::new(),
             json: HashMap::new(),
             trees: HashMap::new(),
         })
+    }
+
+    fn sibling(&self) -> Deps<'a> {
+        let (files, by_dir, packages, modules) = (self.files.clone(), self.by_dir.clone(), self.packages.clone(), self.modules.clone());
+        let (direct, settings, json, trees) = Default::default();
+        Deps { root: self.root, files, by_dir, packages, modules, direct, settings, json, trees }
+    }
+
+    /// [`Deps::direct`] of many files, with more than one thread.
+    pub(crate) fn read_all(&mut self, paths: &[String]) {
+        let parts: Vec<(Deps, &[String])> = paths.chunks(256).map(|part| (self.sibling(), part)).collect();
+        let found: Vec<(String, Direct)> = parts
+            .into_par_iter()
+            .flat_map_iter(|(mut deps, part)| part.iter().map(|path| (path.clone(), deps.find(path))).collect::<Vec<_>>())
+            .collect();
+        self.direct.extend(found.into_iter().map(|(path, direct)| (path, Arc::new(direct))));
     }
 
     /// Whether `text` can import `file`: it names the file, or the package that the file is in.
@@ -165,29 +290,34 @@ impl<'a> Deps<'a> {
         self.files.contains(path) || self.root.join(path).is_file()
     }
 
-    fn json(&mut self, path: &str) -> Option<Rc<serde_json::Value>> {
+    fn json(&mut self, path: &str) -> Option<Arc<serde_json::Value>> {
         if let Some(known) = self.json.get(path) {
             return known.clone();
         }
-        let value = if self.exists(path) { crate::tsjs::read_config(&self.root.join(path)).map(Rc::new) } else { None };
+        let value = if self.exists(path) { crate::tsjs::read_config(&self.root.join(path)).map(Arc::new) } else { None };
         self.json.insert(path.to_string(), value.clone());
         value
     }
 
     /// Every file of the project below `dir`.
-    fn tree(&mut self, dir: &str) -> Rc<Vec<String>> {
+    fn tree(&mut self, dir: &str) -> Arc<Vec<String>> {
         if let Some(known) = self.trees.get(dir) {
             return known.clone();
         }
-        let below = |d: &str| dir.is_empty() || d == dir || d.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
-        let all: Vec<String> = self.by_dir.iter().filter(|(d, _)| below(d)).flat_map(|(_, files)| files.iter().cloned()).collect();
-        let all = Rc::new(all);
+        let all: Vec<String> = if dir.is_empty() {
+            self.by_dir.values().flatten().cloned().collect()
+        } else {
+            // `0` comes right after `/`.
+            let below = self.by_dir.range(format!("{dir}/")..format!("{dir}0")).flat_map(|(_, files)| files);
+            self.by_dir.get(dir).into_iter().flatten().chain(below).cloned().collect()
+        };
+        let all = Arc::new(all);
         self.trees.insert(dir.to_string(), all.clone());
         all
     }
 
     /// The manifests, lockfiles and runner settings that hold for the tests in `dir`.
-    fn settings(&mut self, dir: &str) -> Rc<Vec<String>> {
+    pub(crate) fn settings(&mut self, dir: &str) -> Arc<Vec<String>> {
         const NAMES: &[&str] = &[
             "package.json",
             "pnpm-lock.yaml",
@@ -239,19 +369,35 @@ impl<'a> Deps<'a> {
         for config in [".cargo/config.toml", "gradle/libs.versions.toml"] {
             out.extend(upward(dir).map(|dir| join(dir, config)).filter(|path| self.files.contains(path)));
         }
-        let out = Rc::new(out);
+        let out = Arc::new(out);
         self.settings.insert(dir.to_string(), out.clone());
         out
     }
 
     /// The files `path` loads itself.
-    pub(crate) fn direct(&mut self, path: &str) -> Rc<Direct> {
+    pub(crate) fn direct(&mut self, path: &str) -> Arc<Direct> {
         if let Some(known) = self.direct.get(path) {
             return known.clone();
         }
+        let out = Arc::new(self.find(path));
+        self.direct.insert(path.to_string(), out.clone());
+        out
+    }
+
+    fn find(&mut self, path: &str) -> Direct {
         let mut out = Direct::default();
         let family = family(path);
-        if let Some(text) =
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name == PACKAGE {
+            let files = self.by_dir.get(parent(path)).into_iter().flatten();
+            out.files.extend(files.filter(|p| p.ends_with(".go") && !p.ends_with("_test.go")).cloned());
+        } else if name == "Cargo.toml" {
+            self.cargo(path, &mut out);
+        } else if BUILDS.contains(&name) && self.files.contains(path) {
+            let all = self.tree(parent(path));
+            let source = |p: &&String| matches!(self::family(p), "swift" | "jvm") || p.contains(".gradle") || p.ends_with("Package.swift");
+            out.files.extend(all.iter().filter(source).cloned());
+        } else if let Some(text) =
             crate::guard::read_text(self.root, path, crate::tsindex::MAX_FILE as usize, false).filter(|_| !family.is_empty())
         {
             match family {
@@ -259,21 +405,24 @@ impl<'a> Deps<'a> {
                 "python" => self.python(path, &text, &mut out),
                 "go" => self.go(path, &text, &mut out),
                 "rust" => self.rust(path, &text, &mut out),
-                "swift" => self.whole(path, &["Package.swift"], &mut out),
-                "jvm" => self.whole(path, &["settings.gradle", "settings.gradle.kts", "pom.xml"], &mut out),
+                "swift" | "jvm" => self.whole(path, &mut out),
                 _ => {}
             }
+            let starts = if family == "js" { JS_STARTS.is_match(&text) } else { STARTS.is_match(&text) };
+            let reads = READS.is_match(&text);
             if crate::test_selection::is_test_file(path) {
-                if READS.is_match(&text) {
-                    out.open.insert(READS_FILES);
-                }
-                if STARTS.is_match(&text) {
-                    out.open.insert(STARTS_PROGRAM);
-                }
+                out.open.extend(reads.then_some(READS_FILES).into_iter().chain(starts.then_some(STARTS_PROGRAM)));
             }
+            let anchor = ANCHOR.is_match(&text);
+            out.computed = out.open.contains(COMPUTED);
+            out.reads = reads && anchor || READS_LITERAL.is_match(&text);
+            out.lists = lists(&text);
+            out.starts = starts && (anchor || STARTS_OWN.is_match(&text)) || DRIVES.is_match(&text) && !is_runner_script(path);
+            out.tests = match family {
+                "rust" => text.contains("#[test") || text.contains("::test") || text.contains("#[rstest"),
+                _ => crate::test_selection::is_test_file(path) && (family != "js" || JS_TEST.is_match(&text)),
+            };
         }
-        let out = Rc::new(out);
-        self.direct.insert(path.to_string(), out.clone());
         out
     }
 
@@ -292,14 +441,39 @@ impl<'a> Deps<'a> {
     }
 
     fn javascript(&mut self, path: &str, text: &str, out: &mut Direct) {
-        if JS_OPEN.is_match(text) {
+        if JS_OPEN.find_iter(text).any(|m| !aside(text, m.start())) {
             out.open.insert(COMPUTED);
         }
+        for found in JS_GLOB.captures_iter(text) {
+            match fixed_dir(&found[1]).and_then(|dir| joined(parent(path), dir)) {
+                Some(dir) => out.files.extend(self.tree(&dir).iter().cloned()),
+                None => drop(out.open.insert(COMPUTED)),
+            }
+        }
+        let types: Vec<_> = JS_TYPES.find_iter(text).map(|m| m.range()).collect();
+        if is_runner_script(path) {
+            // A linter's file list in the same settings loads nothing.
+            for part in JS_SETUP.find_iter(text) {
+                let named = JS_LITERAL.captures_iter(part.as_str()).filter_map(|m| joined(parent(path), &m[1]));
+                out.files.extend(named.filter(|p| self.files.contains(p)));
+            }
+        }
         for found in JS_LOADS.captures_iter(text) {
-            let whole = found.get(0).map_or("", |m| m.as_str());
+            let at = found.get(1).map_or(0, |m| m.start());
+            let (start, whole) = found.get(0).map_or((0, ""), |m| (m.start(), m.as_str()));
+            let called = whole.contains('(');
+            let member = ["from", "import", "require"].iter().any(|word| whole.starts_with(word)) && !whole.starts_with("importActual");
+            if types.iter().any(|t| t.contains(&at)) || member && aside(text, start) || called && whole.starts_with("from") {
+                continue;
+            }
             let specifier = found[1].split(['?', '#']).next().filter(|s| !s.is_empty()).unwrap_or(&found[1]).to_string();
             if specifier.contains("${") {
-                out.open.insert(COMPUTED);
+                // `import ${name} from "./${name}.svg"` is text that a script writes.
+                match fixed_dir(&specifier).and_then(|dir| joined(parent(path), dir)) {
+                    _ if !called => {}
+                    Some(dir) => out.files.extend(self.tree(&dir).iter().cloned()),
+                    None => drop(out.open.insert(COMPUTED)),
+                }
                 continue;
             }
             if whole.starts_with("URL") && !specifier.starts_with('.') {
@@ -402,7 +576,8 @@ impl<'a> Deps<'a> {
     }
 
     fn python(&mut self, path: &str, text: &str, out: &mut Direct) {
-        if PY_OPEN.is_match(text) {
+        let named = computed_names(text);
+        if PY_OPEN.is_match(text) || named.is_none() {
             out.open.insert(COMPUTED);
         }
         let dir = parent(path);
@@ -421,6 +596,14 @@ impl<'a> Deps<'a> {
             for module in found[1].split(',').filter_map(|m| m.split_whitespace().next()) {
                 wanted.push((roots.clone(), module.to_string(), Vec::new()));
             }
+        }
+        for name in named.into_iter().flatten().chain(PY_PATCH.captures_iter(text).map(|m| m[1].to_string())) {
+            if let Some(package) = name.strip_suffix('.') {
+                let place = package.replace('.', "/");
+                let below = roots.iter().map(|root| self.tree(&join(root, &place))).find(|files| !files.is_empty());
+                out.files.extend(below.iter().flat_map(|files| files.iter()).filter(|p| p.ends_with(".py")).cloned());
+            }
+            wanted.push((roots.clone(), name, Vec::new()));
         }
         for (roots, module, names) in wanted {
             for root in roots {
@@ -448,14 +631,15 @@ impl<'a> Deps<'a> {
 
     fn go(&mut self, path: &str, text: &str, out: &mut Direct) {
         let dir = parent(path);
-        let source = |path: &&String| path.ends_with(".go");
-        let tests = path.ends_with("_test.go");
-        let own = |path: &&String| tests || !path.ends_with("_test.go");
-        out.files.extend(self.by_dir.get(dir).into_iter().flatten().filter(source).filter(own).cloned());
+        out.files.insert(join(dir, PACKAGE));
+        if path.ends_with("_test.go") {
+            out.files.extend(self.by_dir.get(dir).into_iter().flatten().filter(|path| path.ends_with("_test.go")).cloned());
+        }
         let data = self.tree(&join(dir, "testdata"));
         out.files.extend(data.iter().cloned());
         if text.contains("//go:embed") {
-            out.open.insert(READS_FILES);
+            let below = self.tree(dir);
+            out.files.extend(below.iter().cloned());
         }
         for found in GO_NAME.captures_iter(text) {
             let import = &found[1];
@@ -465,8 +649,7 @@ impl<'a> Deps<'a> {
                     .then(|| join(dir, rest.trim_start_matches('/')).trim_end_matches('/').to_string())
             });
             if let Some(home) = home {
-                let files = self.by_dir.get(&home).into_iter().flatten();
-                out.files.extend(files.filter(source).filter(|p| !p.ends_with("_test.go")).cloned());
+                out.files.insert(join(&home, PACKAGE));
             }
         }
     }
@@ -478,11 +661,15 @@ impl<'a> Deps<'a> {
                 None => drop(out.open.insert(UNFOUND)),
             }
         }
-        let Some(dir) = upward(parent(path)).find(|d| self.files.contains(&join(d, "Cargo.toml"))).map(str::to_string) else { return };
+        out.files.extend(upward(parent(path)).map(|d| join(d, "Cargo.toml")).find(|p| self.files.contains(p)));
+    }
+
+    /// The sources of a Cargo package and the manifests of the local packages it uses.
+    fn cargo(&mut self, path: &str, out: &mut Direct) {
+        let dir = parent(path).to_string();
         let manifest: Option<toml::Table> = crate::test_run::read(self.root, &join(&dir, "Cargo.toml")).and_then(|t| t.parse().ok());
         let own = self.tree(&dir);
         out.files.extend(own.iter().filter(|p| p.ends_with(".rs")).cloned());
-        out.files.insert(join(&dir, "Cargo.toml"));
         for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
             let table = manifest.as_ref().and_then(|m| m.get(section)).and_then(toml::Value::as_table);
             for (name, value) in table.into_iter().flatten() {
@@ -500,57 +687,92 @@ impl<'a> Deps<'a> {
         }
     }
 
-    /// The sources of the whole build around `path`: the build tool decides what a test sees.
-    fn whole(&mut self, path: &str, manifests: &[&str], out: &mut Direct) {
-        let home = upward(parent(path)).filter(|d| manifests.iter().any(|m| self.files.contains(&join(d, m)))).last().map(str::to_string);
+    /// The build tool decides what a test sees, so the outermost build file stands for all sources.
+    fn whole(&mut self, path: &str, out: &mut Direct) {
+        let home = upward(parent(path)).flat_map(|d| BUILDS.iter().map(move |m| join(d, m))).filter(|p| self.files.contains(p)).last();
         if home.is_none() {
             out.open.insert("no build file above it was read");
         }
-        let family = family(path);
-        let all = self.tree(home.as_deref().unwrap_or(""));
-        let build = |p: &String| p.ends_with(".gradle") || p.ends_with(".gradle.kts") || p.ends_with("Package.swift");
-        out.files.extend(all.iter().filter(|p| self::family(p) == family || build(p)).cloned());
+        out.files.extend(home);
     }
 
     /// Everything the test file `path` depends on, and why the list may lack something.
     pub(crate) fn all(&mut self, path: &str) -> (BTreeSet<String>, Vec<String>) {
         let mut out: BTreeSet<String> = self.settings(parent(path)).iter().cloned().collect();
         let mut why = BTreeSet::new();
-        let mut packages = BTreeSet::new();
-        let mut todo: Vec<String> = out.iter().filter(|p| p.ends_with("conftest.py")).cloned().chain([path.to_string()]).collect();
-        out.insert(path.to_string());
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<String> =
+            out.iter().filter(|p| p.ends_with("conftest.py") || is_runner_script(p)).cloned().chain([path.to_string()]).collect();
         while let Some(file) = todo.pop() {
-            if out.len() > FILES_MAX {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            if seen.len() > FILES_MAX {
                 why.insert(format!("it has more than {FILES_MAX} files"));
                 break;
             }
-            // One build unit: the first file of it stands for all.
-            let unit = match family(&file) {
-                "rust" => upward(parent(&file)).find(|d| self.files.contains(&join(d, "Cargo.toml"))).map(str::to_string),
-                "swift" | "jvm" => Some("*".to_string()),
-                _ => None,
-            };
-            let include = crate::guard::read_text(self.root, &file, 1 << 20, false).is_some_and(|t| t.contains("include"));
-            if unit.is_some_and(|unit| !packages.insert(unit)) && !(file.ends_with(".rs") && include) {
-                continue;
-            }
             let direct = self.direct(&file);
             why.extend(direct.open.iter().map(|w| if file == path { w.to_string() } else { format!("{file}: {w}") }));
-            for next in &direct.files {
-                if out.insert(next.clone()) {
-                    if next.ends_with("Cargo.toml") {
-                        let dir = parent(next).to_string();
-                        let first = self.tree(&dir).iter().find(|p| p.ends_with(".rs") && parent(p) != dir).cloned();
-                        todo.extend(first);
-                    } else {
-                        todo.push(next.clone());
-                    }
-                }
+            todo.extend(direct.files.iter().cloned());
+            if !file.ends_with(PACKAGE) {
+                out.insert(file);
             }
         }
         (out, why.into_iter().take(5).collect())
     }
+
+    /// The files that `text` loads when it stands in `path`; None when it names one Fox cannot find.
+    pub(crate) fn loaded_by(&mut self, path: &str, text: &str) -> Option<BTreeSet<String>> {
+        let mut out = Direct::default();
+        match family(path) {
+            "js" => self.javascript(path, text, &mut out),
+            "python" => self.python(path, text, &mut out),
+            _ => {}
+        }
+        out.open.is_empty().then_some(out.files)
+    }
+
+    /// The directory of the project that `path` belongs to: one with its own lockfile stands alone.
+    pub(crate) fn own_project(&self, path: &str) -> String {
+        const LOCKS: &[&str] = &[
+            "pnpm-lock.yaml",
+            "package-lock.json",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            "Cargo.lock",
+            "uv.lock",
+            "poetry.lock",
+            "go.mod",
+        ];
+        let alone = |d: &&str| LOCKS.iter().any(|lock| self.files.contains(&join(d, lock)));
+        upward(parent(path)).find(alone).filter(|d| !d.is_empty()).map_or(String::new(), |d| format!("{d}/"))
+    }
+
+    /// Where a computed name in `path` can lead: the package of a script, else anywhere.
+    pub(crate) fn area(&self, path: &str) -> String {
+        let package = || upward(parent(path)).find(|d| self.files.contains(&join(d, "package.json"))).filter(|d| !d.is_empty());
+        (family(path) == "js").then(package).flatten().map_or(String::new(), |d| format!("{d}/"))
+    }
+
+    pub(crate) fn sources(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.files.iter().filter(|p| FOLLOWED.contains(&family(p))).cloned().collect();
+        all.sort();
+        all
+    }
+
+    /// JavaScript packages of the project: name, then directory.
+    pub(crate) fn packages(&self) -> Arc<HashMap<String, String>> {
+        self.packages.clone()
+    }
+
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.files.contains(path)
+    }
 }
+
+/// Languages whose imports Fox follows.
+pub(crate) const FOLLOWED: &[&str] = &["js", "python", "go", "rust", "swift", "jvm"];
 
 /// The dependencies of each test file in `paths`.
 pub(crate) fn of(c: &Connection, p: &crate::project::Project, paths: &BTreeSet<&str>) -> Result<Depends> {
@@ -571,4 +793,45 @@ pub(crate) fn of(c: &Connection, p: &crate::project::Project, paths: &BTreeSet<&
         out.tests.push(TestFile { path: path.to_string(), on, complete: why.is_empty(), why });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_module_loaded_by_a_string_is_named() {
+        let names = |text: &str| super::computed_names(text);
+        assert_eq!(names("import_module('a.b')\n"), Some(vec!["a.b".into()]));
+        assert_eq!(names("__import__('lib.mock',\n    None, None, ['x'])\n"), Some(vec!["lib.mock".into()]));
+        assert_eq!(names("import_module(f'a.plugins.{name}')\n"), Some(vec!["a.plugins.".into()]));
+        assert_eq!(names("import_module('a.models.' + name)\n"), Some(vec!["a.models.".into()]));
+        assert_eq!(names("LAZY = {'X': 'a.x'}\nimport_module(LAZY[name])\n"), Some(vec!["X".into(), "a.x".into()]));
+        assert_eq!(names("pytest_plugins = ['a.fixtures']\n"), Some(vec!["a.fixtures".into()]));
+        assert_eq!(names("from importlib import import_module\n"), Some(vec![]));
+        let test = "@pytest.mark.parametrize('module,name', [('a.b', 'c')])\ndef test_x(module, name):\n    import_module(module)\n";
+        assert!(names(test).unwrap().contains(&"a.b".to_string()));
+    }
+
+    #[test]
+    fn a_module_name_from_elsewhere_stays_open() {
+        for text in [
+            "def load(name):\n    import_module(name)\n",
+            "import_module(f'{package}.x')\n",
+            "import_module('.x', package)\n",
+            "from a import LAZY\nimport_module(LAZY[name])\n",
+            "@pytest.mark.parametrize('module', MODULES)\ndef test_x(module):\n    import_module(module)\n",
+            "import_module('a' + name)\n",
+            "import_module(self.name)\n",
+            "pytest_plugins = PLUGINS\n",
+        ] {
+            assert_eq!(super::computed_names(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_directory_bounds_a_computed_name() {
+        assert_eq!(super::fixed_dir("./parts/${name}.json"), Some("./parts"));
+        assert_eq!(super::fixed_dir("../a/b/*.bcmap"), Some("../a/b"));
+        assert_eq!(super::fixed_dir("${root}/x"), None);
+        assert_eq!(super::fixed_dir("/x/*.ts"), None);
+    }
 }

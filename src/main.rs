@@ -65,6 +65,9 @@ fn cmd_index(a: &Args) -> anyhow::Result<String> {
     let out = index_once(a, &mut c, &p);
     let _ = std::fs::remove_file(lock_path(p.id));
     let out = out?;
+    if p.kind == "repo" {
+        foxdb::cochange::update(&p);
+    }
     // A project past the size trigger gets a tantivy index, filled by a second pass right away.
     #[cfg(feature = "tantivy")]
     if p.kind != "huge"

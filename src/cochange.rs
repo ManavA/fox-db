@@ -2,13 +2,14 @@
 //!
 //! Only commits before the change count, so a branch never proves its own habit.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Commits read, newest first, and how far back from the base.
-const COMMITS: &str = "3000";
+const COMMITS: usize = 3000;
 const SECONDS: i64 = 2 * 365 * 24 * 3600;
 /// A commit with more files is a sweep: a format run, a rename, an import.
 const FILES_MAX: usize = 25;
@@ -22,7 +23,7 @@ const PAIRS_MAX: usize = 3;
 const FIXES_MIN: usize = 4;
 const TIME: Duration = Duration::from_secs(4);
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Pair {
     pub path: String,
     pub together: usize,
@@ -38,38 +39,93 @@ pub struct History {
     pub cut: bool,
 }
 
-/// `HEAD` or the base of a change, and the commits before it.
-pub(crate) fn read(root: &Path, base: &str) -> History {
+/// The history up to one commit, as saved between runs.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    base: String,
+    /// When each commit was made, whether it is a repair, and its files. Newest first.
+    commits: Vec<(i64, bool, Vec<String>)>,
+}
+
+/// Saved histories per project: a branch and its base each need one.
+const SAVED: usize = 4;
+
+fn log(root: &Path, args: &[&str]) -> (Vec<(i64, bool, Vec<String>)>, bool) {
     static FIX: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:fix|fixes|fixed|bug|bugfix|hotfix|regression|revert|crash|crashes)\b").expect("pattern")
     });
-    let limit = format!("--max-count={COMMITS}");
-    let args = ["log", "--no-merges", "--no-renames", "--name-only", "-z", "--format=%x01%ct %s", &limit, base, "--"];
-    let mut history = History::default();
-    let Ok(out) = crate::why::git(root, &args, TIME) else { return history };
-    history.cut = out.timed_out;
-    let mut newest = None;
+    let mut all = vec!["log", "--no-merges", "--no-renames", "--name-only", "-z", "--format=%x01%ct %s"];
+    all.extend(args);
+    let Ok(out) = crate::why::git(root, &all, TIME) else { return (Vec::new(), true) };
+    let mut commits = Vec::new();
     for commit in out.text.split('\u{1}').skip(1) {
         let mut fields = commit.split('\0');
         let (time, title) = fields.next().and_then(|f| f.split_once(' ')).unwrap_or_default();
-        let time: i64 = time.parse().unwrap_or(0);
-        if *newest.get_or_insert(time) - time > SECONDS {
-            break;
-        }
-        let fix = FIX.is_match(title);
         let files: Vec<String> = fields.map(|f| f.trim_start_matches('\n')).filter(|f| !f.is_empty()).map(String::from).collect();
-        if files.is_empty() || files.len() > FILES_MAX {
-            continue;
-        }
-        for file in &files {
-            history.by_path.entry(file.clone()).or_default().push(history.commits.len());
-        }
-        history.commits.push((fix, files));
+        let files = if files.len() > FILES_MAX { Vec::new() } else { files };
+        commits.push((time.parse().unwrap_or(0), FIX.is_match(title), files));
     }
-    history
+    (commits, out.timed_out)
+}
+
+/// Bring the saved history up to `HEAD`, so that `fox check` finds it ready.
+pub fn update(p: &crate::project::Project) {
+    read(&p.root, p.id, "HEAD");
+}
+
+/// The commits up to `base`, from the saved table where it has them.
+pub(crate) fn read(root: &Path, project: i64, base: &str) -> History {
+    let dir = crate::db::home().join("history").join(project.to_string());
+    let base = crate::check::git(root, &["rev-parse", "--verify", base]).map_or_else(|_| base.to_string(), |id| id.trim().to_string());
+    let load = |path: &Path| serde_json::from_slice::<Saved>(&std::fs::read(path).ok()?).ok();
+    let own = dir.join(format!("{base}.json"));
+    if let Some(saved) = load(&own).filter(|saved| saved.base == base) {
+        return History::new(saved.commits, false);
+    }
+    let mut older: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    older.sort_by_key(|path| std::cmp::Reverse(path.metadata().and_then(|m| m.modified()).ok()));
+    let limit = format!("--max-count={COMMITS}");
+    let part = older.iter().filter(|p| p.extension().is_some_and(|e| e == "json")).find_map(|path| {
+        let known = path.file_stem()?.to_str()?.to_string();
+        crate::check::git(root, &["merge-base", "--is-ancestor", &known, &base]).ok()?;
+        let saved = load(path)?;
+        let (mut commits, cut) = log(root, &[&limit, &base, &format!("^{known}"), "--"]);
+        commits.extend(saved.commits);
+        (!cut).then_some((commits, false))
+    });
+    let (mut commits, cut) = part.unwrap_or_else(|| log(root, &[&limit, &base, "--"]));
+    commits.truncate(COMMITS);
+    if !cut {
+        let saved = Saved { base, commits };
+        // Only a shortcut for the next run: a store that cannot be written to does without it.
+        let _ = save(&dir, &own, &saved);
+        older.iter().skip(SAVED - 1).for_each(|path| drop(std::fs::remove_file(path)));
+        commits = saved.commits;
+    }
+    History::new(commits, cut)
+}
+
+fn save(dir: &Path, path: &Path, saved: &Saved) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec(saved)?)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 impl History {
+    fn new(commits: Vec<(i64, bool, Vec<String>)>, cut: bool) -> History {
+        let mut history = History { cut, ..Default::default() };
+        let newest = commits.first().map_or(0, |c| c.0);
+        for (_, fix, files) in commits.into_iter().take_while(|c| newest - c.0 <= SECONDS).filter(|c| !c.2.is_empty()) {
+            for file in &files {
+                history.by_path.entry(file.clone()).or_default().push(history.commits.len());
+            }
+            history.commits.push((fix, files));
+        }
+        history
+    }
+
     fn recent(&self, path: &str) -> &[usize] {
         let all = self.by_path.get(path).map_or(&[][..], Vec::as_slice);
         &all[..all.len().min(RECENT)]

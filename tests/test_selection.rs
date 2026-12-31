@@ -792,4 +792,259 @@ fn a_test_file_that_usually_changes_with_the_code_comes_after_the_direct_tests()
     assert_eq!(v["tests"][1]["history"], json!({"path": "lib.rs", "together": 4, "of": 5}));
     let text = String::from_utf8(repo.fox(&["tests"]).stdout).unwrap();
     assert!(text.contains("starts_the_program  its file changed with lib.rs in 4 of 5 commits"), "{text}");
+
+    // The saved history takes in the commits made since.
+    repo.commit();
+    repo.edit("lib.rs", "{ 6 }", "{ 7 }");
+    assert_eq!(repo.tests(&[])["tests"][1]["history"], json!({"path": "lib.rs", "together": 4, "of": 6}));
+}
+
+/// The test files to run when the selection cannot be trusted; None when only the whole suite will do.
+fn wider(repo: &Repo) -> Option<Vec<String>> {
+    let v = repo.tests(&["--wide"]);
+    let files = v["wider"]["files"].as_array()?;
+    assert_eq!(v["full_run"]["needed"], json!(false));
+    Some(files.iter().map(|f| f.as_str().unwrap().to_string()).collect())
+}
+
+const VITEST: &str = "{\"name\": \"app\", \"devDependencies\": {\"vitest\": \"3\"}}\n";
+
+fn js_test(import: &str, body: &str) -> String {
+    format!("import {{ it }} from 'vitest';\n{import}\nit('works', () => {{ {body} }});\n")
+}
+
+#[test]
+fn an_unsure_change_names_the_test_files_that_can_run_it() {
+    let repo = Repo::new(&[
+        ("package.json", VITEST),
+        ("src/price.ts", "export const RATE = 2;\nexport function net(n: number) { return n; }\n"),
+        ("src/cart.ts", "import { RATE } from './price';\nexport class Cart { sum(n: number) { return n * RATE; } }\n"),
+        ("src/index.ts", "export * from './cart';\n"),
+        ("src/text.ts", "export const up = (s: string) => s;\n"),
+        ("test/cart.test.ts", &js_test("import { Cart } from '../src/index';", "new Cart().sum(1);")),
+        ("test/net.test.ts", &js_test("import { net } from '../src/price';", "net(1);")),
+        ("test/text.test.ts", &js_test("import { up } from '../src/text';", "up('a');")),
+        ("test/types.test.ts", &js_test("import type { Cart } from '../src/index';", "")),
+    ]);
+    repo.edit("src/price.ts", "RATE = 2", "RATE = 3");
+    let v = repo.tests(&[]);
+    assert_eq!(v["wider"]["files"], json!(["test/cart.test.ts", "test/net.test.ts"]), "it holds the selected file too: {v}");
+    assert_eq!(v["wider"]["of"], json!(4));
+    let argv = json!(["npx", "--no-install", "vitest", "run", "test/cart.test.ts", "test/net.test.ts"]);
+    assert_eq!(v["wider"]["commands"][0]["argv"], argv);
+    assert_eq!(v["full_run"], json!({"needed": false, "why": []}));
+    let text = String::from_utf8(repo.fox(&["tests"]).stdout).unwrap();
+    assert!(text.contains("run 2 of 4 test files to be sure (fox tests --run --wide); unsure: "), "{text}");
+    assert!(!text.contains("run all"), "{text}");
+}
+
+#[test]
+fn code_that_runs_on_loading_counts_for_every_file_that_loads_it() {
+    let repo = Repo::new(&[
+        ("package.json", VITEST),
+        ("src/setup.ts", "const seen: string[] = [];\nseen.push('a');\nexport const other = 1;\n"),
+        ("src/a.ts", "import './setup';\nexport const a = 1;\n"),
+        ("test/a.test.ts", &js_test("import { a } from '../src/a';", "a;")),
+        ("test/b.test.ts", &js_test("", "")),
+    ]);
+    repo.edit("src/setup.ts", "push('a')", "push('b')");
+    assert_eq!(wider(&repo), Some(vec!["test/a.test.ts".into()]));
+}
+
+#[test]
+fn a_test_that_loads_by_a_computed_name_reads_or_starts_things_stays_in() {
+    let repo = Repo::new(&[
+        ("package.json", VITEST),
+        ("src/price.ts", "export function net(n: number) { return n; }\n"),
+        ("data/rates.json", "{}\n"),
+        ("test/named.test.ts", &js_test("const name = process.env.NAME;", "import(name).then((m) => m.net(1));")),
+        (
+            "test/read.test.ts",
+            &js_test("import { readFileSync } from 'node:fs';", "readFileSync(new URL('../data/rates.json', import.meta.url));"),
+        ),
+        (
+            "test/start.test.ts",
+            &js_test("import { spawnSync } from 'node:child_process';", "spawnSync(process.execPath, ['src/price.ts']);"),
+        ),
+        ("test/web.test.ts", "import { test } from '@playwright/test';\ntest('opens', () => {});\n"),
+        ("test/free.test.ts", &js_test("", "")),
+    ]);
+    repo.edit("src/price.ts", "return n;", "return n + 1;");
+    let running = ["test/named.test.ts", "test/start.test.ts", "test/web.test.ts"];
+    assert_eq!(wider(&repo), Some(running.map(String::from).to_vec()));
+    repo.commit();
+    repo.write("data/rates.json", "{\"a\": 1}\n");
+    let reading = ["test/named.test.ts", "test/read.test.ts", "test/start.test.ts", "test/web.test.ts"];
+    assert_eq!(wider(&repo), Some(reading.map(String::from).to_vec()));
+}
+
+#[test]
+fn a_removed_file_keeps_the_tests_that_name_it() {
+    let repo = Repo::new(&[
+        ("package.json", VITEST),
+        ("src/price.ts", "export const net = 1;\n"),
+        ("src/cart.ts", "import { net } from './price';\nexport const cart = net;\n"),
+        ("test/cart.test.ts", &js_test("import { cart } from '../src/cart';", "cart;")),
+        ("test/free.test.ts", &js_test("", "")),
+    ]);
+    fs::remove_file(repo.dir.path().join("src/price.ts")).unwrap();
+    assert_eq!(wider(&repo), Some(vec!["test/cart.test.ts".into()]));
+}
+
+#[test]
+fn python_names_travel_through_packages_modules_and_fixtures() {
+    let repo = Repo::new(&[
+        ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ("shop/__init__.py", "from .price import net\n"),
+        ("shop/price.py", "def net(n):\n    return n\n\n\ndef gross(n):\n    return n\n"),
+        ("shop/text.py", "def up(s):\n    return s\n"),
+        ("tests/conftest.py", "import pytest\nfrom shop import price\n\n\n@pytest.fixture\ndef total():\n    return price.gross(1)\n"),
+        ("tests/test_net.py", "from shop import net\n\n\ndef test_net():\n    assert net(1) == 1\n"),
+        ("tests/test_total.py", "def test_total(total):\n    assert total == 1\n"),
+        (
+            "tests/test_patch.py",
+            "from unittest import mock\n\n\ndef test_patch():\n    with mock.patch('shop.price.gross'):\n        pass\n",
+        ),
+        ("tests/test_text.py", "from shop.text import up\n\n\ndef test_up():\n    assert up('a')\n"),
+    ]);
+    repo.edit("shop/price.py", "def net(n):\n    return n", "def net(n):\n    return n + 1");
+    assert_eq!(wider(&repo), Some(vec!["tests/test_net.py".into()]));
+    repo.commit();
+    repo.edit("shop/price.py", "def gross(n):\n    return n", "def gross(n):\n    return n + 1");
+    assert_eq!(wider(&repo), Some(vec!["tests/test_patch.py".into(), "tests/test_total.py".into()]));
+}
+
+#[test]
+fn a_python_name_from_another_module_is_not_the_changed_one() {
+    let field = "from dataclasses import field\n";
+    let repo = Repo::new(&[
+        ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ("shop/__init__.py", ""),
+        ("shop/log.py", "class Log:\n    def warn(self, s):\n        return s\n\n\nlog = Log()\n"),
+        ("shop/price.py", "def net(n):\n    return n\n"),
+        ("shop/all.py", "from shop.price import net, field\n"),
+        ("shop/text.py", &format!("import shop.price\n{field}\nWORDS = field(default=1)\n\n\ndef up(s):\n    return s\n")),
+        ("shop/attr.py", &format!("import shop.price as price\n{field}\n\ndef get():\n    return price.field\n")),
+        ("shop/word.py", &format!("import shop.price\n{field}\n\ndef get():\n    return getattr(shop.price, 'field')\n")),
+        ("tests/test_text.py", "from shop.text import up\n\n\ndef test_up():\n    assert up('a')\n"),
+        ("tests/test_attr.py", "from shop.attr import get\n\n\ndef test_get():\n    assert get()\n"),
+        ("tests/test_word.py", "from shop.word import get\n\n\ndef test_get():\n    assert get()\n"),
+        ("tests/test_all.py", "from shop.all import field\n\n\ndef test_field():\n    assert field\n"),
+        ("tests/test_net.py", "from shop.price import net\n\n\ndef test_net():\n    assert net(1)\n"),
+    ]);
+    repo.edit("shop/price.py", "def net(n):\n    return n", "from dataclasses import field\n\n\ndef net(n):\n    return field and n");
+    let kept = ["tests/test_all.py", "tests/test_attr.py", "tests/test_net.py", "tests/test_word.py"];
+    assert_eq!(wider(&repo), Some(kept.map(String::from).to_vec()));
+}
+
+#[test]
+fn a_python_block_binds_only_what_it_sets_and_a_data_loader_loads_no_code() {
+    let repo = Repo::new(&[
+        ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ("shop/__init__.py", ""),
+        ("shop/log.py", "def warn(s):\n    return s\n"),
+        ("shop/rate.py", "RATE = 1\n"),
+        ("shop/noise.py", "from shop.log import warn\nfrom shop.rate import RATE\n\nif RATE:\n    LOUD = RATE\nelse:\n    warn('none')\n"),
+        ("shop/text.py", "from shop.log import warn\n\n\ndef up(s):\n    return warn(s) or load_file(s)\n"),
+        ("tests/test_text.py", "from shop.text import up\n\n\ndef test_up():\n    assert up('a')\n"),
+        ("tests/test_noise.py", "from shop.noise import LOUD\n\n\ndef test_loud():\n    assert LOUD\n"),
+    ]);
+    repo.edit("shop/rate.py", "RATE = 1", "RATE = 2");
+    assert_eq!(wider(&repo), Some(vec!["tests/test_noise.py".into()]));
+}
+
+#[test]
+fn what_loading_hands_over_needs_no_mention() {
+    let python = |registry: &str, plugin: &str| {
+        Repo::new(&[
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+            ("shop/registry.py", registry),
+            ("shop/plugin.py", plugin),
+            ("shop/__init__.py", "from shop import plugin\nfrom shop.registry import ALL\n"),
+            ("tests/test_all.py", "from shop import ALL\n\n\ndef test_all():\n    assert ALL\n"),
+            ("tests/test_free.py", "def test_free():\n    assert True\n"),
+        ])
+    };
+    let keep = "ALL = {}\n\n\ndef keep(f):\n    ALL[f.__name__] = f\n    return f\n";
+    let bases = "ALL = {}\n\n\nclass Base:\n    def __init_subclass__(cls):\n        ALL[cls.__name__] = cls\n";
+    for (registry, plugin) in [
+        (keep, "from shop.registry import keep\n\n\n@keep\ndef late(n):\n    return n\n"),
+        (keep, "from shop.registry import ALL\n\n\ndef late(n):\n    return n\n\n\nALL['late'] = late\n"),
+        (bases, "from shop.registry import Base\n\n\nclass Late(Base):\n    def run(self, n):\n        return n\n"),
+    ] {
+        let repo = python(registry, plugin);
+        repo.edit("shop/plugin.py", "return n", "return n + 1");
+        assert_eq!(wider(&repo), Some(vec!["tests/test_all.py".into()]), "{plugin}");
+    }
+
+    let route = |import: &str| format!("{import}\nexport const late = keep(() => {{\n  return 1;\n}});\n");
+    for (import, kept) in
+        [("import { keep } from './registry';", vec!["test/all.test.ts".to_string()]), ("import { keep } from 'library';", vec![])]
+    {
+        let repo = Repo::new(&[
+            ("package.json", r#"{"devDependencies":{"vitest":"1"}}"#),
+            ("src/registry.ts", "export const all: unknown[] = [];\nexport function keep(f: unknown) { all.push(f); return f; }\n"),
+            ("src/plugin.ts", &route(import)),
+            ("src/index.ts", "import { late } from './plugin';\nexport { all } from './registry';\n"),
+            ("test/all.test.ts", &js_test("import { all } from '../src/index';", "all;")),
+            ("test/free.test.ts", &js_test("", "1;")),
+        ]);
+        repo.edit("src/plugin.ts", "return 1", "return 2");
+        assert_eq!(wider(&repo), Some(kept), "{import}");
+    }
+}
+
+#[test]
+fn a_python_file_that_no_test_seems_to_load_asks_for_the_whole_suite() {
+    let repo = Repo::new(&[
+        ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+        ("shop/plugin.py", "def register(app):\n    return app\n"),
+        ("shop/text.py", "def up(s):\n    return s\n"),
+        ("tests/test_text.py", "from shop.text import up\n\n\ndef test_up():\n    assert up('a')\n"),
+        ("tests/test_free.py", "def test_free():\n    assert True\n"),
+    ]);
+    repo.edit("shop/plugin.py", "return app", "return None");
+    let v = repo.tests(&[]);
+    assert_eq!(v["full_run"]["needed"], json!(true), "{v}");
+    assert_eq!(v["full_run"]["why"][0], json!("no test file loads shop/plugin.py in a way that Fox can follow"));
+}
+
+#[test]
+fn go_and_a_cargo_workspace_name_packages() {
+    let repo = Repo::new(&[
+        ("go.mod", "module example.com/shop\n\ngo 1.22\n"),
+        ("price/price.go", "package price\n\nvar Rate = 2\n\nfunc Net(n int) int { return n * Rate }\n"),
+        ("price/price_test.go", "package price\n\nimport \"testing\"\n\nfunc TestNet(t *testing.T) { Net(1) }\n"),
+        ("cart/cart.go", "package cart\n\nimport \"example.com/shop/price\"\n\nfunc Sum() int { return price.Net(1) }\n"),
+        ("cart/cart_test.go", "package cart\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) { Sum() }\n"),
+        ("text/text.go", "package text\n\nfunc Up() {}\n"),
+        ("text/text_test.go", "package text\n\nimport \"testing\"\n\nfunc TestUp(t *testing.T) { Up() }\n"),
+    ]);
+    repo.edit("price/price.go", "Rate = 2", "Rate = 3");
+    let v = repo.tests(&["--wide"]);
+    assert_eq!(v["wider"]["files"], json!(["cart/cart_test.go", "price/price_test.go"]), "{v}");
+    assert_eq!(v["commands"][0]["argv"], json!(["go", "test", "./cart", "./price"]));
+
+    let member = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}");
+    let repo = Repo::new(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"price\", \"cart\", \"text\"]\nresolver = \"2\"\n"),
+        ("price/Cargo.toml", &member("price", "")),
+        ("price/src/lib.rs", "pub const RATE: i32 = 2;\n"),
+        ("cart/Cargo.toml", &member("cart", "[dependencies]\nprice = { path = \"../price\" }\n")),
+        ("cart/src/lib.rs", "pub fn sum() -> i32 { price::RATE }\n#[test]\nfn sums() { sum(); }\n"),
+        ("text/Cargo.toml", &member("text", "")),
+        ("text/src/lib.rs", "pub fn up() {}\n#[test]\nfn ups() { up(); }\n"),
+    ]);
+    repo.edit("price/src/lib.rs", "= 2", "= 3");
+    let v = repo.tests(&["--wide"]);
+    assert_eq!(v["wider"]["files"], json!(["cart/src/lib.rs"]), "{v}");
+    assert_eq!(v["commands"][0]["argv"], json!(["cargo", "test", "-p", "cart", "--lib"]));
+}
+
+#[test]
+fn wide_takes_no_option_that_leaves_tests_out() {
+    let repo = Repo::new(&[("src/lib.rs", CHAIN)]);
+    for args in [&["tests", "--wide", "--certain"][..], &["tests", "--wide", "--max", "3"], &["tests", "changed", "--wide"]] {
+        assert_eq!(repo.fox(args).status.code(), Some(2), "{args:?}");
+    }
 }
