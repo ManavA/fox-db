@@ -53,6 +53,95 @@ were originally recorded in the [local-model guide](https://github.com/ManavA/fo
 Use a model that can already make tool calls reliably. The benchmark runs used a shared
 development host. The tables give the conditions and track open targets.
 
+## Affected tests and review
+
+The computer was busy during all of these runs, so the seconds are upper bounds. Runs that are
+compared were made right after each other.
+
+### Replayed commits
+
+For each commit that changed code and a test, the checkout went to its parent and took only the files
+that are not tests. Then `fox tests` ran, and the test file the author changed was the answer to find.
+"Before" is the build before this work, on the same commits. The number of commits is 40, 37, 40 and
+20, newest first.
+
+| Repository | Test file in the first 5 | First 20 | Anywhere | Suite left out (median) |
+|---|---|---|---|---|
+| yay (Go, 123 tests) before | 25% | 85% | 88% | 79% |
+| after | 78% | 85% | 88% | 78% |
+| xwaykeyz (Python, 55 tests) before | 46% | 62% | 68% | 36% |
+| after | 59% | 81% | 89% | 0% |
+| tau2-bench (Python, 2,416 tests) before | 38% | 42% | 55% | 100% |
+| after | 60% | 68% | 80% | 98% |
+| fox-db (Rust, 1,369 tests) before | 5% | 10% | 45% | 86% |
+| after | 45% | 55% | 90% | 81% |
+| a TypeScript monorepo (50,722 tests), after, 12 commits | 75% | 75% | 92% | 99.9% |
+
+The exact test that the commit changed is harder: in the first 20 it was 85%, 68%, 36% and 33%, and
+anywhere in the list 85%, 86%, 64% and 67%. In the TypeScript monorepo, which has no "before" run, it was 4 of 7 and 6 of 7.
+
+Bad results: in xwaykeyz, a small project where most tests load every module, the selection is often
+the whole suite. In tau2-bench one of five changed test files is not listed at all. Fox says `run all`
+for every replayed commit of the four projects other than yay, where it did so in 65%. Among the 14
+yay commits without it, the list held the test file in 13. The ranking uses which test files changed
+with the code before, and this measurement counts the same habit, so it favors that signal.
+
+```
+python3 bench/affected_replay.py --fox target/release/fox --home SCRATCH --repo COPY --out rows.jsonl
+```
+
+### Planted faults
+
+One operator, constant or return value in code that is not a test was changed at a time. The full
+suite and the commands `fox tests` gives ran on it, in a sandbox.
+
+| | Faults | Caught by the full suite | Caught by the selected tests | Time of the selected tests against the full suite |
+|---|---|---|---|---|
+| a TypeScript package, 1,852 tests | 14 | 6 | 5 | 516 s against 1,159 s, the choice included |
+| Sphinx (Python), 1,974 tests | 8 | 6 | 2 | 31 s against 2,654 s |
+
+Fox said `run all` for all five faults that the selected tests missed. For the four faults it was
+sure about, the selected tests caught all four. Following each `run all` saves almost nothing on these
+two suites: 1% and 0%. Sphinx is the bad case: its tests start the whole program through a fixture and
+load extensions by name, which no call shows. The sample is small, 22 faults instead of the 60 that
+were planned, because each full run took minutes. 22 Sphinx tests that fail without a fault are left out.
+
+```
+python3 bench/affected_faults.py --fox target/release/fox --home SCRATCH --repo COPY \
+    --source src --runner pytest --full "pytest -q" --out rows.jsonl
+```
+
+### Files that change together
+
+One file of each commit was held back, over the 150 newest commits with 2 to 25 files. This compares
+thresholds, with the rule rewritten in a script.
+
+| Repository | 70% of at least 5 commits: hints, right ones | 90% of at least 10: hints, right ones | Hints on whole commits, of 150 |
+|---|---|---|---|
+| yay | 76, 31 | 23, 20 | 4 |
+| tau2-bench | 14, 4 | 1, 0 | 1 |
+| fox-db | 78, 15 | 7, 3 | 6 |
+
+Fox uses 90% of at least 10. A hint on a whole commit counts as a false alarm. The hint is rare, and
+outside yay it was more often wrong than right. With the program itself, 30 newer commits of yay gave
+15 hints, all right, and none on whole commits.
+
+### Time
+
+Best of five after one changed line, with a current index.
+
+| | Kubernetes, 32,016 files | TypeScript monorepo, 41,600 files |
+|---|---|---|
+| `fox tests`, before | 2.2 s | 4.0 s |
+| `fox tests` | 2.9 s | 9.2 s |
+| `fox tests --depends` | 4.2 s | 8.8 s |
+| `fox check`, before | 0.6 s | 1.1 s |
+| `fox check` | 0.9 s | 3.0 s |
+| `fox review` | 4.4 s | 11.8 s |
+
+Every command got slower. The history, the imports of the test files and the ranking are the added
+work. The first run after the edit is slower: 39 s and 21 s for `fox tests`.
+
 ## Status of the targets
 
 | Target | Status |

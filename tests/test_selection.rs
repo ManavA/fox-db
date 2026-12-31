@@ -602,3 +602,194 @@ fn a_selection_is_not_complete_when_a_test_in_another_form_reaches_the_change() 
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+fn order(v: &Value) -> Vec<String> {
+    let row = |t: &Value| format!("{} {} {}", t["name"].as_str().unwrap(), t["certainty"].as_str().unwrap(), t["distance"]);
+    v["tests"].as_array().unwrap().iter().map(row).collect()
+}
+
+#[test]
+fn tests_come_nearest_first_with_the_calls_that_lead_to_the_change() {
+    let code = "fn changed() -> i32 { 1 }
+fn near() -> i32 { changed() }
+fn far() -> i32 { near() }
+#[test]
+fn a_far() { assert_eq!(far(), 1); }
+#[test]
+fn b_near() { assert_eq!(near(), 1); }
+#[test]
+fn c_direct() { assert_eq!(changed(), 1); }
+";
+    let repo = Repo::new(&[("lib.rs", code)]);
+    repo.edit("lib.rs", "{ 1 }", "{ 2 }");
+    let v = repo.tests(&[]);
+    assert_eq!(order(&v), ["c_direct certain 1", "b_near certain 2", "a_far certain 3"]);
+    assert_eq!(
+        v["tests"][1]["via"],
+        json!([{"name": "near", "path": "lib.rs", "line": 7}, {"name": "changed", "path": "lib.rs", "line": 2}])
+    );
+    let text = String::from_utf8(repo.fox(&["tests"]).stdout).unwrap();
+    assert!(text.contains("a_far  calls far > near > changed"), "{text}");
+}
+
+#[test]
+fn a_selection_that_cannot_be_trusted_says_run_all_and_why() {
+    let repo = Repo::new(&[("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"), ("src/lib.rs", CHAIN)]);
+    repo.edit("src/lib.rs", "{ 1 }", "{ 2 }");
+    assert_eq!(repo.tests(&[])["full_run"], json!({"needed": false, "why": []}));
+    repo.edit("Cargo.toml", "0.1.0", "0.2.0");
+    let v = repo.tests(&[]);
+    assert_eq!(v["full_run"], json!({"needed": true, "why": ["Cargo.toml changed, and any test may depend on it"]}));
+    let text = String::from_utf8(repo.fox(&["tests"]).stdout).unwrap();
+    assert!(text.contains("run all: Cargo.toml changed"), "{text}");
+}
+
+#[test]
+fn a_pytest_fixture_leads_to_the_tests_that_take_it() {
+    let repo = Repo::new(&[
+        ("app.py", "def make():\n    return 1\n"),
+        (
+            "tests/conftest.py",
+            "import pytest\nfrom app import make\n\n@pytest.fixture\ndef thing():\n    return make()\n\n@pytest.fixture\ndef outer(thing):\n    return thing\n",
+        ),
+        (
+            "tests/test_a.py",
+            "def test_direct(thing):\n    assert thing\n\ndef test_outer(outer):\n    assert outer\n\ndef test_other():\n    pass\n",
+        ),
+        ("test_elsewhere.py", "def test_same_name(thing):\n    assert thing\n"),
+    ]);
+    repo.edit("app.py", "return 1", "return 2");
+    assert_eq!(order(&repo.tests(&[])), ["test_direct guessed 2", "test_outer guessed 3"]);
+}
+
+#[test]
+fn a_test_file_that_imports_changed_top_level_code_is_possible() {
+    let repo = Repo::new(&[
+        ("package.json", "{\"name\":\"web\",\"devDependencies\":{\"vitest\":\"1\"}}"),
+        ("src/limits.ts", "export const LIMIT = 1;\n"),
+        ("src/limits.test.ts", "import { LIMIT } from './limits';\nit('has a limit', () => { expect(LIMIT).toBe(1); });\n"),
+        ("src/other.test.ts", "it('is something else', () => {});\n"),
+    ]);
+    repo.edit("src/limits.ts", "= 1", "= 2");
+    let v = repo.tests(&[]);
+    assert_eq!(order(&v), ["has a limit guessed 1"]);
+    assert_eq!(v["tests"][0]["via"][0]["name"], "src/limits.ts");
+}
+
+#[test]
+fn swift_and_gradle_tests_get_a_command() {
+    let repo = Repo::new(&[
+        ("Package.swift", "// swift-tools-version:5.9\n"),
+        ("Sources/App/Sum.swift", "func addUp(_ a: Int) -> Int {\n    return a\n}\n"),
+        (
+            "Tests/AppTests/SumTests.swift",
+            "import XCTest\n\nfinal class SumTests: XCTestCase {\n    func testSum() {\n        XCTAssertEqual(addUp(1), 1)\n    }\n    func helper() {}\n}\n",
+        ),
+        ("settings.gradle.kts", ""),
+        ("core/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
+        ("core/src/main/kotlin/a/Total.kt", "package a\n\nclass Total {\n    fun totalOf(x: Int): Int {\n        return x\n    }\n}\n"),
+        (
+            "core/src/test/kotlin/a/TotalTest.kt",
+            "package a\n\nclass TotalTest {\n    @Test\n    fun totals() {\n        assertEquals(1, Total().totalOf(1))\n    }\n}\n",
+        ),
+    ]);
+    let swift = repo.tests(&["addUp"]);
+    assert_eq!(swift["tests"][0]["name"], "SumTests/testSum");
+    assert_eq!(swift["commands"][0]["argv"], json!(["swift", "test", "--filter", "[.](SumTests/testSum)([(].*)?$"]));
+    let gradle = repo.tests(&["totalOf"]);
+    assert_eq!(gradle["tests"][0]["name"], "TotalTest.totals");
+    assert_eq!(gradle["commands"][0]["argv"], json!(["gradle", ":core:test", "--tests", "a.TotalTest.totals"]));
+}
+
+#[test]
+fn vite_plus_runs_vitest_with_the_settings_of_the_project() {
+    let repo = Repo::new(&[
+        ("pnpm-lock.yaml", ""),
+        ("web/package.json", "{\"name\":\"web\",\"scripts\":{\"test\":\"vp test run --config ../vite.config.ts\"}}"),
+        ("web/a.ts", "export function add() { return 1; }\n"),
+        ("web/a.test.ts", "import { add } from './a';\nit.effect('adds', () => { add(); });\n"),
+    ]);
+    let v = repo.tests(&["add"]);
+    let argv: Vec<&str> = v["commands"][0]["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(argv, ["pnpm", "exec", "vp", "test", "run", "--config=../vite.config.ts", "a.test.ts", "-t", "^\\s*(adds)$"]);
+}
+
+fn depends(v: &Value, path: &str) -> (Vec<String>, bool) {
+    let d = &v["depends"];
+    let row = d["tests"].as_array().unwrap().iter().find(|t| t["path"] == path).unwrap();
+    let on = row["on"].as_array().unwrap().iter().map(|i| d["files"][i.as_u64().unwrap() as usize].as_str().unwrap().to_string()).collect();
+    (on, row["complete"].as_bool().unwrap())
+}
+
+#[test]
+fn a_test_file_names_the_files_it_depends_on() {
+    let repo = Repo::new(&[
+        ("package.json", "{\"name\":\"root\",\"devDependencies\":{\"vitest\":\"1\"}}"),
+        ("packages/lib/package.json", "{\"name\":\"@x/lib\",\"exports\":{\"./sum\":\"./src/sum.ts\"}}"),
+        ("packages/lib/src/sum.ts", "import { one } from './one.js';\nexport function sum() { return one(); }\n"),
+        ("packages/lib/src/one.ts", "export function one() { return 1; }\n"),
+        ("packages/lib/src/unused.ts", "export const a = 1;\n"),
+        ("app/a.ts", "import { sum } from '@x/lib/sum';\nexport function add() { return sum(); }\n"),
+        ("app/a.test.ts", "import { add } from './a';\nit('adds', () => { add(); });\n"),
+        ("app/b.test.ts", "import { add } from './a';\nit('reads', () => { add(); readFileSync('x'); });\n"),
+    ]);
+    let v = repo.tests(&["add", "--depends"]);
+    let (on, complete) = depends(&v, "app/a.test.ts");
+    assert_eq!(
+        on,
+        ["app/a.test.ts", "app/a.ts", "package.json", "packages/lib/package.json", "packages/lib/src/one.ts", "packages/lib/src/sum.ts"]
+    );
+    assert!(complete);
+    assert!(!depends(&v, "app/b.test.ts").1);
+    assert_eq!(repo.tests(&["add"]).get("depends"), None);
+}
+
+#[test]
+fn python_and_go_test_files_name_their_modules_and_packages() {
+    let repo = Repo::new(&[
+        ("pytest.ini", "[pytest]\n"),
+        ("src/app/__init__.py", ""),
+        ("src/app/sums.py", "from . import ones\n\ndef add_all():\n    return ones.ONE\n"),
+        ("src/app/ones.py", "ONE = 1\n"),
+        ("src/app/unused.py", ""),
+        ("tests/conftest.py", ""),
+        ("tests/test_sums.py", "from app.sums import (\n    add_all,\n)\n\ndef test_all():\n    add_all()\n"),
+        ("go.mod", "module example.com/shop\n"),
+        ("till/till.go", "package till\n\nimport \"example.com/shop/price\"\n\nfunc Total() int { return price.One() }\n"),
+        ("till/till_test.go", "package till\n\nimport \"testing\"\n\nfunc TestTotal(t *testing.T) { Total() }\n"),
+        ("price/price.go", "package price\n\nfunc One() int { return 1 }\n"),
+        ("price/price_test.go", "package price\n"),
+        ("other/other.go", "package other\n"),
+    ]);
+    let (python, complete) = depends(&repo.tests(&["add_all", "--depends"]), "tests/test_sums.py");
+    assert_eq!(
+        python,
+        ["go.mod", "pytest.ini", "src/app/__init__.py", "src/app/ones.py", "src/app/sums.py", "tests/conftest.py", "tests/test_sums.py"]
+    );
+    assert!(complete);
+    let (go, complete) = depends(&repo.tests(&["Total", "--depends"]), "till/till_test.go");
+    assert_eq!(go, ["go.mod", "price/price.go", "pytest.ini", "till/till.go", "till/till_test.go"].map(String::from).to_vec());
+    assert!(complete);
+}
+
+#[test]
+fn a_test_file_that_usually_changes_with_the_code_comes_after_the_direct_tests() {
+    let repo = Repo::new(&[
+        (
+            "lib.rs",
+            "fn changed() -> i32 { 1 }\nfn near() -> i32 { changed() }\n#[test]\nfn direct() { changed(); }\n#[test]\nfn far() { near(); }\n",
+        ),
+        ("tests/end_to_end.rs", "#[test]\nfn starts_the_program() { assert!(true); }\n"),
+    ]);
+    for i in 2..6 {
+        repo.edit("lib.rs", &format!("{{ {} }}", i - 1), &format!("{{ {i} }}"));
+        repo.edit("tests/end_to_end.rs", "true", if i == 5 { "true" } else { "1 == 1 || true" });
+        repo.commit();
+    }
+    repo.edit("lib.rs", "{ 5 }", "{ 6 }");
+    let v = repo.tests(&[]);
+    assert_eq!(order(&v), ["direct certain 1", "starts_the_program guessed null", "far certain 2"]);
+    assert_eq!(v["tests"][1]["history"], json!({"path": "lib.rs", "together": 4, "of": 5}));
+    let text = String::from_utf8(repo.fox(&["tests"]).stdout).unwrap();
+    assert!(text.contains("starts_the_program  its file changed with lib.rs in 4 of 5 commits"), "{text}");
+}

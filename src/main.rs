@@ -388,6 +388,22 @@ fn main() -> ExitCode {
             }
         };
     }
+    if verb.first() == Some(&"review") {
+        if a.pos.len() != 1 {
+            println!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        return match foxdb::review::cli(&a, &cwd()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("fox: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // `fox radar` exits 3 when two checkouts certainly conflict.
     if verb == ["radar"] && a.flags.contains("watch") {
         return match foxdb::radar::watch(&a, &cwd()) {

@@ -369,6 +369,7 @@ struct Planner<'a> {
 struct JsHome {
     dir: String,
     runner: &'static str,
+    /// The command up to the names, runner included.
     exec: Vec<String>,
 }
 
@@ -566,12 +567,67 @@ impl<'a> Planner<'a> {
                     }));
                 }
                 let has = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| json[k].get(name).is_some());
-                let runner = ["vitest", "jest"].into_iter().find(|r| has(r))?;
-                Some(Some(JsHome { dir: d.to_string(), runner, exec: strings(package_manager(&self.root, d).1) }))
+                // Vite+ brings its own Vitest behind `vp test`.
+                let script = json["scripts"]["test"].as_str().unwrap_or("");
+                let plus = has("vite-plus") || script.split_ascii_whitespace().take(2).eq(["vp", "test"]);
+                let (runner, command) = match ["vitest", "jest"].into_iter().find(|r| has(r)) {
+                    Some(runner) => (runner, vec![runner]),
+                    None if plus => ("vitest", vec!["vp", "test"]),
+                    None => return None,
+                };
+                let mut exec: Vec<String> = strings(package_manager(&self.root, d).1).into_iter().chain(strings(&command)).collect();
+                exec.extend(self.runner_settings(d, script));
+                Some(Some(JsHome { dir: d.to_string(), runner, exec }))
             })
             .flatten();
         self.js.insert(dir, home.clone());
         home
+    }
+
+    /// The settings file the project's own test script names, also when a Vite+ task holds the script.
+    fn runner_settings(&self, dir: &str, script: &str) -> Vec<String> {
+        static TASK: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"command:\s*["'`]((?:vp test|vitest|jest)\b[^"'`\n]*)"#).expect("pattern"));
+        let task = || {
+            let config = ["vite.config.ts", "vite.config.js", "vite.config.mts"].iter().find_map(|f| read(&self.root, &join(dir, f)))?;
+            Some(TASK.captures(&config)?[1].to_string())
+        };
+        let script = if script.contains("test run") || script.contains("vitest") || script.contains("jest") {
+            script.to_string()
+        } else {
+            String::new()
+        };
+        let named = |script: &str| {
+            let mut words = script.split_ascii_whitespace();
+            while let Some(word) = words.next() {
+                let value = match word.split_once('=') {
+                    Some(("--config" | "-c", value)) => Some(value),
+                    None if matches!(word, "--config" | "-c") => words.next(),
+                    _ => continue,
+                };
+                return value.filter(|v| !v.contains(['$', '~', '*'])).map(|v| format!("--config={v}"));
+            }
+            None
+        };
+        named(&script).or_else(|| named(&task()?)).into_iter().collect()
+    }
+
+    /// The build directory and the test task of the module that holds `path`. None for tests that
+    /// need a device.
+    fn gradle(&self, path: &str) -> Option<(String, Vec<String>)> {
+        if path.split('/').any(|part| part == "androidTest") {
+            return None;
+        }
+        let build = |d: &str| ["build.gradle.kts", "build.gradle"].iter().find_map(|f| read(&self.root, &join(d, f)));
+        let module = upward(parent_dir(path)).find(|d| build(d).is_some())?;
+        let settings = |d: &&str| ["settings.gradle.kts", "settings.gradle"].iter().any(|f| self.root.join(join(d, f)).is_file());
+        let home = upward(module).find(settings).unwrap_or(module);
+        let text = build(module).unwrap_or_default();
+        let task = if text.contains("com.android.") || text.contains("libs.plugins.android") { "testDebugUnitTest" } else { "test" };
+        let inner = below(module, home).replace('/', ":");
+        let task = if inner.is_empty() { task.to_string() } else { format!(":{inner}:{task}") };
+        let wrapper = self.root.join(join(home, "gradlew")).is_file();
+        Some((home.to_string(), vec![if wrapper { "./gradlew" } else { "gradle" }.to_string(), task]))
     }
 
     /// Few commands, since each one may build: grouped by runner, directory and target, the
@@ -613,15 +669,29 @@ impl<'a> Planner<'a> {
                     let prefix = pytest(&self.root, dir);
                     ("pytest", dir.to_string(), prefix, "ids", format!("{}::{}", below(&test.path, dir), test.name))
                 }
+                "swift" => {
+                    let Some(dir) = upward(parent_dir(&test.path)).find(|d| self.root.join(join(d, "Package.swift")).is_file()) else {
+                        self.leave_out("no Package.swift above their file");
+                        continue;
+                    };
+                    ("swift", dir.to_string(), strings(&["swift", "test"]), "swift", regex::escape(&test.name))
+                }
+                "jvm" => {
+                    let Some((cwd, prefix)) = self.gradle(&test.path) else {
+                        self.leave_out("no Gradle build above their file runs them on this computer");
+                        continue;
+                    };
+                    let text = read(&self.root, &test.path).unwrap_or_default();
+                    let package = text.lines().find_map(|l| l.trim().strip_prefix("package ")).map(|p| p.trim().trim_end_matches(';'));
+                    let name = package.map_or(test.name.clone(), |package| format!("{package}.{}", test.name));
+                    ("gradle", cwd, prefix, "gradle", name)
+                }
                 _ => {
                     let Some(home) = self.js_home(&test.path) else {
                         self.leave_out("no available vitest, jest or Node test runner in package.json");
                         continue;
                     };
-                    let mut prefix = home.exec;
-                    if home.runner != "node" {
-                        prefix.push(home.runner.to_string());
-                    }
+                    let prefix = home.exec;
                     let file = below(&test.path, &home.dir).to_string();
                     if file.starts_with('-') {
                         self.leave_out("a name that starts with `-` could be read as an option");
@@ -659,7 +729,9 @@ impl<'a> Planner<'a> {
                 let titled = |argv: &mut Vec<String>| {
                     let pairs: Vec<(&str, &str)> = names.iter().filter_map(|n| n.split_once('\0')).collect();
                     let files: BTreeSet<&str> = pairs.iter().map(|p| p.0).collect();
-                    argv.extend(strings(if planned.runner == "jest" { &["--runTestsByPath"] } else { &["run"] }));
+                    // After an option, Vitest reads `run` as a file filter.
+                    let at = argv.iter().position(|a| a.starts_with("--config=")).unwrap_or(argv.len());
+                    argv.splice(at..at, strings(if planned.runner == "jest" { &["--runTestsByPath"] } else { &["run"] }));
                     argv.extend(files.into_iter().map(str::to_string));
                     let titles: BTreeSet<&str> = pairs.iter().map(|p| p.1).collect();
                     titles.into_iter().collect::<Vec<_>>().join("|")
@@ -669,6 +741,8 @@ impl<'a> Planner<'a> {
                     "filter" => argv.extend(std::iter::once("--".to_string()).chain(names.iter().cloned())),
                     "run" => argv.splice(2..2, ["-run".to_string(), format!("^({})$", names.join("|"))]).for_each(drop),
                     "ids" => argv.extend(names.iter().cloned()),
+                    "swift" => argv.extend(["--filter".to_string(), format!("[.]({})([(].*)?$", names.join("|"))]),
+                    "gradle" => argv.extend(names.iter().flat_map(|name| ["--tests".to_string(), name.clone()])),
                     "titles" => {
                         let titles = titled(&mut argv);
                         argv.extend(["-t".to_string(), format!("^\\s*({titles})$")]);
@@ -730,12 +804,17 @@ fn plan(root: &Path, found: &mut Selection, certain_only: bool, max: Option<usiz
             Some("rust") => Some("cargo"),
             Some("go") => Some("go"),
             Some("python") => Some("pytest"),
+            Some("swift") => Some("swift"),
+            Some("jvm") => Some("gradle"),
             _ => planner.js_home(&t.path).map(|h| h.runner),
         })
         .collect();
     let left_out = std::mem::take(&mut planner.left_out);
     for (test, runner) in found.tests.iter_mut().zip(runners) {
         test.runner = runner;
+    }
+    for (why, n) in &left_out {
+        found.doubts.push(format!("{n} selected test{} no command: {why}", if *n == 1 { " has" } else { "s have" }));
     }
     for (why, n) in left_out {
         found.notes.push(format!("{n} selected test{} no command: {why}.", if n == 1 { " has" } else { "s have" }));
@@ -762,6 +841,8 @@ pub(crate) fn full_suite(c: &Connection, p: &Project) -> Result<Vec<Planned>> {
         let kind = match file {
             "Cargo.toml" => "cargo",
             "go.mod" => "go",
+            "Package.swift" => "swift",
+            "settings.gradle" | "settings.gradle.kts" | "build.gradle" | "build.gradle.kts" => "gradle",
             "package.json" if test_script(&p.root, dir) => "js",
             "pytest.ini" => "pytest",
             "pyproject.toml" if text().contains("[tool.pytest") => "pytest",
@@ -788,6 +869,11 @@ pub(crate) fn full_suite(c: &Connection, p: &Project) -> Result<Vec<Planned>> {
                     ("cargo", strings(if workspace { &["cargo", "test", "--workspace"] } else { &["cargo", "test"] }))
                 }
                 "go" => ("go", strings(&["go", "test", "./..."])),
+                "swift" => ("swift", strings(&["swift", "test"])),
+                "gradle" => {
+                    let wrapper = p.root.join(join(dir, "gradlew")).is_file();
+                    ("gradle", strings(&[if wrapper { "./gradlew" } else { "gradle" }, "test"]))
+                }
                 "pytest" => ("pytest", pytest(&p.root, dir)),
                 _ => {
                     let manager = package_manager(&p.root, dir).0;
@@ -871,6 +957,8 @@ fn with_workers(planned: &Planned, jobs: usize) -> Vec<String> {
             let verbose = planned.tests.map(|_| "-v".to_string());
             argv.splice(2..2, verbose.into_iter().chain(["-p".to_string(), n.clone(), "-parallel".to_string(), n])).for_each(drop);
         }
+        "swift" => argv.splice(2..2, ["--jobs".to_string(), n]).for_each(drop),
+        "gradle" => argv.push(format!("--max-workers={n}")),
         "node" => argv.insert(2, format!("--test-concurrency={n}")),
         "vitest" | "jest" => argv.push(format!("--maxWorkers={n}")),
         _ => {}
@@ -1373,6 +1461,24 @@ struct Answer<'a> {
     run: Option<&'a Run>,
     coverage: Coverage<'a>,
     stale: bool,
+    full_run: &'a FullRun,
+    /// Only with `--depends`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depends: Option<&'a crate::test_deps::Depends>,
+}
+
+/// Whether to run the whole suite instead of the selected tests. `needed: false` means that Fox
+/// knows no reason, not that the selection is complete.
+#[derive(Debug, Default, Serialize)]
+pub struct FullRun {
+    pub needed: bool,
+    pub why: Vec<String>,
+}
+
+impl FullRun {
+    fn of(found: &Selection) -> FullRun {
+        FullRun { needed: !found.doubts.is_empty(), why: found.doubts.clone() }
+    }
 }
 
 #[derive(Serialize)]
@@ -1382,7 +1488,7 @@ struct Coverage<'a> {
 }
 
 fn usage(why: impl Into<String>) -> anyhow::Error {
-    Usage(why.into() + "\nusage: fox tests [diff | SYMBOL... | --all] [--base REV] [--json]\n       [--run [--jobs N] [--memory SIZE] [--timeout SECS]] [--max N] [--certain]").into()
+    Usage(why.into() + "\nusage: fox tests [diff | SYMBOL... | --all] [--base REV] [--json [--depends]]\n       [--run [--jobs N] [--memory SIZE] [--timeout SECS]] [--max N] [--certain]").into()
 }
 
 fn number(a: &crate::cli::Args, name: &str) -> Result<Option<usize>> {
@@ -1457,6 +1563,13 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         finished = Some(done.run);
     }
     found.complete &= found.notes.is_empty();
+    let full_run = if a.all { FullRun::default() } else { FullRun::of(&found) };
+    let depends = if a.flags.contains("depends") {
+        let paths: BTreeSet<&str> = found.tests.iter().map(|t| t.path.as_str()).collect();
+        Some(crate::test_deps::of(&c, &p, &paths)?)
+    } else {
+        None
+    };
     let target = if a.all {
         "all".to_string()
     } else if diff {
@@ -1476,8 +1589,14 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Outcome> {
         run: finished.as_ref(),
         coverage: Coverage { complete: found.complete, notes: &found.notes },
         stale: found.stale,
+        full_run: &full_run,
+        depends: depends.as_ref(),
     };
-    let text = if a.flags.contains("json") { serde_json::to_string(&answer)? + "\n" } else { render(&answer, base.as_ref())? };
+    let text = if a.flags.contains("json") {
+        serde_json::to_string(&answer)? + "\n"
+    } else {
+        render(&answer, base.as_ref(), number(a, "rows")?.unwrap_or(30))?
+    };
     Ok(Outcome { text, code })
 }
 
@@ -1489,32 +1608,61 @@ pub(crate) fn shown(planned: &Planned) -> String {
     if planned.cwd == "." { line } else { format!("{line}  (in {})", planned.cwd) }
 }
 
-fn render(r: &Answer, base: Option<&crate::checkouts::Base>) -> Result<String> {
-    const ROWS: usize = 60;
+/// `test > helper > changed`, from the calls on the way.
+fn way(test: &Test) -> String {
+    if let Some(pair) = test.history.as_ref().filter(|_| test.via.is_empty() && test.reaches.is_empty()) {
+        return format!("  its file changed with {} in {} of {} commits", pair.path, pair.together, pair.of);
+    }
+    let names: Vec<&str> = test.via.iter().map(|step| step.name.as_str()).collect();
+    match names[..] {
+        [] if test.reaches.is_empty() => String::new(),
+        [] => "  changed itself".into(),
+        [.., _] if names.len() > 5 => format!("  calls {} > ... > {}", names[..2].join(" > "), names[names.len() - 2..].join(" > ")),
+        [only] if crate::lang::for_path(only).is_some() => format!("  imports {only}"),
+        _ => format!("  calls {}", names.join(" > ")),
+    }
+}
+
+/// `fox tests` for an agent: at most `rows` rows of each kind. `target` is empty for the diff.
+pub(crate) fn listed(cwd: &Path, target: &str, rows: usize) -> Result<String> {
+    let mut a = crate::cli::parse(vec!["tests".to_string()]).map_err(anyhow::Error::msg)?;
+    // Not parsed: an agent that names `--run` must not start the project's code.
+    a.pos.extend(Some(target.to_string()).filter(|t| !t.is_empty()));
+    a.opt.insert("rows".into(), rows.to_string());
+    Ok(cli(&a, cwd)?.text)
+}
+
+fn render(r: &Answer, base: Option<&crate::checkouts::Base>, limit: usize) -> Result<String> {
     let mut out = String::new();
     let certain = r.tests.iter().filter(|t| t.certainty == Certainty::Certain).count();
     if r.target != "all" {
         let sure = if r.coverage.complete { "" } else { "; the list is not proven complete" };
-        writeln!(out, "{} tests reach the change: {certain} certain, {} guessed{sure}", r.tests.len(), r.tests.len() - certain)?;
+        writeln!(out, "{} tests reach the change: {certain} certain, {} possible{sure}", r.tests.len(), r.tests.len() - certain)?;
     }
     if let Some(base) = base {
         let name = base.name.as_ref().map_or(String::new(), |name| format!(" ({name})"));
         writeln!(out, "base: {}{name}", &base.commit[..12])?;
     }
-    let mut tests: Vec<&Test> = r.tests.iter().collect();
-    tests.sort_by_key(|t| std::cmp::Reverse(t.certainty));
-    for test in tests.iter().take(ROWS) {
-        let word = if test.certainty == Certainty::Certain { "certain" } else { "guess  " };
-        let reaches = if test.reaches.is_empty() { String::new() } else { format!("  reaches {}", test.reaches.join(", ")) };
-        writeln!(out, "  {word}  {}:{}  {}{reaches}", test.path, test.line, test.name)?;
+    if r.full_run.needed {
+        writeln!(out, "run all: {}", r.full_run.why.join("; "))?;
     }
-    if tests.len() > ROWS {
-        writeln!(out, "  +{} more (--json lists all)", tests.len() - ROWS)?;
+    for (title, certainty) in [("certain", Certainty::Certain), ("possible", Certainty::Guessed)] {
+        let rows: Vec<&Test> = r.tests.iter().filter(|t| t.certainty == certainty).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        writeln!(out, "{title}, nearest first:")?;
+        for test in rows.iter().take(limit) {
+            writeln!(out, "  {}:{}  {}{}", test.path, test.line, test.name, way(test))?;
+        }
+        if rows.len() > limit {
+            writeln!(out, "  +{} more (--json lists all)", rows.len() - limit)?;
+        }
     }
     if !r.uncovered.is_empty() {
         writeln!(out, "changed without a test:")?;
     }
-    for row in r.uncovered.iter().take(ROWS) {
+    for row in r.uncovered.iter().take(limit) {
         use selection::Reason::*;
         let why = match row.reason {
             NotCode => "not code; any test may depend on it",
@@ -1526,12 +1674,12 @@ fn render(r: &Answer, base: Option<&crate::checkouts::Base>) -> Result<String> {
         let at = [row.path.as_deref(), row.name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("  ");
         writeln!(out, "  {at}  {why}")?;
     }
-    if r.uncovered.len() > ROWS {
-        writeln!(out, "  +{} more (--json lists all)", r.uncovered.len() - ROWS)?;
+    if r.uncovered.len() > limit {
+        writeln!(out, "  +{} more (--json lists all)", r.uncovered.len() - limit)?;
     }
     match r.run {
         None => {
-            for command in r.commands {
+            for command in r.commands.iter().take(limit) {
                 writeln!(out, "run: {}", shown(command))?;
             }
             if r.target != "all" {

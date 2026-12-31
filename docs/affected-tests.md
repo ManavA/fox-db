@@ -4,7 +4,7 @@
 memory cap that covers the build too. Both read the local index and Git. Neither calls a model.
 
 ```
-fox tests [diff | SYMBOL...] [--base REV] [--json]
+fox tests [diff | SYMBOL...] [--base REV] [--json [--depends]]
 fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
 ```
 
@@ -22,6 +22,19 @@ Fox runs at low CPU priority and indexes with at most 4 threads.
 ## What it selects
 
 Fox starts at each changed definition and follows the indexed calls in reverse until it finds tests.
+The answer has two lists, `certain` and `possible`, each with the nearest test first and the calls
+that lead from it to the change: `calls total > add`. Among tests at one distance, the one whose file
+is named after the changed file comes first.
+
+A test file that changed in at least a quarter of the last 20 commits of a changed file, and at least
+three times, comes right after the certain tests that call the change directly, because it often covers what no call shows, such as a test that
+starts the program. When no call leads to it, its tests are `possible` and the reason reads
+`its file changed with src/cli.rs in 9 of 20 commits`.
+
+When the selection cannot stand for the suite, the answer says `run all:` and why: a changed
+configuration file, code outside every definition, a removed name, a change no test reaches, or calls
+that Fox cannot follow. That is common. The list is then a good first run, not a replacement. Fox
+never claims that a list is complete unless `coverage.complete` says so.
 
 | Language | Tests it recognizes |
 |---|---|
@@ -29,12 +42,18 @@ Fox starts at each changed definition and follows the indexed calls in reverse u
 | Go | `func TestX(t *testing.T)` in `_test.go` files |
 | Python | `test*` functions, and methods of `Test*` or `TestCase` classes, in `test_*.py` and `*_test.py` |
 | JavaScript, TypeScript | `it` and `test`, with modifiers such as `.only` and `.each`, inside their `describe` titles |
+| Swift | `test*` methods of `XCTestCase` classes, `@Test` functions |
+| Java, Kotlin | methods marked `@Test`, `@ParameterizedTest` and the like |
 
 A changed test selects itself. A change to the imports or setup of a test file selects that file's
 tests as guesses.
 
+A pytest fixture leads to the tests that take it as a parameter, as possible ones. When a line outside
+every definition changes in a JavaScript, TypeScript or Python file, or no call leads from it to a
+test, the tests of the files that import it are possible.
+
 A test is `certain` when every call from it to the change is proven for the files as they are now.
-Otherwise it is `guessed`, printed as `guess`. These always make a guess: a function passed as a
+Otherwise it is `guessed`, printed under `possible`. These always make a guess: a function passed as a
 value, a call through a trait, interface or base class, a call matched by name, and a call in a
 nested callback of a JavaScript test. Fox follows a method matched only by a one-word name, such as
 `create`, to a test that calls it, and no further. A note counts the calls it left out.
@@ -65,11 +84,10 @@ Changed comments and blank lines outside definitions are ignored.
 - Tests that start the program as a separate process, or reach it over a network. `fox check` names the
   test files that start a process.
 - Reflection, dynamic imports, registration by name, and code that macros generate.
-- pytest fixtures: a test that takes a fixture as a parameter is not linked to it. A note names the
-  fixtures a change reaches.
 - Rust doc tests, benchmarks and tests of other macros such as `#[quickcheck]`, Go examples, fuzz
   targets and testify suites, and Python setup methods. When the change reaches one of these by a
   call, or a doc test names a definition it reaches, a note says so and the list is not complete.
+- Kotlin functions outside a class that a test in another file calls.
 - Tests in other languages. A note names the language.
 - Ignored files, such as a local `.env`.
 
@@ -92,8 +110,12 @@ listing Rust tests runs that command, which builds nothing.
 - Python: `pytest`, through `uv run` or `poetry run` when the project locks with them.
 - JavaScript, TypeScript: Vitest or Jest through the package manager from the lockfile.
   A `package.json` test script starting with `node --test` uses Node directly when it is
-  on PATH. Fox runs the selected files with a name pattern when it can name the tests.
+  on PATH. With Vite+ it is `vp test`. A settings file that the test script names is kept.
+  Fox runs the selected files with a name pattern when it can name the tests.
   Fox lists tests for other runners and has no command for them.
+- Swift: `swift test --filter`, for packages. Xcode projects have no command.
+- Java, Kotlin: `./gradlew :module:test --tests`, or `testDebugUnitTest` for Android. Tests that need a
+  device have no command.
 
 Fox passes names as separate arguments, never through a shell. It leaves out a test whose path or
 name starts with `-` and says so.
@@ -160,6 +182,15 @@ Fox keeps the last 4 KB of each command's output, with secrets and home paths re
 ```
 
 - `name` is the test's name in its file: `tests::adds`, `TestSum::test_two`, `group > title`.
+- Each test also has `distance`, the number of calls to the change (0: it changed itself, null: only
+  history ties them), and `via`, those calls as `{name, path, line}`. `history` is
+  `{path, together, of}` where the file usually changes with a changed one.
+- `full_run` is `{needed, why}`: whether the whole suite should run, and the reasons.
+- `--depends` adds `depends`: `files`, and for each test file `{path, on, complete, why}` where `on`
+  holds indexes into `files`. When one of those files changes, an old result of that test file is
+  stale. `complete` is false when the test reads files, starts a program or imports a computed name;
+  then treat every change as one that can matter. Rust lists the whole package, Swift and Gradle the
+  whole build.
 - `runner` is null for a JavaScript test without a supported runner. `run` is null without `--run`.
 - `run.status` is `passed`, `failed`, `timed_out` or `nothing_to_run`.
 - `memory_bytes` is null when nothing enforces it. `exit_code` is null when a signal or the time limit

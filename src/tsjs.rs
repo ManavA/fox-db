@@ -601,7 +601,7 @@ fn extended_config(root: &Path, directory: &Path, base: &str) -> Option<PathBuf>
 }
 
 /// A config file is JSON with comments and trailing commas.
-fn read_config(file: &Path) -> Option<serde_json::Value> {
+pub(crate) fn read_config(file: &Path) -> Option<serde_json::Value> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > crate::tsindex::MAX_FILE {
         return None;

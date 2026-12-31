@@ -82,14 +82,14 @@ fn one_line(s: &str, n: usize) -> String {
     clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), n)
 }
 
-struct Output {
-    text: String,
+pub(crate) struct Output {
+    pub text: String,
     ok: bool,
-    timed_out: bool,
+    pub timed_out: bool,
 }
 
 /// Run git in `root` for at most `limit`; what it printed until then is kept.
-fn git(root: &Path, args: &[&str], limit: Duration) -> Result<Output> {
+pub(crate) fn git(root: &Path, args: &[&str], limit: Duration) -> Result<Output> {
     let mut child = crate::gitsnap::command(root)
         .args(["-c", "core.quotePath=false", "--literal-pathspecs"])
         .args(args)

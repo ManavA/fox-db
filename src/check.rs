@@ -38,6 +38,11 @@ pub struct Site {
 }
 
 impl Site {
+    /// The name and file of each definition it uses.
+    pub(crate) fn uses(&self) -> impl Iterator<Item = &(String, String)> {
+        self.from.iter()
+    }
+
     fn add_target(&mut self, target: &str, path: &str) {
         if !self.targets.iter().any(|name| name == target) {
             self.targets.push(target.to_string());
@@ -89,6 +94,8 @@ pub struct Report {
     /// Filled by [`prove`]; complete stays false until then.
     pub coverage: Coverage,
     pub stale: bool,
+    /// A changed file, and one that usually changes with it and did not.
+    pub usual: Option<(String, crate::cochange::Pair)>,
     evidence: Evidence,
 }
 
@@ -1362,12 +1369,13 @@ pub(crate) fn since(c: &mut Connection, p: &Project, base: Option<&Base>, index_
         base: base.cloned(),
         coverage: Default::default(),
         stale: false,
+        usual: None,
         evidence,
     })
 }
 
 /// The test files with a call that starts a process.
-fn process_tests(c: &Connection, p: &Project) -> Result<Vec<String>> {
+pub(crate) fn process_tests(c: &Connection, p: &Project) -> Result<Vec<String>> {
     let mut q = c.prepare_cached(
         "SELECT DISTINCT path, name, COALESCE(via,''), recv FROM ts_ref WHERE project_id = ?1 AND kind IN ('call','ref') AND name IN (
            'new','cargo_bin','cargo_bin_cmd','run','Popen','call','check_call','check_output','system','popen','create_subprocess_exec',
@@ -1486,6 +1494,9 @@ pub fn render(r: &Report) -> String {
             out.push_str(&format!("{heading} (not blocking; confirm the ones that matter):\n"));
             rows(&mut out, &r.guesses, GUESS_ROWS);
         }
+    }
+    if let Some((path, pair)) = &r.usual {
+        out.push_str(&format!("not in the diff: {} changed with {path} in {} of {} commits\n", pair.path, pair.together, pair.of));
     }
     if r.strict && r.evidence.dropped > 0 {
         out.push_str(&format!(
@@ -1678,7 +1689,17 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         coverage: &'a Coverage,
         stale: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        usual: Option<Usual<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         strict: Option<Strict>,
+    }
+    /// A file that usually changes with `with`, and is not in the diff.
+    #[derive(Serialize)]
+    struct Usual<'a> {
+        path: &'a str,
+        with: &'a str,
+        together: usize,
+        of: usize,
     }
     /// Only with `--strict`.
     #[derive(Serialize)]
@@ -1710,6 +1731,7 @@ pub fn render_json(r: &Report) -> serde_json::Result<String> {
         process_tests: &r.process_tests,
         coverage: &r.coverage,
         stale: r.stale,
+        usual: r.usual.as_ref().map(|(with, pair)| Usual { path: &pair.path, with, together: pair.together, of: pair.of }),
         strict: r.strict.then(|| Strict { blocked_by: r.blocked_by(), unchecked: r.unchecked() }),
     })
 }
@@ -1727,6 +1749,12 @@ pub fn cli(a: &crate::cli::Args, cwd: &Path) -> Result<Report> {
     let index = if a.flags.contains("no-fresh") { Index::Stored } else { Index::Refresh };
     let mut r = since(&mut c, &p, base.as_ref(), index)?;
     r.strict = a.flags.contains("strict");
+    let from = base.as_ref().map_or("HEAD", |base| base.commit.as_str());
+    let (changed, _) = crate::test_selection::changed_paths(&p.root, from)?;
+    let changed: BTreeSet<String> = changed.into_keys().collect();
+    if !changed.is_empty() {
+        r.usual = crate::cochange::read(&p.root, from).strongest(&p.root, &changed);
+    }
     if a.flags.contains("json") {
         prove(&c, &p, &mut r)?;
     }

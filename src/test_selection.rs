@@ -5,6 +5,7 @@
 //! `uncovered` with the reason, so an empty answer never reads as a safe one.
 
 use crate::check::{self, FileDiff};
+use crate::cochange::{History, Pair};
 use crate::gitsnap::Blobs;
 use crate::project::Project;
 use crate::test_run::{ModuleFile, module_files};
@@ -25,6 +26,12 @@ pub enum Certainty {
     Certain,
 }
 
+const NO_CALLS: usize = usize::MAX;
+
+fn steps<S: serde::Serializer>(distance: &usize, s: S) -> std::result::Result<S::Ok, S::Error> {
+    if *distance == NO_CALLS { s.serialize_none() } else { s.serialize_u64(*distance as u64) }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Test {
     /// As its runner prints it, without the file's module path: `tests::adds`, `TestSum::test_two`,
@@ -36,6 +43,15 @@ pub struct Test {
     pub certainty: Certainty,
     /// The changed definitions it reaches.
     pub reaches: Vec<String>,
+    /// Calls between the test and the nearest change; 0 for a changed test, `null` when only history
+    /// ties them.
+    #[serde(serialize_with = "steps")]
+    pub distance: usize,
+    /// Those calls, from the test to the change.
+    pub via: Vec<Step>,
+    /// The changed file that its file usually changes with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<Pair>,
     #[serde(skip)]
     pub(crate) parts: Vec<String>,
     /// The runner makes one test per parameter set, named after this one.
@@ -44,6 +60,22 @@ pub struct Test {
     /// The title is an expression, so the runner cannot select it by name.
     #[serde(skip)]
     pub(crate) unnamed: bool,
+}
+
+/// One call on the way from a test to a change: what is called, and where the call is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Step {
+    pub name: String,
+    pub path: String,
+    pub line: i64,
+}
+
+/// A test that reaches one changed definition: its place in [`Selection::tests`], and how.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Link {
+    pub test: usize,
+    pub distance: usize,
+    pub certain: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -64,6 +96,8 @@ pub struct Uncovered {
     pub reason: Reason,
 }
 
+type Links = BTreeMap<(String, String), Vec<Link>>;
+
 #[derive(Debug, Default)]
 pub struct Selection {
     pub tests: Vec<Test>,
@@ -71,6 +105,11 @@ pub struct Selection {
     pub notes: Vec<String>,
     pub complete: bool,
     pub stale: bool,
+    /// Why the selected tests cannot stand for the whole suite. Empty when nothing known says so.
+    pub doubts: Vec<String>,
+    pub(crate) history: History,
+    /// By file and qualified name of a changed definition.
+    pub(crate) links: Links,
 }
 
 /// How far a selection reads before it stops and says so.
@@ -116,6 +155,8 @@ struct Source {
     uses: HashMap<(i64, String), Vec<Use>>,
     /// Lines of pytest fixture functions.
     fixtures: HashSet<i64>,
+    /// Python: the parameters of functions, by the line of the function.
+    parameters: Vec<(i64, Vec<String>)>,
     /// Lines of functions that a runner calls, or may call, in a form listed nowhere else.
     unrecognized: HashSet<i64>,
     /// Rust: lines of functions under a `cfg` other than `#[cfg(test)]`, which may not be compiled.
@@ -145,13 +186,15 @@ pub(crate) fn is_test_file(path: &str) -> bool {
         "go" => stem.ends_with("_test"),
         "python" => stem.starts_with("test_") || stem.ends_with("_test"),
         "js" => [".test", ".spec", "_test"].iter().any(|end| stem.ends_with(end)) || in_dir(&["__tests__", "test", "tests"]),
+        "swift" => in_dir(&["Tests"]) || dir.split('/').any(|part| part.ends_with("Tests")) || stem.ends_with("Tests"),
+        "jvm" => dir.split('/').any(|part| part.ends_with("Test") || part == "test") || stem.ends_with("Test") || stem.ends_with("Tests"),
         _ => false,
     }
 }
 
 /// Languages whose tests this module recognizes.
-fn has_test_forms(family: &str) -> bool {
-    matches!(family, "rust" | "go" | "python" | "js")
+pub(crate) fn has_test_forms(family: &str) -> bool {
+    matches!(family, "rust" | "go" | "python" | "js" | "swift" | "jvm")
 }
 
 fn parse(lang: &lang::Lang, text: &[u8]) -> Option<Tree> {
@@ -184,9 +227,61 @@ fn scan(path: &str, text: &[u8]) -> Source {
         "go" => go_tests(tree.root_node(), text, &mut out),
         "python" => python_tests(tree.root_node(), text, is_test_file(path), &mut out),
         "js" => js_tests(&tree, text, &mut out),
+        "swift" | "jvm" if is_test_file(path) => class_tests(lang, text, &mut out),
         _ => {}
     }
     out
+}
+
+/// XCTest methods, and functions marked `@Test`: Swift Testing, JUnit, kotlin.test, TestNG.
+fn class_tests(lang: &'static lang::Lang, text: &[u8], out: &mut Source) {
+    const MARKS: &[&str] = &["@Test", "@ParameterizedTest", "@RepeatedTest", "@TestFactory", "@TestTemplate"];
+    let parsed = tsindex::extract(lang, text);
+    let source = String::from_utf8_lossy(text);
+    let lines: Vec<&str> = source.lines().collect();
+    let at = |line: u32| lines.get((line as usize).saturating_sub(1)).copied().unwrap_or("");
+    let marked = |line: &str| {
+        MARKS.iter().any(|mark| {
+            line.match_indices(mark).any(|(i, _)| !line[i + mark.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    };
+    for (i, def) in parsed.defs.iter().enumerate().filter(|(_, d)| tsindex::is_callable_kind(&d.kind)) {
+        let mut annotated = marked(at(def.line));
+        for line in
+            (1..def.line).rev().map(at).take_while(|l| l.trim_start().starts_with(['@', ')', '/', '*']) || l.trim_end().ends_with(','))
+        {
+            annotated |= marked(line);
+        }
+        let holder = def.container.map(|c| &parsed.defs[c]);
+        let xctest = lang.family == "swift" && def.name.starts_with("test") && holder.is_some_and(|c| at(c.line).contains("XCTestCase"));
+        if !annotated && !xctest {
+            if ["setUp", "tearDown"].iter().any(|start| def.name.starts_with(start)) {
+                out.unrecognized.insert(i64::from(def.line));
+            }
+            continue;
+        }
+        let mut parts: Vec<String> = parsed.container_of(i).map(|c| c.split('.').map(str::to_string).collect()).unwrap_or_default();
+        parts.push(def.name.clone());
+        out.blocks.push(Block {
+            parts,
+            line: i64::from(def.line),
+            end_line: i64::from(def.end_line),
+            body: (0, 0),
+            suite: false,
+            generated: false,
+            unnamed: false,
+        });
+    }
+}
+
+/// How a runner joins a test's name with what holds it.
+fn separator(family: &str) -> &'static str {
+    match family {
+        "js" => " > ",
+        "swift" => "/",
+        "jvm" => ".",
+        _ => "::",
+    }
 }
 
 fn function(node: Node<'_>, parts: Vec<String>, generated: bool) -> Block {
@@ -496,6 +591,17 @@ fn python_tests(root: Node<'_>, text: &[u8], collected: bool, out: &mut Source) 
             let spelled = text_of(name, text);
             match def.kind() {
                 "function_definition" => {
+                    let mut names = Vec::new();
+                    if let Some(list) = def.child_by_field_name("parameters") {
+                        let mut cursor = list.walk();
+                        for parameter in list.named_children(&mut cursor) {
+                            let name = if parameter.kind() == "identifier" { Some(parameter) } else { parameter.named_child(0) };
+                            names.extend(name.map(|n| text_of(n, text).to_string()));
+                        }
+                    }
+                    if !names.is_empty() {
+                        out.parameters.push((first_line(name), names));
+                    }
                     let mut cursor = node.walk();
                     let fixture = decorated
                         && node.named_children(&mut cursor).any(|d| {
@@ -591,9 +697,12 @@ fn js_callback_owns(mut node: Node<'_>, callback: usize) -> bool {
 fn js_block(node: Node<'_>, text: &[u8]) -> Option<Block> {
     let mut callee = node.child_by_field_name("function")?;
     let mut generated = false;
+    let mut layer = false;
     loop {
         callee = match callee.kind() {
             "member_expression" => {
+                // `it.layer(services)("title", (it) => ...)` of Effect holds tests.
+                layer |= callee.child_by_field_name("property").is_some_and(|p| text_of(p, text) == "layer");
                 generated |= matches!(callee.child_by_field_name("property").map(|p| text_of(p, text)), Some("each" | "for"));
                 callee.child_by_field_name("object")?
             }
@@ -603,7 +712,7 @@ fn js_block(node: Node<'_>, text: &[u8]) -> Option<Block> {
     }
     let suite = match text_of(callee, text) {
         "describe" => true,
-        "it" | "test" => false,
+        "it" | "test" => layer,
         _ => return None,
     };
     let args = node.child_by_field_name("arguments").filter(|a| a.kind() == "arguments")?;
@@ -624,8 +733,17 @@ fn js_block(node: Node<'_>, text: &[u8]) -> Option<Block> {
     })
 }
 
+/// The tests of a file whose tests are calls, not definitions: first line, last line, title.
+pub(crate) fn test_spans(path: &str, text: &str) -> Vec<(i64, i64, String)> {
+    if lang::for_path(path).is_none_or(|l| l.family != "js") {
+        return Vec::new();
+    }
+    let source = scan(path, text.as_bytes());
+    source.blocks.into_iter().filter(|b| !b.suite).map(|b| (b.line, b.end_line, b.parts.last().cloned().unwrap_or_default())).collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum LineClass {
+pub(crate) enum LineClass {
     Code,
     /// A comment or nothing at all.
     Blank,
@@ -633,7 +751,7 @@ enum LineClass {
     Attribute,
 }
 
-fn line_classes(path: &str, text: &str) -> Vec<LineClass> {
+pub(crate) fn line_classes(path: &str, text: &str) -> Vec<LineClass> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<LineClass> = lines.iter().map(|l| if l.trim().is_empty() { LineClass::Blank } else { LineClass::Code }).collect();
     let Some(tree) = lang::for_path(path).and_then(|l| parse(l, text.as_bytes())) else { return out };
@@ -888,6 +1006,9 @@ fn doc_test_names(text: &str, names: &BTreeSet<String>) -> bool {
     false
 }
 
+/// Path, line and name.
+type TestKey = (String, i64, String);
+
 struct Walk<'a> {
     c: &'a Connection,
     p: &'a Project,
@@ -901,7 +1022,18 @@ struct Walk<'a> {
     /// Rust trait methods, with the methods that implement them.
     trait_methods: HashMap<i64, HashSet<i64>>,
     libraries: HashMap<String, Option<Rc<Library>>>,
-    tests: BTreeMap<(String, i64, String), Test>,
+    tests: BTreeMap<TestKey, Test>,
+    /// By changed definition: the tests that reach it, with the distance and whether it is certain.
+    links: BTreeMap<(String, String), BTreeMap<TestKey, (bool, usize)>>,
+    /// The changed definition the walk starts from.
+    from: (String, String),
+    /// Files outside every definition of which a line changed, or that no test reaches by a call.
+    changed: BTreeSet<String>,
+    history: History,
+    /// By test file: the changed file it changed with most often.
+    habits: BTreeMap<String, Pair>,
+    doubts: BTreeSet<String>,
+    test_files: Option<Rc<Vec<String>>>,
     uncovered: BTreeSet<Uncovered>,
     notes: BTreeSet<String>,
     visited: BTreeSet<i64>,
@@ -919,6 +1051,8 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn new(c: &'a Connection, p: &'a Project, caps: Caps) -> Self {
         Walk {
+            history: History::default(),
+            habits: BTreeMap::new(),
             c,
             p,
             caps,
@@ -931,6 +1065,11 @@ impl<'a> Walk<'a> {
             trait_methods: HashMap::new(),
             libraries: HashMap::new(),
             tests: BTreeMap::new(),
+            links: BTreeMap::new(),
+            from: Default::default(),
+            changed: BTreeSet::new(),
+            doubts: BTreeSet::new(),
+            test_files: None,
             uncovered: BTreeSet::new(),
             notes: BTreeSet::new(),
             visited: BTreeSet::new(),
@@ -957,7 +1096,7 @@ impl<'a> Walk<'a> {
         }
         let mut source = Source::default();
         let family = lang::for_path(path).map_or("", |l| l.family);
-        let relevant = matches!(family, "rust" | "python") || is_test_file(path);
+        let relevant = matches!(family, "rust" | "python") || is_test_file(path) && has_test_forms(family);
         let file = self.p.root.join(path);
         if relevant
             && !crate::tiers::is_denied_path(path)
@@ -970,6 +1109,7 @@ impl<'a> Walk<'a> {
                     "Stopped recognizing tests after reading {} MB of source; tests in the other files are missing.",
                     self.caps.bytes >> 20
                 ));
+                self.doubts.insert("the search stopped at its size limit".into());
             } else if let Some(text) = crate::guard::read_text(&self.p.root, path, tsindex::MAX_FILE as usize, false) {
                 self.bytes += meta.len();
                 source = scan(path, text.as_bytes());
@@ -980,22 +1120,34 @@ impl<'a> Walk<'a> {
         source
     }
 
-    fn record(&mut self, path: &str, block: &Block, certain: bool, reaches: Option<&str>) {
+    fn record(&mut self, path: &str, block: &Block, certain: bool, reaches: Option<&str>, via: Vec<Step>) {
         let certainty = if certain { Certainty::Certain } else { Certainty::Guessed };
-        let js = lang::for_path(path).is_some_and(|l| l.family == "js");
-        let name = block.parts.join(if js { " > " } else { "::" });
-        let test = self.tests.entry((path.to_owned(), block.line, name.clone())).or_insert_with(|| Test {
+        let name = block.parts.join(separator(lang::for_path(path).map_or("", |l| l.family)));
+        let key = (path.to_owned(), block.line, name.clone());
+        let distance = via.len();
+        if reaches.is_some() {
+            let link = self.links.entry(self.from.clone()).or_default().entry(key.clone()).or_insert((certain, distance));
+            if (certain, std::cmp::Reverse(distance)) > (link.0, std::cmp::Reverse(link.1)) {
+                *link = (certain, distance);
+            }
+        }
+        let test = self.tests.entry(key).or_insert_with(|| Test {
             name,
             path: path.to_owned(),
             line: block.line,
             runner: None,
             certainty,
+            history: None,
             reaches: Vec::new(),
+            distance,
+            via: via.clone(),
             parts: block.parts.clone(),
             generated: block.generated,
             unnamed: block.unnamed,
         });
-        test.certainty = test.certainty.max(certainty);
+        if (certainty, std::cmp::Reverse(distance)) > (test.certainty, std::cmp::Reverse(test.distance)) {
+            (test.certainty, test.distance, test.via) = (certainty, distance, via);
+        }
         if let Some(root) = reaches
             && !test.reaches.iter().any(|r| r == root)
         {
@@ -1231,50 +1383,118 @@ impl<'a> Walk<'a> {
         Some(Library { dir: dir.to_string(), root: file, name, files, compiled, conditional })
     }
 
+    /// The Python test files at or below `dir`.
+    fn python_tests_below(&mut self, dir: &str) -> Result<Vec<String>> {
+        let files = match &self.test_files {
+            Some(files) => files.clone(),
+            None => {
+                let mut q = self.c.prepare("SELECT path FROM ts_file WHERE project_id = ?1 AND lang = 'python' ORDER BY path")?;
+                let paths = q.query_map([self.p.id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+                let files = Rc::new(paths.into_iter().filter(|p| is_test_file(p) || p.ends_with("conftest.py")).collect::<Vec<_>>());
+                self.test_files = Some(files.clone());
+                files
+            }
+        };
+        let below = |path: &String| dir.is_empty() || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        Ok(files.iter().filter(|path| below(path)).cloned().collect())
+    }
+
+    /// The tests and fixtures that take the pytest fixture `sym` as a parameter.
+    fn fixture_hops(&mut self, sym: &tscode::TSym) -> Result<Vec<Hop>> {
+        let shared = sym.path.ends_with("conftest.py");
+        // A fixture outside a test file and `conftest.py` comes in through an import or a plugin.
+        let files = if shared {
+            self.python_tests_below(parent_dir(&sym.path))?
+        } else if is_test_file(&sym.path) {
+            vec![sym.path.clone()]
+        } else {
+            self.python_tests_below("")?
+        };
+        let mut hops = Vec::new();
+        for path in files {
+            let source = self.source(&path);
+            let lines: Vec<i64> = source.parameters.iter().filter(|(_, names)| names.contains(&sym.name)).map(|(line, _)| *line).collect();
+            if lines.is_empty() {
+                continue;
+            }
+            for def in self.definitions(&path)? {
+                if let Some(id) = def.id.filter(|id| *id != sym.id && lines.contains(&def.line)) {
+                    hops.push(Hop { caller: id, path: path.clone(), line: def.line, name: sym.name.clone(), doubt: LINKED });
+                }
+            }
+        }
+        Ok(hops)
+    }
+
     /// Record every test that reaches one changed definition from `starts`. False when a cap stopped it.
     fn reach(&mut self, starts: &[(i64, Doubt)], root: &str) -> Result<(bool, bool)> {
-        let mut best: HashMap<i64, Doubt> = HashMap::new();
+        struct Seen {
+            doubt: Doubt,
+            distance: usize,
+            /// The call to the next definition on the way to the change.
+            next: Option<(i64, Step)>,
+        }
+        fn way(seen: &HashMap<i64, Seen>, mut id: i64) -> Vec<Step> {
+            let mut out = Vec::new();
+            while let Some((next, step)) = seen.get(&id).and_then(|s| s.next.as_ref()) {
+                out.push(step.clone());
+                id = *next;
+            }
+            out
+        }
+        let mut best: HashMap<i64, Seen> = HashMap::new();
         let mut todo = VecDeque::new();
         for &(id, doubt) in starts {
-            if best.get(&id).is_none_or(|&known| doubt < known) {
-                best.insert(id, doubt);
+            if best.get(&id).is_none_or(|known| doubt < known.doubt) {
+                best.insert(id, Seen { doubt, distance: 0, next: None });
                 todo.push_back((id, doubt));
             }
         }
         let mut found = false;
         while let Some((id, doubt)) = todo.pop_front() {
-            if best[&id] < doubt {
+            if best[&id].doubt < doubt {
                 continue;
             }
             if self.steps >= self.caps.steps {
                 self.notes.insert(format!("Stopped after following {} callers; tests further away are missing.", self.caps.steps));
+                self.doubts.insert(format!("the search stopped after {} callers", self.caps.steps));
                 return Ok((found, false));
             }
             self.steps += 1;
             self.visited.insert(id);
+            let distance = best[&id].distance;
             let Some(sym) = self.symbol(id) else { continue };
             let source = self.source(&sym.path);
             if let Some(block) = source.blocks.iter().find(|b| b.line == sym.line && b.parts.last() == Some(&sym.name)) {
                 let certain = doubt == PROVEN && self.collected(&sym);
-                self.record(&sym.path, block, certain, Some(root));
+                self.record(&sym.path, block, certain, Some(root), way(&best, id));
                 found = true;
             } else if source.unrecognized.contains(&sym.line) {
                 self.unrecognized.insert(sym.name.clone());
             }
+            let mut fixture = Vec::new();
             if source.fixtures.contains(&sym.line) {
-                self.fixtures.insert(sym.name.clone());
+                fixture = self.fixture_hops(&sym)?;
+                if fixture.is_empty() {
+                    self.fixtures.insert(sym.name.clone());
+                }
             }
-            for hop in self.hops(&sym)?.iter() {
+            for hop in self.hops(&sym)?.iter().chain(&fixture) {
                 let doubt = through(doubt, hop.doubt);
                 if doubt > DOUBT_MAX && !(hop.doubt == BY_COMMON_NAME && doubt == BY_COMMON_NAME && self.is_test(hop.caller)) {
                     self.unfollowed.insert((hop.path.clone(), hop.line, hop.name.clone()));
                     continue;
                 }
+                // Dispatch has no call of its own: the step names the implementation.
+                let (path, line) = if hop.line > 0 { (&hop.path, hop.line) } else { (&sym.path, sym.line) };
+                let step = Step { name: sym.qname(), path: path.clone(), line };
                 if hop.caller == 0 || is_test_file(&hop.path) && lang::for_path(&hop.path).is_some_and(|l| l.family == "js") {
-                    found |= self.top_use(hop, doubt == PROVEN, root);
+                    let via: Vec<Step> = std::iter::once(step.clone()).chain(way(&best, id)).collect();
+                    found |= self.top_use(hop, doubt == PROVEN, root, via);
                 }
-                if hop.caller != 0 && best.get(&hop.caller).is_none_or(|&known| doubt < known) {
-                    best.insert(hop.caller, doubt);
+                let nearer = |known: &Seen| doubt < known.doubt || doubt == known.doubt && distance + 1 < known.distance;
+                if hop.caller != 0 && best.get(&hop.caller).is_none_or(nearer) {
+                    best.insert(hop.caller, Seen { doubt, distance: distance + 1, next: Some((id, step)) });
                     todo.push_back((hop.caller, doubt));
                 }
             }
@@ -1289,7 +1509,7 @@ impl<'a> Walk<'a> {
     }
 
     /// A use outside every indexed function: in a JS test callback, or in code that runs on import.
-    fn top_use(&mut self, hop: &Hop, certain: bool, root: &str) -> bool {
+    fn top_use(&mut self, hop: &Hop, certain: bool, root: &str, via: Vec<Step>) -> bool {
         let source = self.source(&hop.path);
         let js = lang::for_path(&hop.path).is_some_and(|l| l.family == "js");
         let everywhere = [(None, false)];
@@ -1308,7 +1528,7 @@ impl<'a> Walk<'a> {
             }
             match block {
                 Some(block) if !block.suite => {
-                    self.record(&hop.path, block, certain && direct && uses.len() == 1, Some(root));
+                    self.record(&hop.path, block, certain && direct && uses.len() == 1, Some(root), via.clone());
                     found = true;
                 }
                 _ => {
@@ -1316,7 +1536,7 @@ impl<'a> Walk<'a> {
                     let mut any = false;
                     if js || is_test_file(&hop.path) {
                         for block in source.within(first, last) {
-                            self.record(&hop.path, block, false, Some(root));
+                            self.record(&hop.path, block, false, Some(root), via.clone());
                             any = true;
                         }
                     }
@@ -1326,6 +1546,12 @@ impl<'a> Walk<'a> {
             }
         }
         found
+    }
+
+    fn changed_test(&mut self, path: &str, block: &Block) {
+        let title = block.parts.last().map_or("", String::as_str);
+        self.from = (path.to_string(), title.to_string());
+        self.record(path, block, true, Some(title), Vec::new());
     }
 
     fn miss(&mut self, path: Option<&str>, name: Option<&str>, reason: Reason) {
@@ -1347,12 +1573,14 @@ impl<'a> Walk<'a> {
             }
         }
         let name = sym.qname();
+        self.from = (sym.path.clone(), name.clone());
         let (found, finished) = self.reach(&starts, &name)?;
         if !found {
             if let Some(l) = lang::for_path(&sym.path).filter(|l| !has_test_forms(l.family)) {
                 self.unknown_languages.insert(l.name);
             }
             self.miss(Some(&sym.path), Some(&name), if finished { Reason::NoTest } else { Reason::Unresolved });
+            self.changed.insert(sym.path.clone());
         }
         Ok(())
     }
@@ -1387,7 +1615,7 @@ impl<'a> Walk<'a> {
         let source = self.source(path);
         let mut found = false;
         for block in source.within(first, last) {
-            self.record(path, block, false, None);
+            self.record(path, block, false, None, Vec::new());
             found = true;
         }
         found
@@ -1423,7 +1651,7 @@ impl<'a> Walk<'a> {
             if let Some(block) = js.filter(|b| narrowest.is_none_or(|n| b.end_line - b.line <= n)) {
                 if !block.suite {
                     let block = block.clone();
-                    self.record(path, &block, true, Some(block.parts.last().map_or("", String::as_str)));
+                    self.changed_test(path, &block);
                 } else if class_of(&classes, line) == LineClass::Code {
                     let range = (block.line, block.end_line);
                     top_level |= !self.setup_changed(path, Some(range));
@@ -1455,7 +1683,7 @@ impl<'a> Walk<'a> {
                         continue;
                     }
                     match source.blocks.iter().find(|b| b.parts == block.parts) {
-                        Some(now) => self.record(path, now, true, Some(now.parts.last().map_or("", String::as_str))),
+                        Some(now) => self.changed_test(path, now),
                         None => {
                             removed.insert(block.parts.join(" > "));
                         }
@@ -1487,6 +1715,7 @@ impl<'a> Walk<'a> {
         }
         if top_level {
             self.miss(Some(path), None, Reason::TopLevel);
+            self.changed.insert(path.to_string());
         }
         for (id, certain) in roots {
             self.root(id, certain)?;
@@ -1516,7 +1745,156 @@ impl<'a> Walk<'a> {
         Ok(false)
     }
 
+    /// The tests of files that import a changed file, where no call says which test runs the change.
+    fn importers(&mut self) -> Result<()> {
+        let loads = |path: &String| matches!(lang::for_path(path).map(|l| l.family), Some("js" | "python"));
+        let changed: BTreeSet<String> = std::mem::take(&mut self.changed).into_iter().filter(|p| loads(p) && !is_test_file(p)).collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut q = self.c.prepare("SELECT path FROM ts_file WHERE project_id = ?1 ORDER BY path")?;
+        let paths = q.query_map([self.p.id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut deps = crate::test_deps::Deps::new(self.c, self.p.id, &self.p.root)?;
+        for path in paths.iter().filter(|p| loads(p) && is_test_file(p) && !crate::tiers::is_denied_path(p)) {
+            let text = crate::guard::read_text(&self.p.root, path, tsindex::MAX_FILE as usize, false).unwrap_or_default();
+            if !changed.iter().any(|file| deps.may_import(&text, file)) {
+                continue;
+            }
+            let direct = deps.direct(path);
+            for file in changed.iter().filter(|file| direct.files.contains(*file)) {
+                let source = self.source(path);
+                self.from = (file.clone(), String::new());
+                let via = vec![Step { name: file.clone(), path: path.clone(), line: 1 }];
+                for block in source.within(1, i64::MAX) {
+                    self.record(path, block, false, Some(file), via.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the tests of files that usually change with a changed file and that no call leads to.
+    fn habitual(&mut self) -> Result<()> {
+        let listed: BTreeSet<String> = self.tests.keys().map(|key| key.0.clone()).collect();
+        for (path, pair) in std::mem::take(&mut self.habits) {
+            if !listed.contains(&path) {
+                let source = self.source(&path);
+                for block in source.within(1, i64::MAX) {
+                    self.record(&path, block, false, None, Vec::new());
+                }
+            }
+            for (_, test) in self.tests.iter_mut().filter(|(key, _)| key.0 == path) {
+                if !listed.contains(&path) {
+                    test.distance = NO_CALLS;
+                }
+                test.history = Some(pair.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Certain direct tests, then those whose file usually changes with the change, then the rest; at one distance the test named after a changed file.
+    fn ordered(&mut self) -> (Vec<Test>, Links) {
+        fn stem(path: &str) -> String {
+            let file = path.rsplit('/').next().unwrap_or(path);
+            let stem = file.split('.').next().unwrap_or(file).to_ascii_lowercase();
+            let stem = stem.strip_prefix("test_").unwrap_or(&stem);
+            ["_tests", "_test", "tests", "test"].iter().find_map(|end| stem.strip_suffix(end)).unwrap_or(stem).to_string()
+        }
+        let mut files: BTreeMap<TestKey, BTreeSet<&str>> = BTreeMap::new();
+        for ((file, _), tests) in &self.links {
+            for key in tests.keys() {
+                files.entry(key.clone()).or_default().insert(file);
+            }
+        }
+        let near = |key: &TestKey| {
+            let named = |file: &&str| {
+                let (test, code) = (stem(&key.0), stem(file));
+                match () {
+                    _ if test.is_empty() || code.is_empty() => 0,
+                    _ if test == code => 3,
+                    _ if test.contains(&code) || code.contains(&test) => 2,
+                    _ => i32::from(parent_dir(&key.0) == parent_dir(file)),
+                }
+            };
+            files.get(key).into_iter().flatten().map(named).max().unwrap_or(0)
+        };
+        let mut tests: Vec<(TestKey, Test)> = std::mem::take(&mut self.tests).into_iter().collect();
+        tests.sort_by_cached_key(|(key, test)| {
+            let direct = test.certainty == Certainty::Certain && test.distance <= 1;
+            (
+                !direct,
+                test.history.is_none(),
+                std::cmp::Reverse(test.certainty),
+                test.distance,
+                -near(key),
+                std::cmp::Reverse(test.reaches.len()),
+                key.clone(),
+            )
+        });
+        let places: HashMap<&TestKey, usize> = tests.iter().enumerate().map(|(i, (key, _))| (key, i)).collect();
+        let links = self.links.iter().map(|(root, tests)| {
+            let mut links: Vec<Link> =
+                tests.iter().filter_map(|(key, &(certain, distance))| Some(Link { test: *places.get(key)?, distance, certain })).collect();
+            links.sort_by_key(|l| (!l.certain, l.distance, l.test));
+            (root.clone(), links)
+        });
+        let links = links.collect();
+        (tests.into_iter().map(|(_, test)| test).collect(), links)
+    }
+
+    /// Say why the selected tests cannot stand for the suite.
+    fn doubt(&mut self) -> Result<()> {
+        let mut by_reason: BTreeMap<Reason, Vec<String>> = BTreeMap::new();
+        for row in &self.uncovered {
+            let name = row.name.clone().or_else(|| row.path.clone()).unwrap_or_default();
+            by_reason.entry(row.reason).or_default().push(name);
+        }
+        for (reason, names) in by_reason {
+            let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
+            let names = names[..names.len().min(3)].join(", ") + &more;
+            self.doubts.insert(match reason {
+                Reason::NotCode => format!("{names} changed, and any test may depend on it"),
+                Reason::TopLevel => format!("code outside every definition changed in {names}"),
+                Reason::Removed => format!("{names} was removed"),
+                Reason::NoTest => format!("no test was found that reaches {names}"),
+                Reason::Unresolved => format!("the index does not hold {names}"),
+            });
+        }
+        let unread = self.weak + self.unfollowed.len();
+        if unread > 0 {
+            self.doubts.insert(format!("{} may reach the change, and Fox cannot tell", count(unread, "call", "calls")));
+        }
+        if self.on_import > 0 {
+            self.doubts.insert("the change runs when a file is loaded".into());
+        }
+        if !self.fixtures.is_empty() || !self.unrecognized.is_empty() {
+            self.doubts.insert("the change reaches a test setup that Fox does not read".into());
+        }
+        for name in &self.unknown_languages {
+            self.doubts.insert(format!("Fox does not recognize tests written in {name}"));
+        }
+        if self.stale {
+            self.doubts.insert("files changed after they were indexed".into());
+        }
+        let visited: Vec<i64> = self.visited.iter().copied().collect();
+        let program = visited
+            .into_iter()
+            .any(|id| self.symbol(id).is_some_and(|s| s.name == "main" && s.parent.as_deref().is_none_or(str::is_empty)));
+        if program || self.on_import > 0 {
+            let starting = check::process_tests(self.c, self.p)?.len();
+            if starting > 0 {
+                let files = count(starting, "test file starts a program", "test files start a program");
+                self.doubts.insert(format!("{files}, and the change can run in it"));
+            }
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<Selection> {
+        self.importers()?;
+        self.habitual()?;
+        self.doubt()?;
         if !self.fixtures.is_empty() {
             let names = self.fixtures.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
             self.notes
@@ -1580,12 +1958,16 @@ impl<'a> Walk<'a> {
             self.notes.insert("A Rust doc test names a definition the change reaches; Fox does not list doc tests.".into());
         }
         let complete = self.notes.is_empty() && self.uncovered.is_empty();
+        let (tests, links) = self.ordered();
         Ok(Selection {
-            tests: self.tests.into_values().collect(),
+            tests,
+            links,
+            doubts: self.doubts.into_iter().collect(),
             uncovered: self.uncovered.into_iter().collect(),
             notes: self.notes.into_iter().collect(),
             complete,
             stale: self.stale,
+            history: self.history,
         })
     }
 }
@@ -1647,7 +2029,7 @@ fn old_definitions(path: &str, text: &str) -> Vec<Definition> {
         .collect()
 }
 
-fn is_documentation(path: &str) -> bool {
+pub(crate) fn is_documentation(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     match file.rsplit_once('.') {
         Some((_, ext)) => matches!(ext.to_ascii_lowercase().as_str(), "md" | "mdx" | "markdown" | "rst" | "adoc"),
@@ -1700,6 +2082,17 @@ pub fn for_diff(c: &Connection, p: &Project, base: &str, caps: Caps) -> Result<S
             _ if *gone => walk.miss(Some(path), None, Reason::Removed),
             Some(diff) if lang::for_path(path).is_some() => walk.changed_file(path, diff, base, &mut blobs)?,
             _ => walk.miss(Some(path), None, Reason::NotCode),
+        }
+    }
+    walk.history = crate::cochange::read(&p.root, base);
+    for path in paths.keys().filter(|path| !is_test_file(path) && !is_documentation(path)) {
+        for (test, pair) in walk.history.companions(path) {
+            if is_test_file(&test) && !crate::tiers::is_denied_path(&test) && p.root.join(&test).is_file() {
+                let known = walk.habits.entry(test).or_insert_with(|| pair.clone());
+                if pair.together * known.of > known.together * pair.of {
+                    *known = pair;
+                }
+            }
         }
     }
     let changed: Vec<String> = diffs.into_keys().collect();

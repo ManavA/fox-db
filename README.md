@@ -316,6 +316,7 @@ workers under a supervisor. See [multi-agent workflows](docs/multi-agent.md) and
 - [docs/usage.md](docs/usage.md): CLI and MCP reference, configuration, supported languages, hooks
 - [docs/radar.md](docs/radar.md): work in parallel checkouts that will not fit together
 - [docs/affected-tests.md](docs/affected-tests.md): the tests that reach a change, and running only those
+- [docs/review.md](docs/review.md): what to look at first in a change, and which parts are proven moves, renames or formats
 - [docs/map.md](docs/map.md) and [docs/why.md](docs/why.md): a ranked outline of a repository, and the history behind a definition
 - [docs/multi-agent.md](docs/multi-agent.md): board, packets, dispatch, wait, switching
 - [docs/swarm.md](docs/swarm.md): many workers from one plan, with a review panel

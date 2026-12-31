@@ -141,7 +141,8 @@ fox find <query> [--kind any|symbol|file|doc|milestone|dir|memory|recall] [--all
 fox code <symbol|handle|path> [--rel callers|callees|refs|conforms|subtypes|extensions|overrides|implementors|outline|src|impact] [--depth N] [--budget TOKENS] [--cursor N] [--fallback] [--fresh] [--json]
 fox ready [--base REV] [--json]
 fox check [--base REV|branch] [--project P] [--no-fresh] [--json] [--strict]
-fox tests [diff | SYMBOL...] [--base REV] [--json]
+fox review [--base REV] [--json]
+fox tests [diff | SYMBOL...] [--base REV] [--json [--depends]]
 fox tests [diff | SYMBOL... | --all] --run [--jobs N] [--memory SIZE] [--timeout SECS] [--max N] [--certain] [--json]
 fox radar [REV...] [--mine] [--all] [--base REV] [--json]
 fox radar --watch [--interval SECS] [--all] [--base REV] [--json]
@@ -177,7 +178,7 @@ foxd [--version]
 fox-bench run --set FILE --repo DIR [--daemon] [--json OUT]
 ```
 
-Five commands have a page of their own: [`fox ready`](ready.md), [`fox tests`](affected-tests.md),
+Six commands have a page of their own: [`fox review`](review.md), [`fox ready`](ready.md), [`fox tests`](affected-tests.md),
 [`fox radar`](radar.md), [`fox map`](map.md) and [`fox why`](why.md).
 
 `fox status --workspace /absolute/path --read-only --json` inspects the nearest

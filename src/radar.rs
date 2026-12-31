@@ -7,6 +7,7 @@
 
 pub(crate) mod facts;
 mod index;
+pub(crate) mod parts;
 mod watch;
 
 pub use watch::watch;

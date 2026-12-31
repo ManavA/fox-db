@@ -97,19 +97,19 @@ pub fn tools() -> Value {
             "project": {"type": "string", "description": "name or 'all'"},
             "budget": budget, "cursor": cursor}}},
         {"name": "fox_graph",
-         "description": "Who calls X, what breaks if X changes, how does A reach B? Call before grep; tree-sitter rows, says when a list is complete. path: calls from target to `to`, or from an entry point. Impact without target: git diff. Packet: a question. Ready: can this land?",
+         "description": "Who calls X, what breaks if X changes, how does A reach B? Call before grep; tree-sitter, says when a list is complete. path: target (or an entry point) to `to`. Impact without target: git diff. Packet: a question. Ready: can this land? Review: what first? Tests: which to run.",
          "annotations": ro,
          "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string"},
-            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "path", "packet", "ready"]},
+            "rel": {"type": "string", "enum": ["callers", "callees", "refs", "conforms", "subtypes", "extensions", "overrides", "implementors", "impact", "path", "packet", "ready", "review", "tests"]},
             "to": {"type": "string"},
-            "depth": {"type": "integer", "description": "impact depth, default 2"},
+            "depth": {"type": "integer", "description": "default 2"},
             "budget": budget, "cursor": cursor}, "required": ["rel"]}},
         {"name": "fox_read",
          "description": "What does X say? Read a symbol, file range, doc section, note (g:), handoff (h:) or session digest (x:).",
          "annotations": ro,
          "inputSchema": {"type": "object", "required": ["target"], "properties": {
-            "target": {"type": "string", "description": "handle, symbol name or repo path"},
+            "target": {"type": "string", "description": "handle, symbol or path"},
             "mode": {"type": "string", "enum": ["outline", "signature", "body", "section", "context", "json"]},
             "lines": {"type": "string", "description": "a-b, for files"},
             "budget": budget, "cursor": cursor}}},
@@ -517,7 +517,7 @@ pub fn call_tool(name: &str, a: &Value) -> Result<String> {
     let target = arg_s(a, "target").unwrap_or("");
     let asks_code = match name {
         "fox_find" => arg_s(a, "project").is_none(),
-        "fox_graph" => arg_s(a, "rel") != Some("ready"),
+        "fox_graph" => !matches!(arg_s(a, "rel"), Some("ready" | "review" | "tests")),
         "fox_read" => !["g:", "h:", "x:"].iter().any(|kind| target.starts_with(kind)),
         _ => false,
     };
@@ -597,6 +597,13 @@ fn answer(name: &str, a: &Value) -> Result<String> {
             if rel == "ready" {
                 let verdict = crate::ready::render(&crate::ready::run(&std::env::current_dir()?, None)?);
                 return Ok(verdict + READY_AGAIN);
+            }
+            if rel == "review" {
+                let review = crate::review::run(&std::env::current_dir()?, None)?;
+                return Ok(crate::review::render(&review, (budget / 40).max(5)));
+            }
+            if rel == "tests" {
+                return crate::test_run::listed(&std::env::current_dir()?, normalize_code_handle(target), (budget / 50).max(4));
             }
             let target = normalize_code_handle(target);
             let (c, p) = target_project(ro, target)?;

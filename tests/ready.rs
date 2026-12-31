@@ -46,10 +46,10 @@ struct Lab {
     home: tempfile::TempDir,
 }
 
-/// The text `fox_graph rel=ready` answers in `dir`.
-fn over_mcp(lab: &Lab, dir: &Path) -> String {
+/// The text `fox_graph` answers in `dir`.
+fn over_mcp(lab: &Lab, dir: &Path, arguments: Value) -> String {
     let mut server = lab.command(env!("CARGO_BIN_EXE_fox"), dir).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fox_graph", "arguments": {"rel": "ready"}}});
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fox_graph", "arguments": arguments}});
     writeln!(server.stdin.take().unwrap(), "{ask}").unwrap();
     let out = server.wait_with_output().unwrap();
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -62,12 +62,27 @@ fn an_agent_gets_the_same_verdict_over_mcp() {
     write(&lab.main(), "src/math.rs", &MATH.replace("add(a: i32, b: i32)", "add(a: i32, b: i32, c: i32)"));
     let shown = lab.fox(&lab.main(), &["ready"]);
     assert_eq!(shown.status.code(), Some(3));
-    let answer = over_mcp(&lab, &lab.main());
+    let answer = over_mcp(&lab, &lab.main(), json!({"rel": "ready"}));
     assert!(answer.starts_with("fox ready: blocked"), "{answer}");
     let shown = String::from_utf8(shown.stdout).unwrap();
     let rest = answer.strip_prefix(shown.trim_end()).unwrap_or_else(|| panic!("{answer}")).trim();
     assert!(rest.starts_with("After a fix or `fox tests --run`, call it again."), "{rest}");
     assert!(rest.contains("the verdict will still say unproven"), "{rest}");
+}
+
+#[test]
+fn an_agent_gets_the_review_and_the_tests_over_mcp() {
+    let lab = Lab::feature();
+    write(&lab.main(), "src/math.rs", &MATH.replace("add(a: i32, b: i32)", "add(a: i32, b: i32, c: i32)"));
+    let ask = |rel: &str, target: &str| over_mcp(&lab, &lab.main(), json!({"rel": rel, "target": target}));
+    let review = ask("review", "");
+    assert!(review.contains("  signature src/math.rs:") && review.contains("not updated: "), "{review}");
+    let tests = ask("tests", "");
+    assert!(tests.contains("certain, nearest first:"), "{tests}");
+    assert_eq!(ask("tests", "diff"), tests);
+    let run = ask("tests", "--run");
+    assert!(run.contains("--run") && !run.contains("passed"), "{run}");
+    assert!(!lab.home.path().join("store/test-runs").exists());
 }
 
 impl Lab {
