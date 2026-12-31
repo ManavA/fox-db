@@ -525,7 +525,8 @@ pub fn status(c: &Connection, cur: Option<&Project>) -> Result<String> {
             r.get::<_, i64>(11)?,
         ))
     })?;
-    for r in rows.flatten() {
+    let (rows, gone): (Vec<_>, Vec<_>) = rows.flatten().partition(|r| r.3 == "global" || std::path::Path::new(&r.2).exists());
+    for r in rows {
         let mark = if cur.is_some_and(|p| p.id == r.0) { "*" } else { " " };
         let idx = r.4.map(|t| format!("indexed {} in {}ms", ago(t), r.5.unwrap_or(0))).unwrap_or_else(|| "not indexed".into());
         let _ = writeln!(
@@ -553,6 +554,12 @@ pub fn status(c: &Connection, cur: Option<&Project>) -> Result<String> {
         if crate::outbox::state(c, r.0).is_some() {
             let _ = writeln!(s, "    search: a tantivy index is configured, but this build has none; FTS5 serves every search");
         }
+    }
+    if !gone.is_empty() {
+        let names: Vec<&str> = gone.iter().take(5).map(|r| r.1.as_str()).collect();
+        let more = if gone.len() > 5 { ", ..." } else { "" };
+        let many = if gone.len() == 1 { "project" } else { "projects" };
+        let _ = writeln!(s, "{} {many} whose folder is gone: {}{more}", gone.len(), names.join(", "));
     }
     let path = crate::db::db_path();
     let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);

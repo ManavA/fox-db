@@ -263,3 +263,20 @@ fn status_answers_from_one_snapshot_while_another_process_writes() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(writes.join().unwrap() >= last && last > 0);
 }
+
+#[test]
+fn projects_whose_folder_is_gone_stand_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("store");
+    for name in ["kept", "left"] {
+        fs::create_dir_all(base.join(name)).unwrap();
+        fs::write(base.join(name).join("code.rs"), "pub fn sample() {}\n").unwrap();
+        success(fox(&home).args(["index", "--no-global"]).current_dir(base.join(name)).output().unwrap());
+    }
+    fs::remove_dir_all(base.join("left")).unwrap();
+    let text = String::from_utf8(success(fox(&home).arg("status").current_dir(base.join("kept")).output().unwrap())).unwrap();
+    assert!(text.contains("* kept [dir]"), "{text}");
+    assert!(text.contains("\n1 project whose folder is gone: left\n"), "{text}");
+    assert!(!text.contains("left ["), "{text}");
+}

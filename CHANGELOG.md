@@ -4,6 +4,7 @@
 - `fox review` splits a change into parts, puts the most telling first and gives the reason: a caller that was not updated, no test, a public interface, many callers, often fixed. Moves, renames and format changes are folded only with proof. MCP: `fox_graph rel=review`. See [docs/review.md](docs/review.md).
 - `fox tests` lists the nearest tests first with the calls that lead to the change, follows pytest fixtures and imports, and knows Swift, Java, Kotlin and Vite+. When the list may miss a test, it names the test files that can run the change, and `fox tests --run --wide` runs those instead of the whole suite. `--depends` names the files each test file depends on. MCP: `fox_graph rel=tests`. See [docs/affected-tests.md](docs/affected-tests.md).
 - `fox check` names a file that usually changes with one of the changed files and is missing from the diff.
+- `fox status` lists projects whose folder is gone apart from the others.
 - An upgrade can reconnect a checkout whose files changed since its last index. When saved notes, handoffs or session digests are still waiting, index, status, queries and the session brief say how many and give the command to run in your terminal.
 
 ## 0.5.0 (2026-12-29)
